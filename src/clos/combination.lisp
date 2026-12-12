@@ -1,0 +1,229 @@
+(defpackage #:miser-internal/clos/combination
+  (:use #:cl #:miser-internal/clos/metaobjects)
+  (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
+  (:import-from #:miser-internal/clos/syntax #:next-method-call #:define-short
+                #:define-long #:group-methods #:effective-arguments #:effective-option-form)
+  (:local-nicknames (#:mop #:miser-mop))
+  (:export #:combination-for #:effective-form #:effective-function #:invoke-method
+           #:lowers-without-compiler-p)
+  (:documentation "Method combination and the precompiled effective-method closure templates."))
+
+(in-package #:miser-internal/clos/combination)
+
+(defvar *combinations* nil
+  "The method combinations other than the standard one, as (name builder
+documentation) lists, which a short-form one ends with its operator.")
+(defvar *standard* nil)
+
+(defun invoke-method (method args next context)
+  "Tail-call METHOD with ARGS, its NEXT methods and the original applicability CONTEXT."
+  (let ((code (m-code method)))
+    (if (consp code)
+        (funcall (car code) args next method context)
+        (funcall code args next))))
+
+(defun next-method-call (method context next args new)
+  "Call the fixed next method, checking explicit new arguments without redispatching."
+  (let ((gf (car context)))
+    (cond ((null next) (apply #'no-next-method gf method (or new args)))
+          (t
+           (when (and new (not (equal (cdr context) (compute-applicable-methods gf new))))
+             (error "The new CALL-NEXT-METHOD arguments change the applicable methods of ~S." (g-name gf)))
+           (invoke-method (car next) (or new args) (cdr next) context)))))
+
+(defun %call-form (methods)
+  `(call-method ,(car methods) ,(cdr methods)))
+
+(defun %one-call (method)
+  `(call-method ,method))
+
+(defun %wrap-around (around core)
+  (if around
+      (%call-form (append around (list `(make-method ,core))))
+      core))
+
+(defun %standard-form (gf options methods)
+  (when options (error "The standard method combination takes no options."))
+  (let ((primary nil) (before nil) (after nil) (around nil))
+    (dolist (method methods)
+      (let ((q (m-qualifiers method)))
+        (cond ((null q) (push method primary))
+              ((equal q '(:before)) (push method before))
+              ((equal q '(:after)) (push method after))
+              ((equal q '(:around)) (push method around))
+              (t (invalid-method-error method "Not a standard qualifier on ~S." (g-name gf))))))
+    (unless primary (error "No primary method on ~S." (g-name gf)))
+    (let ((core (%call-form (nreverse primary))))
+      (when before (setf core `(progn ,@(mapcar '%one-call (nreverse before)) ,core)))
+      (when after (setf core `(multiple-value-prog1 ,core ,@(mapcar '%one-call after))))
+      (%wrap-around (nreverse around) core))))
+
+(defun %short-form (name op identity gf options methods)
+  (unless (member options '(() (:most-specific-first) (:most-specific-last)) :test 'equal)
+    (error "Invalid ~S method combination options: ~S." name options))
+  (let ((around nil) (primary nil))
+    (dolist (m methods)
+      (cond ((equal (m-qualifiers m) '(:around)) (push m around))
+            ((equal (m-qualifiers m) (list name)) (push m primary))
+            (t (invalid-method-error m "Not a ~S qualifier on ~S." name (g-name gf)))))
+    (unless primary (error "No ~S primary method on ~S." name (g-name gf)))
+    (unless (eq (car options) ':most-specific-last) (setf primary (nreverse primary)))
+    (%wrap-around (nreverse around)
+                  (if (and identity (null (cdr primary)))
+                      (%one-call (car primary))
+                      `(,op ,@(mapcar '%one-call primary))))))
+
+(defun define-long (name builder &optional documentation)
+  "Register BUILDER, a function of generic function, options and ordered methods."
+  (let ((entry (assoc name *combinations*)))
+    (cond (entry (setf (cdr entry) (list builder documentation)))
+          (t (push (list name builder documentation) *combinations*))))
+  (flush-dispatch-caches)
+  name)
+
+(defun define-short (name operator identity &optional documentation)
+  "Register a short method combination with OPERATOR and IDENTITY-WITH-ONE-ARGUMENT."
+  (define-long name (lambda (gf options methods)
+                      (%short-form name operator identity gf options methods))
+               documentation)
+  (setf (cdddr (assoc name *combinations*)) (list operator))
+  name)
+
+(defun lowers-without-compiler-p (mc)
+  "True if the effective methods of the method combination MC never need the
+compiler: if it is the standard method combination, or a short-form one whose
+operator is AND, OR, PROGN, or a function. Others may build effective method
+forms that only the compiler can lower."
+  (let ((entry (assoc (mc-name mc) *combinations*)))
+    (or (eq (mc-name mc) 'standard)
+        (and (cdddr entry)
+             (let ((operator (fourth entry)))
+               (or (member operator '(and or progn))
+                   (function-defined-p operator)))
+             t))))
+
+(defun %combination (name options)
+  (let ((mc (allocate-raw (find-class 'method-combination))))
+    (setf (mc-name mc) name (mc-options mc) options
+          (meta-documentation mc) (third (assoc name *combinations*)))
+    mc))
+
+(defun combination-for (gf name options)
+  "Return the standard combination singleton or a named combination with its OPTIONS."
+  (declare (ignore gf))
+  (cond ((eq name 'standard)
+         (when options (error "The standard method combination takes no options."))
+         (or *standard* (setf *standard* (%combination name nil))))
+        ((assoc name *combinations*) (%combination name options))
+        (t (error "Unknown method combination ~S." name))))
+
+(defun effective-form (gf mc methods)
+  "Compute the effective method as an AMOP effective-method form."
+  (let ((builder (if (eq (mc-name mc) 'standard) #'%standard-form
+                     (second (assoc (mc-name mc) *combinations*)))))
+    (funcall builder gf (mc-options mc) methods)))
+
+(defun %matches (pattern qualifiers)
+  (cond ((eq pattern '*) t)
+        ((and pattern (symbolp pattern)) (funcall pattern qualifiers))
+        (t (loop
+             (cond ((eq pattern '*) (return t))
+                   ((null pattern) (return (null qualifiers)))
+                   ((null qualifiers) (return nil))
+                   (t (let ((want (pop pattern)) (got (pop qualifiers)))
+                        (unless (or (eq want '*) (eql want got)) (return nil)))))))))
+
+(defun %literal-pattern-p (pattern)
+  (cond ((null pattern) t)
+        ((atom pattern) nil)
+        (t (and (not (eq (car pattern) '*)) (%literal-pattern-p (cdr pattern))))))
+
+(defun group-methods (methods groups)
+  "Partition ordered METHODS using (patterns order required name) group descriptors."
+  (let ((buckets (make-list (length groups))))
+    (dolist (m methods)
+      (let ((index (position-if
+                    (lambda (group)
+                      (some (lambda (p) (%matches p (m-qualifiers m))) (car group)))
+                    groups)))
+        (unless index (invalid-method-error m "No matching method group."))
+        ;; Predicate and wildcard groups pass the qualifiers to the combination
+        ;; body, which may assign distinct roles or supply its own ordering.
+        (let* ((group (nth index groups)) (patterns (first group)))
+          (when (and (cdr patterns) (every #'%literal-pattern-p patterns)
+                     (find (m-specializers m) (nth index buckets) :test 'equal :key 'm-specializers))
+            (method-combination-error "Equally specific methods in group ~S." (fourth group))))
+        (push m (nth index buckets))))
+    (mapcar (lambda (bucket group)
+              (when (and (third group) (null bucket)) (error "Empty required group ~S." (fourth group)))
+              (ecase (second group)
+                ((:most-specific-first) (nreverse bucket))
+                ((:most-specific-last) bucket)))
+            buckets groups)))
+
+(defun %method-object (designator gf)
+  (cond ((and (consp designator) (eq (car designator) 'make-method))
+         (let ((method (allocate-raw (find-class 'standard-method)))
+               (fn (effective-function (second designator) gf)))
+           (setf (m-gf method) gf)
+           (set-method-function method (lambda (args next self context)
+                                         (declare (ignore next self))
+                                         (funcall fn args context))
+                                t)
+           method))
+        (t designator)))
+
+(defun %call-template (gf form)
+  ;; A method's code is fixed once the method belongs to a generic function.
+  (let* ((method (%method-object (second form) gf))
+         (next (mapcar (lambda (m) (%method-object m gf)) (third form)))
+         (code (m-code method)))
+    (if (consp code)
+        (let ((entry (car code))) (lambda (args context) (funcall entry args next method context)))
+        (lambda (args context) (declare (ignore context)) (funcall code args next)))))
+
+(defun %sequence-template (op fs)
+  (lambda (args context)
+    (do ((tail fs (cdr tail))) ((null tail) (eq op 'and))
+      (when (null (cdr tail)) (return (funcall (car tail) args context)))
+      (let ((value (funcall (car tail) args context)))
+        (when (or (and (eq op 'and) (null value)) (and (eq op 'or) value))
+          (return value))))))
+
+(defun %template (form gf)
+  (cond ((or (not (consp form)) (not (symbolp (car form)))) nil)
+        ((eq (car form) 'call-method) (%call-template gf form))
+        ((eq (car form) 'quote)
+         (let ((value (second form))) (lambda (args context) (declare (ignore args context)) value)))
+        (t
+         (let* ((op (car form))
+                (fs (mapcar (lambda (f) (%template f gf)) (cdr form))))
+           (cond ((member nil fs) nil)
+                 ((member op '(and or progn)) (%sequence-template op fs))
+                 ((eq op 'multiple-value-prog1)
+                  (lambda (args context)
+                    (multiple-value-prog1 (funcall (car fs) args context)
+                      (dolist (f (cdr fs)) (funcall f args context)))))
+                 ((function-defined-p op)
+                  (lambda (args context)
+                    (apply op (mapcar (lambda (f) (funcall f args context)) fs))))
+                 (t nil))))))
+
+(defun %compiled-effective (form gf)
+  ;; CALL-METHOD is lexical. Let the compiler walk arbitrary user code,
+  ;; including nested macro expansions, instead of rewriting it as a tree.
+  (let ((args (gensym "ARGUMENTS")) (context (gensym "CONTEXT")))
+    (compile nil
+             `(lambda (,args ,context)
+                (declare (ignorable ,args ,context))
+                (macrolet ((effective-arguments () ',args)
+                           (call-method (method &optional next)
+                             (list 'funcall
+                                   (list 'quote (%call-template ',gf (list 'call-method method next)))
+                                   ',args ',context)))
+                  ,form)))))
+
+(defun effective-function (form gf &optional options)
+  "Lower FORM to a function of the argument list and its fixed applicability context."
+  (cond (options (%compiled-effective (effective-option-form gf form options) gf))
+        (t (or (%template form gf) (%compiled-effective form gf)))))

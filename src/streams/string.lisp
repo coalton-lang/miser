@@ -1,0 +1,272 @@
+(defpackage #:miser-internal/streams/string
+  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/streams/base)
+  (:import-from #:miser-internal/kernel/defstruct #:find-layout)
+  (:import-from #:miser-internal/kernel/early-macros #:parse-body)
+  (:import-from #:miser-internal/kernel/strings
+                #:make-builder #:builder-string #:builder-bytes #:builder-length
+                #:decode-char #:char-offset #:ensure-simple-string)
+  (:export
+   #:string-input-stream-p
+   #:string-output-stream-p
+   #:fill-pointer-output-stream-p
+   #:string-input-p
+   #:read-string-input-char
+   #:string-read-char
+   #:string-unread-char
+   #:string-peek-char
+   #:string-listen
+   #:string-position
+   #:string-output-builder
+   #:%output-builder
+   #:fill-pointer-write-char
+   #:string-column)
+  (:documentation
+   "String streams: input streams that read a string, output streams that
+accumulate the UTF-8 encoding of what is written to them, and the output
+streams of WITH-OUTPUT-TO-STRING that add to a string with a fill pointer.
+
+READ-CHAR recognizes a string input stream by its layout and reads an ASCII
+character from it in line (READ-STRING-INPUT-CHAR). The stream keeps only the
+offset of the next character, and counts the characters read when it is asked
+for them, from where it counted them last.
+
+Writing to an output string stream does not track its column, which is
+found when it is asked for from what the stream holds: the characters after
+its last newline. The column found is kept with the length of the output
+then, so that the next search stops there."))
+
+(in-package #:miser-internal/streams/string)
+
+(defstruct (string-stream (:include stream) (:constructor nil) (:copier nil) (:predicate nil)))
+
+;;; COLUMN, the slot of STREAM, is the column after the first MARK bytes of
+;;; the output.
+(defstruct (string-output-stream (:include string-stream)
+                                 (:constructor %make-string-output-stream ())
+                                 (:copier nil) (:conc-name %output-))
+  (builder (make-builder))
+  (mark 0))
+
+;;; STRING is a simple string, and OFFSET and END are byte offsets into it: of
+;;; the next character to read and of the end. BASE is the byte offset where
+;;; the stream starts, and START the index of the character there. COUNT is
+;;; the number of characters from BASE to the byte offset MARK. UNREAD is the
+;;; offset that UNREAD-CHAR moved back to last, so that it can refuse to move
+;;; back twice without a character being read in between.
+(defstruct (string-input-stream (:include string-stream)
+                                (:constructor %make-string-input-stream
+                                    (string offset end base start mark))
+                                (:copier nil) (:conc-name %input-))
+  string offset end base start mark (count 0) (unread nil))
+
+;;; COLUMN, the slot of STREAM, is the column after the first MARK characters
+;;; of STRING.
+(defstruct (fill-pointer-output-stream (:include string-stream)
+                                       (:constructor %make-fill-pointer-output-stream (string))
+                                       (:copier nil) (:conc-name %fill-pointer-))
+  string (mark 0))
+
+;;; The words of a string input stream that READ-STRING-INPUT-CHAR reads and
+;;; writes: a header and the layout come first, then the OPEN-P and COLUMN
+;;; slots of STREAM, and then STRING, OFFSET, and END.
+(defconstant +open-word+ 2)
+(defconstant +string-word+ 4)
+(defconstant +offset-word+ 5)
+(defconstant +end-word+ 6)
+
+(defmacro string-input-p (stream)
+  "Expand to true if the value of the variable STREAM is a string input stream."
+  `(and (%typep ,stream ':structure)
+        (eq (%object-ref ,stream ':structure-instance ':layout)
+            (load-time-value (find-layout 'string-input-stream t) t))))
+
+(defmacro read-string-input-char (stream otherwise)
+  "Expand to the next character of the value of the variable STREAM, or NIL at
+its end, if it is an open string input stream, reading an ASCII character in
+line; or else to OTHERWISE."
+  (let ((offset (gensym "OFFSET"))
+        (byte (gensym "BYTE")))
+    `(cond ((and (string-input-p ,stream) (%object-ref-x ,stream +open-word+))
+            (let ((,offset (%object-ref-x ,stream +offset-word+)))
+              (cond ((>= ,offset (%object-ref-x ,stream +end-word+)) nil)
+                    (t (let ((,byte (%byte-ref (%object-ref-x ,stream +string-word+) ,offset)))
+                         (cond ((< ,byte #x80)
+                                (%object-set-x ,stream +offset-word+ (+ ,offset 1))
+                                (code-char ,byte))
+                               (t (string-read-char ,stream))))))))
+           (t ,otherwise))))
+
+(defun %check-open (stream)
+  "Signal an error if the string STREAM has been closed."
+  (unless (%stream-open-p stream)
+    (signal-stream-error stream "~S is closed." stream)))
+
+(defun string-read-char (stream)
+  "Return the next character of the string input STREAM, or NIL at its end."
+  (%check-open stream)
+  (let ((offset (%input-offset stream)))
+    (cond ((>= offset (%input-end stream)) nil)
+          (t (multiple-value-bind (character next) (decode-char (%input-string stream) offset)
+               (setf (%input-offset stream) next)
+               character)))))
+
+(defun string-unread-char (stream character)
+  "Put CHARACTER, the character read last from the string input STREAM, back: move
+back over its UTF-8 encoding. Signal an error if it was not read last."
+  (%check-open stream)
+  (let* ((string (%input-string stream))
+         (end (%input-offset stream))
+         (start end))
+    (when (and (> start (%input-base stream)) (not (eql start (%input-unread stream))))
+      (loop
+        (setq start (- start 1))
+        (unless (= (logand (%byte-ref string start) #xC0) #x80)
+          (return))))
+    (unless (and (< start end) (eql (decode-char string start) character))
+      (signal-stream-error stream "~S is not the character read last from ~S." character stream))
+    (setf (%input-offset stream) start
+          (%input-unread stream) start)))
+
+(defun string-peek-char (stream)
+  "Return the next character of the string input STREAM without reading it, or
+NIL at its end."
+  (%check-open stream)
+  (let ((offset (%input-offset stream)))
+    (and (< offset (%input-end stream))
+         (values (decode-char (%input-string stream) offset)))))
+
+(defun string-listen (stream)
+  "True if the string input STREAM has characters left."
+  (< (%input-offset stream) (%input-end stream)))
+
+(defun %characters-read (stream)
+  "Return the number of characters read from the string input STREAM, counting
+from where they were counted last."
+  (let ((string (%input-string stream))
+        (offset (%input-offset stream))
+        (mark (%input-mark stream))
+        (count (%input-count stream)))
+    (setf (%input-count stream) (cond ((>= offset mark) (+ count (character-count string mark offset)))
+                                      (t (- count (character-count string offset mark))))
+          (%input-mark stream) offset)
+    (%input-count stream)))
+
+(defun string-position (stream position-p position)
+  "Return the number of characters read from the string input STREAM, or written
+to the string output STREAM; or with POSITION-P, move the input STREAM to
+POSITION, an index, :START, or :END, and return true if that could be done."
+  (cond ((not position-p)
+         (cond ((string-input-stream-p stream) (%characters-read stream))
+               ((string-output-stream-p stream)
+                (let ((builder (%output-builder stream)))
+                  (utf-8-count (builder-bytes builder) 0 (builder-length builder))))
+               (t (fill-pointer (%fill-pointer-string stream)))))
+        ((not (string-input-stream-p stream)) nil)
+        (t (let* ((string (%input-string stream))
+                  (length (character-count string (%input-base stream) (%input-end stream)))
+                  (index (case position
+                           ((:start) 0)
+                           ((:end) length)
+                           (otherwise position))))
+             (unless (and (integerp index) (<= 0 index length))
+               (error 'type-error :datum position
+                                  :expected-type `(or (integer 0 ,length) (member :start :end))))
+             (setf (%input-offset stream) (char-offset string (+ (%input-start stream) index))
+                   (%input-unread stream) nil)
+             t))))
+
+(defun string-output-builder (stream)
+  "Return the builder of the string output STREAM, which must be open."
+  (%check-open stream)
+  (%output-builder stream))
+
+(defun fill-pointer-write-char (stream character)
+  "Write CHARACTER to the output STREAM of WITH-OUTPUT-TO-STRING."
+  (%check-open stream)
+  (vector-push-extend character (%fill-pointer-string stream)))
+
+(defun string-column (stream)
+  "Return the column of the string output STREAM, or of the output STREAM of
+WITH-OUTPUT-TO-STRING: the number of characters after the last newline in what
+it holds. Only what was written since the column was last found is searched."
+  (cond ((string-output-stream-p stream)
+         (let* ((builder (%output-builder stream))
+                (bytes (builder-bytes builder))
+                (end (builder-length builder))
+                (mark (%output-mark stream))
+                (start end))
+           (loop
+             (cond ((<= start mark)
+                    (setf (%stream-column stream)
+                          (+ (%stream-column stream) (utf-8-count bytes mark end)))
+                    (return))
+                   ((= (%byte-ref bytes (- start 1)) 10)
+                    (setf (%stream-column stream) (utf-8-count bytes start end))
+                    (return)))
+             (setq start (- start 1)))
+           (setf (%output-mark stream) end)
+           (%stream-column stream)))
+        (t (let* ((string (%fill-pointer-string stream))
+                  (end (fill-pointer string))
+                  (mark (%fill-pointer-mark stream)))
+             (when (> mark end)
+               (setf mark 0
+                     (%stream-column stream) 0))
+             (let ((newline (position #\Newline string :start mark :end end :from-end t)))
+               (setf (%stream-column stream) (cond (newline (- end newline 1))
+                                                   (t (+ (%stream-column stream) (- end mark))))
+                     (%fill-pointer-mark stream) end))
+             (%stream-column stream)))))
+
+(defun make-string-output-stream (&key element-type)
+  "Return a stream that accumulates the characters written to it."
+  (declare (ignore element-type))
+  (%make-string-output-stream))
+
+(defun get-output-stream-string (stream)
+  "Return the characters written to the string output STREAM since the last
+call, and clear them."
+  (prog1 (builder-string (%output-builder stream))
+    (setf (%output-builder stream) (make-builder)
+          (%output-mark stream) 0
+          (%stream-column stream) 0)))
+
+(defun make-string-input-stream (string &optional (start 0) end)
+  "Return a stream that reads the characters of STRING from START to END."
+  (let* ((string (ensure-simple-string string))
+         (length (%header-info string))
+         (end (checked-end length start end))
+         (base (char-offset string start)))
+    (%make-string-input-stream string base
+                               (cond ((= end length) (%byte-length string))
+                                     (t (char-offset string end)))
+                               base start base)))
+
+(defmacro with-output-to-string ((variable &optional string &key element-type) &body body)
+  "Evaluate BODY with VARIABLE bound to a string output stream, which is closed
+afterward. Return the string written to it; or, if STRING is given, add the
+output to STRING, which has a fill pointer, and return the values of BODY."
+  (declare (ignore element-type))
+  (multiple-value-bind (declarations forms) (parse-body body)
+    `(let ((,variable ,(cond (string `(%make-fill-pointer-output-stream ,string))
+                             (t '(make-string-output-stream)))))
+       ,@declarations
+       (unwind-protect ,(cond (string `(progn ,@forms))
+                              (t `(progn ,@forms (get-output-stream-string ,variable))))
+         (close ,variable)))))
+
+(defmacro with-input-from-string ((variable string &key index (start 0) end) &body body)
+  "Evaluate BODY with VARIABLE bound to a stream that reads STRING from START to
+END, which is closed afterward; if INDEX is given, store in it the index where
+reading stopped when BODY returns."
+  (multiple-value-bind (declarations forms) (parse-body body)
+    (let ((protected `(unwind-protect (progn ,@forms)
+                        (close ,variable))))
+      `(let ((,variable (make-string-input-stream ,string ,start ,end)))
+         ,@declarations
+         ,(cond (index `(multiple-value-prog1 ,protected
+                          (setf ,index (%string-input-index ,variable))))
+                (t protected))))))
+
+(defun %string-input-index (stream)
+  (+ (%input-start stream) (%characters-read stream)))

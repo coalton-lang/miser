@@ -1,0 +1,553 @@
+Miser's port of ASDF and UIOP, as a patch against ASDF master at 29d098f9121c804af0d525f0f64318bc069591db
+(https://gitlab.common-lisp.net/asdf/asdf), for upstreaming. tools/asdf-3.3.7.patch makes
+the same changes to the ASDF 3.3.7 release that tools/libraries.lisp loads.
+
+diff --git a/footer.lisp b/footer.lisp
+index 332c70f2..ac076fb5 100644
+--- a/footer.lisp
++++ b/footer.lisp
+@@ -7,8 +7,8 @@
+         :asdf/system ;; used by ECL
+         :asdf/upgrade :asdf/system-registry :asdf/operate :asdf/bundle)
+   ;; Happily, all those implementations all have the same module-provider hook interface.
+-  #+(or abcl clasp cmucl clozure ecl mezzano mkcl sbcl)
+-  (:import-from #+abcl :sys #+(or clasp cmucl ecl) :ext #+clozure :ccl #+mkcl :mk-ext #+sbcl sb-ext #+mezzano :sys.int
++  #+(or abcl clasp cmucl clozure ecl mezzano miser mkcl sbcl)
++  (:import-from #+abcl :sys #+(or clasp cmucl ecl) :ext #+clozure :ccl #+mkcl :mk-ext #+sbcl sb-ext #+mezzano :sys.int #+miser :miser-ext
+                 #:*module-provider-functions*
+                 #+ecl #:*load-hooks*)
+   #+(or mkcl) (:import-from :si #:*load-hooks*))
+@@ -39,7 +39,7 @@
+     (clear-system "uiop")))
+ 
+ ;;;; Hook ASDF into the implementation's REQUIRE and other entry points.
+-#+(or abcl clasp clisp clozure cmucl ecl mezzano mkcl sbcl)
++#+(or abcl clasp clisp clozure cmucl ecl mezzano miser mkcl sbcl)
+ (with-upgradability ()
+   ;; Hook into CL:REQUIRE.
+   #-clisp (pushnew 'module-provide-asdf *module-provider-functions*)
+diff --git a/lisp-action.lisp b/lisp-action.lisp
+index 274c7164..1801a7b2 100644
+--- a/lisp-action.lisp
++++ b/lisp-action.lisp
+@@ -202,7 +202,18 @@ an OPERATION and a COMPONENT."
+ an OPERATION and a COMPONENT."
+     (if-let (fasl (first (input-files o c)))
+             (let ((*package* (find-package '#:common-lisp-user)))
+-              (load* fasl))))
++              #-miser (load* fasl)
++              ;; Compile again a tape that another Miser wrote, or that is damaged.
++              #+miser (when (block stale
++                              (handler-bind ((miser-ext:invalid-tape
++                                               #'(lambda (condition)
++                                                   (when (equal (truename* (file-error-pathname condition))
++                                                                (truename* fasl))
++                                                     (return-from stale t)))))
++                                (load* fasl)
++                                nil))
++                        (perform (make-operation 'compile-op) c)
++                        (load* fasl)))))
+   (defmethod perform ((o load-op) (c cl-source-file))
+     (perform-lisp-load-fasl o c))
+   (defmethod perform ((o load-op) (c static-file))
+diff --git a/uiop/common-lisp.lisp b/uiop/common-lisp.lisp
+index f88c0a9c..b5fb3ba4 100644
+--- a/uiop/common-lisp.lisp
++++ b/uiop/common-lisp.lisp
+@@ -21,7 +21,7 @@
+   #+(or mcl cmucl) (:shadow #:user-homedir-pathname))
+ (in-package :uiop/common-lisp)
+ 
+-#-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl genera lispworks mcl mezzano mkcl sbcl scl xcl)
++#-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl genera lispworks mcl mezzano miser mkcl sbcl scl xcl)
+ (error "ASDF is not supported on your implementation. Please help us port it.")
+ 
+ ;; (declaim (optimize (speed 1) (debug 3) (safety 3))) ; DON'T: trust implementation defaults.
+@@ -29,13 +29,13 @@
+ 
+ ;;;; Early meta-level tweaks
+ 
+-#+(or allegro clasp clisp clozure cmucl ecl lispworks mezzano mkcl sbcl abcl)
++#+(or allegro clasp clisp clozure cmucl ecl lispworks mezzano miser mkcl sbcl abcl)
+ (eval-when (:load-toplevel :compile-toplevel :execute)
+   (when (and #+allegro (member :ics *features*)
+              #+(or clasp clisp cmucl ecl lispworks mkcl) (member :unicode *features*)
+              #+clozure (member :openmcl-unicode-strings *features*)
+              #+sbcl (member :sb-unicode *features*)
+-             #+abcl t)
++             #+(or abcl miser) t)
+     ;; Check for unicode at runtime, so that a hypothetical FASL compiled with unicode
+     ;; but loaded in a non-unicode setting (e.g. on Allegro) won't tell a lie.
+     (pushnew :asdf-unicode *features*)))
+diff --git a/uiop/filesystem.lisp b/uiop/filesystem.lisp
+index b0c18453..40088720 100644
+--- a/uiop/filesystem.lisp
++++ b/uiop/filesystem.lisp
+@@ -34,7 +34,8 @@
+         #+clozure (with-pathname-defaults () (ccl:native-translated-namestring p)) ; see ccl bug 978
+         #+(or cmucl scl) (ext:unix-namestring p nil)
+         #+sbcl (sb-ext:native-namestring p)
+-        #-(or clozure cmucl sbcl scl)
++        #+miser (miser-sys:native-namestring p)
++        #-(or clozure cmucl miser sbcl scl)
+         (os-cond
+          ((os-unix-p) (unix-namestring p))
+          (t (namestring p))))))
+@@ -50,7 +51,8 @@ a CL pathname satisfying all the specified constraints as per ENSURE-PATHNAME"
+                  #+cmucl (uiop/os::parse-unix-namestring* string)
+                  #+sbcl (sb-ext:parse-native-namestring string)
+                  #+scl (lisp::parse-unix-namestring string)
+-                 #-(or clozure cmucl sbcl scl)
++                 #+miser (miser-sys:parse-native-namestring string)
++                 #-(or clozure cmucl miser sbcl scl)
+                  (os-cond
+                   ((os-unix-p) (parse-unix-namestring string :ensure-directory ensure-directory))
+                   (t (parse-namestring string))))))
+@@ -174,7 +176,8 @@ Try to override the defaults to not resolving symlinks, if implementation allows
+                                #+(or cmucl scl) '(:follow-links nil :truenamep nil)
+                                #+lispworks '(:link-transparency nil)
+                                #+sbcl (when (find-symbol* :resolve-symlinks '#:sb-impl nil)
+-                                        '(:resolve-symlinks nil))))))
++                                        '(:resolve-symlinks nil))
++                               #+miser '(:resolve-symlinks nil)))))
+ 
+   (defun filter-logical-directory-results (directory entries merger)
+     "If DIRECTORY isn't a logical pathname, return ENTRIES. If it is,
+@@ -631,7 +634,8 @@ in an atomic way if the implementation allows."
+                `(,dd directory-pathname) ;; requires SBCL 1.0.44 or later
+                `(progn (require :sb-posix) (symbol-call :sb-posix :rmdir directory-pathname)))
+     #+xcl (symbol-call :uiop :run-program `("rmdir" ,(native-namestring directory-pathname)))
+-    #-(or abcl allegro clasp clisp clozure cmucl cormanlisp digitool ecl gcl genera lispworks mkcl sbcl scl xcl)
++    #+miser (miser-sys:delete-directory directory-pathname)
++    #-(or abcl allegro clasp clisp clozure cmucl cormanlisp digitool ecl gcl genera lispworks miser mkcl sbcl scl xcl)
+     (not-implemented-error 'delete-empty-directory "(on your platform)")) ; genera
+ 
+   (defun delete-directory-tree (directory-pathname &key (validate nil validatep) (if-does-not-exist :error))
+@@ -664,7 +668,7 @@ If you're suicidal or extremely confident, just use :VALIDATE T."
+           (error "~S was asked to delete ~S but the directory does not exist"
+               'delete-directory-tree directory-pathname))
+          (:ignore nil)))
+-      #-(or allegro cmucl clozure genera sbcl scl)
++      #-(or allegro cmucl clozure genera miser sbcl scl)
+       ((os-unix-p) ;; On Unix, don't recursively walk the directory and delete everything in Lisp,
+        ;; except on implementations where we can prevent DIRECTORY from following symlinks;
+        ;; instead spawn a standard external program to do the dirty work.
+@@ -678,9 +682,11 @@ If you're suicidal or extremely confident, just use :VALIDATE T."
+        #+sbcl #.(if-let (dd (find-symbol* :delete-directory :sb-ext nil))
+                   `(,dd directory-pathname :recursive t) ;; requires SBCL 1.0.44 or later
+                   '(error "~S requires SBCL 1.0.44 or later" 'delete-directory-tree))
++       ;; Links in the tree are deleted, never followed.
++       #+miser (miser-sys:delete-directory directory-pathname :recursive t)
+        ;; Outside Unix or on CMUCL and SCL that can avoid following symlinks,
+        ;; do things the hard way.
+-       #-(or allegro clozure genera sbcl)
++       #-(or allegro clozure genera miser sbcl)
+        (let ((sub*directories
+                (while-collecting (c)
+                  (collect-sub*directories directory-pathname t t #'c))))
+diff --git a/uiop/image.lisp b/uiop/image.lisp
+index 51853b07..e08b38c3 100644
+--- a/uiop/image.lisp
++++ b/uiop/image.lisp
+@@ -73,12 +73,13 @@ This is designed to abstract away the implementation specific quit forms."
+     #+lispworks (lispworks:quit :status code :confirm nil :return nil :ignore-errors-p t)
+     #+mcl (progn code (ccl:quit)) ;; or should we use FFI to call libc's exit(3) ?
+     #+mkcl (mk-ext:quit :exit-code code)
++    #+miser (miser-sys:exit :code code :abort (not finish-output))
+     #+sbcl #.(let ((exit (find-symbol* :exit :sb-ext nil))
+                    (quit (find-symbol* :quit :sb-ext nil)))
+                (cond
+                  (exit `(,exit :code code :abort (not finish-output)))
+                  (quit `(,quit :unix-status code :recklessly-p (not finish-output)))))
+-    #-(or abcl allegro clasp clisp clozure cmucl ecl gcl genera lispworks mcl mkcl sbcl scl xcl)
++    #-(or abcl allegro clasp clisp clozure cmucl ecl gcl genera lispworks mcl miser mkcl sbcl scl xcl)
+     (not-implemented-error 'quit "(called with exit code ~S)" code))
+ 
+   (defun die (code format &rest arguments)
+@@ -144,6 +145,8 @@ This is designed to abstract away the implementation specific quit forms."
+     #+mezzano
+     (let ((*standard-output* stream))
+       (sys.int::backtrace count))
++    #+miser
++    (miser-ext:backtrace :count (or count 1000) :stream stream)
+     #+sbcl
+     (sb-debug:print-backtrace :stream stream :count (or count most-positive-fixnum))
+     #+xcl
+@@ -236,8 +239,9 @@ depending on whether *LISP-INTERACTION* is set, enter debugger or die"
+     #+lispworks sys:*line-arguments-list*
+     #+mkcl (loop :for i :from 0 :below (mkcl:argc) :collect (mkcl:argv i))
+     #+sbcl sb-ext:*posix-argv*
++    #+miser miser-sys:*command-line*
+     #+xcl system:*argv*
+-    #-(or abcl allegro clasp clisp clozure cmucl ecl gcl genera lispworks mcl mezzano mkcl sbcl scl xcl)
++    #-(or abcl allegro clasp clisp clozure cmucl ecl gcl genera lispworks mcl mezzano miser mkcl sbcl scl xcl)
+     (not-implemented-error 'raw-command-line-arguments))
+ 
+   (defun command-line-arguments (&optional (arguments (raw-command-line-arguments)))
+@@ -246,6 +250,8 @@ Assume the calling conventions of a generated script that uses --
+ if we are not called from a directly executable image."
+     (block nil
+       #+abcl (return arguments)
++      ;; Miser separates the program's arguments from its own.
++      #+miser (return (miser-sys:program-arguments))
+       ;; SBCL and Allegro already separate user arguments from implementation arguments.
+       #-(or sbcl allegro)
+       (unless (eq *image-dumped-p* :executable)
+@@ -266,7 +272,7 @@ Otherwise, return NIL."
+     (cond
+       ((eq *image-dumped-p* :executable) ; yes, this ARGV0 is our argv0 !
+        ;; NB: not currently available on ABCL, Corman, Genera, MCL
+-       (or #+(or allegro clisp clozure cmucl gcl lispworks sbcl scl xcl)
++       (or #+(or allegro clisp clozure cmucl gcl lispworks miser sbcl scl xcl)
+            (first (raw-command-line-arguments))
+            #+(or clasp ecl) (si:argv 0) #+mkcl (mkcl:argv 0)))
+       (t ;; argv[0] is the name of the interpreter.
+@@ -356,7 +362,7 @@ or COMPRESSION on SBCL, and APPLICATION-TYPE on SBCL/Windows."
+     (setf *image-dump-hook* dump-hook)
+     (call-image-dump-hook)
+     (setf *image-restored-p* nil)
+-    #-(or clisp clozure (and cmucl executable) lispworks sbcl scl)
++    #-(or clisp clozure (and cmucl executable) lispworks miser sbcl scl)
+     (when executable
+       (not-implemented-error 'dump-image "dumping an executable"))
+     #+allegro ;; revised with help from Franz
+@@ -427,7 +433,11 @@ or COMPRESSION on SBCL, and APPLICATION-TYPE on SBCL/Windows."
+               #+(and sbcl os-windows) ;; passing :application-type :gui will disable the console window.
+               ;; the default is :console - only works with SBCL 1.1.15 or later.
+               (when application-type (list :application-type application-type)))))
+-    #-(or allegro clisp clozure cmucl gcl lispworks sbcl scl)
++    #+miser
++    (if executable
++        (miser-exe:save-executable filename :toplevel #'restore-image)
++        (miser-exe:save-the-world filename :exit t))
++    #-(or allegro clisp clozure cmucl gcl lispworks miser sbcl scl)
+     (not-implemented-error 'dump-image))
+ 
+   (defun create-image (destination lisp-object-files
+diff --git a/uiop/launch-program.lisp b/uiop/launch-program.lisp
+index dc2d72d6..5ef7384b 100644
+--- a/uiop/launch-program.lisp
++++ b/uiop/launch-program.lisp
+@@ -154,16 +154,16 @@ argument to pass to the internal RUN-PROGRAM"
+       ((eql :interactive)
+        #+(or allegro lispworks) nil
+        #+clisp :terminal
+-       #+(or abcl clasp clozure cmucl ecl mkcl sbcl scl) t
+-       #-(or abcl clasp clozure cmucl ecl mkcl sbcl scl allegro lispworks clisp)
++       #+(or abcl clasp clozure cmucl ecl miser mkcl sbcl scl) t
++       #-(or abcl clasp clozure cmucl ecl miser mkcl sbcl scl allegro lispworks clisp)
+        (not-implemented-error :interactive-output
+                               "On this lisp implementation, cannot interpret ~a value of ~a"
+                               specifier role))
+       ((eql :output)
+        (cond ((eq role :error-output)
+-              #+(or abcl allegro clasp clozure cmucl ecl lispworks mkcl sbcl scl)
++              #+(or abcl allegro clasp clozure cmucl ecl lispworks miser mkcl sbcl scl)
+               :output
+-              #-(or abcl allegro clasp clozure cmucl ecl lispworks mkcl sbcl scl)
++              #-(or abcl allegro clasp clozure cmucl ecl lispworks miser mkcl sbcl scl)
+               (not-implemented-error :error-output-redirect
+                                      "Can't send ~a to ~a on this lisp implementation."
+                                      role specifier))
+@@ -274,11 +274,12 @@ MAKE-INSTANCE. Primarily, it is being made available to enable type-checking."))
+       #+(and lispworks (not lispworks7+)) process
+       #+mkcl (mkcl:process-id process)
+       #+sbcl (sb-ext:process-pid process)
+-      #-(or abcl allegro clasp clozure cmucl ecl mkcl lispworks sbcl scl)
++      #+miser (miser-sys:process-pid process)
++      #-(or abcl allegro clasp clozure cmucl ecl miser mkcl lispworks sbcl scl)
+       (not-implemented-error 'process-info-pid)))
+ 
+   (defun %process-status (process-info)
+-    #-(or allegro clozure cmucl ecl lispworks mkcl sbcl scl)
++    #-(or allegro clozure cmucl ecl lispworks miser mkcl sbcl scl)
+     (not-implemented-error '%process-status)
+     (if-let (exit-code (slot-value process-info 'exit-code))
+       (return-from %process-status
+@@ -328,6 +329,10 @@ MAKE-INSTANCE. Primarily, it is being made available to enable type-checking."))
+                          ;; called for stopped processes to determine
+                          ;; the signal that stopped them
+                          (values status (sb-ext:process-exit-code process))))
++            #+miser (let ((status (miser-sys:process-status process)))
++                      (if (eq status :running)
++                          :running
++                          (values status (miser-sys:process-exit-code process))))
+             #+scl (let ((status (ext:process-status process)))
+                                (if (member status '(:exited :signaled))
+                                    ;; Calling ext:process-exit-code on
+@@ -350,7 +355,8 @@ MAKE-INSTANCE. Primarily, it is being made available to enable type-checking."))
+       #+abcl (sys:process-alive-p (slot-value process-info 'process))
+       #+(or cmucl scl) (ext:process-alive-p (slot-value process-info 'process))
+       #+sbcl (sb-ext:process-alive-p (slot-value process-info 'process))
+-      #-(or abcl cmucl sbcl scl) (find (%process-status process-info)
++      #+miser (miser-sys:process-alive-p (slot-value process-info 'process))
++      #-(or abcl cmucl miser sbcl scl) (find (%process-status process-info)
+                                        '(:running :stopped :continued :resumed))))
+ 
+   (defun wait-process (process-info)
+@@ -368,13 +374,14 @@ might otherwise be irrevocably lost."
+         (values exit-code signal-code)
+         exit-code)
+       (let ((process (slot-value process-info 'process)))
+-        #-(or abcl allegro clasp clozure cmucl ecl lispworks mkcl sbcl scl)
++        #-(or abcl allegro clasp clozure cmucl ecl lispworks miser mkcl sbcl scl)
+         (not-implemented-error 'wait-process)
+         (when process
+           ;; 1- wait
+           #+clozure (ccl::external-process-wait process)
+           #+(or cmucl scl) (ext:process-wait process)
+           #+sbcl (sb-ext:process-wait process)
++          #+miser (miser-sys:process-wait process)
+           ;; 2- extract result
+           (multiple-value-bind (exit-code signal-code)
+               (progn
+@@ -417,7 +424,12 @@ might otherwise be irrevocably lost."
+                              (code (sb-ext:process-exit-code process)))
+                          (if (eq status :signaled)
+                              (values nil code)
+-                             code)))
++                             code))
++                #+miser (let ((status (miser-sys:process-status process))
++                              (code (miser-sys:process-exit-code process)))
++                          (if (eq status :signaled)
++                              (values nil code)
++                              code)))
+             (if signal-code
+                 (let ((%exit-code (%signal-to-exit-code signal-code)))
+                   (setf (slot-value process-info 'exit-code) %exit-code
+@@ -438,7 +450,8 @@ might otherwise be irrevocably lost."
+                                            signal :error-if-exited nil)
+     #+(or cmucl scl) (ext:process-kill (slot-value process-info 'process) signal)
+     #+sbcl (sb-ext:process-kill (slot-value process-info 'process) signal)
+-    #-(or allegro clozure cmucl sbcl scl)
++    #+miser (miser-sys:process-kill (slot-value process-info 'process) signal)
++    #-(or allegro clozure cmucl miser sbcl scl)
+     (if-let (pid (process-info-pid process-info))
+       (symbol-call :uiop :run-program
+                    (format nil "kill -~a ~a" signal pid) :ignore-error-status t)))
+@@ -463,7 +476,9 @@ race conditions."
+     #+lispworks7+ (sys:pipe-kill-process (slot-value process-info 'process))
+     #+mkcl (mk-ext:terminate-process (slot-value process-info 'process)
+                                      :force urgent)
+-    #-(or abcl clasp ecl lispworks7+ mkcl)
++    ;; On Windows, any signal ends the process.
++    #+miser (miser-sys:process-kill (slot-value process-info 'process) (if urgent 9 15))
++    #-(or abcl clasp ecl lispworks7+ miser mkcl)
+     (os-cond
+      ((os-unix-p) (%posix-send-signal process-info (if urgent 9 15)))
+      ((os-windows-p) (if-let (pid (process-info-pid process-info))
+@@ -547,10 +562,33 @@ stream. Additionally, the implementations that support streams may have
+ differing behavior on how those streams are filled with data. If data is not
+ periodically read from the child process and sent to the stream, the child
+ could block because its output buffers are full."
+-    #-(or abcl allegro clasp clozure cmucl ecl (and lispworks os-unix) mkcl sbcl scl)
++    #-(or abcl allegro clasp clozure cmucl ecl (and lispworks os-unix) miser mkcl sbcl scl)
+     (progn command keys input output error-output directory element-type external-format
+            if-input-does-not-exist if-output-exists if-error-output-exists ;; ignore
+            (not-implemented-error 'launch-program))
++    #+miser
++    (progn ;; see comments for these functions
++      (%handle-if-does-not-exist input if-input-does-not-exist)
++      (%handle-if-exists output if-output-exists)
++      (%handle-if-exists error-output if-error-output-exists))
++    #+miser
++    (let ((process-info (make-instance 'process-info))
++          (process (miser-sys:run-program
++                    command
++                    :input (%normalize-io-specifier input :input)
++                    :output (%normalize-io-specifier output :output)
++                    :error (%normalize-io-specifier error-output :error-output)
++                    :if-input-does-not-exist :error
++                    :if-output-exists :append
++                    :if-error-exists :append
++                    :directory directory :wait nil
++                    :element-type element-type :external-format external-format)))
++      keys ; the other keywords are UIOP's own
++      (setf (slot-value process-info 'process) process
++            (slot-value process-info 'input-stream) (miser-sys:process-input process)
++            (slot-value process-info 'output-stream) (miser-sys:process-output process)
++            (slot-value process-info 'error-output-stream) (miser-sys:process-error process))
++      process-info)
+     #+allegro
+     (when (some #'(lambda (stream)
+                     (and (streamp stream)
+diff --git a/uiop/lisp-build.lisp b/uiop/lisp-build.lisp
+index a485a0fa..61dcef9a 100644
+--- a/uiop/lisp-build.lisp
++++ b/uiop/lisp-build.lisp
+@@ -827,12 +827,13 @@ it will filter them appropriately."
+ (with-upgradability ()
+   (defun combine-fasls (inputs output)
+     "Combine a list of FASLs INPUTS into a single FASL OUTPUT"
+-    #-(or abcl allegro clasp clisp clozure cmucl lispworks sbcl scl xcl)
++    #-(or abcl allegro clasp clisp clozure cmucl lispworks miser sbcl scl xcl)
+     (not-implemented-error 'combine-fasls "~%inputs: ~S~%output: ~S" inputs output)
+     #+abcl (funcall 'sys::concatenate-fasls inputs output) ; requires ABCL 1.2.0
+     #+(or allegro clisp cmucl sbcl scl xcl) (concatenate-files inputs output)
+     #+clasp (cmp:build-fasl output :lisp-files inputs)
+     #+clozure (ccl:fasl-concatenate output inputs :if-exists :supersede)
++    #+miser (miser-ext:concatenate-tapes output inputs :if-exists :supersede)
+     #+lispworks
+     (let (fasls)
+       (unwind-protect
+diff --git a/uiop/os.lisp b/uiop/os.lisp
+index da25a934..8f1d8c3f 100644
+--- a/uiop/os.lisp
++++ b/uiop/os.lisp
+@@ -116,7 +116,8 @@ use getenvp to return NIL in such a case."
+                 (ccl:%get-cstring value))))
+     #+mkcl (#.(or (find-symbol* 'getenv :si nil) (find-symbol* 'getenv :mk-ext nil)) x)
+     #+sbcl (sb-ext:posix-getenv x)
+-    #-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl genera lispworks mcl mezzano mkcl sbcl scl xcl)
++    #+miser (miser-sys:getenv x)
++    #-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl genera lispworks mcl mezzano miser mkcl sbcl scl xcl)
+     (not-implemented-error 'getenv))
+ 
+   (defsetf getenv (x) (val)
+@@ -133,7 +134,8 @@ use getenvp to return NIL in such a case."
+          #+lispworks `(setf (lispworks:environment-variable ,x) ,val)
+          #+mkcl `(mkcl:setenv ,x ,val)
+          #+sbcl `(progn (require :sb-posix) (symbol-call :sb-posix :setenv ,x ,val 1))
+-         #-(or allegro clasp clisp clozure cmucl ecl lispworks mkcl sbcl)
++         #+miser `(setf (miser-sys:getenv ,x) ,val)
++         #-(or allegro clasp clisp clozure cmucl ecl lispworks miser mkcl sbcl)
+          '(not-implemented-error '(setf getenv))
+          ;; VAL is NIL, unset the variable
+          #+allegro `(symbol-call :excl.osi :unsetenv ,x)
+@@ -145,7 +147,8 @@ use getenvp to return NIL in such a case."
+          #+lispworks `(setf (lispworks:environment-variable ,x) ,val) ; according to their docs, this should unset the variable
+          #+mkcl `(mkcl:setenv ,x ,val) ; like other ECL-family implementations, don't see UNSETENV
+          #+sbcl `(progn (require :sb-posix) (symbol-call :sb-posix :unsetenv ,x))
+-         #-(or allegro clisp clozure cmucl ecl lispworks mkcl sbcl)
++         #+miser `(setf (miser-sys:getenv ,x) nil)
++         #-(or allegro clisp clozure cmucl ecl lispworks miser mkcl sbcl)
+          '(not-implemented-error 'unsetenv))
+         `(if ,val
+              #+allegro (setf (sys:getenv ,x) ,val)
+@@ -157,7 +160,8 @@ use getenvp to return NIL in such a case."
+              #+lispworks (setf (lispworks:environment-variable ,x) ,val)
+              #+mkcl (mkcl:setenv ,x ,val)
+              #+sbcl (progn (require :sb-posix) (symbol-call :sb-posix :setenv ,x ,val 1))
+-             #-(or allegro clasp clisp clozure cmucl ecl lispworks mkcl sbcl)
++             #+miser (setf (miser-sys:getenv ,x) ,val)
++             #-(or allegro clasp clisp clozure cmucl ecl lispworks miser mkcl sbcl)
+              '(not-implemented-error '(setf getenv))
+              ;; VAL is NIL, unset the variable
+              #+allegro (symbol-call :excl.osi :unsetenv ,x)
+@@ -169,7 +173,8 @@ use getenvp to return NIL in such a case."
+              #+lispworks (setf (lispworks:environment-variable ,x) ,val) ; according to their docs, this should unset the variable
+              #+mkcl (mkcl:setenv ,x ,val) ; like other ECL-family implementations, don't see UNSETENV
+              #+sbcl (progn (require :sb-posix) (symbol-call :sb-posix :unsetenv ,x))
+-             #-(or allegro clisp clozure cmucl ecl lispworks mkcl sbcl)
++             #+miser (setf (miser-sys:getenv ,x) nil)
++             #-(or allegro clisp clozure cmucl ecl lispworks miser mkcl sbcl)
+              '(not-implemented-error 'unsetenv))))
+ 
+   (defun getenvp (x)
+@@ -201,7 +206,7 @@ then returning the non-empty string value of the variable"
+      '(:abcl (:acl :allegro) (:ccl :clozure) :clisp (:corman :cormanlisp)
+        (:cmu :cmucl :cmu) :clasp :ecl :gcl
+        (:lwpe :lispworks-personal-edition) (:lw :lispworks)
+-       :mcl :mezzano :mkcl :sbcl :scl (:smbx :symbolics) :xcl)))
++       :mcl :mezzano :miser :mkcl :sbcl :scl (:smbx :symbolics) :xcl)))
+ 
+   (defvar *implementation-type* (implementation-type)
+     "The type of Lisp implementation used, as a short UIOP-standardized keyword")
+@@ -286,6 +291,8 @@ then returning the non-empty string value of the variable"
+                   (when (and fname (fboundp fname))
+                     (funcall fname)))
+                 s)
++        ;; Tapes load only in a Miser with the same version and ABI.
++        #+miser (format nil "~A-~(~8,'0X~)" s (ldb (byte 32 32) (miser-ext:abi-fingerprint)))
+         s))))
+ 
+   (defun implementation-identifier ()
+@@ -306,7 +313,7 @@ suitable for use as a directory name to segregate Lisp FASLs, C dynamic librarie
+ (with-upgradability ()
+   (defun hostname ()
+     "return the hostname of the current host"
+-    #+(or abcl clasp clozure cmucl ecl genera lispworks mcl mezzano mkcl sbcl scl xcl) (machine-instance)
++    #+(or abcl clasp clozure cmucl ecl genera lispworks mcl mezzano miser mkcl sbcl scl xcl) (machine-instance)
+     #+cormanlisp "localhost" ;; is there a better way? Does it matter?
+     #+allegro (symbol-call :excl.osi :gethostname)
+     #+clisp (first (split-string (machine-instance) :separator " "))
+@@ -327,6 +334,7 @@ suitable for use as a directory name to segregate Lisp FASLs, C dynamic librarie
+   (defun getcwd ()
+     "Get the current working directory as per POSIX getcwd(3), as a pathname object"
+     (or #+(or abcl genera mezzano xcl) (truename *default-pathname-defaults*) ;; d-p-d is canonical!
++        #+miser (miser-sys:current-directory)
+         #+allegro (excl::current-directory)
+         #+clisp (ext:default-directory)
+         #+clozure (ccl:current-directory)
+@@ -357,7 +365,8 @@ suitable for use as a directory name to segregate Lisp FASLs, C dynamic librarie
+       #+lispworks (hcl:change-directory x)
+       #+mkcl (mk-ext:chdir x)
+       #+sbcl (progn (require :sb-posix) (symbol-call :sb-posix :chdir (sb-ext:native-namestring x)))
+-      #-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl genera lispworks mkcl sbcl scl xcl)
++      #+miser (setf (miser-sys:current-directory) x)
++      #-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl genera lispworks miser mkcl sbcl scl xcl)
+       (not-implemented-error 'chdir))))
+ 
+ 
+diff --git a/uiop/package.lisp b/uiop/package.lisp
+index 3a03de5e..c6a06563 100644
+--- a/uiop/package.lisp
++++ b/uiop/package.lisp
+@@ -80,7 +80,8 @@
+    #+(or clasp abcl ecl cmu) #:ext
+    #+ccl #:ccl
+    #+lispworks #:hcl
+-   #-(or allegro sbcl clasp abcl ccl lispworks ecl cmu)
++   #+miser #:miser-ext
++   #-(or allegro sbcl clasp abcl ccl lispworks ecl cmu miser)
+    (error "Don't know from which package this lisp supplies the local-package-nicknames API.")
+    #:remove-package-local-nickname #:package-local-nicknames #:add-package-local-nickname)
+   (:export
+diff --git a/uiop/run-program.lisp b/uiop/run-program.lisp
+index ff0f87dc..1a9e0135 100644
+--- a/uiop/run-program.lisp
++++ b/uiop/run-program.lisp
+@@ -221,7 +221,7 @@ Programmers are encouraged to define their own methods for this generic function
+ via SLURP-INPUT-STREAM or VOMIT-OUTPUT-STREAM (return T),
+ or whether it's already taken care of by the implementation's underlying run-program."
+     (not (typep specifier '(or null string pathname (member :interactive :output)
+-                            #+(or cmucl (and sbcl os-unix) scl) (or stream (eql t))
++                            #+(or cmucl miser (and sbcl os-unix) scl) (or stream (eql t))
+                             #+lispworks file-stream))))
+ 
+   (defun %run-program (command &rest keys &key &allow-other-keys)
+@@ -279,7 +279,7 @@ or whether it's already taken care of by the implementation's underlying run-pro
+         (typecase activity-spec
+           ((or null string pathname (eql :interactive))
+            (easy-case))
+-          #+(or cmucl (and sbcl os-unix) scl) ;; streams are only easy on implementations that try very hard
++          #+(or cmucl miser (and sbcl os-unix) scl) ;; streams are only easy on implementations that try very hard
+           (stream
+            (if stream-easy-p (easy-case) (hard-case)))
+           (t
+@@ -422,7 +422,7 @@ or whether it's already taken care of by the implementation's underlying run-pro
+     (when (member :stream (list input output error-output))
+       (parameter-error "~S: ~S is not allowed as synchronous I/O redirection argument"
+                        'run-program :stream))
+-    #+(or abcl allegro clozure cmucl ecl (and lispworks os-unix) mkcl sbcl scl)
++    #+(or abcl allegro clozure cmucl ecl (and lispworks os-unix) miser mkcl sbcl scl)
+     (let (#+(or abcl ecl mkcl)
+             (version (parse-version
+                       #-abcl
+@@ -560,14 +560,14 @@ RUN-PROGRAM returns 3 values:
+ or an indication of failure via the EXIT-CODE of the process"
+     (declare (ignorable input output error-output if-input-does-not-exist if-output-exists
+                         if-error-output-exists element-type external-format ignore-error-status))
+-    #-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl lispworks mcl mkcl sbcl scl xcl)
++    #-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl lispworks mcl miser mkcl sbcl scl xcl)
+     (not-implemented-error 'run-program)
+     (apply (if (or force-shell
+                    ;; Per doc string, set FORCE-SHELL to T if we get command as a string.
+                    ;; But don't override user's specified preference. [2015/06/29:rpg]
+                    (and (stringp command)
+                         (or (not force-shell-suppliedp)
+-                            #-(or allegro clisp clozure sbcl) (os-cond ((os-windows-p) t))))
++                            #-(or allegro clisp clozure miser sbcl) (os-cond ((os-windows-p) t))))
+                    #+(or clasp clisp cormanlisp gcl (and lispworks os-windows) mcl xcl) t
+                    ;; A race condition in ECL <= 16.0.0 prevents using ext:run-program
+                    #+ecl #.(if-let (ver (parse-version (lisp-implementation-version)))

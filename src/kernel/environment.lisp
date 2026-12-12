@@ -1,0 +1,285 @@
+(defpackage #:miser-internal/kernel/environment
+  (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-internal/kernel/early-macros #:check-package-lock #:%check-symbol #:%set-property)
+  (:export
+   #:remove-compile-time-properties)
+  (:documentation
+   "The global environment of the cold runtime: the definition and query
+functions of MISER-INTERNAL/KERNEL/PRIMITIVES, SPECIAL-OPERATOR-P, PROCLAIM, the
+constants of the standard that the virtual machine and the compiler
+determine, and the variables of the reader, the compiler, and LOAD.
+
+For now, global macros, compiler macros, symbol macros, special
+proclamations, and constants are recorded in the property lists of their
+names, under symbols of this package, since CLHS 11.1.2.1.1 forbids
+indicators of the standard packages on symbols of COMMON-LISP. The cross-compiler keeps the same
+information in tables of its own (src/bootstrap/xc-environment.lisp).
+Genesis performs %DEFUN, %DEFPACKAGE, and %IN-PACKAGE itself when it loads
+the cold world, so their definitions here serve Miser once it runs."))
+
+(in-package #:miser-internal/kernel/environment)
+
+(defun %property (symbol indicator)
+  (%check-symbol symbol)
+  (let ((plist (%object-ref symbol ':symbol ':plist)))
+    (loop
+      (cond ((atom plist) (return (values nil nil)))
+            ((eq (car plist) indicator) (return (values (car (cdr plist)) t)))
+            (t (setq plist (cdr (cdr plist))))))))
+
+(defun %defun (name function)
+  (check-package-lock "Defining the function" name)
+  (cond ((symbolp name)
+         (when (%property name 'macro)
+           (%set-property name 'macro nil))
+         (%object-set name ':symbol ':function function))
+        (t (%object-set (%function-cell name) ':function-cell ':function function)))
+  name)
+
+(defun %defmacro (name expander)
+  (check-package-lock "Defining the macro" name)
+  (%set-property name 'macro expander)
+  (%object-set name ':symbol ':function
+               (%primitive 'root #.(miser-internal/bootstrap/genesis:root ':undefined-function)))
+  name)
+
+(defun %define-compiler-macro (name expander)
+  (check-package-lock "Defining the compiler macro" name)
+  (%set-property (%name-symbol name)
+                 (%name-indicator name 'compiler-macro-expander 'setf-compiler-macro-expander)
+                 expander)
+  name)
+
+(defun %define-symbol-macro (name expansion)
+  (check-package-lock "Defining the symbol macro" name)
+  (%set-property name 'symbol-macro expansion)
+  name)
+
+(defun %defconstant (name value)
+  (check-package-lock "Defining the constant" name)
+  (%check-symbol name)
+  (%object-set name ':symbol ':value value)
+  (%set-property name 'constant t)
+  name)
+
+(defun %proclaim-special (name)
+  (check-package-lock "Proclaiming special" name)
+  (%set-property name 'proclaimed-special t)
+  name)
+
+(defun %global-macro (name)
+  (values (%property name 'macro)))
+
+(defun %global-compiler-macro (name)
+  (values (%property (%name-symbol name)
+                     (%name-indicator name 'compiler-macro-expander
+                                      'setf-compiler-macro-expander))))
+
+(defun %global-symbol-macro (name)
+  (%property name 'symbol-macro))
+
+(defun %global-special-p (name)
+  (values (%property name 'proclaimed-special)))
+
+(defun %global-constant (name)
+  (cond ((or (keywordp name) (eq name t) (eq name nil)) (values name t))
+        ((%property name 'constant) (values (%object-ref name ':symbol ':value) t))
+        (t (values nil nil))))
+
+(defun special-operator-p (symbol)
+  "True if SYMBOL names a special operator: one of the standard's, or
+NAMED-LAMBDA."
+  (unless (symbolp symbol)
+    (error 'type-error :datum symbol :expected-type 'symbol))
+  (and (member symbol '(block catch eval-when flet function go if labels let let*
+                        load-time-value locally macrolet multiple-value-call
+                        multiple-value-prog1 progn progv quote return-from setq
+                        symbol-macrolet tagbody the throw unwind-protect named-lambda))
+       t))
+
+(defun %name-symbol (name)
+  "Return the symbol of the function name NAME, a symbol or (setf symbol), and
+signal a TYPE-ERROR if NAME is neither."
+  (cond ((symbolp name) name)
+        ((and (consp name) (eq (car name) 'setf) (consp (cdr name))
+              (symbolp (car (cdr name))) (null (cdr (cdr name))))
+         (car (cdr name)))
+        (t (error 'type-error :datum name
+                              :expected-type '(or symbol (cons (eql setf) (cons symbol null)))))))
+
+(defun %name-indicator (name indicator setf-indicator)
+  "Return INDICATOR if NAME is a symbol, else SETF-INDICATOR."
+  (cond ((symbolp name) indicator)
+        (t setf-indicator)))
+
+(defun %global-inline (name)
+  (values (%property (%name-symbol name) (%name-indicator name 'inline-status 'setf-inline))))
+
+(defun %set-global-inline (name status)
+  (%set-property (%name-symbol name) (%name-indicator name 'inline-status 'setf-inline) status)
+  name)
+
+(defun %global-inline-expansion (name)
+  (values (%property (%name-symbol name)
+                     (%name-indicator name 'inline-expansion 'setf-inline-expansion))))
+
+(defun %set-inline-expansion (name expression)
+  (%set-property (%name-symbol name)
+                 (%name-indicator name 'inline-expansion 'setf-inline-expansion)
+                 expression)
+  name)
+
+(defun %global-ftype (name)
+  (values (%property (%name-symbol name) (%name-indicator name 'ftype 'setf-ftype))))
+
+(defun %set-global-ftype (name type)
+  (%set-property (%name-symbol name) (%name-indicator name 'ftype 'setf-ftype) type)
+  name)
+
+(defun remove-compile-time-properties (symbol)
+  "Remove from SYMBOL the definitions that only the compiler uses: macros,
+compiler macros, symbol macros, special proclamations, inlining, and function
+types. Stripping calls it when it removes the compiler."
+  (dolist (indicator '(macro compiler-macro-expander setf-compiler-macro-expander symbol-macro
+                       proclaimed-special inline-status setf-inline
+                       inline-expansion setf-inline-expansion ftype setf-ftype))
+    (remprop symbol indicator))
+  symbol)
+
+(defvar *policy* '()
+  "The proclaimed optimize qualities, as (quality . value) entries.")
+
+(defun %global-policy ()
+  *policy*)
+
+(defun %set-global-policy (policy)
+  (setq *policy* policy))
+
+(defun %quality (entry)
+  "Return the optimize ENTRY, a quality or (quality value), as (quality . value)."
+  (cond ((consp entry) (cons (car entry) (car (cdr entry))))
+        (t (cons entry 3))))
+
+(defun proclaim (specification)
+  "Proclaim SPECIFICATION, a declaration specifier. Special, inline, notinline,
+and optimize proclamations have effects, and an ftype proclamation declares
+that its functions exist, though their types are not checked. Signal an error
+if SPECIFICATION is not a proper list with at least one element."
+  (let ((tail specification))
+    (loop
+      (cond ((consp tail) (setq tail (cdr tail)))
+            ((or tail (atom specification))
+             (error "~S is not a declaration specifier." specification))
+            (t (return)))))
+  (case (car specification)
+    ((special)
+     (dolist (name (cdr specification))
+       (%proclaim-special name)))
+    ((inline notinline)
+     (dolist (name (cdr specification))
+       (%set-global-inline name (car specification))))
+    ((ftype)
+     (dolist (name (cdr (cdr specification)))
+       (%set-global-ftype name (car (cdr specification)))))
+    ((optimize)
+     (dolist (entry (cdr specification))
+       (let ((quality (%quality entry)))
+         (%set-global-policy (cons quality (remove (car quality) (%global-policy) :key 'car))))))
+    (otherwise nil))
+  nil)
+
+;;;; Constants
+
+;;; The cross-compiler defines these constants (src/bootstrap/miser-xc.lisp),
+;;; and compiles each reference to one as its value.
+
+(defconstant lambda-list-keywords lambda-list-keywords
+  "The lambda list keywords.")
+
+(defconstant call-arguments-limit call-arguments-limit
+  "The exclusive upper bound on the number of arguments to a function.")
+
+(defconstant lambda-parameters-limit lambda-parameters-limit
+  "The exclusive upper bound on the number of parameters of a lambda list.")
+
+(defconstant multiple-values-limit multiple-values-limit
+  "The exclusive upper bound on the number of values.")
+
+(defconstant most-positive-fixnum most-positive-fixnum
+  "The largest fixnum.")
+
+(defconstant most-negative-fixnum most-negative-fixnum
+  "The smallest fixnum.")
+
+(defconstant array-dimension-limit array-dimension-limit
+  "The exclusive upper bound on each dimension of an array.")
+
+(defconstant array-total-size-limit array-total-size-limit
+  "The exclusive upper bound on the number of elements of an array.")
+
+(defconstant array-rank-limit array-rank-limit
+  "The exclusive upper bound on the rank of an array.")
+
+(defconstant boole-clr boole-clr "The BOOLE operation whose result is 0.")
+(defconstant boole-set boole-set "The BOOLE operation whose result is -1.")
+(defconstant boole-1 boole-1 "The BOOLE operation whose result is its first integer.")
+(defconstant boole-2 boole-2 "The BOOLE operation whose result is its second integer.")
+(defconstant boole-c1 boole-c1 "The BOOLE operation whose result is the complement of its first integer.")
+(defconstant boole-c2 boole-c2 "The BOOLE operation whose result is the complement of its second integer.")
+(defconstant boole-and boole-and "The BOOLE operation LOGAND.")
+(defconstant boole-ior boole-ior "The BOOLE operation LOGIOR.")
+(defconstant boole-xor boole-xor "The BOOLE operation LOGXOR.")
+(defconstant boole-eqv boole-eqv "The BOOLE operation LOGEQV.")
+(defconstant boole-nand boole-nand "The BOOLE operation LOGNAND.")
+(defconstant boole-nor boole-nor "The BOOLE operation LOGNOR.")
+(defconstant boole-andc1 boole-andc1 "The BOOLE operation LOGANDC1.")
+(defconstant boole-andc2 boole-andc2 "The BOOLE operation LOGANDC2.")
+(defconstant boole-orc1 boole-orc1 "The BOOLE operation LOGORC1.")
+(defconstant boole-orc2 boole-orc2 "The BOOLE operation LOGORC2.")
+
+;;;; The variables of the reader, the compiler, and LOAD
+
+(defvar *features*
+  '(:miser :ansi-cl :common-lisp :64-bit :little-endian :ieee-floating-point
+    :package-local-nicknames :unicode)
+  "The features of this Lisp, which #+ and #- test. The operating system and
+architecture are added at startup.")
+
+(defvar *modules* '()
+  "The names of the modules that PROVIDE has recorded.")
+
+(defvar *read-base* 10
+  "The radix in which the reader reads rationals.")
+
+(defvar *read-default-float-format* 'single-float
+  "The format of floats that the reader reads without an exponent marker.")
+
+(defvar *read-eval* t
+  "True if the reader evaluates #. forms.")
+
+(defvar *read-suppress* nil
+  "True to make the reader read forms without making objects of them.")
+
+(defvar *compile-file-pathname* nil
+  "The pathname that COMPILE-FILE is compiling, or NIL.")
+
+(defvar *compile-file-truename* nil
+  "The truename of the file that COMPILE-FILE is compiling, or NIL.")
+
+(defvar *compile-print* nil
+  "The default of the :PRINT argument of COMPILE-FILE.")
+
+(defvar *compile-verbose* nil
+  "The default of the :VERBOSE argument of COMPILE-FILE.")
+
+(defvar *load-pathname* nil
+  "The pathname that LOAD is loading, or NIL.")
+
+(defvar *load-truename* nil
+  "The truename of the file that LOAD is loading, or NIL.")
+
+(defvar *load-print* nil
+  "The default of the :PRINT argument of LOAD.")
+
+(defvar *load-verbose* nil
+  "The default of the :VERBOSE argument of LOAD.")

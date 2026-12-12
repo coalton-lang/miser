@@ -1,0 +1,157 @@
+name: Release
+
+# Release a commit as Miser TAG: check the request, build and check every
+# platform's zip (package.yml), whose Miser reports the version in TAG, and
+# create the release, which creates its tag at the commit. With dry_run,
+# everything but creating the release runs, and the run's summary shows the
+# release that would be created.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The commit to release.
+        required: true
+        type: string
+      tag:
+        description: The release's tag, v and the version that the release reports, such as v0.1.0, or v0.1.0-rc1 for a prerelease.
+        required: true
+        type: string
+      dry_run:
+        description: Build and check the release, but do not create it.
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Check the request
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      asset_version: ${{ steps.check.outputs.asset_version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Check the commit, the tag, and the version
+        id: check
+        env:
+          SHA: ${{ inputs.sha }}
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if ! echo "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'; then
+            echo "The tag $TAG is not v and a version, such as v0.0.1 or v0.1.0-rc1." >&2
+            exit 1
+          fi
+          if ! sha=$(git rev-parse --verify --quiet "$SHA^{commit}"); then
+            echo "$SHA is not a commit of $GITHUB_REPOSITORY." >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
+            echo "The tag $TAG exists." >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "The release $TAG exists." >&2
+            exit 1
+          fi
+          version=${TAG#v}
+          {
+            echo "sha=$sha"
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "asset_version=$TAG"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $sha as $TAG."
+
+  package:
+    needs: prepare
+    uses: ./.github/workflows/package.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      version: ${{ needs.prepare.outputs.version }}
+      asset_version: ${{ needs.prepare.outputs.asset_version }}
+
+  release:
+    name: ${{ inputs.dry_run && 'Show the release (dry run)' || 'Create the release' }}
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ needs.prepare.outputs.sha }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      ASSET_VERSION: ${{ needs.prepare.outputs.asset_version }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: miser-*-${{ needs.prepare.outputs.asset_version }}
+          path: release
+          merge-multiple: true
+      - name: Write the release notes
+        run: |
+          set -eu
+          sh tools/release.sh notes "$GITHUB_REPOSITORY" "$TAG" "$ASSET_VERSION" > release-notes.md
+          if generated=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+                           -f tag_name="$TAG" -f target_commitish="$SHA" --jq .body) \
+             && [ -n "$generated" ]; then
+            echo "$generated" >> release-notes.md
+          else
+            echo "_No release notes were written for $TAG._" >> release-notes.md
+          fi
+      - name: ${{ inputs.dry_run && 'Show the release' || 'Create the release' }}
+        run: |
+          set -eu
+          set -- gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+                 --title "Miser $TAG" --notes-file release-notes.md
+          case "$TAG" in
+            *-*) set -- "$@" --prerelease ;;
+          esac
+          for platform in $(sh tools/release.sh platforms); do
+            zip=release/miser-$platform-$ASSET_VERSION.zip
+            if [ ! -f "$zip" ]; then
+              echo "$zip is missing." >&2
+              exit 1
+            fi
+            set -- "$@" "$zip"
+          done
+          if [ "$DRY_RUN" = true ]; then
+            {
+              echo "## Dry run of $TAG"
+              echo
+              echo "This would run:"
+              echo
+              echo '```'
+              echo "$*"
+              echo '```'
+              echo
+              echo "with these notes:"
+              echo
+              cat release-notes.md
+              echo
+              echo "and these zips:"
+              echo
+              echo '```'
+              ls -l release
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            "$@"
+          fi

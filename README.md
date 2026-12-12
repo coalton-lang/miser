@@ -1,1 +1,150 @@
-# miser
+# Miser
+
+Miser is an economical 64-bit implementation of the full ANSI Common Lisp standard. The compiler,
+standard library, and runtime need nothing beyond the operating system's standard C library, and occupy
+about 3 MB of disk and 3 MB of memory.
+
+Except for a small bytecode virtual machine written in ISO C11, Miser is written in Common Lisp. It
+is self-hosting, and can be bootstrapped with major open-source Lisp compilers. Miser compiles
+Lisp programs to a compact, portable bytecode. Miser is suited for applications that benefit from
+compact disk or memory usage, portability, or non-executable memory.
+
+Miser is distributed under the MIT license. It is built with AI assistance, and comes
+with no warranty.
+
+## How it compares
+
+Linux x86-64, December 2026: Miser 0.0.1, SBCL 2.6.11, Clozure CL 1.14,
+CLISP 2.49.95, and ECL 24.5.10 (see [docs/testing.md](docs/testing.md#comparing-with-other-lisps)).
+
+|                                          | Miser  | SBCL    | CCL     | CLISP  | ECL             |
+|------------------------------------------|-------:|--------:|--------:|-------:|----------------:|
+| Size on disk (executable + image)        | 3.3 MB | 36.4 MB | 26.0 MB | 6.4 MB | 4.0 MB + shared libraries |
+| "Hello, world" executable                | 3.3 MB (1.2 MB stripped) | 36.5 MB (12.0 MB compressed) | 26.0 MB | 6.4 MB | 0.05 MB + 4.0 MB libecl |
+| Idle REPL memory (RSS)                   | 3.2 MB | 16.0 MB | 16.8 MB | 9.4 MB | 12.7 MB        |
+| Idle REPL memory after a small warm-up   | 5.0 MB | 30.3 MB | 25.1 MB | 9.8 MB | 12.8 MB        |
+| Compiling Alexandria                     | 0.33 s | 0.32 s  | 0.22 s  | 0.23 s | 6.8 s (via C)   |
+| Compiling CL-PPCRE                       | 0.81 s | 0.78 s  | 0.40 s  | 0.51 s | 9.5 s (via C)   |
+
+Only Miser shakes out unused code: "stripped" is `miser-exe:save-executable` at level 3.
+All five link dynamically against the C library. Sizes leave out libc and the
+other shared system libraries; memory includes their resident pages. Miser's
+static `-musl` build is 3.5 MB on disk with its C library, saves a 1.3 MB
+stripped "hello, world", and idles in 1.1 MB.
+
+Resident memory of real programs, in MB: solid after a full collection at the
+end of the run, pale at the peak; for compiling Coalton, the peak.
+
+![Resident memory of Miser, SBCL, CCL, ECL, and CLISP on six workloads](docs/memory.svg)
+
+Miser idles in about 3 MB, a fifth of SBCL or CCL, and small programs keep
+several times less memory resident than either. Large heaps such as Coalton's
+cost about as much as in SBCL. Compiling Coalton, Miser peaks at 127 MB, about
+the same as CCL and under half of SBCL, but takes 213 s to their 39 s and 26 s.
+
+Run times in milliseconds of `tools/benchmark.lisp`, compiled:
+
+| Workload                         | Miser | SBCL | CCL  | CLISP | ECL   |
+|----------------------------------|------:|-----:|-----:|------:|------:|
+| `fib` 28, 3 times                |  43   |  9.7 |  4.6 |   88  |   27  |
+| `tak` 18 12 6, 3 times           |   2.8 |  0.5 |  0.3 |   3.4 |   1.6 |
+| Consing 10,000 elements, 50 times|  16   |  4.3 |  4.9 |   43  |   29  |
+| String output, 20 times          |  27   |  5.9 |  4.6 |   45  |   42  |
+| Floating point, 10^6 iterations  |  13   |  5.1 |   13 |  147  |  207  |
+| Generic function calls, 300,000  |  53   |  1.5 |  2.6 | 2,660 |   75  |
+
+## Getting Miser
+
+Download the zip for your system from the
+[releases](https://github.com/coalton-lang/miser/releases), unpack it, and put
+its `miser` directory on your `PATH`. Each zip's `README.md` says how to run
+an unsigned download on macOS and Windows. On Linux, `linux-x86_64` and
+`linux-arm64` need glibc 2.17 or later; the `-musl` zips are static and run on
+any distribution. To build from source, see [Building](#building).
+
+## Using Miser
+
+```
+miser [OPTION...] [FILE [ARGUMENT...]]
+```
+
+`miser` is one file, which holds its own world. With no arguments, it runs
+the REPL. FILE is a Lisp source file, a tape, or a world, which Miser runs
+with the ARGUMENTs and exits; a script can start with `#!/usr/bin/env miser`.
+
+| Option | Meaning |
+|---|---|
+| `-e FORM`, `--eval FORM` | Evaluate FORM. |
+| `-l FILE`, `--load FILE` | Load FILE. |
+| `-i`, `--interactive` | Run the REPL after the other options and FILE. |
+| `-h`, `--help`, `--version` | Print usage or the version and exit. |
+| `--` | End the options. |
+
+`-e` and `-l` run in order, before FILE. A session that runs the REPL loads
+the file that `MISER_PRELOAD` names first, and has the debugger; otherwise an
+unhandled error prints a backtrace and exits with status 1. The manual
+([docs/manual.md](docs/manual.md) section 1) has the details.
+
+`(miser-exe:save-the-world "app")` saves the running world as `app.mir`,
+which `miser app.mir` starts, and the program goes on; with `:exit t`, it
+exits. `miser-exe:save-executable` makes a standalone program, stripped of
+what it doesn't need at a level from 0 to 4:
+
+```lisp
+(defun main () (write-line "Hello, world!"))
+(miser-exe:save-executable "hello" :toplevel 'main :level 3)
+```
+
+The executable is one file, which gets every command-line argument. It can be
+signed like any other program, with `signtool` on Windows or `codesign` on
+macOS, where it comes signed ad hoc so that it runs at once, and `strip`
+leaves it working on Linux. With `:platform`, naming another platform's bare
+VM, any platform makes executables for any other.
+
+## Beyond ANSI
+
+[docs/manual.md](docs/manual.md) describes the extensions, making programs,
+and performance.
+
+- `MISER-EXE`: saving worlds and executables, stripped of what a program doesn't need;
+  save hooks.
+- `MISER-EXT`: package locks and package-local
+  nicknames; weak pointers, weak vectors, and weak hash tables; finalizers;
+  user-defined hash table tests; IEEE float bits,
+  infinities, and traps; debugger hooks and backtraces; `with-timeout`;
+  module providers for `require`.
+- `MISER-THREAD`: threads, mutexes, condition variables, and semaphores.
+- `MISER-MOP`: the metaobject protocol.
+- `MISER-GRAY`: Gray streams.
+- `MISER-SYS`: the command line and program arguments, environment variables,
+  the current directory and native file names, running programs, exiting,
+  startup and exit hooks, and interrupts.
+- ASDF, and the libraries in `tools/libraries.lisp`.
+
+## Building
+
+Miser needs SBCL (or Clozure CL) to bootstrap and a C11 compiler.
+
+```sh
+make release                   # build/miser, which holds build/miser.mir
+build/miser
+```
+
+On Windows, with Visual Studio:
+
+```bat
+build.bat clang-cl release   &rem or msvc
+build\miser.exe
+```
+
+`build/miser` is the only file to install. The build also leaves the bare VM,
+`build/miser-vm`, for tests and for saving executables for its platform from
+another: `miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]` runs
+the world WORLD.
+
+A build reports the version `dev` unless the environment variable
+`MISER_VERSION` gives it one, as in `make MISER_VERSION=0.1.0 release` or
+`set MISER_VERSION=0.1.0` before `build.bat`; the VM and the world must be
+built with the same one.
+
+Testing is described in [docs/testing.md](docs/testing.md).

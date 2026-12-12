@@ -1,0 +1,845 @@
+/* sys.c -- The primitives for the operating system (docs/vm.md
+ * section 9).
+ *
+ * Each wraps functions of os.h: it checks its arguments, converts
+ * strings between Lisp and UTF-8, and returns the result, or the
+ * negative error code of the function that failed, as a fixnum.
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "miser.h"
+
+/* Seconds from 1900, where universal time starts, to 1970. */
+#define UNIX_EPOCH INT64_C(2208988800)
+
+/* The types of a primitive's arguments, a character each: s for a
+ * string, n for a string or NIL, f for a fixnum, a for a socket address
+ * (a u8-vector of 4 or 16 bytes), and . for anything, which the
+ * primitive checks itself; 0 if it is not one of these primitives. */
+static const char *signature(unsigned prim)
+{
+    switch (prim) {
+    case MISER_PRIM_OS_OPEN:
+        return "sf";
+    case MISER_PRIM_OS_SEEK:
+        return "fff";
+    case MISER_PRIM_OS_WAIT:
+    case MISER_PRIM_OS_SOCKET:
+    case MISER_PRIM_OS_SOCKET_ADDRESS:
+        return "f.";
+    case MISER_PRIM_OS_KILL:
+    case MISER_PRIM_OS_LISTEN:
+    case MISER_PRIM_OS_SHUTDOWN:
+        return "ff";
+    case MISER_PRIM_OS_BIND:
+    case MISER_PRIM_OS_CONNECT:
+        return "faf";
+    case MISER_PRIM_OS_SEND_TO:
+        return "f...af";
+    case MISER_PRIM_OS_RECEIVE_FROM:
+        return "f...";
+    case MISER_PRIM_OS_SOCKET_OPTION:
+        return "ff.";
+    case MISER_PRIM_OS_POLL:
+        return "..";
+    case MISER_PRIM_OS_RENAME_FILE:
+    case MISER_PRIM_OS_REPLACE_FILE:
+        return "ss";
+    case MISER_PRIM_OS_SETENV:
+        return "sn";
+    case MISER_PRIM_OS_STAT:
+    case MISER_PRIM_OS_DELETE_FILE:
+    case MISER_PRIM_OS_MAKE_DIRECTORY:
+    case MISER_PRIM_OS_DELETE_DIRECTORY:
+    case MISER_PRIM_OS_DELETE_TREE:
+    case MISER_PRIM_OS_MAKE_EXECUTABLE:
+    case MISER_PRIM_OS_LIST_DIRECTORY:
+    case MISER_PRIM_OS_TRUENAME:
+    case MISER_PRIM_OS_GETENV:
+    case MISER_PRIM_OS_LOOKUP:
+        return "s";
+    case MISER_PRIM_OS_CURRENT_DIRECTORY:
+        return "n";
+    case MISER_PRIM_OS_CLOSE:
+    case MISER_PRIM_OS_ACCEPT:
+    case MISER_PRIM_OS_FILE_SIZE:
+    case MISER_PRIM_OS_TERMINAL_P:
+    case MISER_PRIM_OS_SLEEP:
+    case MISER_PRIM_OS_ERROR_MESSAGE:
+    case MISER_PRIM_OS_LOCAL_TIME_ZONE:
+        return "f";
+    case MISER_PRIM_OS_UNIVERSAL_TIME:
+    case MISER_PRIM_OS_REAL_TIME:
+    case MISER_PRIM_OS_RUN_TIME:
+    case MISER_PRIM_OS_COMMAND_LINE:
+    case MISER_PRIM_OS_MACHINE_INFO:
+    case MISER_PRIM_OS_SPAWN:
+    case MISER_PRIM_OS_EXECUTABLE_PATH:
+    case MISER_PRIM_OS_PROCESS_ID:
+    case MISER_PRIM_IMAGE_ARGUMENTS:
+        return "";
+    default:
+        return 0;
+    }
+}
+
+static int check(struct thread *th, const value *args, const char *types)
+{
+    unsigned i;
+
+    for (i = 0; types[i]; i++) {
+        if (types[i] == '.') {
+            continue;
+        }
+        if (types[i] == 'a') {
+            if (!is_type(args[i], MISER_WIDETAG_U8_VECTOR) ||
+                (header_info(obj(args[i])[0]) != 4 && header_info(obj(args[i])[0]) != 16)) {
+                return prim_type_error(th, args[i], MISER_CLASS_U8_VECTOR);
+            }
+            continue;
+        }
+        if (types[i] == 'f' ? !is_fixnum(args[i])
+                            : !is_type(args[i], MISER_WIDETAG_STRING) &&
+                                  !(types[i] == 'n' && args[i] == vm.nil)) {
+            return prim_type_error(th, args[i], types[i] == 'f' ? MISER_CLASS_FIXNUM
+                                                                : MISER_CLASS_SIMPLE_STRING);
+        }
+    }
+    return PRIM_OK;
+}
+
+/* v, a descriptor or process id, or -1 if it is not a fixnum from 0 to
+ * INT32_MAX. */
+static long small(value v)
+{
+    return is_fixnum(v) && v >= make_fixnum(0) && v <= make_fixnum(INT32_MAX)
+               ? (long)fixnum_value(v) : -1;
+}
+
+/* The result is a new string of s. */
+static int string_result(struct thread *th, const char *s, value *result)
+{
+    size_t n = strlen(s);
+
+    *result = make_string(th, s, n);
+    return *result ? PRIM_OK : prim_heap_error(th, 3 * n + 32);
+}
+
+/* The result is a new simple vector of new strings of the n strings. */
+static int strings_result(struct thread *th, char **strings, size_t n, value *result)
+{
+    value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, n);
+    size_t i;
+
+    if (!v) {
+        return prim_heap_error(th, (n + 1) * WORD_BYTES);
+    }
+    handle_push(th, v);
+    for (i = 0; i < n; i++) {
+        const char *s = strings[i] ? strings[i] : "";
+        value string = make_string(th, s, strlen(s));
+
+        if (!string) {
+            handle_pop(th, 1);
+            return prim_heap_error(th, 3 * strlen(s) + 32);
+        }
+        obj(v)[1 + i] = string;
+    }
+    handle_pop(th, 1);
+    *result = v;
+    return PRIM_OK;
+}
+
+/* A new array of the c_strings of the n strings of the simple vector v,
+ * ending with 0, or 0 if memory runs out or a string holds a zero. */
+static char **c_strings(value v, size_t n)
+{
+    char **strings = calloc(n + 1, sizeof *strings);
+    size_t i;
+
+    for (i = 0; strings && i < n; i++) {
+        strings[i] = c_string(obj(v)[1 + i]);
+        if (!strings[i]) {
+            os_free_strings(strings, i);
+            return 0;
+        }
+    }
+    return strings;
+}
+
+/* The type error of the first element of the simple vector v, with n
+ * elements, that is not a string, or PRIM_OK. */
+static int check_strings(struct thread *th, value v, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        if (!is_type(obj(v)[1 + i], MISER_WIDETAG_STRING)) {
+            return prim_type_error(th, obj(v)[1 + i], MISER_CLASS_SIMPLE_STRING);
+        }
+    }
+    return PRIM_OK;
+}
+
+/* OS-SPAWN: (program environment directory search input output error).
+ * The result vector is made first, so that a process is never started
+ * and lost for want of memory. */
+static int spawn(struct thread *th, value *args, value *result)
+{
+    value program = args[0], environment = args[1], v;
+    int shell = is_type(program, MISER_WIDETAG_STRING), status;
+    size_t n = 1, count = 0, i;
+    char **argv = 0, **env = 0, *directory;
+    long streams[3], pid;
+
+    if (!shell) {
+        if (!is_type(program, MISER_WIDETAG_SIMPLE_VECTOR) || !header_info(obj(program)[0])) {
+            return prim_type_error(th, program, MISER_CLASS_SIMPLE_VECTOR);
+        }
+        n = header_info(obj(program)[0]);
+        status = check_strings(th, program, n);
+        if (status != PRIM_OK) {
+            return status;
+        }
+    }
+    if (environment != vm.nil) {
+        if (!is_type(environment, MISER_WIDETAG_SIMPLE_VECTOR)) {
+            return prim_type_error(th, environment, MISER_CLASS_SIMPLE_VECTOR);
+        }
+        count = header_info(obj(environment)[0]);
+        status = check_strings(th, environment, count);
+        if (status != PRIM_OK) {
+            return status;
+        }
+    }
+    if (args[2] != vm.nil && !is_type(args[2], MISER_WIDETAG_STRING)) {
+        return prim_type_error(th, args[2], MISER_CLASS_SIMPLE_STRING);
+    }
+    for (i = 0; i < 3; i++) {
+        value s = args[4 + i];
+
+        if (s == vm.nil) {
+            streams[i] = OS_STREAM_INHERIT;
+        } else if (s == vm.t) {
+            streams[i] = OS_STREAM_PIPE;
+        } else if (s == make_fixnum(MISER_SPAWN_NULL)) {
+            streams[i] = OS_STREAM_NULL;
+        } else if (s == make_fixnum(MISER_SPAWN_OUTPUT) && i == 2) {
+            streams[i] = OS_STREAM_OUTPUT;
+        } else if (small(s) >= 0) {
+            streams[i] = small(s);
+        } else {
+            return prim_type_error(th, s, MISER_CLASS_FIXNUM);
+        }
+    }
+    v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4);
+    if (!v) {
+        return prim_heap_error(th, 5 * WORD_BYTES);
+    }
+    program = args[0];
+    environment = args[1];
+    if (shell) {
+        argv = calloc(2, sizeof *argv);
+        if (argv) {
+            argv[0] = c_string(program);
+            if (!argv[0]) {
+                free(argv);
+                argv = 0;
+            }
+        }
+    } else {
+        argv = c_strings(program, n);
+    }
+    env = environment == vm.nil ? 0 : c_strings(environment, count);
+    directory = args[2] == vm.nil ? 0 : c_string(args[2]);
+    pid = argv && (environment == vm.nil || env) && (args[2] == vm.nil || directory)
+              ? os_spawn(argv, env, shell, args[3] != vm.nil, directory, streams)
+              : os_invalid();
+    if (argv) {
+        os_free_strings(argv, shell ? 1 : n);
+    }
+    if (env) {
+        os_free_strings(env, count);
+    }
+    free(directory);
+    if (pid < 0) {
+        *result = os_error_kind(pid) == OS_ERROR_MISSING ? vm.nil : make_fixnum(pid);
+        return PRIM_OK;
+    }
+    obj(v)[1] = make_fixnum(pid);
+    for (i = 0; i < 3; i++) {
+        obj(v)[2 + i] = streams[i] >= 0 ? make_fixnum(streams[i]) : vm.nil;
+    }
+    *result = v;
+    return PRIM_OK;
+}
+/* The address in v, which check has found to be 4 or 16 bytes long,
+ * and the port; return 0 if the port is out of range. */
+static int address_of(value v, value port, struct os_address *a)
+{
+    a->length = header_info(obj(v)[0]);
+    memcpy(a->bytes, obj(v) + 1, a->length);
+    a->port = (int)(fixnum_value(port) & 0xFFFF);
+    return fixnum_value(port) >= 0 && fixnum_value(port) <= 0xFFFF;
+}
+
+/* The result is a new #(address port), or #(count address port) unless
+ * count is negative. */
+static int address_result(struct thread *th, const struct os_address *a, long count,
+                          value *result)
+{
+    value bytes = alloc_object(th, MISER_WIDETAG_U8_VECTOR, a->length), v;
+    int i = 1;
+
+    if (!bytes) {
+        return prim_heap_error(th, 4 * WORD_BYTES);
+    }
+    memcpy(obj(bytes) + 1, a->bytes, a->length);
+    handle_push(th, bytes);
+    v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, count < 0 ? 2 : 3);
+    handle_pop(th, 1);
+    if (!v) {
+        return prim_heap_error(th, 4 * WORD_BYTES);
+    }
+    if (count >= 0) {
+        obj(v)[i++] = make_fixnum(count);
+    }
+    obj(v)[i++] = bytes;
+    obj(v)[i] = make_fixnum(a->port);
+    *result = v;
+    return PRIM_OK;
+}
+
+/* OS-SEND-TO: (fd object start end address port), and OS-RECEIVE-FROM:
+ * (fd object start end). */
+static int datagram(struct thread *th, unsigned prim, value *args, value *result)
+{
+    int sending = prim == MISER_PRIM_OS_SEND_TO;
+    struct os_address a;
+    unsigned char *bytes;
+    size_t length;
+    value holder;
+    int status = byte_range(th, args[1], args[2], args[3], !sending, &bytes, &length, &holder);
+    long n;
+
+    if (status != PRIM_OK) {
+        return status;
+    }
+    if (sending && !address_of(args[4], args[5], &a)) {
+        *result = make_fixnum(os_invalid());
+        return PRIM_OK;
+    }
+    status = enter_safe_holding(th, holder);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    n = sending ? os_send_to(small(args[0]), bytes, length, &a)
+                : os_receive_from(small(args[0]), bytes, length, &a);
+    leave_safe_holding(th);
+    if (sending) {
+        *result = make_fixnum(n);
+        return PRIM_OK;
+    }
+    if (n < 0) {
+        *result = os_error_kind(n) == OS_ERROR_INTERRUPTED ? vm.nil : make_fixnum(n);
+        return PRIM_OK;
+    }
+    return address_result(th, &a, n, result);
+}
+
+/* OS-LOOKUP: (host), with the host's name as UTF-8. */
+static int lookup(struct thread *th, const char *host, value *result)
+{
+    struct os_address *list;
+    size_t count, i;
+    long code;
+    value v;
+    int status = PRIM_OK;
+
+    enter_safe(th);
+    code = os_lookup(host, &list, &count);
+    leave_safe(th);
+    v = code < 0 || !count ? 0 : alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, count);
+
+    *result = code < 0 ? make_fixnum(code) : vm.nil;
+    if (v) {
+        handle_push(th, v);
+        for (i = 0; i < count && status == PRIM_OK; i++) {
+            value bytes = alloc_object(th, MISER_WIDETAG_U8_VECTOR, list[i].length);
+
+            if (bytes) {
+                memcpy(obj(bytes) + 1, list[i].bytes, list[i].length);
+                obj(v)[1 + i] = bytes;
+            } else {
+                status = prim_heap_error(th, 4 * WORD_BYTES);
+            }
+        }
+        handle_pop(th, 1);
+        *result = v;
+    } else if (code >= 0 && count) {
+        status = prim_heap_error(th, (count + 1) * WORD_BYTES);
+    }
+    free(list);
+    return status;
+}
+
+/* OS-POLL: (fds timeout). */
+static int wait_for_input(struct thread *th, value *args, value *result)
+{
+    value fds = args[0], timeout = args[1], v;
+    size_t n, i;
+    long *list, count;
+    unsigned char *ready;
+
+    if (!is_type(fds, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return prim_type_error(th, fds, MISER_CLASS_SIMPLE_VECTOR);
+    }
+    n = header_info(obj(fds)[0]);
+    for (i = 0; i < n; i++) {
+        if (small(obj(fds)[1 + i]) < 0) {
+            return prim_type_error(th, obj(fds)[1 + i], MISER_CLASS_FIXNUM);
+        }
+    }
+    if (timeout != vm.nil && (!is_fixnum(timeout) || fixnum_value(timeout) < 0)) {
+        return prim_type_error(th, timeout, MISER_CLASS_FIXNUM);
+    }
+    list = malloc(n * sizeof *list + 1);
+    ready = malloc(n + 1);
+    if (!list || !ready) {
+        free(list);
+        free(ready);
+        return prim_heap_error(th, (n + 1) * WORD_BYTES);
+    }
+    for (i = 0; i < n; i++) {
+        list[i] = small(obj(fds)[1 + i]);
+    }
+    enter_safe(th);
+    count = os_poll(list, n, timeout == vm.nil ? -1 : fixnum_value(timeout), ready);
+    leave_safe(th);
+    /* Made after the wait, during which a collection may run. */
+    v = count < 0 ? 0 : alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, n);
+    for (i = 0; v && i < n; i++) {
+        obj(v)[1 + i] = count > 0 && ready[i] ? vm.t : vm.nil;
+    }
+    free(list);
+    free(ready);
+    if (count >= 0 && !v) {
+        return prim_heap_error(th, (n + 1) * WORD_BYTES);
+    }
+    *result = count >= 0 ? v : os_error_kind(count) == OS_ERROR_INTERRUPTED ? vm.nil
+                                                                         : make_fixnum(count);
+    return PRIM_OK;
+}
+
+/* The primitives that take a path, or two, and return the code of a
+ * function of it. */
+static long by_path(unsigned prim, const char *path, const char *other)
+{
+    switch (prim) {
+    case MISER_PRIM_OS_DELETE_FILE:
+        return os_delete_file(path);
+    case MISER_PRIM_OS_RENAME_FILE:
+        return os_rename_file(path, other);
+    case MISER_PRIM_OS_REPLACE_FILE:
+        return os_replace_file(path, other);
+    case MISER_PRIM_OS_MAKE_DIRECTORY:
+        return os_make_directory(path);
+    case MISER_PRIM_OS_MAKE_EXECUTABLE:
+        return os_make_executable(path);
+    case MISER_PRIM_OS_DELETE_TREE:
+        return os_delete_tree(path);
+    case MISER_PRIM_OS_SETENV:
+        return os_setenv(path, other);
+    default:
+        return os_delete_directory(path);
+    }
+}
+
+struct next_world next_world;
+
+/* A new copy of the string s, or 0. */
+static char *copy(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *t = malloc(n);
+
+    return t ? memcpy(t, s, n) : 0;
+}
+
+/* Why the world named by path, or path with .mir added, cannot be run,
+ * in why, of size bytes, or 0 if it can; its file's name in *file, and
+ * the file, open, in *fd, or -1 if it is not. */
+static const char *world_problem(value path, char **file, long *fd, char *why, size_t bytes)
+{
+    char *name = c_string(path);
+
+    *fd = -1;
+    *file = name ? image_world_name(name) : 0;
+    free(name);
+    if (!*file) {
+        return "the name is not a file name";
+    }
+    *fd = os_open(*file, MISER_OPEN_INPUT);
+    if (*fd < 0) {
+        os_error_message(*fd, why, bytes);
+        *fd = -1;
+        return why;
+    }
+    if (!image_check(*fd, 0, why, bytes)) {
+        os_close(*fd);
+        *fd = -1;
+        return why;
+    }
+    return 0;
+}
+
+/* RUN-WORLD: (path arguments control-stack-size start). The world is
+ * checked as fully as it can be before the running one is given up: its
+ * file stays open, and main loads it from there once vm_call has
+ * returned. The command line of the new world is the VM's name, the
+ * world's file, and the arguments. */
+static int run_world(struct thread *th, value *args, value *result)
+{
+    value arguments = args[1], stack = args[2];
+    const char *problem;
+    char why[256], *file = 0, **argv;
+    struct thread *t;
+    size_t n, i;
+    long fd;
+    int count = 0;
+
+    if (!is_type(args[0], MISER_WIDETAG_STRING)) {
+        return prim_type_error(th, args[0], MISER_CLASS_SIMPLE_STRING);
+    }
+    if (!is_type(arguments, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return prim_type_error(th, arguments, MISER_CLASS_SIMPLE_VECTOR);
+    }
+    n = header_info(obj(arguments)[0]);
+    for (i = 0; i < n; i++) {
+        if (!is_type(obj(arguments)[1 + i], MISER_WIDETAG_STRING)) {
+            return prim_type_error(th, obj(arguments)[1 + i], MISER_CLASS_SIMPLE_STRING);
+        }
+    }
+    if (stack != vm.nil && (!is_fixnum(stack) || fixnum_value(stack) <= 0 ||
+                            fixnum_value(stack) >= INT64_C(1) << 20)) {
+        return prim_type_error(th, stack, MISER_CLASS_FIXNUM);
+    }
+    problem = world_problem(args[0], &file, &fd, why, sizeof why);
+    world_lock();
+    for (t = vm.threads; t; t = t->next) {
+        count++;
+    }
+    world_unlock();
+    if (!problem && count > 1) {
+        problem = "other threads run";
+    }
+    if (!problem && th->callbacks > 0) {
+        problem = "a foreign function that called Lisp has not returned";
+    }
+    if (problem || args[3] == vm.nil) {
+        free(file);
+        if (fd >= 0) {
+            os_close(fd);
+        }
+        if (problem) {
+            return string_result(th, problem, result);
+        }
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    argv = calloc(n + 3, sizeof *argv);
+    for (i = 0; argv && i < n + 2; i++) {
+        argv[i] = i == 0 ? copy(vm.argc > 0 && vm.argv[0] ? vm.argv[0] : "miser")
+                  : i == 1 ? copy(file)
+                  : c_string(obj(arguments)[1 + (i - 2)]);
+        if (!argv[i]) {
+            break;
+        }
+    }
+    if (!argv || i < n + 2) {
+        for (i = 0; argv && i < n + 2; i++) {
+            free(argv[i]);
+        }
+        free(argv);
+        free(file);
+        os_close(fd);
+        return string_result(th, "the arguments cannot be passed on", result);
+    }
+    next_world.path = file;
+    next_world.fd = fd;
+    next_world.argv = argv;
+    next_world.argc = (int)(n + 2);
+    next_world.control_stack_bytes =
+        stack == vm.nil ? 0 : (size_t)fixnum_value(stack) * 1024 * 1024;
+    th->exit_code = VM_RUN_WORLD;
+    return PRIM_EXIT;
+}
+
+int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
+{
+    const char *types = signature(prim);
+    char *path = 0, *other = 0, *text = 0, **names = 0;
+    char machine[3][256];
+    struct os_address address;
+    struct os_stat st;
+    size_t count = 0;
+    int64_t n;
+    long code;
+    int status;
+
+    if (prim == MISER_PRIM_RUN_WORLD) {
+        return run_world(th, args, result);
+    }
+    if (!types) {
+        return prim_type_error(th, make_fixnum(prim), MISER_CLASS_FIXNUM);
+    }
+    status = check(th, args, types);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    if (types[0] == 's' || (types[0] == 'n' && args[0] != vm.nil)) {
+        int second = types[1] == 's' || (types[1] == 'n' && args[1] != vm.nil);
+
+        path = c_string(args[0]);
+        other = path && second ? c_string(args[1]) : 0;
+        if (!path || (second && !other)) {
+            free(path);
+            free(other);
+            *result = make_fixnum(os_invalid());
+            return PRIM_OK;
+        }
+    }
+    switch (prim) {
+    case MISER_PRIM_OS_OPEN:
+        n = fixnum_value(args[1]);
+        enter_safe(th);
+        code = os_open(path, (unsigned)n);
+        leave_safe(th);
+        *result = make_fixnum(code);
+        if (code < 0 && ((os_error_kind(code) == OS_ERROR_MISSING &&
+                          (n & MISER_OPEN_NIL_IF_MISSING)) ||
+                         (os_error_kind(code) == OS_ERROR_EXISTS && (n & MISER_OPEN_NIL_IF_EXISTS)))) {
+            *result = vm.nil;
+        }
+        break;
+    case MISER_PRIM_OS_CLOSE:
+        *result = make_fixnum(os_close(small(args[0])));
+        break;
+    case MISER_PRIM_OS_SEEK:
+        n = fixnum_value(args[2]);
+        *result = make_fixnum(n < 0 || n > 2 ? os_invalid()
+                              : os_seek(small(args[0]), fixnum_value(args[1]), (int)n));
+        break;
+    case MISER_PRIM_OS_FILE_SIZE:
+        *result = make_fixnum(os_file_size(small(args[0])));
+        break;
+    case MISER_PRIM_OS_TERMINAL_P:
+        *result = os_terminal(small(args[0])) ? vm.t : vm.nil;
+        break;
+    case MISER_PRIM_OS_STAT:
+        code = os_stat(path, &st);
+        if (code < 0) {
+            *result = os_error_kind(code) == OS_ERROR_MISSING ? vm.nil : make_fixnum(code);
+            break;
+        }
+        *result = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3);
+        if (!*result) {
+            status = prim_heap_error(th, 4 * WORD_BYTES);
+            break;
+        }
+        obj(*result)[1] = make_fixnum(st.kind);
+        obj(*result)[2] = make_fixnum(st.size);
+        obj(*result)[3] = make_fixnum(st.modified + UNIX_EPOCH);
+        break;
+    case MISER_PRIM_OS_DELETE_FILE:
+    case MISER_PRIM_OS_RENAME_FILE:
+    case MISER_PRIM_OS_REPLACE_FILE:
+    case MISER_PRIM_OS_MAKE_DIRECTORY:
+    case MISER_PRIM_OS_DELETE_DIRECTORY:
+    case MISER_PRIM_OS_DELETE_TREE:
+    case MISER_PRIM_OS_SETENV:
+    case MISER_PRIM_OS_MAKE_EXECUTABLE:
+        *result = make_fixnum(by_path(prim, path, other));
+        break;
+    case MISER_PRIM_OS_LIST_DIRECTORY:
+        code = os_list_directory(path, &names, &count);
+        if (code < 0) {
+            *result = os_error_kind(code) == OS_ERROR_MISSING ? vm.nil : make_fixnum(code);
+        } else {
+            status = strings_result(th, names, count, result);
+            os_free_strings(names, count);
+        }
+        break;
+    case MISER_PRIM_OS_CURRENT_DIRECTORY:
+    case MISER_PRIM_OS_TRUENAME:
+        if (path && prim == MISER_PRIM_OS_CURRENT_DIRECTORY) {
+            *result = make_fixnum(os_set_current_directory(path));
+            break;
+        }
+        code = path ? os_truename(path, &text) : os_current_directory(&text);
+        if (code < 0) {
+            *result = make_fixnum(code);
+        } else {
+            status = string_result(th, text, result);
+        }
+        break;
+    case MISER_PRIM_OS_UNIVERSAL_TIME:
+        *result = make_fixnum(os_unix_time() + UNIX_EPOCH);
+        break;
+    case MISER_PRIM_OS_REAL_TIME:
+        *result = make_fixnum(os_real_time());
+        break;
+    case MISER_PRIM_OS_RUN_TIME:
+        *result = make_fixnum(os_run_time());
+        break;
+    case MISER_PRIM_OS_SLEEP:
+        if (fixnum_value(args[0]) > 0) {
+            thread_sleep(th, fixnum_value(args[0]));
+        }
+        *result = make_fixnum(0);
+        break;
+    case MISER_PRIM_OS_GETENV:
+        text = os_getenv(path);
+        *result = vm.nil;
+        if (text) {
+            status = string_result(th, text, result);
+        }
+        break;
+    case MISER_PRIM_OS_COMMAND_LINE:
+    case MISER_PRIM_IMAGE_ARGUMENTS: {
+        int argc = vm.argc, first = 0;
+        char **argv = vm.argv;
+
+        if (prim == MISER_PRIM_IMAGE_ARGUMENTS) {
+            first = vm.first_argument < argc ? vm.first_argument : argc;
+        }
+        status = strings_result(th, argv ? argv + first : 0, argv ? (size_t)(argc - first) : 0,
+                                result);
+        break;
+    }
+    case MISER_PRIM_OS_PROCESS_ID:
+        *result = make_fixnum(os_process_id());
+        break;
+    case MISER_PRIM_OS_EXECUTABLE_PATH:
+        code = os_executable_path(&text);
+        *result = make_fixnum(code);
+        if (code == 0) {
+            status = string_result(th, text, result);
+        }
+        break;
+    case MISER_PRIM_OS_MACHINE_INFO: {
+        char *parts[3];
+
+        os_machine(machine[0], machine[1], machine[2], sizeof machine[0]);
+        parts[0] = machine[0];
+        parts[1] = machine[1];
+        parts[2] = machine[2];
+        status = strings_result(th, parts, 3, result);
+        break;
+    }
+    case MISER_PRIM_OS_SPAWN:
+        return spawn(th, args, result);
+    case MISER_PRIM_OS_WAIT: {
+        int64_t exit_status = 0;
+
+        code = small(args[0]);
+        if (code > 0) {
+            enter_safe(th);
+            code = os_wait(code, args[1] != vm.nil, &exit_status);
+            leave_safe(th);
+        } else {
+            code = os_invalid();
+        }
+        *result = code < 0 ? make_fixnum(code) : code ? make_fixnum(exit_status) : vm.nil;
+        break;
+    }
+    case MISER_PRIM_OS_KILL:
+        n = fixnum_value(args[1]);
+        code = small(args[0]);
+        *result = make_fixnum(code > 0 && n >= 0 && n < 128 ? os_kill(code, (int)n) : os_invalid());
+        break;
+    case MISER_PRIM_OS_SOCKET:
+        n = fixnum_value(args[0]);
+        *result = make_fixnum(n == 4 || n == 6 ? os_socket(n == 6, args[1] != vm.nil)
+                                               : os_invalid());
+        break;
+    case MISER_PRIM_OS_BIND:
+    case MISER_PRIM_OS_CONNECT:
+        if (!address_of(args[1], args[2], &address)) {
+            code = os_invalid();
+        } else if (prim == MISER_PRIM_OS_BIND) {
+            code = os_bind(small(args[0]), &address);
+        } else {
+            enter_safe(th);
+            code = os_connect(small(args[0]), &address);
+            leave_safe(th);
+        }
+        *result = make_fixnum(code);
+        break;
+    case MISER_PRIM_OS_LISTEN:
+        n = fixnum_value(args[1]);
+        *result = make_fixnum(os_listen(small(args[0]), n < 0 ? 0 : n > 4096 ? 4096 : (int)n));
+        break;
+    case MISER_PRIM_OS_ACCEPT:
+        enter_safe(th);
+        code = os_accept(small(args[0]));
+        leave_safe(th);
+        *result = code < 0 && os_error_kind(code) == OS_ERROR_INTERRUPTED ? vm.nil
+                                                                          : make_fixnum(code);
+        break;
+    case MISER_PRIM_OS_SOCKET_ADDRESS:
+        code = os_socket_address(small(args[0]), args[1] != vm.nil, &address);
+        *result = make_fixnum(code);
+        if (code == 0) {
+            status = address_result(th, &address, -1, result);
+        }
+        break;
+    case MISER_PRIM_OS_SEND_TO:
+    case MISER_PRIM_OS_RECEIVE_FROM:
+        status = datagram(th, prim, args, result);
+        break;
+    case MISER_PRIM_OS_LOOKUP:
+        status = lookup(th, path, result);
+        break;
+    case MISER_PRIM_OS_POLL:
+        status = wait_for_input(th, args, result);
+        break;
+    case MISER_PRIM_OS_SOCKET_OPTION:
+        n = fixnum_value(args[1]);
+        *result = make_fixnum(n >= MISER_SOCKET_REUSE_ADDRESS && n <= MISER_SOCKET_BROADCAST
+                                  ? os_socket_option(small(args[0]), (int)n, args[2] != vm.nil)
+                                  : os_invalid());
+        break;
+    case MISER_PRIM_OS_SHUTDOWN:
+        n = fixnum_value(args[1]);
+        *result = make_fixnum(n >= 0 && n <= 2 ? os_shutdown(small(args[0]), (int)n) : os_invalid());
+        break;
+    case MISER_PRIM_OS_LOCAL_TIME_ZONE: {
+        int64_t west = 0;
+        int dst = 0;
+
+        code = os_time_zone(fixnum_value(args[0]) - UNIX_EPOCH, &west, &dst);
+        *result = make_fixnum(code);
+        if (code == 0) {
+            *result = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2);
+            if (!*result) {
+                status = prim_heap_error(th, 3 * WORD_BYTES);
+                break;
+            }
+            obj(*result)[1] = make_fixnum(west);
+            obj(*result)[2] = dst ? vm.t : vm.nil;
+        }
+        break;
+    }
+    case MISER_PRIM_OS_ERROR_MESSAGE:
+        os_error_message((long)fixnum_value(args[0]), machine[0], sizeof machine[0]);
+        status = string_result(th, machine[0], result);
+        break;
+    }
+    free(path);
+    free(other);
+    free(text);
+    return status;
+}

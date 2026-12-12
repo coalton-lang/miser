@@ -1,0 +1,47 @@
+name: Build
+
+# Every platform's zip, as a release would have it (package.yml), but a
+# development build of the commit, whose Miser reports the version dev+1a2b3c4,
+# named as miser-linux-x86_64-dev-1a2b3c4.zip; the zips are this run's
+# artifacts.
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.version.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      asset_version: ${{ steps.version.outputs.asset_version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Name the build
+        id: version
+        run: |
+          short=$(git rev-parse --short=7 HEAD)
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "version=dev+$short"
+            echo "asset_version=dev-$short"
+          } >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: version
+    uses: ./.github/workflows/package.yml
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.version }}
+      asset_version: ${{ needs.version.outputs.asset_version }}

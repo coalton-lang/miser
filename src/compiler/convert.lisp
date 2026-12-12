@@ -1,0 +1,1124 @@
+(defpackage #:miser-internal/compiler/convert
+  (:use #:cl #:miser-internal/compiler/ir #:miser-internal/compiler/env)
+  (:import-from #:miser-internal/kernel/early-macros #:macro-expander #:debug-lambda-list)
+  (:import-from #:miser-ext #:simple-program-error)
+  (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
+                    (#:defstruct #:miser-internal/kernel/defstruct)
+                    (#:target #:miser-internal/compiler/target))
+  (:export
+   #:convert
+   #:convert-lambda
+   #:*load-time-value-hook*
+   #:cold-string-form-p
+   #:quoted-object
+   #:parse-body
+   #:add-declarations
+   #:macrolet-environment
+   #:symbol-macrolet-environment
+   #:*compilation-unit*
+   #:make-compilation-unit
+   #:compilation-unit-references
+   #:compilation-unit-names
+   #:compilation-unit-definitions
+   #:defined-function-p
+   #:note-function-reference
+   #:note-function-definition
+   #:note-definitions)
+  (:documentation
+   "Conversion of forms to the intermediate representation.
+
+CONVERT expands macros, symbol macros, and compiler macros through the
+compiler's environment and converts the special operators: QUOTE, FUNCTION,
+IF, PROGN, LET, LET*, SETQ, FLET, LABELS, MACROLET, SYMBOL-MACROLET, BLOCK,
+RETURN-FROM, TAGBODY, GO, CATCH, THROW, UNWIND-PROTECT, MULTIPLE-VALUE-CALL,
+MULTIPLE-VALUE-PROG1, THE, LOCALLY, EVAL-WHEN, LOAD-TIME-VALUE, PROGV, and
+Miser's NAMED-LAMBDA. FUNCALL and APPLY of known functions become direct calls.
+
+Within a compilation unit, conversion records the global functions that code
+calls or takes, and that are undefined then, and those that definitions
+define, for the unit to report the functions still undefined at its end."))
+
+(in-package #:miser-internal/compiler/convert)
+
+(defvar *lambda* nil
+  "The lambda-node whose body is being converted.")
+
+(defvar *load-time-value-hook* nil
+  "A function of a form and an environment that returns the node for
+(load-time-value form), or NIL to evaluate the form where it appears.")
+
+;;;; Compilation units
+
+(defstruct (compilation-unit (:constructor make-compilation-unit ()))
+  "What a compilation unit has seen of global functions. REFERENCES maps each
+function that its code refers to, and that was undefined then, to a list of
+its uses, each the number of arguments of a call or NIL for the function
+itself, followed by the name of the function that first referred to it and
+the file being compiled or loaded then. NAMES lists those functions, latest
+first. DEFINITIONS holds the functions that its code defines."
+  (references (make-hash-table :test 'equal))
+  (names '())
+  (definitions (make-hash-table :test 'equal)))
+
+(defvar *compilation-unit* nil
+  "The compilation unit in progress, or NIL. Miser's COMPILE, COMPILE-FILE, and
+WITH-COMPILATION-UNIT make one; the cross-compiler makes none, since the host
+does not know which functions the target defines.")
+
+(defun defined-function-p (name)
+  "True if the function name NAME names a global function, not a macro."
+  (and (fboundp name)
+       (not (and (symbolp name) (macro-function name)))))
+
+(defun %referring-function ()
+  "Return the name of the innermost named function whose code is being
+converted, or NIL."
+  (do ((lambda *lambda* (lambda-node-parent lambda)))
+      ((or (null lambda) (lambda-node-name lambda))
+       (and lambda (lambda-node-name lambda)))))
+
+(defun note-function-reference (name use)
+  "Record in the compilation unit, if there is one, that code refers to the
+global function NAME, unless it is defined: by a call with USE arguments, or
+by its function object if USE is NIL."
+  (let ((unit *compilation-unit*))
+    (when (and unit (not (defined-function-p name)))
+      (let ((entry (gethash name (compilation-unit-references unit))))
+        (cond (entry (pushnew use (car entry)))
+              (t (setf (gethash name (compilation-unit-references unit))
+                       (list (list use)
+                             (%referring-function)
+                             (let ((file (or *compile-file-pathname* *load-pathname*)))
+                               (and file (namestring file)))))
+                 (push name (compilation-unit-names unit))))))))
+
+(defun note-function-definition (name)
+  "Record in the compilation unit, if there is one, that its code defines the
+global function NAME."
+  (let ((unit *compilation-unit*))
+    (when (and unit (%function-name-p name))
+      (setf (gethash name (compilation-unit-definitions unit)) t))))
+
+(defun %quoted (form)
+  "Return the object that FORM, (quote object), quotes, or NIL."
+  (and (consp form) (eq (first form) 'quote) (consp (rest form)) (second form)))
+
+(defun %list-arguments (form)
+  "Return the argument forms of FORM, a call of LIST, or NIL."
+  (and (consp form) (eq (first form) 'list) (rest form)))
+
+(defun %keyword-argument (key forms)
+  "Return the form that follows KEY among FORMS, keyword argument forms, or NIL."
+  (do ((tail forms (cddr tail)))
+      ((null (rest tail)) nil)
+    (when (eq (first tail) key)
+      (return (second tail)))))
+
+(defun %structure-functions (description)
+  "Return the accessors, writers, predicate, and copier that %DEFINE-STRUCTURE
+defines for the structure DESCRIPTION."
+  (let ((names (list (getf description ':predicate) (getf description ':copier))))
+    (dolist (slot (getf description ':slots) names)
+      (let ((accessor (defstruct:slot-description-accessor slot)))
+        (when accessor
+          (push accessor names)
+          (unless (defstruct:slot-description-read-only slot)
+            (push (list 'setf accessor) names)))))))
+
+(defun %slot-functions (slots readers writers)
+  "Return the functions named in SLOTS, forms that make slot definitions, by
+the quoted lists that READERS and WRITERS, functions of such a form, return."
+  (let ((names '()))
+    (dolist (slot slots names)
+      (dolist (form (list (funcall readers slot) (funcall writers slot)))
+        (let ((list (%quoted form)))
+          (when (listp list)
+            (dolist (name list)
+              (push name names))))))))
+
+(defun %defined-functions (form)
+  "Return the global functions that FORM defines when it is evaluated, if it is
+a call that a definition macro makes, with literal names: %DEFUN; DEFSTRUCT's
+%DEFINE-STRUCTURE; DEFGENERIC's and DEFMETHOD's calls, which define generic
+functions; or DEFCLASS's and DEFINE-CONDITION's, which define slot readers and
+writers. Otherwise return NIL."
+  (case (first form)
+    ((prim:%defun miser-internal/clos/syntax:define-generic miser-internal/clos/syntax:install-method)
+     (list (%quoted (second form))))
+    ((defstruct::%define-structure) (%structure-functions (%quoted (second form))))
+    ((miser-mop:ensure-class)
+     ;; Each slot is made by (list :name 'name :readers 'readers :writers 'writers ...).
+     (%slot-functions (%list-arguments (%keyword-argument ':direct-slots (cddr form)))
+                      (lambda (slot) (%keyword-argument ':readers (%list-arguments slot)))
+                      (lambda (slot) (%keyword-argument ':writers (%list-arguments slot)))))
+    #-miser-xc-host
+    ((miser-internal/conditions/types::%define-condition)
+     ;; Each slot is made by (%make-condition-slot 'name 'initargs 'initform
+     ;; initfunction 'readers 'writers ...).
+     (flet ((argument (slot index)
+              (and (consp slot)
+                   (eq (first slot) 'miser-internal/conditions/types::%make-condition-slot)
+                   (nth index slot))))
+       (%slot-functions (%list-arguments (fourth form))
+                        (lambda (slot) (argument slot 5))
+                        (lambda (slot) (argument slot 6)))))
+    (otherwise '())))
+
+(defun note-definitions (form)
+  "Record in the compilation unit, if there is one, the global functions that
+FORM, a call, defines when it is evaluated, as %DEFINED-FUNCTIONS finds them,
+so that the unit does not report them undefined."
+  (when (and *compilation-unit* (consp form))
+    (dolist (name (%defined-functions form))
+      (note-function-definition name))))
+
+;;;; Bodies and declarations
+
+(defun parse-body (body &key documentation)
+  "Return the declaration specifiers at the start of BODY, the forms after them,
+and, if DOCUMENTATION is true, the docstring among them."
+  (let ((declarations '())
+        (docstring nil))
+    (loop
+      (let ((item (first body)))
+        (cond ((and (consp item) (eq (first item) 'declare))
+               (setf declarations (append declarations (rest item))))
+              ((and documentation (stringp item) (rest body) (null docstring))
+               (setf docstring item))
+              (t (return))))
+      (pop body))
+    (values declarations body docstring)))
+
+(defun %declared-specials (declarations)
+  (let ((names '()))
+    (dolist (declaration declarations (nreverse names))
+      (when (and (consp declaration) (eq (first declaration) 'special))
+        (dolist (name (rest declaration))
+          (push name names))))))
+
+(defun %special-p (name declarations)
+  (or (member name (%declared-specials declarations)) (prim:%global-special-p name)))
+
+(defun %free-specials (specials bound environment)
+  "Return variable entries for the names in SPECIALS that are not in BOUND. A
+name that ENVIRONMENT binds as a special variable keeps its binding, and so
+the type that the binding declares."
+  (let ((entries '()))
+    (dolist (name specials (nreverse entries))
+      (unless (member name bound)
+        (let ((binding (lookup-variable environment name)))
+          (push (cons name (cond ((special-binding-p binding) binding)
+                                 (t (make-special-binding))))
+                entries))))))
+
+(defparameter *declaration-identifiers*
+  '(special type ftype inline notinline optimize ignore ignorable dynamic-extent declaration
+    values)
+  "The declaration identifiers of COMMON-LISP, and VALUES, which declares the
+values a function returns, and which Miser ignores. None of them declares the
+types of variables.")
+
+(defun %cl-symbol-p (object)
+  "True if OBJECT is a symbol of COMMON-LISP."
+  (and (symbolp object)
+       (symbol-package object)
+       (string= (package-name (symbol-package object)) "COMMON-LISP")))
+
+(defun %type-declaration (specifier)
+  "Return the type and the names that the declaration SPECIFIER declares, if it is
+(type type name...) or (type name...) with a type that is a list or a symbol of
+COMMON-LISP other than a declaration identifier, or else NIL and NIL. Other
+declarations are ignored, so abbreviated declarations of other types are
+not checked."
+  (let ((head (first specifier)))
+    (cond ((eq head 'type) (values (second specifier) (cddr specifier)))
+          ((or (consp head)
+               (and (%cl-symbol-p head) (not (member head *declaration-identifiers*))))
+           (values head (rest specifier)))
+          (t (values nil nil)))))
+
+(defun %declared-type (name declarations)
+  "Return the type that DECLARATIONS declare for the variable NAME, or NIL."
+  (let ((types '()))
+    (dolist (specifier declarations)
+      (when (consp specifier)
+        (multiple-value-bind (type names) (%type-declaration specifier)
+          (when (member name names)
+            (push type types)))))
+    (cond ((null types) nil)
+          ((null (rest types)) (first types))
+          (t (cons 'and (nreverse types))))))
+
+(defun %declared-ignore (name declarations)
+  "Return IGNORE or IGNORABLE if DECLARATIONS declare the variable NAME so, else NIL."
+  (dolist (specifier declarations nil)
+    (when (and (consp specifier)
+               (member (first specifier) '(ignore ignorable))
+               (member name (rest specifier)))
+      (return (first specifier)))))
+
+(defun %inline-entries (declarations)
+  "Return the environment entries of the inline and notinline DECLARATIONS."
+  (let ((entries '()))
+    (dolist (specifier declarations entries)
+      (when (and (consp specifier) (member (first specifier) '(inline notinline)))
+        (dolist (name (rest specifier))
+          (push (cons name (first specifier)) entries))))))
+
+(defun %quality (entry)
+  "Return the optimize ENTRY, a quality or (quality value), as (quality . value)."
+  (cond ((consp entry) (cons (first entry) (second entry)))
+        (t (cons entry 3))))
+
+(defun %policy-entries (declarations)
+  "Return the environment entries of the optimize DECLARATIONS."
+  (let ((entries '()))
+    (dolist (specifier declarations entries)
+      (when (and (consp specifier) (eq (first specifier) 'optimize))
+        (dolist (entry (rest specifier))
+          (push (%quality entry) entries))))))
+
+(defun add-declarations (environment declarations &optional bound)
+  "Return ENVIRONMENT with the free declarations among DECLARATIONS, those of a
+form that binds the names BOUND: special declarations of other names, and
+inline, notinline, and optimize declarations. Dynamic-extent declarations are
+ignored, as the standard allows."
+  (augment-environment environment
+                       :variables (%free-specials (%declared-specials declarations) bound
+                                                  environment)
+                       :inline (%inline-entries declarations)
+                       :policy (%policy-entries declarations)))
+
+(defun %check-variable (name)
+  (unless (and (symbolp name) name (not (keywordp name)) (not (eq name t)))
+    (error "~S cannot be a variable." name))
+  (when (nth-value 1 (prim:%global-constant name))
+    (error "The constant ~S cannot be bound." name)))
+
+(defun %bind (name declarations)
+  "Return a new variable for NAME, bound by a form with DECLARATIONS, and its
+environment entry."
+  (%check-variable name)
+  (let ((var (make-var name (and (%special-p name declarations) t) *lambda*)))
+    (setf (var-type var) (%declared-type name declarations)
+          (var-ignore var) (%declared-ignore name declarations))
+    (values var (cons name (cond ((var-special-p var) (make-special-binding (var-type var)))
+                                 (t var))))))
+
+;;;; Type checks
+
+(defun %primary-type (type)
+  "Return the type of the primary value that TYPE, which may be a VALUES type,
+specifies, or T. The type * constrains nothing."
+  (let ((primary (cond ((and (consp type) (eq (first type) 'values))
+                        (cond ((or (null (rest type)) (member (second type) lambda-list-keywords)) t)
+                              (t (second type))))
+                       (t type))))
+    (cond ((eq primary '*) t)
+          (t primary))))
+
+(defun %checkable-type (type)
+  "Return TYPE with each compound FUNCTION type in it, alone or within AND or OR,
+replaced by FUNCTION: TYPEP cannot test a function's signature, so a check
+only tests that the value is a function."
+  (cond ((atom type) type)
+        ((eq (first type) 'function) 'function)
+        ((member (first type) '(and or)) (cons (first type) (mapcar '%checkable-type (rest type))))
+        (t type)))
+
+(defun %check (node type environment &optional binding-p)
+  "Return a node for the value of NODE checked to be of TYPE, or NODE if no
+check is needed. BINDING-P says that the check verifies a variable's binding,
+so that it is never omitted."
+  (let* ((type (%checkable-type (%primary-type type)))
+         (class (target:type-specifier-class type)))
+    (cond ((eq type t) node)
+          (class (make-the-node node type class binding-p))
+          (t (let* ((name (gensym "VALUE"))
+                    (var (make-var name nil *lambda*))
+                    (check (convert `(if (typep ,name ',type)
+                                         ,name
+                                         (error 'type-error :datum ,name :expected-type ',type))
+                                    (augment-environment environment
+                                                         :variables (list (cons name var))))))
+               (make-the-node node type check binding-p var))))))
+
+(defun %body (vars forms environment &optional (forms-environment environment))
+  "Convert FORMS, the body of a form that binds VARS, in FORMS-ENVIRONMENT,
+after checking the values of the variables with declared types in
+ENVIRONMENT if the policy is safe; otherwise their types are trusted but not
+verified."
+  (let ((checks '()))
+    (dolist (var vars)
+      (when (var-type var)
+        (cond ((>= (policy environment 'safety) 1)
+               (push (%check (cond ((var-special-p var) (make-global-ref-node (var-name var)))
+                                   (t (make-ref-node var)))
+                             (var-type var) environment t)
+                     checks))
+              (t (setf (var-type-verified-p var) nil)))))
+    (let ((body (%progn forms forms-environment)))
+      (cond (checks (make-progn-node (append (nreverse checks) (list body))))
+            (t body)))))
+
+(defun %assigned-value (var node environment)
+  "Return NODE, the value assigned to the lexical variable VAR, checked against
+VAR's declared type."
+  (let ((type (var-type var)))
+    (cond ((null type) node)
+          ((>= (policy environment 'safety) 1) (%check node type environment))
+          (t (setf (var-type-verified-p var) nil)
+             node))))
+
+(defun %assigned-special-value (binding node environment)
+  "Return NODE, the value assigned to a special variable whose binding in
+ENVIRONMENT is BINDING, checked against the type that the binding declares, if
+the policy is safe, as %ASSIGNED-VALUE checks a lexical variable's value."
+  (let ((type (special-binding-type binding)))
+    (cond ((and type (>= (policy environment 'safety) 1)) (%check node type environment))
+          (t node))))
+
+;;;; Conversion
+
+(defun %progn (forms environment)
+  (cond ((null forms) (make-constant-node nil))
+        ((null (rest forms)) (convert (first forms) environment))
+        (t (make-progn-node (mapcar (lambda (form) (convert form environment)) forms)))))
+
+(defun %convert-symbol (symbol environment)
+  (let ((binding (lookup-variable environment symbol)))
+    (cond ((var-p binding) (make-ref-node binding))
+          ((special-binding-p binding) (make-global-ref-node symbol))
+          (t (multiple-value-bind (expansion expandedp) (macroexpand-1 symbol environment)
+               (cond (expandedp (convert expansion environment))
+                     (t (%convert-global-symbol symbol))))))))
+
+(defun %convert-global-symbol (symbol)
+  (multiple-value-bind (value constantp) (prim:%global-constant symbol)
+    (cond ((and constantp (or (numberp value) (characterp value) (symbolp value)))
+           (make-constant-node value))
+          (t (unless (or constantp (prim:%global-special-p symbol))
+               (%warn-undefined-variable symbol))
+             (make-global-ref-node symbol)))))
+
+(defun %warn-undefined-variable (name)
+  "Signal a style warning that NAME, an undefined variable, is assumed special.
+It is a style warning, as for an undefined function, so that the compilation
+does not fail."
+  (warn 'simple-style-warning :format-control "Undefined variable ~S, assumed special."
+                              :format-arguments (list name)))
+
+(defun convert (form environment)
+  "Convert FORM, in the lexical ENVIRONMENT, to a node."
+  (cond ((symbolp form)
+         (cond ((or (keywordp form) (eq form t) (eq form nil)) (make-constant-node form))
+               (t (%convert-symbol form environment))))
+        ((atom form) (make-constant-node form))
+        ((symbolp (first form)) (%convert-operation form environment))
+        ((and (consp (first form)) (eq (first (first form)) 'lambda))
+         (%convert-lambda-call (first form) (rest form) environment))
+        (t (error "Illegal function call: ~S" form))))
+
+(defun %convert-operation (form environment)
+  (let* ((operator (first form))
+         (binding (lookup-function environment operator)))
+    (cond ((var-p binding)
+           (make-call-node (make-ref-node binding) (%convert-arguments (rest form) environment)))
+          ((macro-binding-p binding)
+           (convert (funcall *macroexpand-hook* (macro-binding-expander binding) form environment)
+                    environment))
+          (t (let ((handler (%special-operator-handler operator)))
+               (cond (handler (funcall handler form environment))
+                     ((macro-function operator environment)
+                      (convert (macroexpand-1 form environment) environment))
+                     (t (%convert-global-call form environment))))))))
+
+(defun %convert-arguments (forms environment)
+  (mapcar (lambda (form) (convert form environment)) forms))
+
+(defvar *inlining* '()
+  "The functions whose inline expansions are being converted.")
+
+(defun %expand-compiler-macro (form name environment
+                               &optional (status (inline-status environment name)))
+  "Return the expansion of FORM by the compiler macro of the global function
+NAME, and true, or FORM and NIL if there is none, it declines, or NAME is
+declared NOTINLINE. STATUS is the INLINE-STATUS of NAME."
+  (let ((expander (and (not (eq status 'notinline))
+                       (compiler-macro-function name environment))))
+    (cond ((null expander) (values form nil))
+          (t (let ((expansion (funcall *macroexpand-hook* expander form environment)))
+               (values expansion (not (eq expansion form))))))))
+
+(defun %inline-expansion (name environment &optional (status (inline-status environment name)))
+  "Return the lambda expression that inlines the global function NAME, if NAME
+is declared or proclaimed INLINE and is not being inlined already, or NIL.
+STATUS is the INLINE-STATUS of NAME in ENVIRONMENT."
+  (and (eq status 'inline)
+       (not (member name *inlining* :test 'equal))
+       (prim:%global-inline-expansion name)))
+
+(defun %global-call (name arguments environment &optional (referencep t))
+  "Return a call of the global function NAME with the nodes ARGUMENTS, through
+its function object if NAME is declared NOTINLINE, so that it is not
+open-coded. Unless the call is open-coded, record the reference to NAME in the
+compilation unit if REFERENCEP: FUNCALL of a quoted symbol may call a
+function defined later, and is not recorded."
+  (cond ((eq (inline-status environment name) 'notinline)
+         (when referencep
+           (note-function-reference name nil))
+         (make-call-node (make-function-node name) arguments))
+        ((%structure-call name arguments))
+        (t (when referencep
+             (note-function-reference name (length arguments)))
+           (make-call-node name arguments))))
+
+(defun %simple-argument-p (node)
+  "True if evaluating NODE has no effect, so that it may be evaluated out of order."
+  (or (constant-node-p node) (ref-node-p node)))
+
+(defun %structure-call (name arguments)
+  "Return a call that open-codes the call of the global function NAME with the
+nodes ARGUMENTS as STRUCT-REF, STRUCT-SET, or STRUCT-TYPEP, if compiling a
+DEFSTRUCT form recorded NAME as an accessor, writer, or predicate whose slot
+fits the instruction, or else NIL. A writer's arguments come in the opposite
+order of STRUCT-SET's operands, so they must be simple."
+  (let ((record (get (cond ((symbolp name) name) (t (second name)))
+                     'defstruct:structure-function)))
+    (cond ((null record) nil)
+          ((null (rest record))
+           (and (symbolp name)
+                (= (length arguments) 1)
+                (make-call-node 'prim:%struct-typep
+                                (list (first arguments) (make-constant-node (first record))))))
+          ((>= (second record) 256) nil)
+          ((symbolp name)
+           (and (= (length arguments) 1)
+                (make-call-node 'prim:%struct-ref
+                                (list (first arguments) (make-constant-node (first record))
+                                      (make-constant-node (second record))))))
+          ((and (third record)
+                (= (length arguments) 2)
+                (%simple-argument-p (first arguments))
+                (%simple-argument-p (second arguments)))
+           (make-call-node 'prim:%struct-set
+                           (list (second arguments) (make-constant-node (first record))
+                                 (make-constant-node (second record)) (first arguments))))
+          (t nil))))
+
+(defun %forget-structure-function (form)
+  "If FORM quotes a function name that is being defined, forget what DEFSTRUCT
+recorded about it, so that later calls of it are not open-coded."
+  (when (and (consp form) (eq (first form) 'quote) (consp (rest form)))
+    (let ((name (second form)))
+      (cond ((symbolp name) (remprop name 'defstruct:structure-function))
+            ((%function-name-p name) (remprop (second name) 'defstruct:structure-function))))))
+
+(defun %convert-global-call (form environment)
+  (let* ((name (first form))
+         (status (inline-status environment name)))
+    (note-definitions form)
+    (multiple-value-bind (expansion expandedp)
+        (%expand-compiler-macro form name environment status)
+      (cond (expandedp (convert expansion environment))
+            ((%inline-expansion name environment status)
+             (%convert-inline-call name (rest form) environment))
+            ((eq status 'notinline)
+             (%global-call name (%convert-arguments (rest form) environment) environment))
+            (t (case name
+                 ((funcall) (%convert-funcall (rest form) environment))
+                 ((apply) (%convert-apply (rest form) environment))
+                 ((prim:%cold-string) (%convert-cold-string form environment))
+                 ((prim:%defun)
+                  (%forget-structure-function (second form))
+                  (make-call-node name (%convert-arguments (rest form) environment)))
+                 (otherwise
+                  (%global-call name (%convert-arguments (rest form) environment)
+                                environment))))))))
+
+(defun cold-string-form-p (form)
+  "True if FORM is (%cold-string string), with a literal string."
+  (and (consp form)
+       (eq (first form) 'prim:%cold-string)
+       (consp (rest form))
+       (stringp (second form))
+       (null (cddr form))))
+
+(defun %convert-cold-string (form environment)
+  "Convert (%cold-string string): a literal string becomes a constant that the
+cold world keeps in its cold section."
+  (cond ((cold-string-form-p form) (make-constant-node (make-cold-string (second form))))
+        (t (make-call-node (first form) (%convert-arguments (rest form) environment)))))
+
+(defun %lambda-body (body)
+  "Return BODY, the body of a lambda expression, without its docstring."
+  (multiple-value-bind (declarations forms) (parse-body body :documentation t)
+    (cons (cons 'declare declarations) forms)))
+
+(defun %convert-inline-call (name arguments environment)
+  "Convert a call of the global function NAME with ARGUMENTS by binding the
+parameters of its inline expansion, a lambda expression in the null lexical
+environment, to the arguments around its body, or else as an ordinary call."
+  (destructuring-bind (lambda-list &rest body) (rest (prim:%global-inline-expansion name))
+    (let ((values (%convert-arguments arguments environment)))
+      (cond ((and (%simple-lambda-list-p lambda-list) (= (length lambda-list) (length arguments)))
+             (let ((*inlining* (cons name *inlining*)))
+               (%let-node lambda-list values (%lambda-body body) nil)))
+            (t (note-function-reference name (length values))
+               (make-call-node name values))))))
+
+(defun %function-name-p (object)
+  "True if OBJECT is a function name: a symbol or (setf symbol)."
+  (or (and (symbolp object) object t)
+      (and (consp object)
+           (eq (first object) 'setf)
+           (consp (rest object))
+           (symbolp (second object))
+           (null (cddr object)))))
+
+(defun %global-function-name (form environment)
+  "Return the global function name that FORM, #'name or 'name, designates, or NIL."
+  (and (consp form)
+       (consp (rest form))
+       (null (cddr form))
+       (or (and (eq (first form) 'function)
+                (%function-name-p (second form))
+                (null (lookup-function environment (second form))))
+           (and (eq (first form) 'quote) (symbolp (second form))))
+       (second form)))
+
+(defun %lambda-expression-p (form)
+  (and (consp form) (eq (first form) 'lambda)))
+
+(defun %convert-funcall (arguments environment)
+  (let ((function (first arguments))
+        (name (%global-function-name (first arguments) environment)))
+    (cond ((and (consp function)
+                (eq (first function) 'function)
+                (%lambda-expression-p (second function)))
+           (%convert-lambda-call (second function) (rest arguments) environment))
+          ((and name (eq (first function) 'function))
+           (multiple-value-bind (expansion expandedp)
+               (%expand-compiler-macro (cons 'funcall arguments) name environment)
+             (cond (expandedp (convert expansion environment))
+                   (t (%global-call name (%convert-arguments (rest arguments) environment)
+                                    environment)))))
+          (name (%global-call name (%convert-arguments (rest arguments) environment) environment
+                              nil))
+          (t (make-call-node (convert function environment)
+                             (%convert-arguments (rest arguments) environment))))))
+
+(defun %convert-apply (arguments environment)
+  "Convert (apply function argument... list). Without a list, it is an ordinary
+call of APPLY, which signals the wrong number of arguments."
+  (cond ((null (rest arguments))
+         (%global-call 'apply (%convert-arguments arguments environment) environment))
+        (t (make-apply-node (convert (first arguments) environment)
+                            (%convert-arguments (rest arguments) environment)))))
+
+(defun %simple-lambda-list-p (lambda-list)
+  (every (lambda (item) (and (symbolp item) (not (member item lambda-list-keywords))))
+         lambda-list))
+
+(defun %convert-lambda-call (lambda arguments environment)
+  "Convert ((lambda lambda-list . body) . arguments)."
+  (destructuring-bind (lambda-list &rest body) (rest lambda)
+    (cond ((and (%simple-lambda-list-p lambda-list) (= (length lambda-list) (length arguments)))
+           (%let-node lambda-list (%convert-arguments arguments environment) (%lambda-body body)
+                      environment))
+          (t (make-call-node (convert-lambda nil lambda-list body environment)
+                             (%convert-arguments arguments environment))))))
+
+;;;; Special operators
+
+(defparameter *special-operators*
+  '((quote . %convert-quote) (function . %convert-function) (if . %convert-if)
+    (progn . %convert-progn) (let . %convert-let-form) (let* . %convert-let*-form)
+    (setq . %convert-setq) (flet . %convert-flet) (labels . %convert-labels)
+    (macrolet . %convert-macrolet) (symbol-macrolet . %convert-symbol-macrolet)
+    (block . %convert-block) (return-from . %convert-return-from)
+    (tagbody . %convert-tagbody) (go . %convert-go) (catch . %convert-catch)
+    (throw . %convert-throw) (unwind-protect . %convert-unwind-protect)
+    (multiple-value-call . %convert-multiple-value-call)
+    (multiple-value-prog1 . %convert-multiple-value-prog1) (the . %convert-the)
+    (locally . %convert-locally) (eval-when . %convert-eval-when)
+    (load-time-value . %convert-load-time-value) (progv . %convert-progv)
+    (prim:named-lambda . %convert-named-lambda) (lambda . %convert-lambda-form))
+  "The special operators and the functions that convert them.")
+
+(defparameter *special-operator-buckets*
+  (let ((buckets (make-array 32 :initial-element '())))
+    (dolist (entry (reverse *special-operators*) buckets)
+      (push entry (svref buckets (logand (target:symbol-hash (car entry)) 31)))))
+  "The entries of *SPECIAL-OPERATORS* by the TARGET:SYMBOL-HASH of their names,
+for conversion, which looks up the operator of every form.")
+
+(defun %special-operator-handler (operator)
+  "Return the function that converts the special form whose operator is the
+symbol OPERATOR, or NIL if OPERATOR is not a special operator."
+  (dolist (entry (svref *special-operator-buckets* (logand (target:symbol-hash operator) 31)) nil)
+    (when (eq (car entry) operator)
+      (return (cdr entry)))))
+
+#+miser-xc-host
+(defun special-operator-p (symbol)
+  "True if SYMBOL names a special operator. LAMBDA, which the compiler converts
+directly, is a macro. In Miser, the kernel defines SPECIAL-OPERATOR-P, so that
+it works without the compiler."
+  (and (%special-operator-handler symbol) (not (eq symbol 'lambda))))
+
+(defun %convert-quote (form environment)
+  (declare (ignore environment))
+  (make-constant-node (quoted-object form)))
+
+(defun %convert-function (form environment)
+  (let ((name (second form)))
+    (cond ((%function-name-p name)
+           (let ((binding (lookup-function environment name)))
+             (cond ((var-p binding) (make-ref-node binding))
+                   ((macro-binding-p binding) (error "~S names a local macro." name))
+                   (t (note-function-reference name nil)
+                      (make-function-node name)))))
+          ((%lambda-expression-p name)
+           (convert-lambda nil (second name) (cddr name) environment))
+          ((and (consp name) (eq (first name) 'prim:named-lambda))
+           (convert-lambda (second name) (third name) (cdddr name) environment))
+          (t (error "~S is not a function name or lambda expression." name)))))
+
+(defun %convert-lambda-form (form environment)
+  (convert-lambda nil (second form) (cddr form) environment))
+
+(defun %convert-named-lambda (form environment)
+  (convert-lambda (second form) (third form) (cdddr form) environment))
+
+(defun %convert-if (form environment)
+  (destructuring-bind (test then &optional else) (rest form)
+    (make-if-node (convert test environment) (convert then environment)
+                  (convert else environment))))
+
+(defun %convert-progn (form environment)
+  (%progn (rest form) environment))
+
+(defun %binding-name (binding)
+  (cond ((consp binding) (first binding))
+        (t binding)))
+
+(defun %binding-value (binding)
+  (cond ((consp binding) (second binding))
+        (t nil)))
+
+(defun %let-node (names values body environment)
+  "Return a let-node that binds NAMES, in parallel, to the nodes VALUES around
+BODY, a body that may start with declarations, converted in ENVIRONMENT."
+  (multiple-value-bind (declarations forms) (parse-body body)
+    (let ((vars '())
+          (entries '()))
+      (dolist (name names)
+        (multiple-value-bind (var entry) (%bind name declarations)
+          (push var vars)
+          (push entry entries)))
+      (setf vars (nreverse vars))
+      (make-let-node vars values
+                     (%body vars forms (add-declarations
+                                        (augment-environment environment :variables entries)
+                                        declarations names))))))
+
+(defun %convert-let (bindings body environment)
+  (%let-node (mapcar '%binding-name bindings)
+             (mapcar (lambda (binding) (convert (%binding-value binding) environment)) bindings)
+             body environment))
+
+(defun %convert-let-form (form environment)
+  (%convert-let (second form) (cddr form) environment))
+
+(defun %specifier-names (specifier)
+  "Return the start of the declaration SPECIFIER and the variables it declares
+after that, or NIL and NIL if it declares no variables."
+  (let ((head (first specifier)))
+    (cond ((member head '(special ignore ignorable dynamic-extent))
+           (values (list head) (remove-if-not 'symbolp (rest specifier))))
+          ((eq head 'type) (values (list head (second specifier)) (cddr specifier)))
+          ((%type-declaration specifier) (values (list head) (rest specifier)))
+          (t (values nil nil)))))
+
+(defun %split-declarations (declarations name)
+  "Return the parts of the declaration specifiers DECLARATIONS that declare the
+variable NAME, and the other parts."
+  (let ((own '())
+        (others '()))
+    (dolist (specifier declarations)
+      (multiple-value-bind (start names) (%specifier-names specifier)
+        (cond ((not (member name names)) (push specifier others))
+              (t (push (append start (list name)) own)
+                 (let ((rest (remove name (nthcdr (length start) specifier))))
+                   (when rest
+                     (push (append start rest) others)))))))
+    (values (nreverse own) (nreverse others))))
+
+(defun %convert-let*-form (form environment)
+  "Convert LET* as nested LETs. A declaration of a variable applies to its last
+binding, and the other declarations to the body only."
+  (let ((bindings (second form)))
+    (cond ((null (rest bindings)) (%convert-let bindings (cddr form) environment))
+          (t (multiple-value-bind (declarations forms) (parse-body (cddr form))
+               (let ((name (%binding-name (first bindings))))
+                 (multiple-value-bind (own others)
+                     (cond ((member name (rest bindings) :key '%binding-name)
+                            (values '() declarations))
+                           (t (%split-declarations declarations name)))
+                   (%convert-let (list (first bindings))
+                                 `((declare ,@own)
+                                   (let* ,(rest bindings) (declare ,@others) ,@forms))
+                                 environment))))))))
+
+(defun %convert-setq (form environment)
+  (let ((pairs (rest form))
+        (nodes '()))
+    (when (oddp (length pairs))
+      (error "Odd number of arguments to SETQ: ~S" form))
+    (do ((tail pairs (cddr tail)))
+        ((null tail))
+      (push (%convert-assignment (first tail) (second tail) environment) nodes))
+    (cond ((null nodes) (make-constant-node nil))
+          ((null (rest nodes)) (first nodes))
+          (t (make-progn-node (nreverse nodes))))))
+
+(defun %convert-assignment (name value environment)
+  (let ((binding (lookup-variable environment name)))
+    (multiple-value-bind (expansion symbol-macro-p)
+        (cond ((or (not (symbolp name)) (var-p binding) (special-binding-p binding))
+               (values nil nil))
+              (t (macroexpand-1 name environment)))
+      (cond (symbol-macro-p (convert `(setf ,expansion ,value) environment))
+            ((var-p binding)
+             (make-set-node binding (%assigned-value binding (convert value environment)
+                                                     environment)))
+            (t (%check-variable name)
+               (unless (or (special-binding-p binding) (prim:%global-special-p name))
+                 (%warn-undefined-variable name))
+               (make-global-set-node name (%assigned-special-value
+                                           binding (convert value environment) environment)))))))
+
+(defun %function-bindings (definitions)
+  "Return vars and environment entries for the local functions DEFINITIONS."
+  (let ((vars '())
+        (entries '()))
+    (dolist (definition definitions)
+      (let ((var (make-var (first definition) nil *lambda*)))
+        (push var vars)
+        (push (cons (first definition) var) entries)))
+    (values (nreverse vars) (nreverse entries))))
+
+(defun %local-function (definition environment)
+  (destructuring-bind (name lambda-list &rest body) definition
+    (multiple-value-bind (declarations forms documentation) (parse-body body :documentation t)
+      (convert-lambda name lambda-list
+                      `(,@(when documentation (list documentation))
+                        (declare ,@declarations)
+                        (block ,(cond ((consp name) (second name)) (t name)) ,@forms))
+                      environment))))
+
+(defun %convert-local-functions (form environment recursive-p)
+  (multiple-value-bind (vars entries) (%function-bindings (second form))
+    (let* ((inner (augment-environment environment :functions entries))
+           (lambdas (mapcar (lambda (definition)
+                              (%local-function definition (cond (recursive-p inner)
+                                                                (t environment))))
+                            (second form))))
+      (multiple-value-bind (declarations forms) (parse-body (cddr form))
+        (make-let-node vars lambdas (%progn forms (add-declarations inner declarations))
+                       recursive-p t)))))
+
+(defun %convert-flet (form environment)
+  (%convert-local-functions form environment nil))
+
+(defun %convert-labels (form environment)
+  (%convert-local-functions form environment t))
+
+(defun %macro-entry (definition environment)
+  "Return the environment entry of the MACROLET DEFINITION, whose expander is
+compiled with EVAL with the local macros and symbol macros of ENVIRONMENT,
+where the MACROLET is. Neither making the expander nor compiling it changes
+*GENSYM-COUNTER*."
+  (destructuring-bind (name lambda-list &rest body) definition
+    (cons name (make-macro-binding
+                (let ((*gensym-counter* *gensym-counter*))
+                  (eval-in-environment (macro-expander name lambda-list body) environment))
+                definition))))
+
+(defun macrolet-environment (definitions environment)
+  "Return ENVIRONMENT with the local macros of the MACROLET DEFINITIONS."
+  (augment-environment environment
+                       :functions (mapcar (lambda (definition) (%macro-entry definition environment))
+                                          definitions)))
+
+;;; On the target, MISER-EXT:SIMPLE-PROGRAM-ERROR is defined with the other
+;;; conditions; the host, which runs this file too, needs its own.
+#+miser-xc-host
+(define-condition simple-program-error (program-error simple-condition) ())
+
+(defun quoted-object (form)
+  "Return the object that FORM, (quote object), quotes. Signal a PROGRAM-ERROR
+if FORM does not have exactly one object."
+  (unless (and (consp (rest form)) (null (cddr form)))
+    (error 'simple-program-error :format-control "~S does not quote exactly one object."
+                                 :format-arguments (list form)))
+  (second form))
+
+(defun %symbol-macro-entry (binding)
+  "Return the environment entry of the SYMBOL-MACROLET BINDING, (name expansion)."
+  (let ((name (first binding)))
+    (when (and (symbolp name)
+               (or (prim:%global-special-p name) (nth-value 1 (prim:%global-constant name))))
+      (error 'simple-program-error :format-control "SYMBOL-MACROLET cannot bind the global variable ~S."
+                                   :format-arguments (list name)))
+    (%check-variable name)
+    (cons name (make-symbol-macro-binding (second binding)))))
+
+(defun symbol-macrolet-environment (bindings body environment)
+  "Return ENVIRONMENT with the symbol macros of the SYMBOL-MACROLET BINDINGS,
+which its BODY must not declare special."
+  (let ((entries (mapcar '%symbol-macro-entry bindings))
+        (specials (%declared-specials (parse-body body))))
+    (dolist (entry entries)
+      (when (member (car entry) specials)
+        (error 'simple-program-error
+               :format-control "SYMBOL-MACROLET cannot bind ~S, which its body declares special."
+               :format-arguments (list (car entry)))))
+    (augment-environment environment :variables entries)))
+
+(defun %convert-macrolet (form environment)
+  (%convert-locally (cons 'locally (cddr form))
+                    (macrolet-environment (second form) environment)))
+
+(defun %convert-symbol-macrolet (form environment)
+  (%convert-locally (cons 'locally (cddr form))
+                    (symbol-macrolet-environment (second form) (cddr form) environment)))
+
+(defun %convert-locally (form environment)
+  (multiple-value-bind (declarations forms) (parse-body (rest form))
+    (%progn forms (add-declarations environment declarations))))
+
+(defun %convert-the (form environment)
+  "Convert (the type form): the value is checked against the type, except in
+tail position, if the policy is safe."
+  (destructuring-bind (type value) (rest form)
+    (let ((node (convert value environment)))
+      (cond ((< (policy environment 'safety) 1) node)
+            (t (%check node type environment))))))
+
+(defun %convert-eval-when (form environment)
+  (cond ((intersection (second form) '(:execute eval)) (%progn (cddr form) environment))
+        (t (make-constant-node nil))))
+
+(defun %convert-load-time-value (form environment)
+  (cond (*load-time-value-hook* (funcall *load-time-value-hook* (second form) environment))
+        (t (convert (second form) nil))))
+
+(defun %convert-progv (form environment)
+  (destructuring-bind (symbols values &rest body) (rest form)
+    (make-progv-node (convert `(prim:%check-progv-symbols ,symbols) environment)
+                     (convert values environment)
+                     (%progn body environment))))
+
+(defun %convert-block (form environment)
+  (let* ((name (second form))
+         (info (make-block-info *lambda* (make-var (make-symbol "BLOCK") nil *lambda*))))
+    (make-block-node info (%progn (cddr form)
+                                  (augment-environment environment
+                                                       :blocks (list (cons name info)))))))
+
+(defun %convert-return-from (form environment)
+  (let ((info (lookup-block environment (second form))))
+    (unless info
+      (error "RETURN-FROM to an unknown block: ~S" form))
+    (make-return-node info (convert (third form) environment))))
+
+(defun %convert-tagbody (form environment)
+  (let* ((info (make-tagbody-info *lambda* (make-var (make-symbol "TAGBODY") nil *lambda*)))
+         (items (mapcar (lambda (item)
+                          (cond ((or (symbolp item) (integerp item)) (make-tag-info item info))
+                                (t item)))
+                        (rest form)))
+         (tags (remove-if-not 'tag-info-p items))
+         (environment (augment-environment
+                       environment
+                       :tags (mapcar (lambda (tag) (cons (tag-info-name tag) tag)) tags))))
+    (setf (tagbody-info-tags info) tags)
+    (make-tagbody-node info (mapcar (lambda (item)
+                                      (cond ((tag-info-p item) item)
+                                            (t (convert item environment))))
+                                    (remove-if-not (lambda (item)
+                                                     (or (consp item) (tag-info-p item)))
+                                                   items)))))
+
+(defun %convert-go (form environment)
+  (let ((tag (lookup-tag environment (second form))))
+    (unless tag
+      (error "GO to an unknown tag: ~S" form))
+    (make-go-node tag)))
+
+(defun %convert-catch (form environment)
+  (make-catch-node (convert (second form) environment) (%progn (cddr form) environment)))
+
+(defun %convert-throw (form environment)
+  (make-throw-node (convert (second form) environment) (convert (third form) environment)))
+
+(defun %convert-unwind-protect (form environment)
+  (make-protect-node (convert (second form) environment) (%progn (cddr form) environment)))
+
+(defun %convert-multiple-value-prog1 (form environment)
+  (make-mv-prog1-node (convert (second form) environment)
+                      (%convert-arguments (cddr form) environment)))
+
+(defun %values-list-node (form environment)
+  (make-mv-call-node (make-function-node 'list) (convert form environment)))
+
+(defun %bind-variables (lambda)
+  "Return the variables of LAMBDA if it has the form
+(lambda (&optional var... &rest rest) (declare (ignore rest)) ...), which
+MULTIPLE-VALUE-BIND makes and which accepts and ignores extra values, else NIL."
+  (let* ((lambda-list (second lambda))
+         (tail (member '&rest lambda-list))
+         (variables (ldiff (rest lambda-list) tail)))
+    (and (eq (first lambda-list) '&optional)
+         variables
+         (every (lambda (item)
+                  (and (symbolp item) item (not (member item lambda-list-keywords))))
+                variables)
+         (= (length tail) 2)
+         (equal (third lambda) `(declare (ignore ,(second tail))))
+         variables)))
+
+(defun %convert-multiple-value-call (form environment)
+  (destructuring-bind (function &rest forms) (rest form)
+    (let* ((lambda (cond ((and (consp function) (eq (first function) 'function)
+                               (consp (second function)) (eq (first (second function)) 'lambda))
+                          (second function))
+                         ((and (consp function) (eq (first function) 'lambda)) function)
+                         (t nil)))
+           (variables (and lambda (= (length forms) 1) (%bind-variables lambda))))
+      (cond (variables
+             (%convert-mv-bind variables (first forms) (cdddr lambda) environment))
+            ((null forms) (make-call-node (convert function environment) '()))
+            ((null (rest forms))
+             (make-mv-call-node (convert function environment) (convert (first forms) environment)))
+            (t (make-apply-node
+                (convert function environment)
+                (list (make-call-node 'append (mapcar (lambda (form)
+                                                        (%values-list-node form environment))
+                                                      forms)))))))))
+
+(defun %convert-mv-bind (names form body environment)
+  (let ((value (convert form environment)))
+    (multiple-value-bind (declarations forms) (parse-body body)
+      (let ((vars '())
+            (entries '()))
+        (dolist (name names)
+          (multiple-value-bind (var entry) (%bind name declarations)
+            (push var vars)
+            (push entry entries)))
+        (setf vars (nreverse vars))
+        (make-mv-bind-node vars value
+                           (%body vars forms (add-declarations
+                                              (augment-environment environment :variables entries)
+                                              declarations names)))))))
+
+;;;; Lambda lists
+
+(defun %parse-optional (item)
+  "Return the name, default form, and supplied-p name of an &optional or &aux ITEM."
+  (cond ((consp item) (values (first item) (second item) (third item)))
+        (t (values item nil nil))))
+
+(defun %parse-key (item)
+  "Return the keyword, name, default form, and supplied-p name of a &key ITEM."
+  (multiple-value-bind (spec default supplied) (%parse-optional item)
+    (cond ((consp spec) (values (first spec) (second spec) default supplied))
+          (t (values (intern (symbol-name spec) '#:keyword) spec default supplied)))))
+
+(defparameter *lambda-parameters-limit*
+  #.(miser-internal/layout:constant-value 'miser-internal/layout::lambda-parameters-limit)
+  "Miser's LAMBDA-PARAMETERS-LIMIT, in the cross-compiler too.")
+
+(defun %check-parameter-count (lambda-list)
+  "Signal a PROGRAM-ERROR if LAMBDA-LIST has LAMBDA-PARAMETERS-LIMIT parameters
+or more."
+  (let ((count 0))
+    (dolist (item lambda-list)
+      (unless (member item lambda-list-keywords)
+        (setq count (+ count 1))))
+    (when (>= count *lambda-parameters-limit*)
+      (error 'simple-program-error
+             :format-control "A lambda list has ~D parameters, but fewer than ~D are allowed."
+             :format-arguments (list count *lambda-parameters-limit*)))))
+
+(defun convert-lambda (name lambda-list body environment)
+  "Convert a function with NAME, LAMBDA-LIST, and BODY, in ENVIRONMENT, to a
+lambda-node. The node's lambda list, which debug info records, is LAMBDA-LIST,
+unless a DEBUG-LAMBDA-LIST declaration in BODY, such as a macro expander's,
+gives another."
+  (let* ((node (make-lambda-node name *lambda*))
+         (*lambda* node))
+    (%check-parameter-count lambda-list)
+    (multiple-value-bind (declarations forms documentation) (parse-body body :documentation t)
+      (setf (lambda-node-lambda-list node)
+            (let ((recorded (find-if (lambda (specifier)
+                                       (and (consp specifier)
+                                            (eq (first specifier) 'debug-lambda-list)))
+                                     declarations)))
+              (cond (recorded (second recorded))
+                    (t lambda-list)))
+            (lambda-node-documentation node) documentation)
+      (let ((state ':required)
+            (vars '())
+            (aux '()))
+        (flet ((bind (name)
+                 (multiple-value-bind (var entry) (%bind name declarations)
+                   (push var vars)
+                   (setf environment (augment-environment environment :variables (list entry)))
+                   var))
+               (default (form)
+                 (convert form environment)))
+          (dolist (item lambda-list)
+            (case item
+              ((&optional) (setf state ':optional))
+              ((&rest &body) (setf state ':rest))
+              ((&key) (setf state ':key
+                            (lambda-node-key-p node) t))
+              ((&allow-other-keys) (setf (lambda-node-allow-other-keys-p node) t))
+              ((&aux) (setf state ':aux))
+              (otherwise
+               (case state
+                 ((:required) (push (bind item) (lambda-node-required node)))
+                 ((:optional)
+                  (multiple-value-bind (name default supplied) (%parse-optional item)
+                    (let* ((default (default default))
+                           (var (bind name)))
+                      (push (list var default (and supplied (bind supplied)))
+                            (lambda-node-optional node)))))
+                 ((:rest) (setf (lambda-node-rest node) (bind item)))
+                 ((:key)
+                  (multiple-value-bind (keyword name default supplied) (%parse-key item)
+                    (let* ((default (default default))
+                           (var (bind name)))
+                      (push (list keyword var default (and supplied (bind supplied)))
+                            (lambda-node-keys node)))))
+                 (otherwise (push item aux))))))
+          (setf (lambda-node-required node) (nreverse (lambda-node-required node))
+                (lambda-node-optional node) (nreverse (lambda-node-optional node))
+                (lambda-node-keys node) (nreverse (lambda-node-keys node))
+                vars (nreverse vars))
+          (let ((body-environment (add-declarations environment declarations
+                                                    (mapcar 'var-name vars))))
+            (setf (lambda-node-debug node) (policy body-environment 'debug)
+                  (lambda-node-body node)
+                  (cond (aux
+                         ;; The &AUX variables are bound by a LET* that takes
+                         ;; the declarations, which applies the free ones to
+                         ;; the body but not to the init forms (section 3.3.4
+                         ;; of the standard).
+                         (%body vars `((let* ,(reverse aux) (declare ,@declarations) ,@forms))
+                                body-environment environment))
+                        (t (%body vars forms body-environment))))))))
+    node))

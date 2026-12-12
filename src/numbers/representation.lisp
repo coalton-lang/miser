@@ -1,0 +1,279 @@
+(defpackage #:miser-internal/numbers/representation
+  (:use #:cl)
+  (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
+                    (#:tags #:miser-internal/kernel/widetags))
+  (:export
+   #:kind #:check-number #:check-real #:check-integer #:check-float
+   #:i+ #:i- #:i* #:i-negate #:i-compare #:i-divide #:i-ash
+   #:i-abs #:i-gcd #:make-ratio #:%make-reduced-ratio #:to-float #:coerce-float #:float-category #:float-negative-p)
+  (:documentation
+   "Numeric representation, canonical construction, and the integer C boundary.
+Kinds are integer 0, ratio 1, single 2, double 3, and rational/single/double
+complex 4/5/6; -1 is not a number. Only this file inspects numeric widetags."))
+
+(in-package #:miser-internal/numbers/representation)
+
+(defun kind (x)
+  "Return the representation kind of X, or -1 for a non-number."
+  (cond ((prim:%typep x ':integer) 0)
+        ((prim:%typep x ':single-float) 2)
+        ((prim:%typep x ':double-float) 3)
+        (t (let ((code (prim:%type-code x)))
+             (cond ((eql code tags:+widetag-ratio+) 1)
+                   ((eql code tags:+widetag-complex-rational+) 4)
+                   ((eql code tags:+widetag-complex-single-float+) 5)
+                   ((eql code tags:+widetag-complex-double-float+) 6)
+                   (t -1))))))
+
+(defun %check (x maximum type)
+  (let ((kind (kind x)))
+    (when (or (eql kind -1) (> kind maximum))
+      (error 'type-error :datum x :expected-type type)))
+  x)
+
+(defun check-number (x)
+  "Require a number and return X."
+  (%check x 6 'number))
+
+(defun check-real (x)
+  "Require a real number and return X."
+  (%check x 3 'real))
+
+(defun check-integer (x)
+  "Require an integer and return X."
+  (%check x 0 'integer))
+
+(defun check-float (x)
+  "Require a float and return X."
+  (unless (or (eql (kind x) 2) (eql (kind x) 3))
+    (error 'type-error :datum x :expected-type 'float))
+  x)
+
+(defun i+ (a b)
+  "Add integers without invoking generic arithmetic."
+  (prim:%primitive 'integer-add a b))
+
+(defun i- (a b)
+  "Subtract integers without invoking generic arithmetic."
+  (prim:%primitive 'integer-subtract a b))
+
+(defun i* (a b)
+  "Multiply integers without invoking generic arithmetic."
+  (prim:%primitive 'integer-multiply a b))
+
+(defun i-negate (a)
+  "Negate an integer without invoking generic arithmetic."
+  (prim:%primitive 'integer-negate a))
+
+(defun i-compare (a b)
+  "Compare integers, returning -1, 0, or 1."
+  (prim:%primitive 'integer-compare a b))
+
+(defun i-divide (a b)
+  "Return the integer quotient and remainder of A divided by B."
+  (let ((pair (prim:%primitive 'integer-truncate a b)))
+    (values (car pair) (cdr pair))))
+
+(defun i-ash (a count)
+  "Shift an integer without invoking generic arithmetic."
+  (prim:%primitive 'integer-ash a count))
+
+(defun integer-length (integer)
+  "Return the number of bits excluding redundant sign bits."
+  (prim:%primitive 'integer-length integer))
+
+(defun i-abs (a)
+  "Return the absolute value of an integer."
+  (if (eql (i-compare a 0) -1) (i-negate a) a))
+
+(defun i-gcd (a b)
+  "Return the nonnegative greatest common divisor of two integers."
+  (setq a (i-abs a) b (i-abs b))
+  (loop
+    (when (eql b 0)
+      (return a))
+    (multiple-value-bind (q r) (i-divide a b)
+      (declare (ignore q))
+      (setq a b b r))))
+
+(defun make-ratio (numerator denominator)
+  "Construct a reduced rational with a positive denominator, demoting integers."
+  (check-integer numerator)
+  (check-integer denominator)
+  (when (eql denominator 0)
+    (error 'division-by-zero :operation '/ :operands (list numerator denominator)))
+  (when (eql (i-compare denominator 0) -1)
+    (setq numerator (i-negate numerator) denominator (i-negate denominator)))
+  (let ((gcd (i-gcd numerator denominator)))
+    (setq numerator (i-divide numerator gcd) denominator (i-divide denominator gcd)))
+  (%make-reduced-ratio numerator denominator))
+
+(defun %make-reduced-ratio (numerator denominator)
+  "Construct the rational NUMERATOR/DENOMINATOR, integers already in lowest
+terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
+  (cond ((eql denominator 1) numerator)
+        (t (let ((ratio (prim:%allocate ':ratio 0)))
+             (prim:%object-set ratio ':ratio ':numerator numerator)
+             (prim:%object-set ratio ':ratio ':denominator denominator)
+             ratio))))
+
+(defun numberp (x)
+  "Return true if X is a number."
+  (not (eql (kind x) -1)))
+
+(defun integerp (x)
+  "Return true if X is an integer."
+  (prim:%typep x ':integer))
+
+(defun rationalp (x)
+  "Return true if X is an integer or ratio."
+  (let ((kind (kind x)))
+    (or (eql kind 0) (eql kind 1))))
+
+(defun realp (x)
+  "Return true if X is a real number."
+  (let ((kind (kind x)))
+    (or (eql kind 0) (eql kind 1) (eql kind 2) (eql kind 3))))
+
+(defun floatp (x)
+  "Return true if X is a single or double float."
+  (let ((kind (kind x)))
+    (or (eql kind 2) (eql kind 3))))
+
+(defun complexp (x)
+  "Return true if X is any of the three complex representations."
+  (let ((kind (kind x)))
+    (or (eql kind 4) (eql kind 5) (eql kind 6))))
+
+(defun numerator (x)
+  "Return the numerator of the rational X."
+  (%check x 1 'rational)
+  (if (eql (kind x) 0) x (prim:%object-ref x ':ratio ':numerator)))
+
+(defun denominator (x)
+  "Return the positive denominator of the rational X."
+  (%check x 1 'rational)
+  (if (eql (kind x) 0) 1 (prim:%object-ref x ':ratio ':denominator)))
+
+(defun float-category (x)
+  "Return 0 zero, 1 subnormal, 2 normal, 3 infinity, or 4 NaN."
+  (prim:%primitive 'integer-logand (prim:%primitive 'float-classify x) 7))
+
+(defun float-negative-p (x)
+  "Return true if the sign bit of X is set, including negative zero."
+  (not (eql 0 (prim:%primitive 'integer-logand
+                              (prim:%primitive 'float-classify x) 8))))
+
+(defun rational (x)
+  "Return the exact rational value of the real X."
+  (check-real x)
+  (cond ((rationalp x) x)
+        (t (let* ((parts (prim:%primitive 'float-decode x))
+                  (significand (i* (svref parts 0) (svref parts 2)))
+                  (exponent (svref parts 1)))
+             (if (eql (i-compare exponent 0) -1)
+                 (make-ratio significand (i-ash 1 (i-negate exponent)))
+                 (i-ash significand exponent))))))
+
+(defun %integer-float (x format)
+  (if (eql format 2)
+      (prim:%primitive 'integer-to-single x)
+      (prim:%primitive 'integer-to-double x)))
+
+(defun %ratio-float (x format)
+  (let* ((n (i-abs (numerator x)))
+         (d (denominator x))
+         (precision (if (eql format 2) 24 53))
+         (minimum (if (eql format 2) -126 -1022))
+         (exponent (i- (integer-length n) (integer-length d))))
+    (when (eql (if (eql (i-compare exponent 0) -1)
+                  (i-compare (i-ash n (i-negate exponent)) d)
+                  (i-compare n (i-ash d exponent)))
+               -1)
+      (setq exponent (i- exponent 1)))
+    (let ((result
+            (cond ((< exponent (i- minimum precision)) (%integer-float 0 format))
+                  ((> exponent (if (eql format 2) 127 1023))
+                   (prim:%primitive 'float-scale (%integer-float 1 format) exponent))
+                  (t
+                   ;; Round on the target format's grid, including subnormals.
+                   (let ((shift (i- (i- precision 1)
+                                    (if (< exponent minimum) minimum exponent))))
+                     (cond ((< shift 0) (setq d (i-ash d (i-negate shift))))
+                           (t (setq n (i-ash n shift))))
+                     (multiple-value-bind (q r) (i-divide n d)
+                       (let ((comparison (i-compare (i-ash r 1) d)))
+                         (when (or (eql comparison 1)
+                                   (and (eql comparison 0)
+                                        (not (eql 0 (prim:%primitive 'integer-logand q 1)))))
+                           (setq q (i+ q 1))))
+                       (prim:%primitive 'float-scale (%integer-float q format)
+                                        (i-negate shift))))))))
+      (if (eql (i-compare (numerator x) 0) -1)
+          (prim:%primitive 'float-multiply result (%integer-float -1 format))
+          result))))
+
+(defun to-float (x format)
+  "Convert real X to kind FORMAT (2 single, 3 double), rounding only once."
+  (check-real x)
+  (case (kind x)
+    ((0) (%integer-float x format))
+    ((1) (%ratio-float x format))
+    (otherwise
+     (if (eql format 2)
+         (prim:%primitive 'float-to-single x)
+         (prim:%primitive 'float-to-double x)))))
+
+(defun float (x &optional (prototype nil prototype-p))
+  "Convert real X to PROTOTYPE's format, or preserve floats/default to single."
+  (check-real x)
+  (let ((format (cond (prototype-p (kind (check-float prototype)))
+                      ((floatp x) (kind x))
+                      (t 2))))
+    (to-float x format)))
+
+(defun coerce-float (x result-type)
+  "Coerce real X to a float RESULT-TYPE, for the type system's COERCE dispatch."
+  (case result-type
+    ((float) (float x))
+    ((single-float short-float) (to-float x 2))
+    ((double-float long-float) (to-float x 3))
+    (otherwise (error "Not a float result type: ~S." result-type))))
+
+(defun complex (real &optional (imag 0))
+  "Construct a canonical complex, coercing float parts to a common format."
+  (check-real real)
+  (check-real imag)
+  (cond ((or (floatp real) (floatp imag))
+         (let ((format (if (or (eql (kind real) 3) (eql (kind imag) 3)) 3 2)))
+           (prim:%primitive 'float-complex (to-float real format) (to-float imag format))))
+        ((eql imag 0) real)
+        (t (let ((z (prim:%allocate ':complex-rational 0)))
+             (prim:%object-set z ':complex-rational ':real real)
+             (prim:%object-set z ':complex-rational ':imag imag)
+             z))))
+
+(defun realpart (x)
+  "Return the real component of X."
+  (check-number x)
+  (if (complexp x) (prim:%primitive 'complex-part x 0) x))
+
+(defun imagpart (x)
+  "Return the imaginary component, or a zero of a real X's type."
+  (check-number x)
+  (cond ((complexp x) (prim:%primitive 'complex-part x 1))
+        ((floatp x) (prim:%primitive 'float-multiply x (to-float 0 (kind x))))
+        (t 0)))
+
+(defun float-sign (x &optional (y (float 1 x)))
+  "Return Y's magnitude with X's sign bit, preserving signed zeros."
+  (check-float x)
+  (check-float y)
+  (let* ((single (eql (kind y) 2))
+         (bits (if single (prim:%primitive 'single-bits y)
+                   (prim:%primitive 'double-bits y)))
+         (sign (i-ash 1 (if single 31 63)))
+         (magnitude (prim:%primitive 'integer-logand bits (i- sign 1)))
+         (result (if (float-negative-p x) (i+ magnitude sign) magnitude)))
+    (if single (prim:%primitive 'bits-single result)
+        (prim:%primitive 'bits-double result))))

@@ -1,0 +1,746 @@
+(defpackage #:miser-internal/compiler/load
+  (:use #:cl)
+  (:local-nicknames (#:target #:miser-internal/compiler/target)
+                    (#:prim #:miser-internal/kernel/primitives))
+  (:import-from #:miser-ext
+                #:concatenate-tapes #:invalid-tape #:abi-fingerprint
+                #:*module-provider-functions* #:*module-directories*)
+  (:export
+   #:*tape-magic*
+   #:*tape-version*
+   #:*tape-abi-fingerprint*
+   #:*tape-miser-version*
+   #:*tape-operations*
+   #:*debug-info-version*
+   #:read-tape
+   #:miser-object
+   #:tape-file-p
+   #:utf-8-decode
+   #:bits-single-float
+   #:bits-double-float
+   #:decode-debug-info
+   #:decode-cold-string
+   #:function-debug-info)
+  (:documentation
+   "Reading tape files and debug info records, and LOAD, PROVIDE, and REQUIRE.
+
+READ-TAPE performs the operations of a tape, which MISER-INTERNAL/COMPILER/TAPE
+describes and writes. By default, it builds Miser's own objects and needs
+nothing else from the compiler, so that LOAD of tapes works after stripping
+has removed the compiler. Genesis, in the cross-compiler or in Miser, has it
+build templates, value cells, function cells, and cold strings as the compiler
+represents them instead.
+
+LOAD loads a tape, which it recognizes by its first bytes, or a source file
+or stream form by form with EVAL. Given a name without a type that names no
+file, it loads the newer of the source file, of type lisp, and the tape of
+that name. CONCATENATE-TAPES joins tape files into one, which LOAD loads as
+it would load each of them in turn. Both signal INVALID-TAPE for a tape whose
+header does not name this Miser: its format, its VM's ABI fingerprint, and
+its version.
+
+FUNCTION-DEBUG-INFO reads the debug info record of a function, from its
+template or from the image's cold section, and DECODE-COLD-STRING reads a
+cold string record. They make the docstrings that DOCUMENTATION returns.
+
+REQUIRE of a module without pathnames calls the functions of
+*MODULE-PROVIDER-FUNCTIONS* in turn until one loads it. The one there to
+begin with loads NAME.tape or NAME.lisp from the directories of
+*MODULE-DIRECTORIES*, which starts with the directory modules/ next to the
+running executable, if there is one, found when the world starts."))
+
+(in-package #:miser-internal/compiler/load)
+
+(defparameter *tape-magic* "MISERTAP"
+  "The bytes at the start of every tape file.")
+
+(defparameter *tape-version* 3
+  "The version of the tape format.")
+
+(defparameter *tape-abi-fingerprint* #.(miser-internal/layout:abi-fingerprint)
+  "The ABI fingerprint of the VM, which a tape's header carries after the
+format's version.")
+
+(defparameter *tape-miser-version* #.miser-internal/build-order:*version*
+  "The version of Miser, which a tape's header carries last.")
+
+(defparameter *tape-operations*
+  '(:end :ref :save :nil :t :integer :ratio :single-float :double-float :complex :character
+    :string :package :symbol :uninterned :cons :list :list* :vector :template
+    :unbound-marker :cell :patch :thunk :call :function-cell :create :init :array :pathname
+    :cold-string :structure :slots :hash-table :entries)
+  "Tape operations; an operation's code is its position.")
+
+(defparameter *debug-info-version* 1
+  "The version of debug info records.")
+
+;;;; Decoding
+
+(defmacro %octet (bytes position)
+  "Return the octet at POSITION in BYTES, a vector of octets, with an instruction
+in Miser."
+  #+miser-xc-host `(aref ,bytes ,position)
+  #-miser-xc-host `(prim:%byte-ref ,bytes ,position))
+
+(defun %read-uint (bytes position)
+  "Return the varint at POSITION in BYTES and the position after it."
+  (let ((value 0)
+        (shift 0))
+    (loop
+      (let ((byte (%octet bytes position)))
+        (incf position)
+        (setf value (logior value (ash (logand byte 127) shift)))
+        (incf shift 7)
+        (when (< byte 128)
+          (return (values value position)))))))
+
+(defun %read-sint (bytes position)
+  "Return the signed varint at POSITION in BYTES, whose last byte's bit 6 is its
+sign, and the position after it."
+  (multiple-value-bind (value next) (%read-uint bytes position)
+    (let ((bits (* 7 (- next position))))
+      (values (cond ((>= value (ash 1 (1- bits))) (- value (ash 1 bits)))
+                    (t value))
+              next))))
+
+#+miser-xc-host
+(defun utf-8-decode (bytes &optional (start 0) (end (length bytes)))
+  "Return the string whose UTF-8 encoding is BYTES from START to END."
+  (let ((chars '())
+        (index start))
+    (flet ((continuation (offset)
+             (ldb (byte 6 0) (aref bytes (+ index offset)))))
+      (loop
+        (unless (< index end)
+          (return))
+        (let* ((byte (aref bytes index))
+               (length (cond ((< byte #x80) 1) ((< byte #xE0) 2) ((< byte #xF0) 3) (t 4)))
+               (code (case length
+                       ((1) byte)
+                       ((2) (logior (ash (ldb (byte 5 0) byte) 6) (continuation 1)))
+                       ((3) (logior (ash (ldb (byte 4 0) byte) 12)
+                                    (ash (continuation 1) 6) (continuation 2)))
+                       (otherwise (logior (ash (ldb (byte 3 0) byte) 18)
+                                          (ash (continuation 1) 12)
+                                          (ash (continuation 2) 6) (continuation 3))))))
+          (push (code-char code) chars)
+          (incf index length))))
+    (coerce (nreverse chars) 'simple-string)))
+
+#-miser-xc-host
+(defun utf-8-decode (bytes &optional (start 0) (end (length bytes)))
+  "Return the string whose UTF-8 encoding is BYTES from START to END. Miser's
+strings are UTF-8, so the bytes are copied as they are."
+  (prim:%primitive 'string-from-bytes bytes start end))
+
+#+miser-xc-host
+(defun %bits-float (bits precision exponent-bits prototype)
+  "Return the finite float of the format of PROTOTYPE whose IEEE bits are BITS,
+in the host Lisp, which has no portable way to make it from them."
+  (let* ((bias (1- (ash 1 (1- exponent-bits))))
+         (fraction (ldb (byte (1- precision) 0) bits))
+         (biased (ldb (byte exponent-bits (1- precision)) bits))
+         (sign (cond ((logbitp (+ precision exponent-bits -1) bits) -1)
+                     (t 1))))
+    (cond ((= biased (1- (ash 1 exponent-bits))) (error "Cannot decode the float bits ~D." bits))
+          ((zerop biased)
+           (* sign (scale-float (float fraction prototype) (- 1 bias (1- precision)))))
+          (t (* sign (scale-float (float (+ fraction (ash 1 (1- precision))) prototype)
+                                  (- biased bias (1- precision))))))))
+
+(defun bits-single-float (bits)
+  "Return the single-float whose IEEE bits are BITS. Miser makes any float,
+including infinities and NaNs; the cross-compiler's host makes finite ones."
+  #+miser-xc-host (%bits-float bits 24 8 1f0)
+  #-miser-xc-host (prim:%primitive 'bits-single bits))
+
+(defun bits-double-float (bits)
+  "Return the double-float whose IEEE bits are BITS. Miser makes any float,
+including infinities and NaNs; the cross-compiler's host makes finite ones."
+  #+miser-xc-host (%bits-float bits 53 11 1d0)
+  #-miser-xc-host (prim:%primitive 'bits-double bits))
+
+;;;; Objects
+;;;
+;;; READ-TAPE makes the objects that only the compiler makes with a function
+;;; of the kind of object and its parts, which it also calls to patch them:
+;;;   (:template name frame-size constants bytecode debug-info)
+;;;   (:cell value)
+;;;   (:function-cell name)
+;;;   (:unbound-marker)
+;;;   (:cold-string text)
+;;;   (:structure name size)
+;;;   (:patch template-cell-or-structure position value)
+;;; where a template's position 0 is its name and position N its Nth
+;;; constant. By default, in Miser, they are Miser's own objects, which EVAL
+;;; and COMPILE also make with MISER-OBJECT; genesis uses the compiler's
+;;; representation instead (MISER-INTERNAL/COMPILER/TAPE:COMPILER-OBJECT).
+
+#-miser-xc-host
+(defun miser-object (kind &rest parts)
+  "Make Miser's own object of KIND from PARTS, or patch one, as READ-TAPE does."
+  (case kind
+    ((:template)
+     (destructuring-bind (name frame-size constants bytecode debug-info) parts
+       (let ((template (prim:%primitive ':make-template name frame-size constants bytecode)))
+         (when debug-info
+           (prim:%object-set template ':template ':debug-info debug-info))
+         template)))
+    ((:cell)
+     (let ((cell (prim:%allocate ':value-cell 0)))
+       (prim:%object-set cell ':value-cell ':value (first parts))
+       cell))
+    ((:function-cell) (prim:%function-cell (first parts)))
+    ((:unbound-marker) (prim:%unbound-marker))
+    ((:cold-string) (first parts))
+    ((:structure)
+     (destructuring-bind (name size &optional storage) parts
+       (let ((layout (miser-internal/kernel/defstruct:find-layout name t)))
+         (unless (= size (miser-internal/kernel/defstruct:layout-length layout))
+           (error "The saved size of structure ~S does not match its layout." name))
+         (cond (storage ; Genesis already allocated and filled the slots.
+                (prim:%object-set storage ':structure-instance ':layout layout)
+                storage)
+               (t (miser-internal/kernel/objects:allocate-structure name))))))
+    ((:patch)
+     (destructuring-bind (container position value) parts
+       (cond ((= (prim:%type-code container) #.(target:widetag ':value-cell))
+              (prim:%object-set container ':value-cell ':value value))
+             ((prim:%typep container ':structure)
+              (miser-internal/kernel/defstruct:structure-set container position value))
+             ((zerop position) (prim:%object-set container ':template ':name value))
+             (t (prim:%object-set-x container
+                                    (+ position #.(target:slot-index ':template ':flags))
+                                    value)))))
+    (otherwise (error "Unknown kind of tape object: ~S" kind))))
+
+;;;; Reading tapes
+
+(defun %file-octets (path)
+  "Return the contents of the file at PATH as a vector of octets."
+  (with-open-file (stream path :element-type '(unsigned-byte 8))
+    (let ((octets (make-array (file-length stream) :element-type '(unsigned-byte 8))))
+      (read-sequence octets stream)
+      octets)))
+
+(defun tape-file-p (path)
+  "True if the file at PATH starts as a tape does."
+  (with-open-file (stream path :element-type '(unsigned-byte 8))
+    (dotimes (index (length *tape-magic*) t)
+      (unless (eql (read-byte stream nil) (char-code (char *tape-magic* index)))
+        (return nil)))))
+
+(defun %patch (container position value make)
+  "Set the part at POSITION of CONTAINER, which was being built when VALUE was:
+the car or cdr of a cons, an element of an array, or, with MAKE, a structure
+slot, the value of a cell, or the name or a constant of a template."
+  (cond ((consp container)
+         (cond ((zerop position) (setf (car container) value))
+               (t (setf (cdr container) value))))
+        ((arrayp container) (setf (row-major-aref container position) value))
+        (t (funcall make ':patch container position value))))
+
+(defun %make-pathname (components)
+  "Return the pathname whose host, device, directory, name, type, and version are
+COMPONENTS. In the cross-compiler, which writes only physical pathnames, the
+host is that of the host Lisp's default pathname."
+  #+miser-xc-host
+  (destructuring-bind (host device directory name type version) components
+    (declare (ignore host))
+    (make-pathname :device device :directory directory :name name :type type :version version))
+  #-miser-xc-host
+  (apply 'miser-internal/pathnames/pathnames:make-pathname-from-components components))
+
+(defun %make-array-constant (element-type dimensions elements)
+  "Return a new simple array of ELEMENT-TYPE and DIMENSIONS whose elements, in
+row-major order, are ELEMENTS."
+  (let ((array (make-array dimensions :element-type element-type))
+        (index 0))
+    (dolist (element elements array)
+      (setf (row-major-aref array index) element)
+      (incf index))))
+
+(defun %make-hash-table-constant (test size weakness synchronized rehash-size rehash-threshold)
+  "Return a new empty hash table with TEST and SIZE, and with WEAKNESS,
+SYNCHRONIZED, REHASH-SIZE, and REHASH-THRESHOLD unless they are NIL, in which
+case it has MAKE-HASH-TABLE's defaults."
+  (let ((options '()))
+    (when rehash-threshold
+      (setq options (list* ':rehash-threshold rehash-threshold options)))
+    (when rehash-size
+      (setq options (list* ':rehash-size rehash-size options)))
+    (when synchronized
+      (setq options (list* ':synchronized synchronized options)))
+    (when weakness
+      (setq options (list* ':weakness weakness options)))
+    (apply 'make-hash-table ':test test ':size size options)))
+
+(define-condition invalid-tape (file-error simple-condition)
+  ()
+  (:report (lambda (condition stream)
+             (apply 'format stream (simple-condition-format-control condition)
+                    (simple-condition-format-arguments condition))))
+  (:documentation "Signaled by LOAD and CONCATENATE-TAPES for a file that is not a tape that
+this Miser wrote: one that does not start as a tape does, or whose header
+names another format, another VM's ABI, or another version of Miser."))
+
+(defun %invalid-tape (path control &rest arguments)
+  (error 'invalid-tape :pathname path :format-control control :format-arguments arguments))
+
+(defun %tape-header-end (bytes position path)
+  "Check that a tape that this Miser wrote starts at POSITION in BYTES, the
+contents of the file PATH, and return the position after its header. Signal
+INVALID-TAPE if it is not one."
+  (let ((magic-end (+ position (length *tape-magic*)))
+        (length (length bytes)))
+    (unless (and (<= magic-end length)
+                 (dotimes (index (length *tape-magic*) t)
+                   (unless (= (aref bytes (+ position index))
+                              (char-code (char *tape-magic* index)))
+                     (return nil))))
+      (cond ((zerop position) (%invalid-tape path "~A is not a tape file." path))
+            (t (%invalid-tape path "~A has bytes that are not a tape at ~D." path position))))
+    (flet ((uint (start)
+             (unless (position-if (lambda (byte) (< byte 128)) bytes :start (min start length))
+               (%invalid-tape path "~A ends within its tape header." path))
+             (%read-uint bytes start)))
+      (multiple-value-bind (format next) (uint magic-end)
+        (unless (= format *tape-version*)
+          (%invalid-tape path "~A has the tape format ~D, but this Miser reads format ~D."
+                         path format *tape-version*))
+        (multiple-value-bind (abi next) (uint next)
+          (multiple-value-bind (count next) (uint next)
+            (let ((end (+ next count)))
+              (when (> end length)
+                (%invalid-tape path "~A ends within its tape header." path))
+              (let ((version (utf-8-decode bytes next end)))
+                (unless (and (= abi *tape-abi-fingerprint*)
+                             (string= version *tape-miser-version*))
+                  (%invalid-tape path "~A was written by Miser ~A with the ABI ~16,'0X, ~
+                                       but this is Miser ~A with the ABI ~16,'0X; ~
+                                       compile it again."
+                                 path version abi *tape-miser-version* *tape-abi-fingerprint*)))
+              end)))))))
+
+(defun read-tape (path perform &optional (make 'miser-object))
+  "Read the tape at PATH, building its objects, and call the function PERFORM on
+each of its operations in order: (:thunk function), (:call name argument...),
+(:create function), whose value PERFORM returns as the object that the
+function creates, and (:init function). MAKE makes the templates, structures,
+value cells, function cells, unbound markers, and cold strings, as described
+above: by default, Miser's own, which the cross-compiler cannot make.
+
+The file may hold several tapes one after another, as CONCATENATE-TAPES
+writes them. Each starts with *PACKAGE* and *READTABLE* as the first did, so
+that reading them is reading each tape's file in turn."
+  (let* ((bytes (%file-octets path))
+         (operations (coerce *tape-operations* 'simple-vector))
+         (operation-count (length operations))
+         (position 0)
+         (stack '())
+         (table (make-array 64))
+         (saved 0)
+         (package *package*)
+         (readtable *readtable*))
+    (labels ((uint ()
+               (multiple-value-bind (value next) (%read-uint bytes position)
+                 (setf position next)
+                 value))
+             (octets ()
+               (let* ((length (uint))
+                      (octets (subseq bytes position (+ position length))))
+                 (incf position length)
+                 octets))
+             (text ()
+               (let* ((length (uint))
+                      (end (+ position length)))
+                 (prog1 (utf-8-decode bytes position end)
+                   (setf position end))))
+             (save (object)
+               (when (= saved (length table))
+                 (setf table (replace (make-array (* 2 saved)) table)))
+               (setf (svref table saved) object)
+               (incf saved))
+             (pop-n (count)
+               (let ((items '()))
+                 (dotimes (i count items)
+                   (push (pop stack) items)))))
+      (loop
+        (setf position (%tape-header-end bytes position path))
+        (loop
+          (let* ((code (%octet bytes position))
+                 (operation (and (< code operation-count) (svref operations code))))
+            (incf position)
+            (case operation
+              ((:end) (return))
+              ((:ref) (push (svref table (uint)) stack))
+              ((:save) (save (first stack)))
+              ((:nil) (push nil stack))
+              ((:t) (push t stack))
+              ((:integer) (multiple-value-bind (value next) (%read-sint bytes position)
+                            (setf position next)
+                            (push value stack)))
+              ((:ratio) (let ((items (pop-n 2))) (push (/ (first items) (second items)) stack)))
+              ((:single-float) (push (bits-single-float (uint)) stack))
+              ((:double-float) (push (bits-double-float (uint)) stack))
+              ((:complex) (let ((items (pop-n 2))) (push (complex (first items) (second items)) stack)))
+              ((:character) (push (code-char (uint)) stack))
+              ((:string) (push (text) stack))
+              ((:package) (let ((name (text)))
+                            (push (or (find-package name)
+                                      (error 'miser-ext:simple-package-error
+                                             :package name
+                                             :format-control "No package ~A."
+                                             :format-arguments (list name)))
+                                  stack)))
+              ((:symbol) (push (values (intern (text) (pop stack))) stack))
+              ((:uninterned) (push (make-symbol (text)) stack))
+              ((:cons) (let ((items (pop-n 2))) (push (cons (first items) (second items)) stack)))
+              ((:list) (push (pop-n (uint)) stack))
+              ((:list*) (push (apply 'list* (pop-n (1+ (uint)))) stack))
+              ((:vector) (let ((items (pop-n (uint))))
+                           (push (make-array (length items) :initial-contents items) stack)))
+              ((:template)
+               (let* ((frame-size (uint))
+                      (items (pop-n (1+ (uint))))
+                      (bytecode (octets))
+                      (debug-info (octets)))
+                 (push (funcall make ':template (first items) frame-size
+                                (make-array (length (rest items)) :initial-contents (rest items))
+                                bytecode (and (plusp (length debug-info)) debug-info))
+                       stack)))
+              ((:unbound-marker) (push (funcall make ':unbound-marker) stack))
+              ((:cell) (push (funcall make ':cell (pop stack)) stack))
+              ((:function-cell) (push (funcall make ':function-cell (pop stack)) stack))
+              ((:patch) (let* ((container (svref table (uint)))
+                               (slot (uint)))
+                          (%patch container slot (svref table (uint)) make)))
+              ((:thunk) (funcall perform (list ':thunk (pop stack))))
+              ((:call) (funcall perform (list* ':call (pop-n (1+ (uint))))))
+              ((:create) (push (funcall perform (list ':create (pop stack))) stack))
+              ((:init) (funcall perform (list ':init (pop stack))))
+              ((:array) (let ((items (pop-n (+ 2 (uint)))))
+                          (push (%make-array-constant (first items) (second items) (cddr items))
+                                stack)))
+              ((:pathname) (push (%make-pathname (pop-n 6)) stack))
+              ((:cold-string) (push (funcall make ':cold-string (text)) stack))
+              ((:structure) (push (funcall make ':structure (pop stack) (uint)) stack))
+              ((:slots) (let ((instance (svref table (uint))))
+                          (dolist (value (pop-n (uint)))
+                            (funcall make ':patch instance (uint) value))))
+              ((:hash-table) (push (apply '%make-hash-table-constant (pop-n 6)) stack))
+              ((:entries) (let ((hash-table (svref table (uint))))
+                            (do ((items (pop-n (* 2 (uint))) (cddr items)))
+                                ((null items))
+                              (setf (gethash (first items) hash-table) (second items)))))
+              (otherwise (error "Bad tape operation at ~D in ~A." (1- position) path)))))
+        (when (= position (length bytes))
+          (return))
+        (setf saved 0
+              stack '()
+              *package* package
+              *readtable* readtable)))
+    path))
+
+#-miser-xc-host
+(defun abi-fingerprint ()
+  "Return the ABI fingerprint of this Miser, a 64-bit unsigned integer, which
+the tapes it writes carry. Tapes load only in a Miser with the same
+fingerprint and version, so a program that keeps compiled files, as ASDF does,
+can keep them apart by it."
+  *tape-abi-fingerprint*)
+
+#-miser-xc-host
+(defun %check-tape (path)
+  "Signal INVALID-TAPE unless the file PATH starts with a tape that this Miser
+wrote."
+  (with-open-file (stream path :element-type '(unsigned-byte 8))
+    (let* ((head (make-array 256 :element-type '(unsigned-byte 8)))
+           (count (read-sequence head stream)))
+      (%tape-header-end (subseq head 0 count) 0 path))))
+
+#-miser-xc-host
+(defun concatenate-tapes (output inputs &key (if-exists ':error))
+  "Write the tape files INPUTS, in order, to the file OUTPUT, whose type defaults
+to tape, and return its truename. Loading OUTPUT then loads each of INPUTS in
+turn. IF-EXISTS is passed to OPEN. Every input must be a tape that this Miser
+wrote, or INVALID-TAPE is signaled, and none may be OUTPUT itself."
+  (let ((path (merge-pathnames output (make-pathname :type "tape")))
+        (buffer (make-array 65536 :element-type '(unsigned-byte 8))))
+    (dolist (input inputs)
+      (%check-tape input)
+      (when (equal (truename input) (probe-file path))
+        (error "~A cannot be concatenated into itself." input)))
+    (with-open-file (out path :direction ':output :element-type '(unsigned-byte 8)
+                              :if-exists if-exists)
+      (dolist (input inputs)
+        (with-open-file (in input :element-type '(unsigned-byte 8))
+          (loop
+            (let ((count (read-sequence buffer in)))
+              (when (zerop count)
+                (return))
+              (write-sequence buffer out :end count)))))
+      (truename out))))
+
+;;;; Debug info
+
+(defun %debug-symbol (name package-name)
+  "Return the symbol NAME of the package PACKAGE-NAME, or an uninterned symbol
+named NAME if there is none."
+  (let ((package (find-package package-name)))
+    (multiple-value-bind (symbol status) (and package (find-symbol name package))
+      (cond (status symbol)
+            (t (make-symbol name))))))
+
+(defun decode-debug-info (octets &optional (start 0))
+  "Return a list of the name, file, position, lambda list, and docstring of the
+debug info record at START in OCTETS, and the index after the record. An
+object that the record could not represent becomes an uninterned symbol."
+  (let ((position start))
+    (labels ((uint ()
+               (multiple-value-bind (value next) (%read-uint octets position)
+                 (setf position next)
+                 value))
+             (text ()
+               (let* ((length (uint))
+                      (end (+ position length)))
+                 (prog1 (utf-8-decode octets position end)
+                   (setf position end))))
+             (datum ()
+               (let ((tag (aref octets position)))
+                 (incf position)
+                 (case tag
+                   ((0) nil)
+                   ((1) (let ((car (datum)))
+                          (cons car (datum))))
+                   ((2) (let ((package-name (text)))
+                          (%debug-symbol (text) package-name)))
+                   ((3) (make-symbol (text)))
+                   ((4) (multiple-value-bind (value next) (%read-sint octets position)
+                          (setf position next)
+                          value))
+                   ((5) (text))
+                   ((6) (code-char (uint)))
+                   ((7) (make-symbol "OBJECT"))
+                   (otherwise (error "Bad debug info datum ~D at ~D." tag (1- position)))))))
+      (let ((end (+ (uint) position)))
+        (unless (eql (aref octets position) *debug-info-version*)
+          (error "Unknown debug info version at ~D." position))
+        (incf position)
+        (let ((data (list (datum) (datum) (datum) (datum) (datum))))
+          (unless (= position end)
+            (error "The debug info record at ~D does not end at ~D." start end))
+          (values data position))))))
+
+#-miser-xc-host
+(defun %cold-record (offset)
+  "Return the octets of the record at OFFSET in the image's cold section, with
+the varint length that starts it."
+  (multiple-value-bind (length start)
+      (%read-uint (prim:%primitive 'cold-bytes offset 10) 0)
+    (prim:%primitive 'cold-bytes offset (+ start length))))
+
+#-miser-xc-host
+(defun decode-cold-string (offset)
+  "Return the string of the cold string record at OFFSET in the image's cold
+section."
+  (let ((octets (%cold-record offset)))
+    (multiple-value-bind (length start) (%read-uint octets 0)
+      (utf-8-decode octets start (+ start length)))))
+
+#-miser-xc-host
+(defun function-debug-info (function)
+  "Return the debug info of FUNCTION, as DECODE-DEBUG-INFO does, or NIL if it has
+none or is a funcallable instance."
+  (let* ((code (prim:%type-code function))
+         (template (cond ((= code #.(target:widetag ':template)) function)
+                         ((= code #.(target:widetag ':closure))
+                          (prim:%object-ref function ':closure ':template))
+                         (t nil)))
+         (info (and template (prim:%object-ref template ':template ':debug-info))))
+    (cond ((null info) nil)
+          ((integerp info) (values (decode-debug-info (%cold-record info))))
+          (t (values (decode-debug-info info))))))
+
+#-miser-xc-host
+(defun %function-documentation (function)
+  "Return the docstring in the debug info of FUNCTION, or NIL."
+  (fifth (function-debug-info function)))
+
+#-miser-xc-host
+(setq miser-internal/kernel/symbols:*function-documentation-hook* '%function-documentation
+      miser-internal/kernel/symbols:*cold-string-decoder* 'decode-cold-string)
+
+;;;; LOAD
+
+#-miser-xc-host
+(defun %perform (operation)
+  "Perform the tape OPERATION, and return the value of a :create operation."
+  (case (first operation)
+    ((:call) (apply (second operation) (cddr operation)))
+    (otherwise (funcall (second operation)))))
+
+#-miser-xc-host
+(defun %load-source (stream print)
+  "Evaluate the forms read from STREAM in turn, printing their values if PRINT."
+  (loop
+    (let ((form (read stream nil stream)))
+      (when (eq form stream)
+        (return))
+      (let ((value (eval form)))
+        (when print
+          (format t "~&~S~%" value))))))
+
+#-miser-xc-host
+(defun %probe-file-not-directory (pathname)
+  "Return the truename of the file PATHNAME names if it is not a directory, or
+NIL."
+  (let ((truename (probe-file pathname)))
+    (and truename (pathname-name truename) truename)))
+
+(defun %load-path (filespec)
+  "Return the pathname of the file that LOAD loads for FILESPEC: FILESPEC merged
+with the defaults, or if that has no type and names no file, the newer of the
+source and tape files of that name that exist."
+  (let ((path (merge-pathnames filespec)))
+    (cond ((or (pathname-type path) (%probe-file-not-directory path)) path)
+          (t (let ((source (%probe-file-not-directory (make-pathname :type "lisp" :defaults path)))
+                   (tape (%probe-file-not-directory (make-pathname :type "tape" :defaults path))))
+               (cond ((and source tape (> (file-write-date source) (file-write-date tape)))
+                      source)
+                     (t (or tape source path))))))))
+
+#-miser-xc-host
+(defun %tape-type-p (path)
+  "True if the type of the pathname PATH is tape, in any case."
+  (let ((type (pathname-type path)))
+    (and (stringp type) (string-equal type "tape"))))
+
+#-miser-xc-host
+(defun %report-load (path start)
+  "Print how long loading PATH took since START, an internal real time."
+  (format t "~&; loaded ~A in ~,3F sec~%"
+          (namestring path)
+          (/ (- (get-internal-real-time) start) (float internal-time-units-per-second 1d0))))
+
+#-miser-xc-host
+(defun load (filespec &key (verbose *load-verbose*) (print *load-print*)
+                           (if-does-not-exist t) (external-format ':default))
+  "Load FILESPEC: a source stream, whose forms are evaluated in turn, or a file,
+either a tape, which is known by its first bytes, or a source file. A file of
+type tape must be a tape. Return T, or NIL if the file does not exist and
+IF-DOES-NOT-EXIST is NIL. For a stream, *LOAD-PATHNAME* and *LOAD-TRUENAME*
+are those of its file, or NIL unless it is a file stream with a pathname,
+which a file stream over a descriptor need not have. VERBOSE prints the name
+of a file before loading it. PRINT prints the value of each source form, and
+after loading a file, how long it took."
+  (let ((*package* *package*)
+        (*readtable* *readtable*))
+    (cond ((streamp filespec)
+           (let* ((pathname (and (typep filespec 'file-stream)
+                                 (miser-internal/streams/streams:file-stream-pathname filespec)))
+                  (*load-pathname* (and pathname (merge-pathnames pathname)))
+                  (*load-truename* (and pathname (truename filespec))))
+             (%load-source filespec print)
+             t))
+          (t (let ((path (%load-path filespec)))
+               (cond ((and (not if-does-not-exist) (not (probe-file path))) nil)
+                     (t (let ((*load-pathname* path)
+                              (*load-truename* (truename path))
+                              (start (get-internal-real-time)))
+                          (when verbose
+                            (format t "~&; loading ~A~%" (namestring path)))
+                          (cond ((or (tape-file-p path) (%tape-type-p path))
+                                 (read-tape path '%perform))
+                                (t (with-open-file (stream path :external-format external-format)
+                                     (%load-source stream print))))
+                          (when print
+                            (%report-load path start))
+                          t))))))))
+
+#-miser-xc-host
+(defvar *module-directories* '()
+  "The directories, as pathname designators, in which REQUIRE's default module
+provider looks for a module's file. When a world starts, the directory modules/
+next to the running executable, if there is one, is put first.")
+
+#-miser-xc-host
+(defvar *module-provider-functions* '(%load-module-from-directories)
+  "The functions that REQUIRE calls in turn, with a module's name as a string,
+to load a module that it is given no pathnames for, until one returns true.
+The one there to begin with loads NAME.tape, or else NAME.lisp, with NAME in
+lowercase, from the first of *MODULE-DIRECTORIES* that has either.")
+
+#-miser-xc-host
+(defvar *executable-modules* nil
+  "The directory modules/ next to the running executable that
+*MODULE-DIRECTORIES* starts with, or NIL.")
+
+#-miser-xc-host
+(defun %load-module-from-directories (name)
+  "Load the module NAME from the first of *MODULE-DIRECTORIES* that has the tape
+or the source file of that name in lowercase, the tape first, and return T, or
+return NIL if none has either."
+  (let ((file (string-downcase name)))
+    (dolist (directory *module-directories* nil)
+      (dolist (type '("tape" "lisp"))
+        (let ((path (probe-file (merge-pathnames (make-pathname :name file :type type)
+                                                 directory))))
+          (when path
+            (load path)
+            (return-from %load-module-from-directories t)))))))
+
+#-miser-xc-host
+(defun %forget-executable-modules ()
+  "Remove the directory modules/ next to the executable from *MODULE-DIRECTORIES*,
+so that a saved world does not keep it."
+  (setq *module-directories* (remove *executable-modules* *module-directories*)
+        *executable-modules* nil))
+
+#-miser-xc-host
+(defun %find-executable-modules ()
+  "Put the directory modules/ next to the running executable, if there is one,
+first in *MODULE-DIRECTORIES*, instead of the one that it held before."
+  (%forget-executable-modules)
+  (let* ((name (prim:%primitive 'os-executable-path))
+         (executable (and (stringp name)
+                          (miser-internal/pathnames/pathnames:parse-native-namestring name)))
+         (directory (and executable
+                         (probe-file (merge-pathnames
+                                      (make-pathname :directory '(:relative "modules"))
+                                      (make-pathname :name nil :type nil :version nil
+                                                     :defaults executable))))))
+    (when (and directory (null (pathname-name directory)))
+      (setq *executable-modules* directory)
+      (push directory *module-directories*))))
+
+#-miser-xc-host
+(progn
+  (push '%find-executable-modules miser-internal/kernel/system:*system-init-functions*)
+  (push '%forget-executable-modules miser-internal/kernel/system:*system-save-functions*)
+  (%find-executable-modules))
+
+#-miser-xc-host
+(defun provide (module-name)
+  "Record that the module MODULE-NAME, a string designator, is loaded."
+  (pushnew (string module-name) *modules* :test 'string=)
+  t)
+
+#-miser-xc-host
+(defun require (module-name &optional pathnames)
+  "Unless the module MODULE-NAME, a string designator, has been provided, load
+the files PATHNAMES, a pathname designator or a list of them, or without
+PATHNAMES, call the functions of *MODULE-PROVIDER-FUNCTIONS* with the module's
+name in turn until one returns true, and signal an error if none does."
+  (let ((name (string module-name)))
+    (cond ((member name *modules* :test 'string=) nil)
+          (pathnames
+           (dolist (pathname (cond ((listp pathnames) pathnames)
+                                   (t (list pathnames)))
+                             t)
+             (load pathname)))
+          ((dolist (provider *module-provider-functions* nil)
+             (when (funcall provider name)
+               (return t)))
+           t)
+          (t (error "Don't know how to load the module ~A." name)))))

@@ -1,0 +1,211 @@
+# Makefile -- Convenience targets for POSIX systems (GNU make).
+#
+# Nothing here is required: the VM builds with one compiler command
+# (docs/design.md section 12.3). Override CC, CFLAGS, LDFLAGS, or LIBS
+# on the command line, for example:
+#
+#   make CC=clang
+#   make CC=musl-gcc LDFLAGS=-static      # fully static Linux build
+#   make FFI=1                            # with libffi
+
+CC      ?= cc
+CFLAGS  ?= -O2
+STRICT  := -std=c11 -Wall -Wextra -pedantic-errors -Werror
+SBCL    ?= sbcl
+
+# The version that the build gives Miser, which miser --version prints:
+# MISER_VERSION, from the command line or the environment, as in
+# make MISER_VERSION=0.1.0 release, or else dev, a development build. The
+# commands that build the world read it from the environment, to which make
+# passes it. build/version records it, so that changing it rebuilds what
+# reports it.
+ifneq ($(MISER_VERSION),)
+STRICT  += -DMISER_VERSION='"$(MISER_VERSION)"'
+endif
+
+# GCC 14 and later put a chain of bit tests in front of the interpreter's
+# dispatch switch unless told not to, which costs every instruction.
+STRICT  += $(shell $(CC) -fno-bit-tests -x c -c -o /dev/null /dev/null 2>/dev/null && echo -fno-bit-tests)
+
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Linux)
+LIBS    ?= -ldl -lm -lpthread
+else
+LIBS    ?= -lm -lpthread
+endif
+
+# The FFI calls a fixed table of signatures, unless FFI=1 links libffi
+# (docs/vm.md section 11).
+ifeq ($(FFI),1)
+STRICT  += $(shell pkg-config --cflags libffi 2>/dev/null)
+LIBS    += $(shell pkg-config --libs libffi 2>/dev/null || echo -lffi)
+else
+STRICT  += -DMISER_NO_FFI
+endif
+
+VM_SRC   := $(wildcard src/vm/*.c)
+VM_HDR   := $(wildcard src/vm/*.h)
+LIB_SRC  := $(filter-out src/vm/main.c,$(VM_SRC))
+TEST_SRC := $(wildcard tests/vm/*.c)
+TEST_HDR := $(wildcard tests/vm/*.h) tests/vm/tests.def
+
+.PHONY: all test bench headers check-headers rss-baseline clean
+
+# The bare VM, build/miser-vm, which runs the world that its command line
+# names. The miser executable, build/miser, is the bare VM with the release
+# world in it (make release; docs/vm.md section 8).
+all: build/miser-vm
+
+build:
+	mkdir -p build
+
+# On macOS the VM is linked with a segment __MISER before __LINKEDIT, which
+# holds only a placeholder; an executable's world replaces it.
+ifeq ($(UNAME_S),Darwin)
+PLACEHOLDER := build/miser-placeholder
+VM_LDFLAGS  := -Wl,-sectcreate,__MISER,__miser,$(PLACEHOLDER)
+endif
+
+build/miser-placeholder: | build
+	printf 'No world is here.' > $@
+
+.PHONY: FORCE
+build/version: FORCE | build
+	@printf '%s\n' '$(MISER_VERSION)' | cmp -s - $@ || printf '%s\n' '$(MISER_VERSION)' > $@
+
+build/miser-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
+	$(CC) $(STRICT) $(CFLAGS) -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
+
+# The VM that records which objects of its image a session uses, for the
+# layout of the release world (docs/design.md section 11).
+build/miser-profile-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
+	$(CC) $(STRICT) $(CFLAGS) -DMISER_PROFILE_IMAGE -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
+
+build/miser-test: $(LIB_SRC) $(VM_HDR) $(TEST_SRC) $(TEST_HDR) | build
+	$(CC) $(STRICT) $(CFLAGS) -o $@ $(LIB_SRC) $(TEST_SRC) $(LDFLAGS) $(LIBS)
+
+test: build/miser-vm build/miser-test
+	./build/miser-vm --version
+	./build/miser-test
+
+# Time the interpreter's dispatch on a fixnum loop and recursive fib.
+bench: build/miser-test
+	./build/miser-test bench
+
+# Regenerate src/vm/layout.h and src/vm/opcodes.h from src/layout.lisp, and
+# src/vm/abi.h, their fingerprint.
+headers:
+	$(SBCL) --non-interactive --no-userinit --load src/layout.lisp --load tools/gen-headers.lisp
+
+# Fail if the committed headers differ from what src/layout.lisp gives.
+check-headers: headers
+	git diff --exit-code -- src/vm/layout.h src/vm/opcodes.h src/vm/abi.h
+
+.PHONY: world release-world release bench-lisp test-xc test-lisp test-stripping test-libraries test-host test-loop test-format test-pprint ansi-test self-host
+
+# Build the cold world, build/cold.mir, with the cross-compiler (docs/design.md
+# section 3). The cross-compiled tapes go to build/xc/.
+world:
+	$(SBCL) --script tools/build-world.lisp
+
+LISP_SRC := $(wildcard src/*.lisp src/*/*.lisp)
+
+# Run cold initialization once and save the initialized REPL, build/miser.mir,
+# again only if the VM or the Lisp sources changed. Then, on Linux, record
+# which of its objects the REPL uses in the session that measures its memory,
+# with tools/warm-repl.lisp in a pseudo-terminal, and lay those out first, so
+# that an idle REPL has few pages of the world resident (docs/design.md
+# section 11).
+release-world: build/miser.mir
+
+build/miser.mir: build/miser-vm build/miser-profile-vm build/version $(LISP_SRC) tools/build-world.lisp tools/warm-repl.lisp tools/measure-rss.sh
+	$(SBCL) --script tools/build-world.lisp --release
+	./build/miser-vm build/cold.mir
+ifeq ($(UNAME_S),Linux)
+	if command -v script > /dev/null; then \
+	  MISER_PROFILE_IMAGE=build/miser.profile sh tools/measure-rss.sh \
+	    --warmup tools/warm-repl.lisp build/miser-profile-vm build/miser.mir > /dev/null && \
+	  ./build/miser-vm --relayout build/miser.profile build/miser.mir build/miser.mir; \
+	fi
+endif
+
+# The miser executable: the bare VM with the release world in it, as its
+# default world, written as SAVE-EXECUTABLE writes an executable.
+release: build/miser
+
+build/miser: build/miser-vm build/miser.mir tools/build-executable.lisp
+	./build/miser-vm build/miser.mir tools/build-executable.lisp build/miser build/miser.mir build/miser-vm
+
+# The same original Lisp workloads, with reading and compilation untimed.
+bench-lisp: release
+	./build/miser tools/benchmark.lisp
+	$(SBCL) --script tools/benchmark.lisp
+
+# Test the reader, the cross-compiler, tapes, and genesis.
+test-xc:
+	$(SBCL) --script tests/xc/run.lisp
+
+# Host checks of LOOP expansion, decimal formatting, and pretty-print layout.
+test-loop:
+	$(SBCL) --dynamic-space-size 256 --script tests/loop.lisp
+
+test-format:
+	$(SBCL) --dynamic-space-size 256 --script tests/format.lisp
+
+test-pprint:
+	$(SBCL) --dynamic-space-size 256 --script tests/pprint.lisp
+
+# Build build/test.mir, the cold world with the tests of tests/lisp/, and run
+# it on the VM, with a 16 MB stack so that the test of stack exhaustion stays
+# small.
+test-lisp: build/miser-vm
+	$(SBCL) --script tests/lisp/build.lisp
+	./build/miser-vm --control-stack-size 16 build/test.mir
+
+# Save a program stripped at level 2 as a world, and at level 3 as an
+# executable, and run what was saved (docs/design.md section 10).
+test-stripping: build/miser-vm build/miser
+	./build/miser tests/stripping.lisp 2 build/stripped-2.mir
+	./build/miser-vm build/stripped-2.mir x --y
+	./build/miser tests/stripping.lisp 3 build/stripped-3 executable
+	./build/stripped-3 x --y
+
+# Build Miser with itself (docs/design.md section 3.4): stage 1 with the
+# cross-compiler, then stages 2 and 3 each with the stage before. All three
+# must be identical: the cross-compiler and Miser's own compiler build the
+# same world, which rebuilds itself exactly. Each stage's tapes go to a
+# directory named after it.
+self-host: build/miser-vm
+	$(SBCL) --script tools/self-host.lisp build/stage1.mir
+	./build/miser-vm build/stage1.mir tools/self-host.lisp build/stage2.mir
+	./build/miser-vm build/stage2.mir tools/self-host.lisp build/stage3.mir
+	cmp build/stage1.mir build/stage2.mir
+	cmp build/stage2.mir build/stage3.mir
+
+# Fetch pinned versions of de facto standard libraries, and of what Coalton
+# needs, into build/libraries/, and load them on the VM through ASDF; select
+# systems with SYSTEMS="alexandria cl-ppcre" (docs/design.md section 9); then
+# check UIOP's interface to the system.
+test-libraries: build/miser
+	$(SBCL) --script tools/libraries.lisp
+	./build/miser tools/libraries.lisp $(SYSTEMS)
+	./build/miser tools/uiop-check.lisp
+
+# Run the pinned upstream suite; optionally select files with ANSI_FILES=numbers/.
+ansi-test: build/miser-vm
+	$(SBCL) --script tools/ansi-test.lisp $(ANSI_FILES)
+
+# Test the array and sequence functions in the host against its own.
+test-host:
+	$(SBCL) --script tests/host/run.lisp
+
+build/rss-probe: tools/rss-probe.c | build
+	$(CC) $(STRICT) $(CFLAGS) -o $@ tools/rss-probe.c $(LDFLAGS) $(LIBS)
+
+# Resident memory of a trivial C program linked like the VM: the C
+# runtime's share of the REPL's memory (docs/design.md section 11).
+rss-baseline: build/rss-probe
+	sh tools/measure-rss.sh build/rss-probe
+
+clean:
+	rm -rf build

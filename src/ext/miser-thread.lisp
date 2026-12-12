@@ -1,0 +1,60 @@
+(defpackage #:miser-thread
+  (:use)
+  (:import-from #:miser-sys
+                #:without-interrupts #:with-interrupts #:allow-with-interrupts
+                #:with-local-interrupts)
+  (:export
+   #:thread
+   #:threadp
+   #:thread-name
+   #:thread-alive-p
+   #:*current-thread*
+   #:main-thread
+   #:main-thread-p
+   #:list-all-threads
+   #:make-thread
+   #:join-thread
+   #:thread-yield
+   #:interrupt-thread
+   #:terminate-thread
+   #:abort-thread
+   #:thread-error
+   #:thread-error-thread
+   #:join-thread-error
+   #:join-thread-problem
+   #:interrupt-thread-error
+   #:mutex
+   #:mutexp
+   #:make-mutex
+   #:mutex-name
+   #:mutex-owner
+   #:grab-mutex
+   #:release-mutex
+   #:holding-mutex-p
+   #:with-mutex
+   #:with-recursive-lock
+   #:waitqueue
+   #:make-waitqueue
+   #:waitqueue-name
+   #:condition-wait
+   #:condition-notify
+   #:condition-broadcast
+   #:semaphore
+   #:semaphorep
+   #:make-semaphore
+   #:semaphore-name
+   #:semaphore-count
+   #:signal-semaphore
+   #:wait-on-semaphore
+   #:try-semaphore
+   #:compare-and-swap
+   #:atomic-incf
+   #:atomic-decf
+   #:without-interrupts
+   #:with-interrupts
+   #:allow-with-interrupts
+   #:with-local-interrupts)
+  (:documentation
+   "Miser's threads: threads, mutexes, condition variables, and semaphores,
+atomic updates of places, and control of interrupts. Special bindings are per
+thread."))

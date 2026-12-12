@@ -1,0 +1,142 @@
+name: Package
+
+# The zips of a release, which the build and release workflows share. One job
+# builds the release world, which every platform ships alike, and ports ASDF
+# to Miser; then each platform's own runner builds its bare VM, makes miser
+# with it, compiles ASDF with that miser, since UIOP decides at compile time
+# which system it is on, and packages and checks its zip (tools/release.sh).
+# Each Linux architecture has two zips: linux-ARCH, whose VM is linked
+# against glibc 2.17, the oldest that the manylinux2014 images hold, so that
+# it runs on any distribution with glibc 2.17 or later, and linux-ARCH-musl,
+# whose VM is linked statically against musl, so that it runs on any. The
+# world and every VM are built with MISER_VERSION set to the version, which
+# they report alike.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to build.
+        required: true
+        type: string
+      version:
+        description: The version that the build gives Miser, such as 0.1.0, or dev+1a2b3c4 for a build that is not a release.
+        required: true
+        type: string
+      asset_version:
+        description: What the zips' names end with, such as v0.1.0, or dev-1a2b3c4 for a build that is not a release.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  shared:
+    name: World and ASDF
+    runs-on: ubuntu-latest
+    env:
+      MISER_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Install SBCL
+        run: sudo apt-get update && sudo apt-get install -y sbcl
+      - name: Build the release world
+        run: make release-world
+      - name: Port ASDF
+        run: sbcl --script tools/libraries.lisp asdf
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-shared
+          path: |
+            build/miser.mir
+            build/libraries/miser-asdf/asdf.lisp
+          if-no-files-found: error
+          retention-days: 3
+
+  package:
+    name: ${{ matrix.platform }}
+    needs: shared
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux-x86_64, glibc: quay.io/pypa/manylinux2014_x86_64 }
+          - { os: ubuntu-latest, platform: linux-x86_64-musl }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64, glibc: quay.io/pypa/manylinux2014_aarch64 }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64-musl }
+          - { os: macos-latest, platform: macos-arm64 }
+          - { os: windows-latest, platform: windows-x86_64 }
+          - { os: windows-11-arm, platform: windows-arm64 }
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      MISER_VERSION: ${{ inputs.version }}
+      ASSET_VERSION: ${{ inputs.asset_version }}
+      GLIBC_IMAGE: ${{ matrix.glibc }}
+      # The newest glibc symbol version that the glibc VM may need.
+      GLIBC_FLOOR: '2.17'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      # Only the compiler runs in the old distribution, so that its glibc is
+      # the one the VM links against, while the other steps run on the runner.
+      - name: Build the bare VM against an old glibc
+        if: runner.os == 'Linux' && matrix.glibc
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -e MISER_VERSION -v "$PWD:/src" -w /src "$GLIBC_IMAGE" \
+            make build/miser-vm CC=gcc
+          newest=$(objdump -T build/miser-vm | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)
+          echo "The VM needs glibc $newest."
+          if [ "$(printf '%s\n%s\n' "$newest" "$GLIBC_FLOOR" | sort -V | tail -n 1)" != "$GLIBC_FLOOR" ]; then
+            echo "The VM needs glibc $newest, newer than $GLIBC_FLOOR." >&2
+            exit 1
+          fi
+      # Linked statically against musl, the VM, and so miser and the
+      # executables it saves, need no C library of the system's.
+      - name: Build the bare VM statically against musl
+        if: runner.os == 'Linux' && !matrix.glibc
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          make build/miser-vm CC=musl-gcc LDFLAGS=-static
+          file build/miser-vm | grep -q 'statically linked'
+      - name: Build the bare VM
+        if: runner.os == 'macOS'
+        run: make build/miser-vm
+      - name: Build the bare VM
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: build.bat msvc
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-shared
+          path: build
+      - name: Package
+        shell: bash
+        run: sh tools/release.sh package "$PLATFORM" "$MISER_VERSION" "$ASSET_VERSION"
+      - name: Check the zip
+        shell: bash
+        run: sh tools/release.sh check "build/miser-$PLATFORM-$ASSET_VERSION.zip" "$MISER_VERSION"
+      # The checked zip's miser, and the executable that it saved, also run
+      # in the oldest distribution each Linux zip is for: CentOS 7 with glibc
+      # 2.17, or Alpine, which has musl and no glibc.
+      - name: Run the zip's programs in an old or musl distribution
+        if: runner.os == 'Linux'
+        run: |
+          image=${GLIBC_IMAGE:-alpine:3}
+          run() { docker run --rm -i -u "$(id -u):$(id -g)" -v "$PWD/build/check:/check" -w /check "$image" "$@"; }
+          got=$(printf '(* 6 7)\n' | run miser/miser)
+          test "$got" = 42
+          got=$(run miser/miser -e '(princ (+ 5 6))')
+          test "$got" = 11
+          got=$(run ./hello)
+          test "$got" = "Hello, world!"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: miser-${{ matrix.platform }}-${{ inputs.asset_version }}
+          path: build/miser-${{ matrix.platform }}-${{ inputs.asset_version }}.zip
+          if-no-files-found: error
+          compression-level: 0

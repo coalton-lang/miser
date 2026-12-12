@@ -1,0 +1,301 @@
+(defpackage #:miser-internal/tests/lisp/threads
+  (:use #:cl #:miser-internal/tests/lisp/harness)
+  (:local-nicknames (#:mt #:miser-thread))
+  (:documentation "Tests of threads, mutexes, condition variables, and semaphores."))
+
+(in-package #:miser-internal/tests/lisp/threads)
+
+(defvar *special* ':global
+  "A special variable for the tests.")
+
+(deftest thread-basics
+  (let ((thread (mt:make-thread (lambda (a b) (values (+ a b) mt:*current-thread*))
+                                :name "adder" :arguments '(1 2))))
+    (multiple-value-bind (sum self) (mt:join-thread thread)
+      (check (= sum 3))
+      (check (eq self thread)))
+    (check (not (mt:thread-alive-p thread)))
+    (check (not (member thread (mt:list-all-threads))))
+    (check (mt:main-thread-p))
+    (check (eq (mt:join-thread mt:*current-thread* :default ':self) ':self))))
+
+(deftest thread-joining
+  ;; A thread knows its VM thread before it can end, and a join that the VM
+  ;; cannot do yet is left to be tried again.
+  (let ((threads (loop :repeat 50
+                       :collect (mt:make-thread
+                                 (lambda () (miser-internal/threads/threads::thread-id mt:*current-thread*))))))
+    (dolist (thread threads)
+      (check (eql (mt:join-thread thread) (miser-internal/threads/threads::thread-id thread)))))
+  (let ((thread (miser-internal/threads/threads::%make-thread "unstarted")))
+    (check (null (miser-internal/threads/threads::%join thread)))
+    (check (null (miser-internal/threads/threads::thread-joined thread)))))
+
+(deftest synchronized-hash-tables
+  ;; Threads that fill a synchronized table together, growing it, lose nothing.
+  (let* ((table (make-hash-table :synchronized t))
+         (threads (loop :for k :below 4
+                        :collect (mt:make-thread (lambda (k)
+                                                   (dotimes (i 2000)
+                                                     (setf (gethash (+ (* k 2000) i) table) i)))
+                                                 :arguments (list k)))))
+    (mapc 'mt:join-thread threads)
+    (check (miser-ext:hash-table-synchronized-p table))
+    (check (= (hash-table-count table) 8000))
+    (check (loop :for k :below 8000 :always (eql (gethash k table) (mod k 2000)))))
+  ;; WITH-LOCKED-HASH-TABLE makes a read and a write of any table one step.
+  (let* ((table (make-hash-table))
+         (threads (loop :repeat 4
+                        :collect (mt:make-thread (lambda ()
+                                                   (dotimes (i 1000)
+                                                     (miser-ext:with-locked-hash-table (table)
+                                                       (incf (gethash 'count table 0)))))))))
+    (mapc 'mt:join-thread threads)
+    (check (not (miser-ext:hash-table-synchronized-p table)))
+    (check (= (gethash 'count table) 4000))))
+
+(defun register-garbage (box)
+  (miser-ext:finalize (list 1 2 3) (lambda () (setf (car box) ':finalized)))
+  nil)
+
+(deftest interrupt-causes
+  ;; A Ctrl-C that comes with a function of INTERRUPT-THREAD while interrupts
+  ;; are deferred is handled after the function.
+  (let ((log '())
+        (self mt:*current-thread*)
+        (handler miser-internal/threads/threads::*interactive-interrupt*))
+    (setf miser-internal/threads/threads::*interactive-interrupt* (lambda () (push ':ctrl-c log)))
+    (unwind-protect
+         (progn
+           (push (lambda () (push ':function log)) (miser-internal/threads/threads::thread-interrupts self))
+           (mt:without-interrupts
+             (miser-internal/threads/threads::%interrupt t)
+             (check (null log)))
+           (check (equal (reverse log) '(:function :ctrl-c))))
+      (setf miser-internal/threads/threads::*interactive-interrupt* handler))))
+
+(deftest deferred-finalizers
+  ;; Finalizers that come due while a thread defers interrupts run once it
+  ;; enables them again.
+  (let ((box (list nil)))
+    ;; Made in a thread that ends, the garbage is left in no register.
+    (mt:join-thread (mt:make-thread 'register-garbage :arguments (list box)))
+    (mt:without-interrupts
+      (miser-internal/kernel/primitives:%gc nil)
+      (miser-internal/threads/threads::%finalizers-pending)
+      (check (null (car box))))
+    (check (eq (car box) ':finalized))))
+
+(deftest thread-local-specials
+  (let ((*special* ':outer))
+    (check (eq (mt:join-thread (mt:make-thread (lambda () *special*))) ':global))
+    (check (eq (mt:join-thread (mt:make-thread (lambda ()
+                                                 (let ((*special* ':inner))
+                                                   *special*))))
+               ':inner))
+    (check (eq *special* ':outer))))
+
+(deftest mutexes
+  (let ((mutex (mt:make-mutex :name "counter"))
+        (count 0))
+    (dolist (thread (loop :repeat 4
+                          :collect (mt:make-thread (lambda ()
+                                                     (dotimes (i 1000)
+                                                       (mt:with-mutex (mutex)
+                                                         (setq count (+ count 1))))))))
+      (mt:join-thread thread))
+    (check (= count 4000))
+    (check (mt:grab-mutex mutex))
+    (check (mt:holding-mutex-p mutex))
+    (check (null (mt:join-thread (mt:make-thread (lambda () (mt:grab-mutex mutex :waitp nil))))))
+    (check (null (mt:join-thread (mt:make-thread (lambda () (mt:grab-mutex mutex :timeout 0.01))))))
+    (check (eq (mt:with-recursive-lock (mutex) (mt:with-recursive-lock (mutex) ':nested)) ':nested))
+    ;; A thread waiting in WITH-MUTEX can be terminated, and does not take it.
+    (let ((waiter (mt:make-thread (lambda () (mt:with-mutex (mutex) ':taken)))))
+      (sleep 0.05)
+      (mt:terminate-thread waiter)
+      (check (eq (mt:join-thread waiter :default ':aborted) ':aborted))
+      (check (mt:holding-mutex-p mutex)))
+    (mt:release-mutex mutex)
+    (check (null (mt:mutex-owner mutex)))))
+
+(deftest condition-variables
+  (let ((mutex (mt:make-mutex))
+        (queue (mt:make-waitqueue))
+        (items '()))
+    (let ((consumer (mt:make-thread (lambda ()
+                                      (mt:with-mutex (mutex)
+                                        (loop :until items
+                                              :do (mt:condition-wait queue mutex))
+                                        (pop items))))))
+      (mt:with-mutex (mutex)
+        (push ':item items)
+        (mt:condition-notify queue))
+      (check (eq (mt:join-thread consumer) ':item)))
+    (mt:grab-mutex mutex)
+    (check (null (mt:condition-wait queue mutex :timeout 0.01)))
+    (check (null (mt:mutex-owner mutex)))
+    ;; Waiting needs the mutex held.
+    (check (handler-case (progn (mt:condition-wait queue mutex :timeout 0.01) nil)
+             (error () t)))
+    ;; An interrupt that unwinds out of the wait leaves the mutex held again,
+    ;; wherever it lands.
+    (let* ((ready (mt:make-semaphore))
+           (held nil)
+           (waiter (mt:make-thread
+                    (lambda ()
+                      (catch 'out
+                        (mt:with-mutex (mutex)
+                          (unwind-protect
+                               (progn (mt:signal-semaphore ready)
+                                      (mt:condition-wait queue mutex))
+                            (setq held (mt:holding-mutex-p mutex)))))))))
+      (mt:wait-on-semaphore ready)
+      (mt:interrupt-thread waiter (lambda () (throw 'out nil)))
+      (mt:join-thread waiter)
+      (check held)
+      (check (null (mt:mutex-owner mutex))))))
+
+(deftest semaphores-and-timed-joins
+  (let* ((semaphore (mt:make-semaphore :count 1))
+         (thread (mt:make-thread (lambda () (mt:wait-on-semaphore semaphore :n 2)))))
+    (check (eq (mt:join-thread thread :timeout 0.01 :default ':waiting) ':waiting))
+    (check (null (mt:try-semaphore semaphore 2)))
+    (mt:signal-semaphore semaphore)
+    (check (eql (mt:join-thread thread) 0))
+    (check (null (mt:wait-on-semaphore semaphore :timeout 0.01)))
+    (mt:signal-semaphore semaphore 3)
+    (check (eql (mt:try-semaphore semaphore 2) 1))
+    (check (eql (mt:semaphore-count semaphore) 1)))
+  ;; A count stays a nonnegative fixnum.
+  (let ((semaphore (mt:make-semaphore :count most-positive-fixnum)))
+    (check (handler-case (progn (mt:signal-semaphore semaphore) nil)
+             (type-error () t)))
+    (check (eql (mt:semaphore-count semaphore) most-positive-fixnum))
+    (check (handler-case (progn (mt:make-semaphore :count (1+ most-positive-fixnum)) nil)
+             (type-error () t)))
+    (check (handler-case (progn (mt:try-semaphore semaphore -1) nil)
+             (type-error () t)))))
+
+(deftest thread-operations-check-their-arguments
+  ;; The operations on threads and their objects touch nothing else.
+  (let ((vector (vector 10 20 30)))
+    (dolist (function (list (lambda () (mt:condition-broadcast vector))
+                            (lambda () (mt:signal-semaphore vector))
+                            (lambda () (mt:try-semaphore vector))
+                            (lambda () (mt:wait-on-semaphore vector))
+                            (lambda () (mt:release-mutex vector))
+                            (lambda () (mt:thread-alive-p vector))
+                            (lambda () (mt:compare-and-swap (atomic-box-count vector) 20 21))))
+      (check (handler-case (progn (funcall function) nil)
+               (type-error (condition) (eq (type-error-datum condition) vector)))))
+    (check (equalp vector #(10 20 30)))))
+
+(deftest interrupts
+  (let* ((semaphore (mt:make-semaphore))
+         (thread (mt:make-thread (lambda () (mt:wait-on-semaphore semaphore) ':woken))))
+    (mt:interrupt-thread thread (lambda () (mt:signal-semaphore semaphore)))
+    (check (eq (mt:join-thread thread) ':woken))
+    (let ((waiter (mt:make-thread (lambda () (loop (mt:wait-on-semaphore semaphore))))))
+      (mt:terminate-thread waiter)
+      (check (eq (mt:join-thread waiter :default ':aborted) ':aborted))
+      (check (handler-case (progn (mt:join-thread waiter) nil)
+               (mt:join-thread-error (condition)
+                 (eq (mt:join-thread-problem condition) ':abort)))))))
+
+(deftest deferred-interrupts
+  (let ((events '()))
+    (miser-sys:without-interrupts
+      (mt:interrupt-thread mt:*current-thread* (lambda () (push ':interrupt events)))
+      (mt:thread-yield)
+      (push ':body events))
+    (check (equal events '(:interrupt :body)))
+    (miser-sys:without-interrupts
+      (mt:interrupt-thread mt:*current-thread* (lambda () (push ':local events)))
+      (mt:thread-yield)
+      (miser-sys:with-local-interrupts
+        (push ':inside events)))
+    (check (equal (subseq events 0 2) '(:inside :local))))
+  ;; What was deferred is handled however the body ends.
+  (let ((events '()))
+    (block out
+      (miser-sys:without-interrupts
+        (mt:interrupt-thread mt:*current-thread* (lambda () (push ':interrupt events)))
+        (mt:thread-yield)
+        (return-from out)))
+    (check (equal events '(:interrupt)))
+    (catch 'out
+      (miser-sys:without-interrupts
+        (mt:interrupt-thread mt:*current-thread* (lambda () (push ':thrown events)))
+        (mt:thread-yield)
+        (throw 'out nil)))
+    (check (equal events '(:thrown :interrupt)))))
+
+(deftest timeouts
+  (check (eq (miser-ext:with-timeout 1 ':quick) ':quick))
+  (check (eql (handler-case (miser-ext:with-timeout 0.01
+                              (loop (sleep 0.001)))
+                (miser-ext:timeout (condition) (miser-ext:timeout-seconds condition)))
+              0.01))
+  ;; A timeout ends a sleep.
+  (let ((start (get-internal-real-time)))
+    (check (handler-case (progn (miser-ext:with-timeout 0.05 (sleep 10)) nil)
+             (miser-ext:timeout () t)))
+    (check (< (- (get-internal-real-time) start) (* 5 internal-time-units-per-second))))
+  ;; One thread times every timeout, and it ends before a world is saved.
+  (miser-ext:with-timeout 1
+    (miser-ext:with-timeout 1
+      (check (= (count "timeout" (mt:list-all-threads) :key 'mt:thread-name :test 'equal) 1))))
+  (check (null (funcall miser-internal/kernel/system:*other-threads-hook*)))
+  (check (null miser-internal/threads/threads::*timer*)))
+
+(defstruct (atomic-box (:constructor make-atomic-box (count)))
+  count
+  (fixed 0 :read-only t))
+
+(defstruct (atomic-sub-box (:include atomic-box) (:constructor make-atomic-sub-box (count))))
+
+(defvar *atomic-count* 0)
+
+(deftest atomic-places
+  (let ((cons (cons 'a 'b))
+        (vector (vector 1 2))
+        (box (make-atomic-box 0))
+        (sub (make-atomic-sub-box 5)))
+    ;; COMPARE-AND-SWAP returns the old value, and sets the place only if that
+    ;; is EQ to OLD.
+    (check (eq (mt:compare-and-swap (car cons) 'a 'c) 'a))
+    (check (eq (mt:compare-and-swap (cdr cons) 'x 'd) 'b))
+    (check (equal cons '(c . b)))
+    (check (eql (mt:compare-and-swap (svref vector 1) 2 3) 2))
+    (check (equalp vector #(1 3)))
+    (check (eql (mt:compare-and-swap (atomic-box-count box) 0 4) 0))
+    (check (eql (atomic-box-count box) 4))
+    (check (eql (mt:compare-and-swap (atomic-box-count sub) 5 6) 5))
+    (check (eql (mt:compare-and-swap (atomic-sub-box-count sub) 6 7) 6))
+    (check (eql (atomic-box-count sub) 7))
+    (let ((*atomic-count* 1))
+      (check (eql (mt:compare-and-swap (symbol-value '*atomic-count*) 1 2) 1))
+      (check (eql *atomic-count* 2)))
+    (check (eql *atomic-count* 0))
+    (check (handler-case (progn (mt:compare-and-swap (atomic-box-fixed box) 0 1) nil)
+             (error () t)))
+    (check (handler-case (progn (mt:compare-and-swap (svref vector 2) 0 1) nil)
+             (type-error () t)))
+    ;; ATOMIC-INCF and ATOMIC-DECF return the old value, and wrap around.
+    (check (eql (mt:atomic-incf (atomic-box-count box)) 4))
+    (check (eql (mt:atomic-decf (svref vector 1) 5) 3))
+    (check (eql (svref vector 1) -2))
+    (setf (car cons) most-positive-fixnum)
+    (check (eql (mt:atomic-incf (car cons)) most-positive-fixnum))
+    (check (eql (car cons) most-negative-fixnum))
+    (check (eql (mt:atomic-incf (symbol-value '*atomic-count*) 3) 0))
+    (setq *atomic-count* 0)
+    ;; Threads incrementing one place lose no update.
+    (setf (atomic-box-count box) 0)
+    (mapc 'mt:join-thread
+          (loop :repeat 4
+                :collect (mt:make-thread (lambda ()
+                                           (dotimes (i 1000)
+                                             (mt:atomic-incf (atomic-box-count box)))))))
+    (check (eql (atomic-box-count box) 4000))))

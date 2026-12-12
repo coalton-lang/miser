@@ -1,0 +1,88 @@
+@echo off
+rem build.bat -- Build the Miser VM and its tests on Windows.
+rem
+rem   build.bat [msvc^|clang-cl] [test^|bench^|release-world^|release^|ansi-test] [ANSI prefixes...]
+rem
+rem build\miser-vm.exe is the bare VM; release-world also builds the release
+rem world, build\miser.mir, and release the miser executable, build\miser.exe,
+rem the bare VM with the release world in it (docs/vm.md section 8).
+rem
+rem Run from a Visual Studio developer command prompt, or let this
+rem script find vcvars64.bat with vswhere. Nothing here is required:
+rem the VM builds with one compiler command (docs/design.md 12.3).
+
+setlocal enabledelayedexpansion
+set TOOL=%1
+if "%TOOL%"=="" set TOOL=msvc
+
+where cl >nul 2>nul
+if errorlevel 1 (
+  for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VSDIR=%%i
+  if "!VSDIR!"=="" (
+    echo build.bat: cannot find Visual Studio
+    exit /b 1
+  )
+  if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
+    call "!VSDIR!\VC\Auxiliary\Build\vcvarsarm64.bat" >nul
+  ) else (
+    call "!VSDIR!\VC\Auxiliary\Build\vcvars64.bat" >nul
+  )
+)
+
+if /i "%TOOL%"=="msvc" (
+  set CC=cl
+  set FLAGS=/nologo /std:c11 /experimental:c11atomics /W4 /WX /O2 /MT
+) else if /i "%TOOL%"=="clang-cl" (
+  set CC=clang-cl
+  set FLAGS=/nologo /std:c11 /O2 /MT /W4 /WX /clang:-pedantic-errors
+) else (
+  echo build.bat: unknown toolchain %TOOL%
+  exit /b 1
+)
+rem The FFI calls a fixed table of signatures, without libffi (docs/vm.md 11).
+set FLAGS=!FLAGS! /DMISER_NO_FFI
+rem The version that the build gives Miser: the environment variable
+rem MISER_VERSION, as in set MISER_VERSION=0.1.0, which the world's build
+rem reads too, or else dev, a development build.
+if defined MISER_VERSION set FLAGS=!FLAGS! /DMISER_VERSION=\"!MISER_VERSION!\"
+set LIBS=ws2_32.lib shell32.lib
+rem A saved executable embeds this VM; do not stamp it with the link time.
+set LINKFLAGS=/link /Brepro
+
+if not exist build mkdir build
+
+set VM_SRC=
+set LIB_SRC=
+for %%f in (src\vm\*.c) do (
+  set VM_SRC=!VM_SRC! %%f
+  if /i not "%%~nxf"=="main.c" set LIB_SRC=!LIB_SRC! %%f
+)
+set TEST_SRC=
+for %%f in (tests\vm\*.c) do set TEST_SRC=!TEST_SRC! %%f
+
+%CC% %FLAGS% /Fobuild\ /Fe:build\miser-vm.exe %VM_SRC% %LIBS% %LINKFLAGS% || exit /b 1
+
+if /i "%2"=="ansi-test" (
+  sbcl --script tools\ansi-test.lisp %3 %4 %5 %6 %7 %8 %9
+  exit /b !errorlevel!
+)
+if /i "%2"=="test" (
+  %CC% %FLAGS% /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %LINKFLAGS% || exit /b 1
+  build\miser-vm.exe --version || exit /b 1
+  build\miser-test.exe || exit /b 1
+)
+if /i "%2"=="bench" (
+  %CC% %FLAGS% /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %LINKFLAGS% || exit /b 1
+  build\miser-test.exe bench || exit /b 1
+)
+set WORLD=
+if /i "%2"=="release-world" set WORLD=1
+if /i "%2"=="release" set WORLD=1
+if "%WORLD%"=="1" (
+  sbcl --script tools\build-world.lisp --release || exit /b 1
+  build\miser-vm.exe build\cold.mir || exit /b 1
+)
+if /i "%2"=="release" (
+  build\miser-vm.exe build\miser.mir tools\build-executable.lisp build\miser.exe build\miser.mir build\miser-vm.exe || exit /b 1
+)
+exit /b 0

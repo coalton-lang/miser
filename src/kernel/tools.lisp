@@ -1,0 +1,455 @@
+(defpackage #:miser-internal/kernel/tools
+  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
+  (:import-from #:miser-internal/conditions/debugger #:%function-name)
+  (:import-from #:miser-internal/streams/base #:output-designator)
+  (:import-from #:miser-internal/kernel/symbols
+                #:encapsulate #:encapsulation #:unencapsulate #:function-defined-p)
+  (:import-from #:miser-internal/kernel/defstruct
+                #:layout-of #:layout-slots #:slot-description-name #:slot-description-index)
+  (:import-from #:miser-internal/compiler/load #:function-debug-info)
+  (:import-from #:miser-ext #:function-lambda-list #:definition-source)
+  (:local-nicknames (#:disassembler #:miser-internal/compiler/disassemble)
+                    (#:target #:miser-internal/compiler/target)
+                    (#:mop #:miser-mop))
+  (:documentation
+   "The programming tools of the environment (chapter 25 of the standard):
+APROPOS, DESCRIBE and INSPECT, TRACE and STEP, TIME and ROOM, DISASSEMBLE,
+DRIBBLE, and ED, and FUNCTION-LAMBDA-EXPRESSION; and MISER-EXT's
+FUNCTION-LAMBDA-LIST and DEFINITION-SOURCE, which read a function's debug info.
+
+The build loads this file after CLOS, so that it can give DESCRIBE-OBJECT a
+method for every object, and after the compiler, whose disassembler decodes
+the bytecode that DISASSEMBLE prints. TRACE encapsulates a function
+(src/kernel/symbols.lisp), so FDEFINITION still returns the traced definition
+and DEFMETHOD can add methods to a traced generic function. Miser keeps no
+source of functions and has no stepper, inspector, or editor of its own: STEP
+runs its form, INSPECT describes its object, and ED signals an error."))
+
+(in-package #:miser-internal/kernel/tools)
+
+;;;; Apropos
+
+(defun apropos-list (string &optional package)
+  "Return the symbols whose names contain STRING, a string designator, ignoring
+case: those accessible in PACKAGE, or if it is NIL, those in any package."
+  (let ((string (string string))
+        (seen (make-hash-table :test 'eq))
+        (result '()))
+    (flet ((visit (symbol)
+             (when (and (not (gethash symbol seen))
+                        (search string (symbol-name symbol) :test 'char-equal))
+               (setf (gethash symbol seen) t)
+               (push symbol result))))
+      (cond (package (do-symbols (symbol package) (visit symbol)))
+            (t (do-all-symbols (symbol) (visit symbol)))))
+    result))
+
+(defun apropos (string &optional package)
+  "Print the symbols that APROPOS-LIST returns, with what they name, and return
+no values."
+  (dolist (symbol (sort (apropos-list string package) 'string< :key 'symbol-name))
+    (fresh-line)
+    (prin1 symbol)
+    (when (boundp symbol)
+      (write-string (cond ((constantp symbol) " (constant)") (t " (variable)"))))
+    (when (fboundp symbol)
+      (write-string (cond ((special-operator-p symbol) " (special operator)")
+                          ((macro-function symbol) " (macro)")
+                          (t " (function)"))))
+    (terpri))
+  (values))
+
+;;;; Describe and inspect
+
+(defun describe (object &optional stream)
+  "Print a description of OBJECT to STREAM, an output stream designator, by
+DESCRIBE-OBJECT, and return no values."
+  (let ((stream (output-designator stream)))
+    (fresh-line stream)
+    (describe-object object stream)
+    (fresh-line stream)
+    (values)))
+
+(defun inspect (object)
+  "Describe OBJECT to *STANDARD-OUTPUT*; Miser has no interactive inspector."
+  (describe object)
+  (values))
+
+(defun %implementation-package-p (package)
+  "True if PACKAGE is one of Miser's implementation packages, whose names start
+with MISER-INTERNAL/."
+  (let ((name (package-name package)))
+    (and name (> (length name) 15) (string= name "MISER-INTERNAL/" :end1 15))))
+
+(defun %public-properties (plist)
+  "Return the properties of PLIST other than those that Miser keeps for itself,
+which are under indicators whose home is an implementation package."
+  (let ((result '()))
+    (do ((tail plist (cddr tail)))
+        ((atom tail) (nreverse result))
+      (let ((indicator (car tail)))
+        (unless (and (symbolp indicator)
+                     (symbol-package indicator)
+                     (%implementation-package-p (symbol-package indicator)))
+          (push indicator result)
+          (push (cadr tail) result))))))
+
+(defun %lambda-list-package (lambda-list)
+  "Return the home package of the first symbol in LAMBDA-LIST outside
+COMMON-LISP and KEYWORD, or NIL. Printed from there, the lambda list's
+parameters need no package prefixes."
+  (labels ((walk (tree)
+             (cond ((consp tree) (or (walk (car tree)) (walk (cdr tree))))
+                   ((and tree (symbolp tree) (symbol-package tree)
+                         (not (member (package-name (symbol-package tree))
+                                      '("COMMON-LISP" "KEYWORD")
+                                      :test 'string=)))
+                    (symbol-package tree))
+                   (t nil))))
+    (walk lambda-list)))
+
+(defun %describe-function (function stream)
+  "Print the lambda list of FUNCTION, a function or a function name, and the file
+that defines it, if they are known."
+  (multiple-value-bind (lambda-list known) (function-lambda-list function)
+    (when known
+      (let ((*package* (or (%lambda-list-package lambda-list) *package*))
+            (*print-gensym* nil))
+        (format stream "  Lambda list: ~S~%" lambda-list))))
+  (let ((file (definition-source function)))
+    (when file
+      (format stream "  Source file: ~A~%" file))))
+
+(defun %write-documentation (label text stream)
+  "Print LABEL on a line, and then each line of the docstring TEXT indented
+under it."
+  (format stream "  ~A:~%" label)
+  (do ((start 0 (+ end 1))
+       (end (position #\Newline text) (position #\Newline text :start (+ end 1))))
+      ((null end) (format stream "    ~A~%" (subseq text start)))
+    (format stream "    ~A~%" (subseq text start end))))
+
+(defun %describe-symbol (symbol stream)
+  (format stream "  Package: ~S~%" (symbol-package symbol))
+  (when (boundp symbol)
+    (format stream "  ~A: ~S~%" (cond ((constantp symbol) "Constant") (t "Value"))
+            (symbol-value symbol)))
+  (when (fboundp symbol)
+    (format stream "  ~A~%" (cond ((special-operator-p symbol) "Special operator")
+                                  ((macro-function symbol) "Macro")
+                                  ((typep (fdefinition symbol) 'generic-function)
+                                   "Generic function")
+                                  (t "Function")))
+    (%describe-function symbol stream))
+  (dolist (type '(variable function type))
+    (let ((documentation (documentation symbol type)))
+      (when documentation
+        (%write-documentation (format nil "~A documentation" (string-capitalize (symbol-name type)))
+                              documentation stream))))
+  (let ((plist (%public-properties (symbol-plist symbol))))
+    (when plist
+      (format stream "  Property list: ~S~%" plist))))
+
+(defun %describe-package (package stream)
+  (let ((internal 0)
+        (external '()))
+    (do-symbols (symbol package)
+      (when (eq (nth-value 1 (find-symbol (symbol-name symbol) package)) ':internal)
+        (setq internal (+ internal 1))))
+    (do-external-symbols (symbol package)
+      (push (symbol-name symbol) external))
+    (format stream "  Nicknames: ~S~%  Uses: ~S~%  Used by: ~S~%  ~D internal and ~D external symbols~%"
+            (package-nicknames package)
+            (mapcar 'package-name (package-use-list package))
+            (mapcar 'package-name (package-used-by-list package))
+            internal (length external))
+    (when (documentation package t)
+      (%write-documentation "Documentation" (documentation package t) stream))
+    (when external
+      (format stream "  External symbols:")
+      (let ((column 80))
+        (dolist (name (sort external 'string<))
+          (when (> (+ column 1 (length name)) 78)
+            (format stream "~%   ")
+            (setq column 3))
+          (format stream " ~A" name)
+          (setq column (+ column 1 (length name)))))
+      (terpri stream))))
+
+(defmethod describe-object ((object t) stream)
+  (format stream "~S~%  Type: ~S~%" object (type-of object))
+  (typecase object
+    (symbol (%describe-symbol object stream))
+    (package (%describe-package object stream))
+    (function
+     (format stream "  Name: ~S~%" (%function-name object))
+     (%describe-function object stream)
+     (when (documentation object t)
+       (%write-documentation "Documentation" (documentation object t) stream)))
+    (hash-table
+     (format stream "  Test: ~S~%  Count: ~D~%" (hash-table-test object) (hash-table-count object)))
+    (array
+     (format stream "  Dimensions: ~S~%  Element type: ~S~%"
+             (array-dimensions object) (array-element-type object))
+     (when (array-has-fill-pointer-p object)
+       (format stream "  Fill pointer: ~D~%" (fill-pointer object))))
+    (character
+     (format stream "  Code: ~D~%  Name: ~S~%" (char-code object) (char-name object)))
+    (cons
+     (let ((length (list-length object)))
+       (cond (length (format stream "  A list of length ~D~%" length))
+             (t (format stream "  A circular list~%")))))
+    (otherwise
+     (let ((layout (layout-of object)))
+       (when layout
+         (dolist (slot (layout-slots layout))
+           (format stream "  ~S: ~S~%" (slot-description-name slot)
+                   (%object-ref-x object (+ (slot-description-index slot) 2)))))))))
+
+;;;; Trace and step
+
+(defvar *traced* '()
+  "The traced function names, each with the encapsulation that traces it, most
+recently traced first.")
+
+(defvar *trace-depth* 0
+  "The number of traced calls in progress.")
+
+(defvar *trace-printing* nil
+  "True while a traced call is printed, so that the functions that print do
+not print their own calls.")
+
+(defun %print-trace (depth control &rest arguments)
+  "Print to *TRACE-OUTPUT* a line for a traced call at DEPTH: FORMAT's CONTROL
+with ARGUMENTS."
+  (let ((*trace-printing* t)
+        (stream *trace-output*))
+    (fresh-line stream)
+    (dotimes (i (min depth 20))
+      (write-string "  " stream))
+    (format stream "~D: " depth)
+    (apply 'format stream control arguments)
+    (terpri stream)))
+
+(defun %call-traced (name definition arguments)
+  (cond (*trace-printing* (apply definition arguments))
+        (t (let ((depth *trace-depth*))
+             (%print-trace depth "~S" (cons name arguments))
+             (let ((values (let ((*trace-depth* (+ depth 1)))
+                             (multiple-value-list (apply definition arguments)))))
+               (%print-trace depth "~S returned~{ ~S~}" name values)
+               (values-list values))))))
+
+(defun %traced-names ()
+  "Forget the traced functions that have been redefined since, and return the
+names of the others, in the order they were traced."
+  (setq *traced* (remove-if-not (lambda (entry) (eq (encapsulation (car entry)) (cdr entry)))
+                                *traced*))
+  (reverse (mapcar 'car *traced*)))
+
+(defun %trace (names)
+  (dolist (name names)
+    (cond ((member name (%traced-names) :test 'equal)
+           (warn "~S is already traced." name))
+          ((or (not (fboundp name))
+               (and (symbolp name) (or (special-operator-p name) (macro-function name))))
+           (warn "~S does not name a function, so it is not traced." name))
+          (t (let* ((definition (fdefinition name))
+                    (encapsulation (lambda (&rest arguments)
+                                     (%call-traced name definition arguments))))
+               (encapsulate name encapsulation)
+               (push (cons name encapsulation) *traced*)))))
+  (%traced-names))
+
+(defmacro trace (&rest names)
+  "Print each call of the functions NAMES, with its arguments, and its values to
+*TRACE-OUTPUT*. Return the names of the traced functions."
+  `(%trace ',names))
+
+(defun %untrace (names)
+  (let ((traced (%traced-names)))
+    (dolist (name names)
+      (unless (member name traced :test 'equal)
+        (warn "~S is not traced." name)))
+    (dolist (entry *traced*)
+      (when (or (null names) (member (car entry) names :test 'equal))
+        (unencapsulate (car entry) (cdr entry))))
+    (setq *traced* (remove-if (lambda (entry) (or (null names) (member (car entry) names :test 'equal)))
+                              *traced*))
+    nil))
+
+(defmacro untrace (&rest names)
+  "Stop tracing the functions NAMES, or all of them if there are none."
+  `(%untrace ',names))
+
+(defmacro step (form)
+  "Evaluate FORM and return its values. Miser has no stepper, so FORM runs
+without stopping."
+  form)
+
+;;;; Time and room
+
+(defmacro time (form)
+  "Evaluate FORM, print the real and run time it took and the memory it
+allocated to *TRACE-OUTPUT*, and return its values."
+  `(%time (lambda () ,form)))
+
+(defun %time (function)
+  (let ((before (%primitive 'heap-statistics))
+        (real (get-internal-real-time))
+        (run (get-internal-run-time)))
+    (let* ((values (multiple-value-list (funcall function)))
+           (run (- (get-internal-run-time) run))
+           (real (- (get-internal-real-time) real))
+           (after (%primitive 'heap-statistics))
+           (unit (float internal-time-units-per-second 1d0)))
+      (format *trace-output*
+              "~&Evaluation took:~%  ~,6F seconds of real time~%  ~,6F seconds of run time~%  ~,6F seconds of GC~%  ~D bytes allocated~%  ~D GC~:P~%"
+              (/ real unit) (/ run unit)
+              (/ (- (svref after 4) (svref before 4)) unit)
+              (- (svref after 1) (svref before 1))
+              (- (svref after 3) (svref before 3)))
+      (values-list values))))
+
+(defun room (&optional (x ':default))
+  "Print how much memory is in use: the heap after the last collection and what
+has been allocated since, the memory the heap holds, and unless X is NIL, all
+that has been allocated and the time spent collecting garbage."
+  (let ((statistics (%primitive 'heap-statistics)))
+    (format t "~&~D bytes were live after the last GC, and ~D bytes have been allocated since.~%The heap holds ~D bytes.~%"
+            (svref statistics 2) (svref statistics 0) (svref statistics 5))
+    (when x
+      (format t "~D bytes have been allocated in all, and ~D GC~:P took ~,3F seconds.~%"
+              (svref statistics 1) (svref statistics 3)
+              (/ (svref statistics 4) (float internal-time-units-per-second 1d0))))
+    (values)))
+
+;;;; Functions
+
+(defun %named-function (function)
+  "Return FUNCTION if it is a function, or else the global function or the macro
+function that the function name FUNCTION names, or NIL if it names neither."
+  (cond ((functionp function) function)
+        ((function-defined-p function) (fdefinition function))
+        ((symbolp function) (%global-macro function))
+        (t nil)))
+
+(defun function-lambda-list (function)
+  "Return the lambda list of FUNCTION, a function or the name of a function or a
+macro, and true; or NIL and NIL if it is not known. The lambda list of a macro
+is the one that its DEFMACRO gave, and that of a generic function is the one
+that GENERIC-FUNCTION-LAMBDA-LIST returns. Other functions find theirs in their
+debug info, which a function compiled with a DEBUG quality of 0, or stripped
+without debug info, does not have; a parameter there whose symbol the running
+world lacks is an uninterned symbol of the same name."
+  (let ((function (%named-function function)))
+    (cond ((null function) (values nil nil))
+          ((typep function 'generic-function)
+           (values (mop:generic-function-lambda-list function) t))
+          (t (let ((info (function-debug-info function)))
+               (cond (info (values (fourth info) t))
+                     (t (values nil nil))))))))
+
+(defun definition-source (function)
+  "Return the name of the file whose compilation defined FUNCTION, a function or
+the name of a function or a macro, as COMPILE-FILE was given it, and the file
+position of the top-level form that defines it; or NIL and NIL if they are not
+known, as for a function that COMPILE or EVAL made, a generic function, or a
+function without debug info. Miser's own files are named from the top of its
+source tree, as in src/kernel/tools.lisp."
+  (let* ((function (%named-function function))
+         (info (and function (function-debug-info function))))
+    (cond ((and info (second info)) (values (second info) (third info)))
+          (t (values nil nil)))))
+
+(defun function-lambda-expression (function)
+  "Return NIL, since Miser keeps no lambda expression of FUNCTION; whether it
+might be a closure; and its name, or NIL."
+  (check-type function function)
+  (values nil
+          (/= (%type-code function) +widetag-template+)
+          (%function-name function)))
+
+(defun %constant (template index)
+  "Return constant INDEX of TEMPLATE; the constants follow its header and its
+five slots."
+  (%object-ref-x template (+ index 6)))
+
+(defun %bytecode (template)
+  "Return a vector of the bytes of TEMPLATE's bytecode."
+  (let* ((length (%byte-length template))
+         (bytes (make-array length :element-type '(unsigned-byte 8))))
+    (dotimes (i length bytes)
+      (setf (aref bytes i) (%byte-ref template i)))))
+
+(defun %print-instruction (instruction template stream)
+  "Print INSTRUCTION, (offset opcode operand...) of TEMPLATE, on a line of
+STREAM, with the constants that its operands name."
+  (destructuring-bind (offset name &rest operands) instruction
+    (format stream "~&~6D  ~A" offset (string-downcase (symbol-name name)))
+    (mapc (lambda (kind operand)
+            (format stream " ~D" operand)
+            (when (member kind '(:const :const16))
+              (format stream " ~S" (%constant template operand))))
+          (target:opcode-operands name)
+          operands)
+    (terpri stream)))
+
+(defun %disassemble (function stream)
+  (let ((code (%type-code function))
+        (*print-length* 8)
+        (*print-level* 3))
+    (cond ((= code +widetag-closure+)
+           (format stream "~&; A closure over ~D values of:~%" (%header-info function))
+           (%disassemble (%object-ref function ':closure ':template) stream))
+          ((= code +widetag-funcallable-instance+)
+           (format stream "~&; A funcallable instance that runs:~%")
+           (%disassemble (%object-ref function ':funcallable-instance ':function) stream))
+          (t (format stream "~&; ~S: a frame of ~D, ~D bytes of bytecode, ~D constants~%"
+                     (%object-ref function ':template ':name)
+                     (%object-ref function ':template ':frame-size)
+                     (%object-ref function ':template ':bytecode-length)
+                     (%header-info function))
+             ;; A stripped program without the compiler has no disassembler.
+             (cond ((fboundp 'disassembler:decode)
+                    (dolist (instruction (disassembler:decode (%bytecode function)))
+                      (%print-instruction instruction function stream)))
+                   (t (dotimes (i (%header-info function))
+                        (format stream ";   ~D: ~S~%" i (%constant function i)))))))))
+
+(defun disassemble (fn)
+  "Print the code of FN, a function, a function name, or a lambda expression,
+which is compiled first, to *STANDARD-OUTPUT*, and return NIL."
+  (%disassemble (cond ((functionp fn) fn)
+                      ((and (consp fn) (eq (car fn) 'lambda)) (compile nil fn))
+                      (t (fdefinition fn)))
+                *standard-output*)
+  nil)
+
+;;;; Dribble and ed
+
+(defvar *dribble* nil
+  "While DRIBBLE records, its file stream and the standard input and output it
+replaced.")
+
+(defun dribble (&optional pathname)
+  "Record the input and output of the interactive session in the file PATHNAME,
+appending to it; without PATHNAME, stop recording."
+  (when *dribble*
+    (destructuring-bind (file input output) *dribble*
+      (setq *standard-input* input
+            *standard-output* output
+            *dribble* nil)
+      (close file)))
+  (when pathname
+    (let ((file (open pathname :direction ':output :if-exists ':append
+                               :if-does-not-exist ':create)))
+      (setq *dribble* (list file *standard-input* *standard-output*)
+            *standard-input* (make-echo-stream *standard-input* file)
+            *standard-output* (make-broadcast-stream *standard-output* file))))
+  (values))
+
+(defun ed (&optional x)
+  "Edit X, a pathname or a function name. Miser has no editor, so ED signals an
+error."
+  (error "Miser has no editor with which to edit ~S." x))

@@ -1,0 +1,1416 @@
+(defpackage #:miser-internal/compiler/codegen
+  (:use #:cl #:miser-internal/compiler/ir)
+  (:local-nicknames (#:target #:miser-internal/compiler/target)
+                    (#:regalloc #:miser-internal/compiler/regalloc)
+                    (#:assemble #:miser-internal/compiler/assemble)
+                    (#:tape #:miser-internal/compiler/tape)
+                    (#:prim #:miser-internal/kernel/primitives))
+  (:export
+   #:lambda-template
+   #:primitive-function-p
+   #:*source-file*
+   #:*source-position*)
+  (:documentation
+   "Code generation.
+
+LAMBDA-TEMPLATE compiles an analyzed lambda-node, and the functions in it,
+into templates. Each node is compiled for one of four contexts: :effect, for
+its side effects; :value, its value in acc; :mv, all its values; and :tail,
+returning its values from the function. Calls in :tail context become tail
+calls; the body of a binding of special variables, a PROGV, a catch, an
+unwind-protect, a block or tagbody with an exit point, the first form of
+MULTIPLE-VALUE-PROG1, and arguments are not tail contexts. Primitive
+functions are open-coded.
+
+A local function that analysis chose to compile as code in its parent is
+entered by jumps that first assign its parameters. Its code follows the body
+of its FLET or LABELS if its group returns from the frame, or else takes the
+place of the group's only call from outside."))
+
+(in-package #:miser-internal/compiler/codegen)
+
+(defstruct (fstate (:constructor %make-fstate (lambda)))
+  "The state of the code generation of one function."
+  lambda
+  (code '())
+  (vregs 0)
+  (labels 0)
+  (constants (make-array 8 :adjustable t :fill-pointer 0))
+  ;; constant -> its index in CONSTANTS
+  (constant-indexes (make-hash-table :test 'eql))
+  ;; var -> (:register . vreg) or (:closed . index)
+  (locations (make-hash-table :test 'eq))
+  ;; Dynamic state around the current code, innermost first: (:bind . count),
+  ;; (:exit-point info vreg), (:catch), (:protect cleanup-node pending-vreg),
+  ;; (:progv count-vreg), or (:cleanup pending-vreg) in the cleanup of an
+  ;; unwind-protect.
+  (contours '())
+  ;; block-info or tag-info -> (context label contours), made by %EXITS
+  (exits nil)
+  ;; The lambda-node of a local function compiled as code in this function ->
+  ;; (entry-label . registers of its parameters), made by %ENTRIES
+  (entries nil))
+
+(defvar *fs* nil
+  "The fstate of the function being compiled.")
+
+(defun %emit (&rest instruction)
+  (push instruction (fstate-code *fs*)))
+
+(defun %vreg ()
+  (prog1 (fstate-vregs *fs*)
+    (incf (fstate-vregs *fs*))))
+
+(defun %acc-register ()
+  "Store acc in a new virtual register and return the register."
+  (let ((vreg (%vreg)))
+    (%emit ':sta vreg)
+    vreg))
+
+(defun %label ()
+  (incf (fstate-labels *fs*)))
+
+(defun %exits ()
+  "Return the exits table of the function being compiled, making it if needed."
+  (or (fstate-exits *fs*)
+      (setf (fstate-exits *fs*) (make-hash-table :test 'eq))))
+
+(defun %entries ()
+  "Return the entries table of the function being compiled, making it if needed."
+  (or (fstate-entries *fs*)
+      (setf (fstate-entries *fs*) (make-hash-table :test 'eq))))
+
+(defun %constant (object)
+  "Return the index of OBJECT among the constants, adding it if needed. Numbers
+and characters are the same constant when EQL, other objects when EQ."
+  (let ((table (fstate-constant-indexes *fs*)))
+    (or (gethash object table)
+        (setf (gethash object table)
+              (vector-push-extend object (fstate-constants *fs*))))))
+
+(defun %vregs (count)
+  "Return a list of COUNT fresh virtual registers."
+  (let ((vregs '()))
+    (dotimes (i count (nreverse vregs))
+      (push (%vreg) vregs))))
+
+(defun %area (count gap)
+  "Make an area of COUNT fresh virtual registers and mark where it starts."
+  (let ((area (regalloc:make-area (%vregs count) gap)))
+    (%emit ':area-start area)
+    area))
+
+;;;; Contexts
+
+(defun %single-value-done (context)
+  "Finish code that leaves one value in acc, in CONTEXT."
+  (case context
+    ((:tail) (%emit ':return))
+    ((:mv) (let ((area (%area 1 0)))
+             (%emit ':sta (first (regalloc:area-slots area)))
+             (%emit ':values area)))
+    (otherwise nil)))
+
+(defun %values-done (context)
+  "Finish code that leaves its values current, in CONTEXT."
+  (when (eq context ':tail)
+    (%emit ':return-mv)))
+
+(defun %inner-context (context)
+  "Return the context for the body of a construct that must do work after the
+body, when the construct is in CONTEXT."
+  (case context
+    ((:tail :mv) ':mv)
+    (otherwise context)))
+
+(defun %load-constant (value)
+  (cond ((null value) (%emit ':lda-nil))
+        ((eq value t) (%emit ':lda-t))
+        ((and (integerp value) (<= -128 value 127)) (%emit ':lda-fixnum value))
+        (t (%emit ':lda-const (%constant value)))))
+
+;;;; Variables
+
+(defun %location (var)
+  (or (gethash var (fstate-locations *fs*))
+      (error "No location for the variable ~S." (var-name var))))
+
+(defun %load-location (var)
+  "Load the contents of VAR's location, its value or its cell, into acc."
+  (let ((location (%location var)))
+    (case (car location)
+      ((:register) (%emit ':lda (cdr location)))
+      (otherwise (%emit ':lda-closed (cdr location))))))
+
+(defun %load-var (var)
+  "Load the value of the lexical variable VAR into acc."
+  (cond ((var-constant-function var)
+         (%emit ':lda-const (%constant (lambda-template (var-constant-function var)))))
+        (t (%load-location var)
+           (when (var-cell-p var)
+             (%emit ':cell-ref)))))
+
+(defun %bind-lexical (var)
+  "Give the lexical variable VAR a new register, and store acc, its initial
+value, there, in a new cell if VAR needs one."
+  (when (var-cell-p var)
+    (%emit ':make-cell))
+  (setf (gethash var (fstate-locations *fs*)) (cons ':register (%acc-register))))
+
+(defun %store-var (var)
+  "Store acc in the lexical variable VAR, keeping it in acc."
+  (let ((location (%location var)))
+    (cond ((not (var-cell-p var)) (%emit ':sta (cdr location)))
+          ((eq (car location) ':register) (%emit ':cell-set (cdr location)))
+          (t (let ((value (%vreg))
+                   (cell (%vreg)))
+               (%emit ':sta value)
+               (%emit ':lda-closed (cdr location))
+               (%emit ':sta cell)
+               (%emit ':lda value)
+               (%emit ':cell-set cell))))))
+
+(defun %register-of (node)
+  "Return a virtual register that holds the value of NODE, computing it into a
+new one unless NODE is a variable that is only ever bound in a register."
+  (let ((location (and (ref-node-p node)
+                       (not (var-constant-function (ref-node-var node)))
+                       (gethash (ref-node-var node) (fstate-locations *fs*)))))
+    (cond ((and location
+                (eq (car location) ':register)
+                (not (var-assigned-p (ref-node-var node))))
+           (cdr location))
+          (t (%gen node ':value)
+             (%acc-register)))))
+
+;;;; Nodes
+
+(defun %gen (node context)
+  "Generate code for NODE in CONTEXT."
+  (etypecase node
+    (constant-node
+     (unless (eq context ':effect)
+       (%load-constant (constant-node-value node))
+       (%single-value-done context)))
+    (ref-node
+     (unless (eq context ':effect)
+       (%load-var (ref-node-var node))
+       (%single-value-done context)))
+    (set-node
+     (%gen (set-node-value node) ':value)
+     (%store-var (set-node-var node))
+     (%single-value-done context))
+    (global-ref-node
+     (%emit ':lda-special (%constant (global-ref-node-symbol node)))
+     (%single-value-done context))
+    (global-set-node
+     (%gen (global-set-node-value node) ':value)
+     (%emit ':sta-special (%constant (global-set-node-symbol node)))
+     (%single-value-done context))
+    (function-node
+     (%emit ':lda-function (%constant (%function-constant (function-node-name node))))
+     (%single-value-done context))
+    (if-node (%gen-if node context))
+    (progn-node
+     (do ((forms (progn-node-forms node) (rest forms)))
+         ((null forms))
+       (%gen (first forms) (cond ((rest forms) ':effect) (t context)))))
+    (let-node (%gen-let node context))
+    (lambda-node (%gen-closure node context))
+    (call-node (%gen-call node context))
+    (apply-node (%gen-apply node context))
+    (mv-call-node (%gen-mv-call node context))
+    (mv-prog1-node (%gen-mv-prog1 node context))
+    (mv-bind-node (%gen-mv-bind node context))
+    (block-node (%gen-block node context))
+    (return-node (%gen-return node))
+    (tagbody-node (%gen-tagbody node context))
+    (go-node (%gen-go node))
+    (catch-node (%gen-catch node context))
+    (throw-node (%gen-throw node))
+    (protect-node (%gen-protect node context))
+    (progv-node (%gen-progv node context))
+    (the-node (%gen-the node context))
+    (ltv-node
+     (%emit ':lda-const (%constant (ltv-node-cell node)))
+     (%emit ':cell-ref)
+     (%single-value-done context))))
+
+(defun %global-call-p (node name count)
+  (and (call-node-p node)
+       (eq (call-node-function node) name)
+       (= (length (call-node-args node)) count)))
+
+(defun %gen-test (node false-label)
+  "Generate code that jumps to FALSE-LABEL if NODE is false."
+  (cond ((or (%global-call-p node 'not 1) (%global-call-p node 'null 1))
+         (%gen (first (call-node-args node)) ':value)
+         (%emit ':jump-if-not-nil false-label))
+        ((%global-call-p node 'eq 2)
+         (let ((first (%register-of (first (call-node-args node)))))
+           (%gen (second (call-node-args node)) ':value)
+           (%emit ':jump-if-not-eq first false-label)))
+        ((constant-node-p node)
+         (unless (constant-node-value node)
+           (%emit ':jump false-label)))
+        (t (%gen node ':value)
+           (%emit ':jump-if-nil false-label))))
+
+(defun %gen-if (node context)
+  (let ((else (%label))
+        (end (%label)))
+    (%gen-test (if-node-test node) else)
+    (%gen (if-node-then node) context)
+    (unless (eq context ':tail)
+      (%emit ':jump end))
+    (%emit ':label else)
+    (%gen (if-node-else node) context)
+    (unless (eq context ':tail)
+      (%emit ':label end))))
+
+(defun %gen-body-with-bindings (count body context)
+  "Generate BODY inside COUNT special bindings, which it then undoes."
+  (cond ((zerop count) (%gen body context))
+        (t (push (cons ':bind count) (fstate-contours *fs*))
+           (%gen body (%inner-context context))
+           (pop (fstate-contours *fs*))
+           (%unbind count)
+           (%values-done context))))
+
+(defun %unbind (count)
+  (do ((count count (- count (min count 255))))
+      ((zerop count))
+    (%emit ':unbind (min count 255))))
+
+(defun %bind-special (var vreg)
+  (%emit ':lda vreg)
+  (%emit ':bind (%constant (var-name var))))
+
+(defun %gen-let (node context)
+  (cond ((let-node-recursive-p node) (%gen-labels node context))
+        (t (let ((specials '()))
+             (mapc (lambda (var value)
+                     (cond ((or (var-constant-function var) (var-local-function var)) nil)
+                           ;; A local function that nothing refers to needs no closure.
+                           ((and (let-node-functions-p node) (not (var-referenced-p var))) nil)
+                           ((var-special-p var)
+                            (%gen value ':value)
+                            (push (cons var (%acc-register)) specials))
+                           (t (%gen value ':value)
+                              (%bind-lexical var))))
+                   (let-node-vars node) (let-node-values node))
+             (dolist (entry (reverse specials))
+               (%bind-special (car entry) (cdr entry)))
+             (cond ((let-node-functions-p node) (%gen-local-functions-body node context))
+                   (t (%gen-body-with-bindings (length specials) (let-node-body node)
+                                               context)))))))
+
+(defun %gen-labels (node context)
+  (dolist (var (let-node-vars node))
+    (unless (or (var-constant-function var) (var-local-function var))
+      (let ((vreg (%vreg)))
+        (setf (gethash var (fstate-locations *fs*)) (cons ':register vreg))
+        (when (var-cell-p var)
+          (%emit ':lda-nil)
+          (%emit ':make-cell)
+          (%emit ':sta vreg)))))
+  (mapc (lambda (var value)
+          (unless (or (var-constant-function var) (var-local-function var))
+            (%gen value ':value)
+            (%store-var var)))
+        (let-node-vars node) (let-node-values node))
+  (%gen-local-functions-body node context))
+
+;;;; Local functions compiled as code
+
+(defun %return-groups (node)
+  "Return the local groups of the functions that NODE, a let-node of FLET or
+LABELS, binds and that return from this function's frame."
+  (let ((groups '()))
+    (dolist (var (let-node-vars node) (nreverse groups))
+      (let ((lambda (var-local-function var)))
+        (when (and lambda (eq (local-group-mode (lambda-node-group lambda)) ':return))
+          (pushnew (lambda-node-group lambda) groups))))))
+
+(defun %prepare-group (group)
+  "Give each function of GROUP, a local-group, an entry label and registers for
+its parameters."
+  (dolist (lambda (local-group-lambdas group))
+    (let ((vregs '()))
+      (dolist (var (lambda-node-required lambda))
+        (let ((vreg (%vreg)))
+          (setf (gethash var (fstate-locations *fs*)) (cons ':register vreg))
+          (push vreg vregs)))
+      (setf (gethash lambda (%entries)) (cons (%label) (nreverse vregs))))))
+
+(defun %gen-member (lambda context)
+  "Generate the code of LAMBDA, a local function compiled as code in this
+function, in CONTEXT. Each entry gives a parameter that lives in a cell a new
+cell."
+  (%emit ':label (car (gethash lambda (%entries))))
+  (dolist (var (lambda-node-required lambda))
+    (when (var-cell-p var)
+      (let ((vreg (cdr (%location var))))
+        (%emit ':lda vreg)
+        (%emit ':make-cell)
+        (%emit ':sta vreg))))
+  (%gen (lambda-node-body lambda) context))
+
+(defun %gen-local-functions-body (node context)
+  "Generate the body of NODE, a let-node of FLET or LABELS, followed by the code
+of the local functions it binds that return from this function's frame. When
+NODE is not in tail position, their calls reach them through RETURN-FROM, and
+the body jumps over their code when it finishes."
+  (let ((groups (%return-groups node))
+        (end nil))
+    (mapc '%prepare-group groups)
+    (%gen (let-node-body node) context)
+    (when (and groups (not (eq context ':tail)))
+      (setq end (%label))
+      (%emit ':jump end))
+    (dolist (group groups)
+      (dolist (lambda (local-group-lambdas group))
+        (%gen-member lambda ':tail)))
+    (when end
+      (%emit ':label end))))
+
+(defun %pass-through-p (argument var)
+  "True if the node ARGUMENT passes the parameter VAR on unchanged. VAR must never
+be assigned, since a later argument could assign it before the jump, and the
+call must pass the value VAR had when ARGUMENT was evaluated."
+  (and (ref-node-p argument) (eq (ref-node-var argument) var) (not (var-assigned-p var))))
+
+(defun %assign-parameters (lambda arguments)
+  "Store the values of the nodes ARGUMENTS in the parameter registers of LAMBDA, a
+local function compiled as code, all at once: every argument is computed
+before any parameter changes."
+  (let ((stores '())
+        (moves '()))
+    (mapc (lambda (argument var vreg)
+            (unless (%pass-through-p argument var)
+              (push (cons argument vreg) stores)))
+          arguments (lambda-node-required lambda) (cdr (gethash lambda (%entries))))
+    (do ((tail (nreverse stores) (rest tail)))
+        ((null tail))
+      (%gen (car (first tail)) ':value)
+      (cond ((rest tail)
+             (let ((temporary (%vreg)))
+               (%emit ':sta temporary)
+               (push (cons temporary (cdr (first tail))) moves)))
+            (t (%emit ':sta (cdr (first tail))))))
+    (dolist (move moves)
+      (%emit ':lda (car move))
+      (%emit ':sta (cdr move)))))
+
+(defun %gen-site (group lambda arguments context)
+  "Generate the only call from outside GROUP, a call of LAMBDA with ARGUMENTS in
+CONTEXT, followed by the code of the group's functions, which continue after
+it."
+  (let ((end (%label)))
+    (%prepare-group group)
+    (%assign-parameters lambda arguments)
+    (dolist (member (cons lambda (remove lambda (local-group-lambdas group))))
+      (%gen-member member context)
+      (unless (eq context ':tail)
+        (%emit ':jump end)))
+    (%emit ':label end)))
+
+(defun %gen-jump (node context)
+  "Generate NODE, a call of a local function compiled as code in this function."
+  (let* ((lambda (var-local-function (ref-node-var (call-node-function node))))
+         (group (lambda-node-group lambda)))
+    (cond ((eq (local-group-continuation group) node)
+           (%gen-site group lambda (call-node-args node) context))
+          (t (%assign-parameters lambda (call-node-args node))
+             (%emit ':jump (car (gethash lambda (%entries))))))))
+
+(defun %gen-closure (node context)
+  (unless (eq context ':effect)
+    (let ((template (lambda-template node))
+          (free (lambda-node-free-vars node)))
+      (cond ((null free) (%emit ':lda-const (%constant template)))
+            (t (let ((area (%area (length free) 0)))
+                 (mapc (lambda (var slot)
+                         (%load-location var)
+                         (%emit ':sta slot))
+                       free (regalloc:area-slots area))
+                 (%emit ':make-closure (%constant template) area)))))
+    (%single-value-done context)))
+
+;;;; Calls
+
+(defparameter *count-limit* (1- (ash 1 (* 8 (target:operand-size ':count))))
+  "The greatest count operand, and so the most arguments or values that one
+instruction passes. Calls that pass more apply the function to a list.")
+
+(defun %fill-area (arguments gap)
+  "Make an area with GAP and store the values of the nodes ARGUMENTS in it."
+  (let ((area (%area (length arguments) gap)))
+    (mapc (lambda (argument slot)
+            (%gen argument ':value)
+            (%emit ':sta slot))
+          arguments (regalloc:area-slots area))
+    area))
+
+(defun %gen-spread-list (arguments tail)
+  "Leave in acc a fresh list of the values of the nodes ARGUMENTS, evaluated in
+order, followed by the value of the node TAIL, or by NIL if TAIL is NIL. The
+list grows from a dummy first cons as the arguments are evaluated, so that
+it takes three registers, however many ARGUMENTS there are."
+  (let ((head (%vreg))
+        (last (%vreg))
+        (value (%vreg)))
+    (%emit ':lda-nil)
+    (%emit ':sta value)
+    (%emit ':cons value)
+    (%emit ':sta head)
+    (%emit ':sta last)
+    (dolist (argument arguments)
+      (%gen argument ':value)
+      (%emit ':sta value)
+      (%emit ':lda-nil)
+      (%emit ':cons value)
+      (%emit ':set-cdr last)
+      (%emit ':sta last))
+    (when tail
+      (%gen tail ':value)
+      (%emit ':set-cdr last))
+    (%emit ':lda head)
+    (%emit ':cdr)))
+
+(defun %function-constant (name)
+  "Return the constant that names the global function NAME: NAME itself if it is
+a symbol, or else the function cell of (setf symbol)."
+  (cond ((symbolp name) name)
+        (t (function-cell name))))
+
+(defun %global-function-register (name)
+  "Load the global function NAME into a new register."
+  (%emit ':lda-function (%constant (%function-constant name)))
+  (%acc-register))
+
+(defun %function-register (node)
+  "Return a register holding the function that NODE, a call's function, denotes."
+  (cond ((and (ref-node-p node) (var-constant-function (ref-node-var node)))
+         (%load-var (ref-node-var node))
+         (%acc-register))
+        ((function-node-p node) (%global-function-register (function-node-name node)))
+        (t (%register-of node))))
+
+(defun %emit-call (context op tail-op &rest operands)
+  "Emit a call with OP, or in CONTEXT :tail a tail call with TAIL-OP. A tail call
+is followed by RETURN-MV, which runs if a trap in the tail call returns."
+  (cond ((eq context ':tail)
+         (apply '%emit tail-op operands)
+         (%emit ':return-mv))
+        (t (apply '%emit op operands))))
+
+(defun %gen-call (node context)
+  (let* ((function (call-node-function node))
+         (arguments (call-node-args node))
+         (count (length arguments))
+         (generator (%primitive function count)))
+    (cond ((call-node-jump-p node) (%gen-jump node context))
+          ((> count *count-limit*) (%gen-long-call function arguments context))
+          (generator (funcall generator arguments context))
+          ((not (node-p function))
+           (let ((area (%fill-area arguments 3)))
+             (%emit-call context ':call-global ':tail-call-global
+                         (%constant (%function-constant function)) area)))
+          (t (let* ((register (%function-register function))
+                    (area (%fill-area arguments 3)))
+               (%emit-call context ':call ':tail-call register area))))))
+
+(defun %gen-long-call (function arguments context)
+  "Generate a call of FUNCTION, a node or the name of a global function, with
+more ARGUMENTS than an instruction passes. LIST, LIST*, and VALUES use a list
+built as the arguments are evaluated, and other functions are applied to
+one."
+  (case function
+    ((list)
+     (%gen-spread-list arguments nil)
+     (%single-value-done context))
+    ((list*)
+     (%gen-spread-list (butlast arguments) (car (last arguments)))
+     (%single-value-done context))
+    ((values)
+     (case context
+       ((:effect :value) (%gen-values arguments context))
+       (otherwise
+        (%gen-spread-list arguments nil)
+        (%emit ':values-list)
+        (%values-done context))))
+    (otherwise (%gen-spread-call function arguments nil context))))
+
+(defun %gen-spread-call (function arguments tail context)
+  "Generate a call of FUNCTION, a node or the name of a global function, with
+the values of the nodes ARGUMENTS followed by the elements of the value of
+the node TAIL, or by none if TAIL is NIL, by APPLY of a list of them, which
+passes any number of arguments. As in other calls, a function node is
+evaluated first and a global function is found last."
+  (let ((early (and (node-p function) (%function-register function)))
+        (list (%vreg)))
+    (%gen-spread-list arguments tail)
+    (%emit ':sta list)
+    (let* ((register (or early (%global-function-register function)))
+           (area (%area 1 3)))
+      (%emit ':lda list)
+      (%emit ':sta (first (regalloc:area-slots area)))
+      (%emit-call context ':apply ':tail-apply register area))))
+
+(defun %gen-apply (node context)
+  (let ((arguments (apply-node-args node)))
+    (cond ((> (length arguments) *count-limit*)
+           (%gen-spread-call (apply-node-function node) (butlast arguments)
+                             (car (last arguments)) context))
+          (t (let* ((register (%function-register (apply-node-function node)))
+                    (area (%fill-area arguments 3)))
+               (%emit-call context ':apply ':tail-apply register area))))))
+
+(defun %gen-mv-call (node context)
+  (let ((function (mv-call-node-function node)))
+    (cond ((and (function-node-p function) (eq (function-node-name function) 'list))
+           (%gen (mv-call-node-form node) ':mv)
+           (%emit ':mv-list)
+           (%single-value-done context))
+          (t (let ((register (%function-register function)))
+               (%gen (mv-call-node-form node) ':mv)
+               (%emit-call context ':mv-call ':tail-mv-call register (%area 0 3)))))))
+
+(defun %call-preserving (context function)
+  "Call FUNCTION, which generates code, and keep the values that CONTEXT needs,
+current before that code, current after it."
+  (let ((saved (%vreg)))
+    (case context
+      ((:mv) (%emit ':mv-list) (%emit ':sta saved))
+      ((:value) (%emit ':sta saved)))
+    (funcall function)
+    (case context
+      ((:mv) (%emit ':lda saved) (%emit ':values-list))
+      ((:value) (%emit ':lda saved)))))
+
+(defun %gen-mv-prog1 (node context)
+  (let ((inner (%inner-context context)))
+    (%gen (mv-prog1-node-first node) inner)
+    (%call-preserving inner (lambda ()
+                              (dolist (form (mv-prog1-node-forms node))
+                                (%gen form ':effect))))
+    (%values-done context)))
+
+(defun %spread-values (count)
+  "Store the first COUNT current values, padded with NIL, in COUNT new registers
+that are not an area, and return the registers. Unlike MV-BIND, this works
+for more values than an instruction counts."
+  (let ((list (%vreg))
+        (registers '()))
+    (%emit ':mv-list)
+    (%emit ':sta list)
+    (dotimes (i count (nreverse registers))
+      (let ((register (%vreg)))
+        (%emit ':lda list)
+        (%emit ':car)
+        (%emit ':sta register)
+        (%emit ':lda list)
+        (%emit ':cdr)
+        (%emit ':sta list)
+        (push register registers)))))
+
+(defun %gen-mv-bind (node context)
+  (let ((vars (mv-bind-node-vars node))
+        (specials '()))
+    (%gen (mv-bind-node-form node) ':mv)
+    (let ((slots (cond ((> (length vars) *count-limit*) (%spread-values (length vars)))
+                       (t (let ((area (%area (length vars) 0)))
+                            (%emit ':mv-bind area)
+                            (regalloc:area-slots area))))))
+      (mapc (lambda (var slot)
+              (cond ((var-special-p var) (push (cons var slot) specials))
+                    ((var-cell-p var) (%emit ':lda slot) (%bind-lexical var))
+                    (t (setf (gethash var (fstate-locations *fs*)) (cons ':register slot)))))
+            vars slots))
+    (dolist (entry (reverse specials))
+      (%bind-special (car entry) (cdr entry)))
+    (%gen-body-with-bindings (length specials) (mv-bind-node-body node) context)))
+
+;;;; Exits
+
+(defun %gen-cleanup (cleanup pending)
+  "Generate CLEANUP, the cleanup of an unwind-protect whose pending exit is in
+the register PENDING, inside a (:CLEANUP pending) contour, so that an exit from
+it abandons it as %UNWIND says."
+  (push (list ':cleanup pending) (fstate-contours *fs*))
+  (%gen cleanup ':effect)
+  (pop (fstate-contours *fs*)))
+
+(defun %unwind (contours)
+  "Undo, for an exit within the function, the dynamic state between the current
+code and CONTOURS, a tail of the current contours: undo special bindings,
+remove exit points and catches, and run the cleanups of unwind-protects. A
+cleanup or the undoing of a PROGV's bindings can change the values. A
+cleanup ends with CLEANUP-END, as when it runs on the way out of its form,
+so that the VM's cleanup depth, which UNPROTECT raises, falls again. An exit
+from a cleanup abandons it, and the exit that it was running for: it clears
+that exit and ends the cleanup with CLEANUP-END too."
+  (do ((tail (fstate-contours *fs*) (rest tail)))
+      ((eq tail contours))
+    (let ((contour (first tail)))
+      (case (first contour)
+        ((:bind) (%unbind (rest contour)))
+        ((:exit-point) (%emit ':exit-point-end (third contour)))
+        ((:catch) (%emit ':uncatch))
+        ((:progv) (%unbind-dynamic (second contour)))
+        ((:cleanup)
+         (%emit ':lda-nil)
+         (%emit ':sta (second contour))
+         (%emit ':cleanup-end (second contour)))
+        (otherwise
+         (%emit ':unprotect)
+         (let ((saved (fstate-contours *fs*)))
+           (setf (fstate-contours *fs*) (rest tail))
+           (%gen-cleanup (second contour) (third contour))
+           (setf (fstate-contours *fs*) saved))
+         (%emit ':lda-nil)
+         (%emit ':sta (third contour))
+         (%emit ':cleanup-end (third contour)))))))
+
+(defun %unwind-clobbers-values-p (contours)
+  "True if undoing the dynamic state between the current code and CONTOURS can
+change the values: a cleanup, the end of one, or a PROGV lies between them."
+  (do ((tail (fstate-contours *fs*) (rest tail)))
+      ((eq tail contours) nil)
+    (when (member (first (first tail)) '(:protect :progv :cleanup))
+      (return t))))
+
+(defun %local-exit-state (info)
+  "Return the state of an exit to INFO, a block-info or tag-info, if INFO is in the
+current function, or NIL if the exit must go through an exit point."
+  (let ((exits (fstate-exits *fs*)))
+    (and exits (values (gethash info exits)))))
+
+(defun %token-register (token)
+  "Load the exit point token in the variable TOKEN into a new register."
+  (%load-location token)
+  (%acc-register))
+
+(defun %gen-block (node context)
+  (let ((info (block-node-block node))
+        (label (%label)))
+    (cond ((block-info-escapes-p info)
+           (let ((token (%vreg))
+                 (inner (%inner-context context)))
+             (setf (gethash (block-info-token info) (fstate-locations *fs*)) (cons ':register token))
+             (%emit ':exit-point token label)
+             (push (list ':exit-point info token) (fstate-contours *fs*))
+             (setf (gethash info (%exits)) (list inner label (fstate-contours *fs*)))
+             (%gen (block-node-body node) inner)
+             (pop (fstate-contours *fs*))
+             (%emit ':label label)
+             (%emit ':exit-point-end token)
+             (%values-done context)))
+          (t (setf (gethash info (%exits)) (list context label (fstate-contours *fs*)))
+             (%gen (block-node-body node) context)
+             (%emit ':label label)))))
+
+(defun %gen-return (node)
+  (let* ((info (return-node-block node))
+         (state (%local-exit-state info)))
+    (cond ((null state)
+           (let ((token (%token-register (block-info-token info))))
+             (%gen (return-node-value node) ':mv)
+             (%emit ':exit-to token)))
+          (t (destructuring-bind (context label contours) state
+               (let ((inner (%inner-context context)))
+                 (cond ((and (eq context ':tail) (eq contours (fstate-contours *fs*)))
+                        (%gen (return-node-value node) ':tail))
+                       (t (%gen (return-node-value node) inner)
+                          (cond ((%unwind-clobbers-values-p contours)
+                                 (%call-preserving inner (lambda () (%unwind contours))))
+                                (t (%unwind contours)))
+                          (cond ((eq context ':tail) (%emit ':return-mv))
+                                (t (%emit ':jump label)))))))))))
+
+(defun %gen-tagbody (node context)
+  (let* ((info (tagbody-node-info node))
+         (escaping (tagbody-info-escapes-p info))
+         (token (and escaping (%vreg)))
+         (dispatch (%label))
+         (end (%label)))
+    (when escaping
+      (setf (gethash (tagbody-info-token info) (fstate-locations *fs*)) (cons ':register token))
+      (%emit ':exit-point token dispatch)
+      (push (list ':exit-point info token) (fstate-contours *fs*)))
+    (dolist (tag (tagbody-info-tags info))
+      (setf (gethash tag (%exits)) (list nil (%label) (fstate-contours *fs*))))
+    (dolist (item (tagbody-node-items node))
+      (cond ((tag-info-p item) (%emit ':label (second (gethash item (%exits)))))
+            (t (%gen item ':effect))))
+    (when escaping
+      (%emit ':exit-point-end token)
+      (%emit ':jump end)
+      (%emit ':label dispatch)
+      (let ((index (%vreg))
+            (tags (sort (remove-if-not 'tag-info-escapes-p (copy-list (tagbody-info-tags info)))
+                        '< :key 'tag-info-index)))
+        (%emit ':sta index)
+        (dolist (tag tags)
+          (%load-constant (tag-info-index tag))
+          (%emit ':jump-if-eq index (second (gethash tag (%exits))))))
+      (pop (fstate-contours *fs*))
+      (%emit ':label end))
+    (%gen (make-constant-node nil) context)))
+
+(defun %gen-go (node)
+  (let* ((tag (go-node-tag node))
+         (state (%local-exit-state tag)))
+    (cond ((null state)
+           (let ((token (%token-register (tagbody-info-token (tag-info-tagbody tag)))))
+             (%load-constant (tag-info-index tag))
+             (%single-value-done ':mv)
+             (%emit ':exit-to token)))
+          (t (%unwind (third state))
+             (%emit ':jump (second state))))))
+
+(defun %gen-catch (node context)
+  (let ((tag (%register-of (catch-node-tag node)))
+        (landing (%label)))
+    (%emit ':catch tag landing)
+    (push (list ':catch) (fstate-contours *fs*))
+    (%gen (catch-node-body node) (%inner-context context))
+    (pop (fstate-contours *fs*))
+    (%emit ':label landing)
+    (%emit ':uncatch)
+    (%values-done context)))
+
+(defun %gen-throw (node)
+  (let ((tag (%register-of (throw-node-tag node))))
+    (%gen (throw-node-value node) ':mv)
+    (%emit ':throw tag)))
+
+(defun %gen-protect (node context)
+  (let ((pending (%vreg))
+        (cleanup (%label))
+        (inner (%inner-context context)))
+    (%emit ':protect pending cleanup)
+    (push (list ':protect (protect-node-cleanup node) pending) (fstate-contours *fs*))
+    (%gen (protect-node-form node) inner)
+    (pop (fstate-contours *fs*))
+    (%call-preserving inner (lambda ()
+                              (%emit ':unprotect)
+                              (%emit ':lda-nil)
+                              (%emit ':sta pending)
+                              (%emit ':label cleanup)
+                              (%gen-cleanup (protect-node-cleanup node) pending)
+                              (%emit ':cleanup-end pending)))
+    (%values-done context)))
+
+(defun %unbind-dynamic (count)
+  "Undo as many special bindings as the register COUNT says, counting it down."
+  (let ((top (%label))
+        (done (%label)))
+    (%emit ':label top)
+    (%emit ':lda-fixnum 0)
+    (%emit ':jump-if-eq count done)
+    (%emit ':unbind 1)
+    (%emit ':lda count)
+    (%emit ':add-fixnum -1)
+    (%emit ':sta count)
+    (%emit ':jump top)
+    (%emit ':label done)))
+
+(defun %gen-progv (node context)
+  "Bind each symbol to the next value, or make it unbound if the values have run
+out, counting the bindings, then run the body and undo them."
+  (let ((symbols (%vreg))
+        (values (%vreg))
+        (value (%vreg))
+        (symbol (%vreg))
+        (count (%vreg))
+        (top (%label))
+        (unbound (%label))
+        (bind (%label))
+        (body (%label))
+        (inner (%inner-context context)))
+    (%gen (progv-node-symbols node) ':value)
+    (%emit ':sta symbols)
+    (%gen (progv-node-values node) ':value)
+    (%emit ':sta values)
+    (%emit ':lda-fixnum 0)
+    (%emit ':sta count)
+    (%emit ':label top)
+    (%emit ':lda symbols)
+    (%emit ':jump-if-nil body)
+    (%emit ':lda values)
+    (%emit ':jump-if-nil unbound)
+    (%emit ':car)
+    (%emit ':sta value)
+    (%emit ':lda values)
+    (%emit ':cdr)
+    (%emit ':sta values)
+    (%emit ':jump bind)
+    (%emit ':label unbound)
+    (%load-constant (target:unbound-marker))
+    (%emit ':sta value)
+    (%emit ':label bind)
+    (%emit ':lda symbols)
+    (%emit ':car)
+    (%emit ':sta symbol)
+    (%emit ':lda symbols)
+    (%emit ':cdr)
+    (%emit ':sta symbols)
+    (%emit ':lda value)
+    (%emit ':bind-x symbol)
+    (%emit ':lda count)
+    (%emit ':add-fixnum 1)
+    (%emit ':sta count)
+    (%emit ':jump top)
+    (%emit ':label body)
+    (push (list ':progv count) (fstate-contours *fs*))
+    (%gen (progv-node-body node) inner)
+    (pop (fstate-contours *fs*))
+    (%call-preserving inner (lambda () (%unbind-dynamic count)))
+    (%values-done context)))
+
+;;;; Type checks
+
+(defun %known-type-p (node type)
+  "True if the value of NODE is known to be of TYPE by the verified-type rule:
+NODE is a variable whose declared type is verified, or a checked THE, and that
+type is TYPE or its type class is included in the type class of TYPE."
+  (let ((known (cond ((and (ref-node-p node) (var-type-verified-p (ref-node-var node)))
+                      (var-type (ref-node-var node)))
+                     ((the-node-p node) (the-node-type node))
+                     (t nil))))
+    (and known
+         (or (equal known type)
+             (let ((class (target:type-specifier-class known))
+                   (superclass (target:type-specifier-class type)))
+               (and class superclass (target:subclass-p class superclass)))))))
+
+(defun %gen-the (node context)
+  "Generate THE, which checks the primary value unless it is in tail position or
+already known to be of the type."
+  (let ((form (the-node-form node))
+        (check (the-node-check node)))
+    (cond ((or (eq context ':tail)
+               (and (not (the-node-binding-p node)) (%known-type-p form (the-node-type node))))
+           (%gen form context))
+          ((keywordp check)
+           (%gen form (cond ((eq context ':mv) ':mv) (t ':value)))
+           (%emit ':check-class (target:type-class check))
+           (unless (eq context ':mv)
+             (%single-value-done context)))
+          ((eq context ':mv)
+           (%gen form ':mv)
+           (%call-preserving ':mv (lambda ()
+                                    (%emit ':car)
+                                    (%bind-lexical (the-node-var node))
+                                    (%gen check ':effect))))
+          (t (%gen form ':value)
+             (%bind-lexical (the-node-var node))
+             (%gen check context)))))
+
+;;;; Primitives
+
+(defun %constant-argument (node)
+  (unless (constant-node-p node)
+    (error "A primitive needs a constant argument, not ~S." node))
+  (constant-node-value node))
+
+(defun %gen-unary (op)
+  (lambda (arguments context)
+    (%gen (first arguments) ':value)
+    (%emit op)
+    (%single-value-done context)))
+
+(defun %gen-binary (op)
+  (lambda (arguments context)
+    (let ((first (%register-of (first arguments))))
+      (%gen (second arguments) ':value)
+      (%emit op first)
+      (%single-value-done context))))
+
+(defun %gen-class (class)
+  (lambda (arguments context)
+    (%gen (first arguments) ':value)
+    (%emit ':typep-class (target:type-class class))
+    (%single-value-done context)))
+
+(defun %gen-comparison (op)
+  "Open-code a comparison of two or more numbers with OP, a binary instruction
+that compares a register with acc. Every argument is evaluated first. Then
+each number is compared with the next, from the last pair to the first,
+until a pair fails; the pairs before it are then compared only to check the
+types of their numbers, and the result is NIL."
+  (lambda (arguments context)
+    (let ((registers (reverse (mapcar '%register-of (butlast arguments)))))
+      (%gen (car (last arguments)) ':value)
+      (%emit op (first registers))
+      (when (rest registers)
+        (let ((end (%label))
+              (failures '()))
+          (do ((tail registers (rest tail)))
+              ((null (rest tail)))
+            (let ((failure (%label)))
+              (%emit ':jump-if-nil failure)
+              (push (cons failure tail) failures)
+              (%emit ':lda (first tail))
+              (%emit op (second tail))))
+          (%emit ':jump end)
+          (dolist (failure (nreverse failures))
+            (%emit ':label (car failure))
+            (%emit ':lda (first (cdr failure)))
+            (%emit op (second (cdr failure))))
+          (%emit ':lda-nil)
+          (%emit ':label end)))
+      (%single-value-done context))))
+
+(defun %gen-not-equal (arguments context)
+  "Open-code /= of two numbers."
+  (let ((first (%register-of (first arguments))))
+    (%gen (second arguments) ':value)
+    (%emit ':num-eq first)
+    (%emit ':not)
+    (%single-value-done context)))
+
+(defun %gen-sign-test (op)
+  "Open-code ZEROP, PLUSP, or MINUSP as the comparison OP of the number with 0."
+  (lambda (arguments context)
+    (let ((number (%register-of (first arguments))))
+      (%emit ':lda-fixnum 0)
+      (%emit op number)
+      (%single-value-done context))))
+
+(defun %reversed-comparison (op)
+  "Return the comparison of a register with acc that OP is of acc with the
+register."
+  (case op
+    ((:less) ':greater)
+    ((:greater) ':less)
+    ((:less-eq) ':greater-eq)
+    ((:greater-eq) ':less-eq)
+    (otherwise op)))
+
+(defun %gen-char-comparison (op &optional negate)
+  "Open-code a comparison of two characters as the comparison OP of their codes,
+negated if NEGATE. Both arguments are evaluated before CHAR-CODE checks that
+they are characters."
+  (lambda (arguments context)
+    (let ((first (%register-of (first arguments)))
+          (code (%vreg)))
+      (%gen (second arguments) ':value)
+      (%emit ':char-code)
+      (%emit ':sta code)
+      (%emit ':lda first)
+      (%emit ':char-code)
+      (%emit (%reversed-comparison op) code)
+      (when negate
+        (%emit ':not))
+      (%single-value-done context))))
+
+(defun %gen-atom (arguments context)
+  (%gen (first arguments) ':value)
+  (%emit ':typep-class (target:type-class ':cons))
+  (%emit ':not)
+  (%single-value-done context))
+
+(defun %gen-chain (&rest ops)
+  (lambda (arguments context)
+    (%gen (first arguments) ':value)
+    (dolist (op ops)
+      (%emit op))
+    (%single-value-done context)))
+
+(defun %gen-add-fixnum (delta)
+  (lambda (arguments context)
+    (%gen (first arguments) ':value)
+    (%emit ':add-fixnum delta)
+    (%single-value-done context)))
+
+(defun %small-constant-p (node)
+  (and (constant-node-p node)
+       (integerp (constant-node-value node))
+       (<= -128 (constant-node-value node) 127)))
+
+(defun %quiet-p (node)
+  "True if evaluating NODE has no effect and gives the same value whenever it
+happens: NODE is a constant, or a reference to a lexical variable that is
+never assigned."
+  (or (constant-node-p node)
+      (and (ref-node-p node) (not (var-assigned-p (ref-node-var node))))))
+
+(defun %gen-arithmetic (op)
+  "Open-code +, -, or * of two or more arguments as OP, a binary instruction.
+Calls with fewer arguments are full calls, because the instructions would turn
+(- 0d0) into 0d0 and (+ -0d0) into 0d0, losing the sign of the zero. Every
+argument is evaluated before the first operation, which can signal an error;
+the operations go along with the arguments only if those after the second
+are quiet, so that no one can tell."
+  (lambda (arguments context)
+    (cond ((and (null (cddr arguments)) (member op '(:add :sub))
+                (%small-constant-p (second arguments))
+                (<= -127 (constant-node-value (second arguments)) 127)
+                ;; x - 0 is not x + 0 when x is -0.0.
+                (not (and (eq op ':sub) (zerop (constant-node-value (second arguments))))))
+           (%gen (first arguments) ':value)
+           (%emit ':add-fixnum (cond ((eq op ':add) (constant-node-value (second arguments)))
+                                     (t (- (constant-node-value (second arguments))))))
+           (%single-value-done context))
+          ((every '%quiet-p (cddr arguments))
+           (let ((first (%register-of (first arguments))))
+             (%gen (second arguments) ':value)
+             (%emit op first)
+             (dolist (argument (cddr arguments))
+               (let ((accumulated (%vreg)))
+                 (%emit ':sta accumulated)
+                 (%gen argument ':value)
+                 (%emit op accumulated))))
+           (%single-value-done context))
+          (t (let ((registers (mapcar '%register-of arguments)))
+               (%emit ':lda (second registers))
+               (%emit op (first registers))
+               (dolist (register (cddr registers))
+                 (let ((accumulated (%vreg)))
+                   (%emit ':sta accumulated)
+                   (%emit ':lda register)
+                   (%emit op accumulated))))
+             (%single-value-done context)))))
+
+(defun %gen-list (arguments context)
+  (cond ((null arguments) (%gen (make-constant-node nil) context))
+        (t (let ((registers (mapcar '%register-of arguments)))
+             (%emit ':lda-nil)
+             (dolist (register (reverse registers))
+               (%emit ':cons register))
+             (%single-value-done context)))))
+
+(defun %gen-list* (arguments context)
+  (let ((registers (mapcar '%register-of (butlast arguments))))
+    (%gen (car (last arguments)) ':value)
+    (dolist (register (reverse registers))
+      (%emit ':cons register))
+    (%single-value-done context)))
+
+(defun %gen-values (arguments context)
+  (case context
+    ((:effect) (dolist (argument arguments) (%gen argument ':effect)))
+    ((:value) (cond ((null arguments) (%emit ':lda-nil))
+                    (t (let ((first (%register-of (first arguments))))
+                         (dolist (argument (rest arguments))
+                           (%gen argument ':effect))
+                         (%emit ':lda first)))))
+    (otherwise
+     (cond ((and arguments (null (rest arguments)))
+            (%gen (first arguments) ':value)
+            (%single-value-done context))
+           (t (%emit ':values (%fill-area arguments 0))
+              (%values-done context))))))
+
+(defun %gen-values-list (arguments context)
+  (%gen (first arguments) ':value)
+  (%emit ':values-list)
+  (%values-done context))
+
+(defun %gen-set-cons (op)
+  (lambda (arguments context)
+    (let ((cons (%register-of (first arguments))))
+      (%gen (second arguments) ':value)
+      (%emit op cons)
+      (%emit ':lda cons)
+      (%single-value-done context))))
+
+(defun %gen-object-ref (arguments context)
+  (let ((object (%register-of (first arguments))))
+    (%emit ':object-ref object (target:slot-index (%constant-argument (second arguments))
+                                                  (%constant-argument (third arguments))))
+    (%single-value-done context)))
+
+(defun %gen-object-set (arguments context)
+  (let ((object (%register-of (first arguments))))
+    (%gen (fourth arguments) ':value)
+    (%emit ':object-set object (target:slot-index (%constant-argument (second arguments))
+                                                  (%constant-argument (third arguments))))
+    (%single-value-done context)))
+
+(defun %gen-typep (arguments context)
+  (%gen (first arguments) ':value)
+  (%emit ':typep-class (target:type-class (%constant-argument (second arguments))))
+  (%single-value-done context))
+
+(defun %gen-struct-ref (arguments context)
+  (%gen (first arguments) ':value)
+  (%emit ':struct-ref (%constant (%constant-argument (second arguments)))
+         (%constant-argument (third arguments)))
+  (%single-value-done context))
+
+(defun %gen-struct-set (arguments context)
+  (let ((instance (%register-of (first arguments))))
+    (%gen (fourth arguments) ':value)
+    (%emit ':struct-set instance (%constant (%constant-argument (second arguments)))
+           (%constant-argument (third arguments)))
+    (%single-value-done context)))
+
+(defun %gen-struct-typep (arguments context)
+  (%gen (first arguments) ':value)
+  (%emit ':struct-typep (%constant (%constant-argument (second arguments))))
+  (%single-value-done context))
+
+(defun %gen-allocate (op)
+  (lambda (arguments context)
+    (%gen (second arguments) ':value)
+    (%emit op (target:widetag (%constant-argument (first arguments))))
+    (%single-value-done context)))
+
+(defun %gen-unboundp (arguments context)
+  (let ((object (%register-of (first arguments)))
+        (end (%label)))
+    (%emit ':lda-t)
+    (%emit ':jump-if-unbound object end)
+    (%emit ':lda-nil)
+    (%emit ':label end)
+    (%single-value-done context)))
+
+(defun %gen-unbound-marker (arguments context)
+  (declare (ignore arguments))
+  (%emit ':lda-const (%constant (target:unbound-marker)))
+  (%single-value-done context))
+
+(defun %gen-call-prim (name)
+  (lambda (arguments context)
+    (%emit ':call-prim (target:primitive name) (%fill-area arguments 0))
+    (%single-value-done context)))
+
+(defun %gen-primitive (arguments context)
+  "Open-code (prim:%primitive 'name argument...) as a call of the C primitive NAME."
+  (funcall (%gen-call-prim (%constant-argument (first arguments))) (rest arguments) context))
+
+(defun %gen-ternary (op)
+  "Open-code a store with OP, which takes the object and an index in registers and
+the value in acc."
+  (lambda (arguments context)
+    (let ((object (%register-of (first arguments)))
+          (index (%register-of (second arguments))))
+      (%gen (third arguments) ':value)
+      (%emit op object index)
+      (%single-value-done context))))
+
+(defparameter *primitives*
+  (list (list 'car 1 (%gen-unary ':car)) (list 'cdr 1 (%gen-unary ':cdr))
+        (list 'first 1 (%gen-unary ':car)) (list 'rest 1 (%gen-unary ':cdr))
+        (list 'caar 1 (%gen-chain ':car ':car)) (list 'cadr 1 (%gen-chain ':cdr ':car))
+        (list 'cdar 1 (%gen-chain ':car ':cdr)) (list 'cddr 1 (%gen-chain ':cdr ':cdr))
+        (list 'second 1 (%gen-chain ':cdr ':car))
+        (list 'third 1 (%gen-chain ':cdr ':cdr ':car))
+        (list 'not 1 (%gen-unary ':not)) (list 'null 1 (%gen-unary ':not))
+        (list 'cons 2 (%gen-binary ':cons)) (list 'eq 2 (%gen-binary ':eq))
+        (list 'eql 2 (%gen-binary ':eql))
+        (list '< '(2) (%gen-comparison ':less)) (list '> '(2) (%gen-comparison ':greater))
+        (list '<= '(2) (%gen-comparison ':less-eq)) (list '>= '(2) (%gen-comparison ':greater-eq))
+        (list '= '(2) (%gen-comparison ':num-eq)) (list '/= 2 '%gen-not-equal)
+        (list 'zerop 1 (%gen-sign-test ':num-eq)) (list 'plusp 1 (%gen-sign-test ':greater))
+        (list 'minusp 1 (%gen-sign-test ':less))
+        (list 'char= 2 (%gen-char-comparison ':num-eq))
+        (list 'char/= 2 (%gen-char-comparison ':num-eq t))
+        (list 'char< 2 (%gen-char-comparison ':less))
+        (list 'char> 2 (%gen-char-comparison ':greater))
+        (list 'char<= 2 (%gen-char-comparison ':less-eq))
+        (list 'char>= 2 (%gen-char-comparison ':greater-eq))
+        (list 'svref 2 (%gen-binary ':svref)) (list 'schar 2 (%gen-binary ':schar))
+        (list '+ '(2) (%gen-arithmetic ':add)) (list '- '(2) (%gen-arithmetic ':sub))
+        (list '* '(2) (%gen-arithmetic ':mul))
+        (list '1+ 1 (%gen-add-fixnum 1)) (list '1- 1 (%gen-add-fixnum -1))
+        (list 'consp 1 (%gen-class ':cons)) (list 'listp 1 (%gen-class ':list))
+        (list 'symbolp 1 (%gen-class ':symbol)) (list 'functionp 1 (%gen-class ':function))
+        (list 'characterp 1 (%gen-class ':character))
+        (list 'integerp 1 (%gen-class ':integer))
+        (list 'simple-vector-p 1 (%gen-class ':simple-vector))
+        (list 'simple-string-p 1 (%gen-class ':simple-string))
+        (list 'atom 1 '%gen-atom)
+        (list 'list nil '%gen-list) (list 'list* '(1) '%gen-list*)
+        (list 'values nil '%gen-values) (list 'values-list 1 '%gen-values-list)
+        (list 'rplaca 2 (%gen-set-cons ':set-car)) (list 'rplacd 2 (%gen-set-cons ':set-cdr))
+        (list 'prim:%object-ref 3 '%gen-object-ref) (list 'prim:%object-set 4 '%gen-object-set)
+        (list 'prim:%header-info 1 (%gen-unary ':header-info))
+        (list 'prim:%type-code 1 (%gen-unary ':type-code))
+        (list 'prim:%typep 2 '%gen-typep)
+        (list 'prim:%allocate 2 (%gen-allocate ':allocate))
+        (list 'prim:%allocate-vector 2 (%gen-allocate ':allocate-vector))
+        (list 'prim:%unboundp 1 '%gen-unboundp)
+        (list 'prim:%write-bytes 4 (%gen-call-prim ':write-bytes))
+        (list 'prim:%read-bytes 4 (%gen-call-prim ':read-bytes))
+        (list 'prim:%exit 1 (%gen-call-prim ':exit))
+        (list 'prim:%gc 1 (%gen-call-prim ':gc))
+        (list 'char-code 1 (%gen-unary ':char-code)) (list 'code-char 1 (%gen-unary ':code-char))
+        (list 'logand 2 (%gen-binary ':logand)) (list 'logior 2 (%gen-binary ':logior))
+        (list 'logxor 2 (%gen-binary ':logxor)) (list 'ash 2 (%gen-binary ':ash))
+        (list 'rem 2 (%gen-binary ':remainder)) (list 'prim:%quotient 2 (%gen-binary ':quotient))
+        (list 'prim:%byte-ref 2 (%gen-binary ':byte-ref))
+        (list 'prim:%byte-set 3 (%gen-ternary ':byte-set))
+        (list 'prim:%byte-length 1 (%gen-unary ':byte-length))
+        (list 'prim:%set-svref 3 (%gen-ternary ':set-svref))
+        (list 'prim:%object-ref-x 2 (%gen-binary ':object-ref-x))
+        (list 'prim:%object-set-x 3 (%gen-ternary ':object-set-x))
+        (list 'prim:%unbound-marker 0 '%gen-unbound-marker)
+        (list 'prim:%aref1 2 (%gen-binary ':aref1)) (list 'aref 2 (%gen-binary ':aref1))
+        (list 'prim:%set-aref1 3 (%gen-ternary ':set-aref1))
+        (list 'prim:%struct-ref 3 '%gen-struct-ref)
+        (list 'prim:%struct-set 4 '%gen-struct-set)
+        (list 'prim:%struct-typep 2 '%gen-struct-typep)
+        (list 'prim:%primitive '(1) '%gen-primitive))
+  "Open-coded functions, as (name arity generator). An arity of NIL means any
+number of arguments, and (n) at least n.")
+
+(defparameter *primitive-buckets*
+  (let ((buckets (make-array 64 :initial-element '())))
+    (dolist (entry (reverse *primitives*) buckets)
+      (push entry (svref buckets (logand (target:symbol-hash (first entry)) 63)))))
+  "The entries of *PRIMITIVES* by the TARGET:SYMBOL-HASH of their names, for
+%PRIMITIVE, which code generation calls for every call of a global function.")
+
+(defun %primitive (name count)
+  "Return the generator that open-codes a call of NAME with COUNT arguments, or NIL."
+  (let ((entry (and (symbolp name)
+                    (do ((tail (svref *primitive-buckets* (logand (target:symbol-hash name) 63))
+                               (rest tail)))
+                        ((or (null tail) (eq (first (first tail)) name)) (first tail))))))
+    (and entry
+         (let ((arity (second entry)))
+           (cond ((null arity) t)
+                 ((consp arity) (>= count (first arity)))
+                 (t (= count arity))))
+         (third entry))))
+
+(defun primitive-function-p (name count)
+  "True if a call of NAME with COUNT arguments is open-coded."
+  (and (%primitive name count) t))
+
+;;;; Functions
+
+(defun %constant-default-p (default supplied)
+  (and (null supplied) (constant-node-p default)))
+
+(defun %descriptor-default (default supplied)
+  (cond ((%constant-default-p default supplied) (constant-node-value default))
+        (t (target:unbound-marker))))
+
+(defun %optional-default (entry)
+  (destructuring-bind (var default supplied) entry
+    (declare (ignore var))
+    (%descriptor-default default supplied)))
+
+(defun %key-defaults (entry)
+  (destructuring-bind (keyword var default supplied) entry
+    (declare (ignore var))
+    (list keyword (%descriptor-default default supplied))))
+
+(defun %descriptor (node)
+  "Return the ENTRY descriptor of NODE's lambda list."
+  (let ((items (append (list (length (lambda-node-required node))
+                             (length (lambda-node-optional node))
+                             (and (lambda-node-rest node) t)
+                             (lambda-node-key-p node)
+                             (lambda-node-allow-other-keys-p node))
+                       (mapcar '%optional-default (lambda-node-optional node))
+                       (mapcan '%key-defaults (lambda-node-keys node)))))
+    (make-array (length items) :initial-contents items)))
+
+(defun %finish-parameter (var)
+  "Bind VAR, a parameter whose register holds its value, as a special variable or
+put it in a cell if needed. Return the number of special bindings made."
+  (let ((vreg (cdr (%location var))))
+    (cond ((var-special-p var) (%bind-special var vreg) 1)
+          ((var-cell-p var) (%emit ':lda vreg) (%emit ':make-cell) (%emit ':sta vreg) 0)
+          (t 0))))
+
+(defun %default (var default supplied)
+  "Compute the default of the optional or key parameter VAR if it is missing, and
+set its supplied-p variable SUPPLIED. Return the number of special bindings."
+  (let ((vreg (cdr (%location var))))
+    (cond ((%constant-default-p default supplied) 0)
+          (t (let ((missing (%label))
+                   (done (%label))
+                   (flag (and supplied (%vreg))))
+               (when supplied
+                 (setf (gethash supplied (fstate-locations *fs*)) (cons ':register flag)))
+               (%emit ':jump-if-unbound vreg missing)
+               (when supplied
+                 (%emit ':lda-t)
+                 (%emit ':sta flag))
+               (%emit ':jump done)
+               (%emit ':label missing)
+               (%gen default ':value)
+               (%emit ':sta vreg)
+               (when supplied
+                 (%emit ':lda-nil)
+                 (%emit ':sta flag))
+               (%emit ':label done)
+               (cond (supplied (%finish-parameter supplied))
+                     (t 0)))))))
+
+(defun %prologue (node)
+  "Generate the entry of NODE and bind its parameters. Return the number of
+special bindings made."
+  (let* ((optional (lambda-node-optional node))
+         (keys (lambda-node-keys node))
+         (rest (lambda-node-rest node))
+         (parameters (append (lambda-node-required node) (mapcar 'first optional)
+                             (and rest (list rest)) (mapcar 'second keys)))
+         (specials 0)
+         (vreg 0))
+    (dolist (var parameters)
+      (setf (gethash var (fstate-locations *fs*)) (cons ':register vreg))
+      (incf vreg))
+    (setf (fstate-vregs *fs*) (length parameters))
+    (let ((index 0))
+      (dolist (var (lambda-node-free-vars node))
+        (setf (gethash var (fstate-locations *fs*)) (cons ':closed index))
+        (incf index)))
+    (cond ((and (null optional) (null rest) (not (lambda-node-key-p node))
+                (<= (length parameters) *count-limit*))
+           (%emit ':entry-exact (length parameters)))
+          (t (%emit ':entry (%constant (%descriptor node)))))
+    (dolist (var (lambda-node-required node))
+      (incf specials (%finish-parameter var)))
+    (dolist (entry optional)
+      (destructuring-bind (var default supplied) entry
+        (incf specials (%default var default supplied))
+        (incf specials (%finish-parameter var))))
+    (when rest
+      (incf specials (%finish-parameter rest)))
+    (dolist (entry keys)
+      (destructuring-bind (keyword var default supplied) entry
+        (declare (ignore keyword))
+        (incf specials (%default var default supplied))
+        (incf specials (%finish-parameter var))))
+    (values specials (length parameters))))
+
+(defun %compile-function (node template)
+  "Compile the lambda-node NODE into TEMPLATE."
+  (let ((*fs* (%make-fstate node)))
+    (multiple-value-bind (specials parameter-count) (%prologue node)
+      (%gen-body-with-bindings specials (lambda-node-body node) ':tail)
+      (multiple-value-bind (code frame-size)
+          (regalloc:allocate-registers (reverse (fstate-code *fs*)) (fstate-vregs *fs*)
+                                       parameter-count)
+        (assemble:assemble template code frame-size (subseq (fstate-constants *fs*) 0))))))
+
+(defvar *source-file* nil
+  "The name of the source file being compiled, for debug info, or NIL.")
+
+(defvar *source-position* nil
+  "The file position of the top-level form being compiled, or NIL.")
+
+(defun lambda-template (node)
+  "Return the template of the analyzed lambda-node NODE, compiling it first if
+needed. Unless NODE's DEBUG quality is 0, the template gets a debug info record
+with its name, the source file and position of the top-level form, its lambda
+list, and its docstring."
+  (or (lambda-node-template node)
+      (let ((template (assemble:make-template (lambda-node-name node))))
+        (setf (lambda-node-template node) template)
+        (%compile-function node template)
+        (when (plusp (lambda-node-debug node))
+          (setf (assemble:template-debug-info template)
+                (tape:encode-debug-info (lambda-node-name node) *source-file* *source-position*
+                                        (lambda-node-lambda-list node)
+                                        (lambda-node-documentation node))))
+        template)))

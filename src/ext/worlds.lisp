@@ -1,0 +1,255 @@
+(defpackage #:miser-internal/ext/worlds
+  (:use #:cl)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%exit)
+  (:import-from #:miser-internal/pathnames/pathnames #:native-namestring)
+  (:import-from #:miser-internal/streams/streams #:flush-standard-streams)
+  (:import-from #:miser-internal/kernel/system
+                #:*other-threads-hook* #:*system-init-functions* #:*system-save-functions*)
+  (:import-from #:miser-internal/kernel/repl #:%interact)
+  (:import-from #:miser-internal/ext/executables #:write-program)
+  (:import-from #:miser-internal/ext/stripping
+                #:plan-stripping #:plan-keeps-p #:stripping-destroys-p #:check-plan #:strip)
+  (:import-from #:miser-exe
+                #:save-the-world #:world-pathname #:world-save-error #:save-executable #:run-world
+                #:world-run-error #:*save-hooks*)
+  (:import-from #:miser-sys #:*init-hooks* #:*exit-hooks*)
+  (:documentation
+   "Saving the running world: SAVE-THE-WORLD writes a world file, and
+SAVE-EXECUTABLE an executable that holds a VM and the world's image. Either
+can strip the world first, at a level from 0 to 4. RUN-WORLD replaces the
+running world with another."))
+
+(in-package #:miser-internal/ext/worlds)
+
+(define-condition world-save-error (simple-error) ()
+  (:documentation "Signaled by SAVE-THE-WORLD and SAVE-EXECUTABLE when they cannot save a
+world, because other threads run or the file cannot be written, or should not,
+because stripping removes the compiler that a generic function may need, which
+the CONTINUE restart ignores. The program can go on, unless the world was
+stripped."))
+
+(define-condition world-run-error (simple-error) ()
+  (:documentation "Signaled by RUN-WORLD when it cannot run a world, because other threads
+run, or the VM cannot run it: the file is missing, is not a world, or was
+built for another VM. The program goes on as it was, unless the error comes
+after the exit hooks ran."))
+
+(defun world-pathname (file-path)
+  "Return the pathname that SAVE-THE-WORLD saves a world to for FILE-PATH, a
+pathname designator: FILE-PATH, with the type mir if it has none."
+  (merge-pathnames file-path (make-pathname :type "mir")))
+
+(defun %check-stack-size (control-stack-size)
+  "Return CONTROL-STACK-SIZE, which must be NIL or a number of megabytes."
+  (unless (or (null control-stack-size)
+              (and (integerp control-stack-size) (< 0 control-stack-size (expt 2 20))))
+    (error 'type-error :datum control-stack-size :expected-type '(or null (integer 1 (1048576)))))
+  control-stack-size)
+
+(defun %executable-path ()
+  "Return the native namestring of the running VM's file."
+  (let ((path (%primitive 'os-executable-path)))
+    (unless (stringp path)
+      (error "The VM's file cannot be found: ~A" (%primitive 'os-error-message path)))
+    path))
+
+(defun %write-program (name toplevel control-stack-size writer runtime strip-symbols)
+  "Write a program whose native namestring is NAME: the VM of the executable
+whose native namestring is RUNTIME, without its symbol table if STRIP-SYMBOLS
+is true, with an image that WRITER writes, whose program calls TOPLEVEL with
+CONTROL-STACK-SIZE megabytes of control stack. Return NIL, or why it could
+not be written."
+  (let ((image (format nil "~A.~D.image" name (%primitive 'os-real-time))))
+    (or (funcall writer image toplevel control-stack-size)
+        (unwind-protect
+             (handler-case (progn (write-program name image runtime
+                                                 :strip-symbols strip-symbols)
+                                  nil)
+               (error (condition) (princ-to-string condition)))
+          (%primitive 'os-delete-file image)))))
+
+(defun %call-hooks (hooks)
+  (dolist (hook hooks)
+    (funcall hook)))
+
+(defun %write-hooks (label hooks)
+  "Write LABEL and the names of HOOKS, or none, to the standard output."
+  (write-string label)
+  (cond ((null hooks) (write-string "none"))
+        (t (prin1 (car hooks))
+           (dolist (hook (cdr hooks))
+             (write-string ", ")
+             (prin1 hook)))))
+
+(defun %save (pathname toplevel plan &key exit run-hooks verbose runtime control-stack-size)
+  "Save the world to PATHNAME, an executable with the VM of the executable
+whose native namestring is RUNTIME if there is one, else a world file, as
+SAVE-THE-WORLD does, stripped as PLAN says."
+  (let* ((start (get-internal-real-time))
+         (name (native-namestring pathname))
+         (others (and *other-threads-hook* (funcall *other-threads-hook*)))
+         (save-hooks (and run-hooks *save-hooks*))
+         (init-hooks '()))
+    (when (and (stripping-destroys-p plan) (not exit))
+      (error "The world ~A cannot be stripped without EXIT true, since stripping ~
+              leaves the program unable to go on."
+             name))
+    (when others
+      (error 'world-save-error
+             :format-control "The world ~A cannot be saved while other threads run: ~{~S~^, ~}"
+             :format-arguments (list name others)))
+    (check-plan plan)
+    (%call-hooks save-hooks)
+    (%call-hooks *system-save-functions*)
+    (let ((writer (strip plan toplevel)))
+      (finish-output *standard-output*)
+      (finish-output *error-output*)
+      (flush-standard-streams)
+      (let ((problem (cond (runtime (%write-program name toplevel control-stack-size
+                                                    writer runtime
+                                                    (not (plan-keeps-p plan ':debug-info))))
+                           (t (funcall writer name toplevel control-stack-size)))))
+        (when (or problem (not exit))
+          (%call-hooks *system-init-functions*)
+          (when run-hooks
+            (setq init-hooks *init-hooks*)
+            (%call-hooks init-hooks)))
+        (when problem
+          (error 'world-save-error :format-control "The world ~A cannot be saved: ~A"
+                                   :format-arguments (list name problem)))))
+    (let ((truename (truename pathname)))
+      (when verbose
+        (format t "~&; saved world ~A (~:D bytes) in ~,2F sec; "
+                (native-namestring truename) (svref (%primitive 'os-stat name) 1)
+                (/ (- (get-internal-real-time) start) (float internal-time-units-per-second)))
+        (cond ((not run-hooks) (write-string "ran no hooks"))
+              (t (%write-hooks "ran save hooks: " save-hooks)
+                 (unless exit
+                   (%write-hooks "; init hooks: " init-hooks))))
+        (terpri))
+      (cond (exit (finish-output *standard-output*)
+                  (flush-standard-streams)
+                  (%exit 0))
+            (t truename)))))
+
+(defun save-the-world (file-path &rest options
+                       &key (exit nil) (run-hooks t) (verbose nil) (toplevel '%interact) (level 0)
+                         control-stack-size
+                       &allow-other-keys)
+  "Save the objects that the program can reach as a world named by FILE-PATH,
+which gets the type mir if it has none (WORLD-PATHNAME). If EXIT is true, then
+exit with status 0; otherwise return the world's truename, and the program
+goes on. The world starts by setting up the process, which calls *INIT-HOOKS*,
+and then calls TOPLEVEL, a function of no arguments, which runs the REPL by
+default; it exits when TOPLEVEL returns or EXIT is called. Its main thread
+gets a control stack of CONTROL-STACK-SIZE megabytes, or of 224 megabytes if
+that is NIL. Finalizers registered with :DONT-SAVE are not saved.
+
+LEVEL, from 0 to 4, strips the world of what a program may not need first:
+level 1 removes docstrings; level 2 also the compiler, except for loading
+tapes, the interactive debugger, so that an unhandled error is reported and
+the program exits, debug info, and MISER-EXE; and levels 3 and 4 also Miser's
+implementation packages, symbols that nothing refers to, packages left with no
+symbols of their own, the classes, condition types, and generic functions that
+nothing refers to but each other, and the methods and pretty-printer entries
+for classes and EQL specializers that nothing else refers to.
+Each feature that DEFINE-EXECUTABLE-FEATURE defines has an option, :KEEP-
+followed by its name, which keeps the feature if true and removes it if false,
+whatever the level: :KEEP-DOCUMENTATION, :KEEP-COMPILER, which KEEP-EVAL also
+sets, :KEEP-DEBUGGER, :KEEP-DEBUG-INFO, and :KEEP-EXE. The world leaves out
+the cold section, which holds the debug info and docstrings of compiled
+functions, if it loses both. At level 3, KEEP-PACKAGES, KEEP-SYMBOLS,
+KEEP-FUNCTIONS, and KEEP-CLASSES, lists of names or T for all of a kind, keep
+packages, and symbols that nothing refers to, and KEEP-ALL-METHODS, if true,
+every generic function, method, class, and condition type. DROP-PACKAGES, a
+list of package names, each of which may end in * to stand for every name that
+starts with the rest, deletes those packages, other than locked ones, KEYWORD,
+and COMMON-LISP-USER, and the definitions of their symbols, as libraries that
+the program needs only to be built; it needs level 3 or 4. REPORT names a file
+to write a summary of what was removed to, with the dropped definitions that
+the program still refers to and the number of symbols that each package keeps.
+Stripping that removes more than debug info and MISER-EXE leaves the program
+unable to go on, so it needs EXIT true, and signals an error otherwise.
+
+If RUN-HOOKS is true, call *SAVE-HOOKS* before stripping and saving, and,
+unless EXIT is true, *INIT-HOOKS* after, to redo what they undid; Miser's own
+work of saving and starting is done either way. If VERBOSE
+is true, report the world's name and size, the time saving took, and the hooks
+called.
+
+Signal WORLD-SAVE-ERROR, before calling any hook, if other threads run, or if
+stripping removes the compiler and a generic function has a method combination
+that may need it to compute an effective method, which the CONTINUE restart
+ignores, and, after calling *INIT-HOOKS* if RUN-HOOKS is true, if the file
+cannot be written. Either way, the program can go on unless it was stripped."
+  (%save (merge-pathnames (world-pathname file-path)) toplevel
+         (plan-stripping level options
+                         '(:exit :run-hooks :verbose :toplevel :level :control-stack-size))
+         :exit exit :run-hooks run-hooks :verbose verbose
+         :control-stack-size (%check-stack-size control-stack-size)))
+
+(defun %executable-name (file platform)
+  "Return FILE's pathname, with the type exe if it has none and the executable
+is for Windows: if PLATFORM, a VM's executable, has the type exe, or else if
+this is Windows."
+  (let ((pathname (pathname file)))
+    (merge-pathnames
+     (cond ((pathname-type pathname) pathname)
+           ((cond (platform (equalp (pathname-type (pathname platform)) "exe"))
+                  (t (member ':windows *features*)))
+            (make-pathname :type "exe" :defaults pathname))
+           (t pathname)))))
+
+(defun save-executable (file &rest options
+                        &key (toplevel '%interact) (level 0) platform control-stack-size
+                        &allow-other-keys)
+  "Save an executable named FILE, which gets the type exe if it has none and is
+for Windows, whose program is TOPLEVEL, a function of no arguments, which runs
+the REPL by default, stripped at LEVEL, from 0 to 4, and exit. The executable
+holds a VM, the running one's or the one in the executable PLATFORM, such as
+another platform's bare VM, without any world that it holds, and the world's
+image, and its program gets every command-line argument. CONTROL-STACK-SIZE
+and the other OPTIONS are those of SAVE-THE-WORLD: the megabytes of the main
+thread's control stack, and those that strip the world, the :KEEP- options,
+:DROP-PACKAGES, and :REPORT. Signal WORLD-SAVE-ERROR as SAVE-THE-WORLD does."
+  (%save (%executable-name file platform) toplevel
+         (plan-stripping level options '(:toplevel :level :platform :control-stack-size))
+         :exit t :run-hooks t :control-stack-size (%check-stack-size control-stack-size)
+         :runtime (cond (platform (native-namestring (merge-pathnames platform)))
+                        (t (%executable-path)))))
+
+(defun run-world (file &key arguments control-stack-size)
+  "Replace the running world with the world in FILE, a pathname designator,
+which gets the type mir if it has none and no file has its name, and run its
+program, whose command-line arguments are the strings ARGUMENTS. Its main
+thread gets a control stack of CONTROL-STACK-SIZE megabytes, or the size that
+the world records if that is NIL. Never return. Signal WORLD-RUN-ERROR, with
+the program as it was, if other threads run, if a foreign function that
+called Lisp has not returned, or if the VM cannot run the world: if it is not
+a world, is damaged, or was built for another VM. Otherwise call
+*EXIT-HOOKS* and flush the standard streams first, as exiting does."
+  (let ((name (native-namestring (merge-pathnames file)))
+        (arguments (coerce arguments 'simple-vector))
+        (others (and *other-threads-hook* (funcall *other-threads-hook*))))
+    (%check-stack-size control-stack-size)
+    (unless (every 'stringp arguments)
+      (error 'type-error :datum arguments :expected-type '(vector string)))
+    (when others
+      (error 'world-run-error
+             :format-control "The world ~A cannot be run while other threads run: ~{~S~^, ~}"
+             :format-arguments (list name others)))
+    (let ((problem (%primitive 'run-world name arguments control-stack-size nil)))
+      (when problem
+        (error 'world-run-error :format-control "The world ~A cannot be run: ~A"
+                                :format-arguments (list name problem))))
+    (%call-hooks *exit-hooks*)
+    (finish-output *standard-output*)
+    (finish-output *error-output*)
+    (flush-standard-streams)
+    ;; Release the threads that the hooks ran and that have ended.
+    (when *other-threads-hook*
+      (funcall *other-threads-hook*))
+    (error 'world-run-error
+           :format-control "The world ~A cannot be run: ~A"
+           :format-arguments (list name (%primitive 'run-world name arguments
+                                                    control-stack-size t)))))

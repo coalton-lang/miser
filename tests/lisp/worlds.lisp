@@ -1,0 +1,338 @@
+(defpackage #:miser-internal/tests/lisp/worlds
+  (:use #:cl #:miser-internal/tests/lisp/harness)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive)
+  (:import-from #:miser-internal/pathnames/pathnames #:native-namestring #:parse-native-namestring)
+  (:local-nicknames (#:ext #:miser-ext)
+                    (#:exe #:miser-exe)
+                    (#:mt #:miser-thread)
+                    (#:sys #:miser-sys))
+  (:documentation
+   "Tests of SAVE-THE-WORLD, which saves worlds in build/lisp-test-worlds/: the
+hooks it calls, the program going on after it, WORLD-SAVE-ERROR, and the
+default type, and of the saved worlds, which run on a new VM, which finds
+them by their names."))
+
+(in-package #:miser-internal/tests/lisp/worlds)
+
+(defparameter *directory* "build/lisp-test-worlds/")
+
+(defun %file (name)
+  (merge-pathnames name *directory*))
+
+(defvar *events* '()
+  "What the hooks of these tests recorded, latest first.")
+
+(defun %save-hook ()
+  (push ':save *events*))
+
+(defun %init-hook ()
+  (push ':init *events*))
+
+(defun %call-with-hooks (function)
+  "Call FUNCTION with *EVENTS* empty, and with the hooks of these tests in the
+global values of *SAVE-HOOKS* and *INIT-HOOKS*, which a world keeps."
+  (setq *events* '())
+  (push '%save-hook exe:*save-hooks*)
+  (push '%init-hook sys:*init-hooks*)
+  (unwind-protect (funcall function)
+    (setq exe:*save-hooks* (remove '%save-hook exe:*save-hooks*)
+          sys:*init-hooks* (remove '%init-hook sys:*init-hooks*))))
+
+(defun %events-toplevel ()
+  "The toplevel of a saved world: exit with status 0 if it started with the
+save hook's event and its init hook ran, 1 if only the init hook ran, and 2
+otherwise."
+  (sys:exit :code (cond ((equal *events* '(:init :save)) 0)
+                        ((equal *events* '(:init)) 1)
+                        (t 2))))
+
+(defun %failing-save-toplevel ()
+  "The toplevel of a saved world: save a world to a missing directory, with
+EXIT true, and exit with status 3 if that signals WORLD-SAVE-ERROR."
+  (handler-case (exe:save-the-world (%file "missing/world") :exit t)
+    (exe:world-save-error () (sys:exit :code 3)))
+  (sys:exit :code 4))
+
+(defun %arguments-toplevel ()
+  "The toplevel of a saved world: exit with status 0 if the program's
+arguments are --x and y, 5 if there are none, and 6 otherwise."
+  (let ((arguments (sys:program-arguments)))
+    (sys:exit :code (cond ((equal arguments '("--x" "y")) 0)
+                          ((null arguments) 5)
+                          (t 6)))))
+
+(defun %run (program &rest arguments)
+  "Run PROGRAM, a native namestring, with the strings ARGUMENTS, and return
+its exit status."
+  (sys:process-exit-code (sys:run-program (cons program arguments) :input t :output t :error t)))
+
+(defun %run-world (world)
+  "Run the world WORLD on a new VM, the running one's file, and return its
+exit status."
+  (%run (%primitive 'os-executable-path) (native-namestring world)))
+
+(deftest world-pathnames
+  (flet ((parts (file-path)
+           (let ((pathname (exe:world-pathname file-path)))
+             (list (pathname-directory pathname) (pathname-name pathname)
+                   (pathname-type pathname)))))
+    (check (equal (parts "app") '(nil "app" "mir")))
+    (check (equal (parts "dir/app") '((:relative "dir") "app" "mir")))
+    (check (equal (parts "app.mir") '(nil "app" "mir")))
+    (check (equal (parts "app.img") '(nil "app" "img")))
+    (check (equal (parts (make-pathname :name "app")) '(nil "app" "mir")))))
+
+(deftest save-and-go-on
+  ;; The save hook runs before the world is written and the init hook after,
+  ;; and the program goes on. The world starts with what the save hook did,
+  ;; and runs its init hooks.
+  (ensure-directories-exist *directory*)
+  (%call-with-hooks
+   (lambda ()
+     (let ((world (exe:save-the-world (%file "hooks") :toplevel '%events-toplevel)))
+       (check (equal *events* '(:init :save)))
+       (check (equal (pathname-type world) "mir"))
+       (check (equal world (truename (%file "hooks.mir"))))
+       (check (eql (%run-world world) 0))
+       (delete-file world)))))
+
+(deftest save-without-hooks
+  ;; Without RUN-HOOKS, no hook runs while saving, but the world still runs its
+  ;; init hooks when it starts.
+  (%call-with-hooks
+   (lambda ()
+     (let ((world (exe:save-the-world (%file "no-hooks") :run-hooks nil
+                                                         :toplevel '%events-toplevel)))
+       (check (null *events*))
+       (check (eql (%run-world world) 1))
+       (delete-file world)))))
+
+(deftest save-with-a-type-and-a-report
+  (let ((world nil))
+    (with-output-to-string (*standard-output*)
+      (setq world (exe:save-the-world (%file "typed.img") :verbose t)))
+    (check (equal (pathname-type world) "img"))
+    (check (null (probe-file (%file "typed.img.mir"))))
+    (delete-file world)))
+
+(deftest world-save-error-while-threads-run
+  ;; Nothing happens: no hook runs and no file is written.
+  (%call-with-hooks
+   (lambda ()
+     (let* ((semaphore (mt:make-semaphore))
+            (thread (mt:make-thread (lambda () (mt:wait-on-semaphore semaphore)))))
+       (unwind-protect
+            (let ((condition (handler-case (progn (exe:save-the-world (%file "threads")) nil)
+                               (exe:world-save-error (condition) condition))))
+              (check (typep condition 'exe:world-save-error))
+              (check (null *events*))
+              (check (null (probe-file (%file "threads.mir")))))
+         (mt:signal-semaphore semaphore)
+         (mt:join-thread thread))))))
+
+(deftest world-save-error-when-unwritable
+  ;; The init hooks redo what the save hooks undid before the error, and even
+  ;; with EXIT true, the program goes on, which a new world checks.
+  (%call-with-hooks
+   (lambda ()
+     (let ((condition (handler-case (progn (exe:save-the-world (%file "missing/world")) nil)
+                        (exe:world-save-error (condition) condition))))
+       (check (typep condition 'exe:world-save-error))
+       (check (equal *events* '(:init :save))))))
+  (let ((world (exe:save-the-world (%file "failing") :run-hooks nil
+                                                     :toplevel '%failing-save-toplevel)))
+    (check (eql (%run-world world) 3))
+    (delete-file world)))
+
+(deftest save-releases-ended-threads
+  ;; Saving releases the VM's threads of the threads that ended, which the
+  ;; process that goes on can still join.
+  (let ((thread (mt:make-thread (lambda () ':done))))
+    (loop :repeat 10000
+          :until (member thread miser-internal/threads/threads::*ended*)
+          :do (sleep 0.001))
+    (check (member thread miser-internal/threads/threads::*ended*))
+    (delete-file (exe:save-the-world (%file "ended")))
+    (check (null miser-internal/threads/threads::*ended*))
+    (check (eq (mt:join-thread thread) ':done))))
+
+(defun %other-toplevel ()
+  "The toplevel of a saved world: exit with status 7."
+  (sys:exit :code 7))
+
+(defun %program-name (name)
+  "Return the native namestring of the program NAME in the test directory, an
+exe file on Windows."
+  (native-namestring (%file (cond ((member ':windows *features*)
+                                   (concatenate 'string name ".exe"))
+                                  (t name)))))
+
+(defun %file-bytes (name)
+  (with-open-file (input (parse-native-namestring name) :element-type '(unsigned-byte 8))
+    (let ((bytes (make-array (file-length input) :element-type '(unsigned-byte 8))))
+      (read-sequence bytes input)
+      bytes)))
+
+(deftest sha256-digests
+  ;; The SHA-256 primitive, which signs macOS programs, hashes a range of a
+  ;; u8-vector or of a string's UTF-8 encoding.
+  (flet ((hex (bytes) (format nil "~(~{~2,'0X~}~)" (coerce bytes 'list))))
+    (check (string= (hex (%primitive 'sha256 "xabcx" 1 4))
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    (check (string= (hex (%primitive 'sha256 (make-array 0 :element-type '(unsigned-byte 8)) 0 0))
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))))
+
+(deftest worlds-and-programs-take-their-arguments
+  ;; The bare VM, which runs these tests, loads foo.mir for the name foo, and
+  ;; needs a name. A program, the VM with a world in its file, gets every
+  ;; argument, even those that the bare VM would take as its options
+  ;; (docs/vm.md section 8).
+  (let* ((vm (%primitive 'os-executable-path))
+         (named (exe:save-the-world (%file "named") :toplevel '%arguments-toplevel))
+         (program (%program-name "program")))
+    (miser-internal/ext/executables:write-program program (native-namestring named) vm)
+    (check (eql (%run vm (native-namestring (%file "named")) "--x" "y") 0))
+    (check (eql (%run vm "--x" "y") 1))
+    (check (eql (%run program "--x" "y") 0))
+    (check (eql (%run program) 5))
+    (check (eql (%run program "--control-stack-size" "16" "--x" "y") 6))
+    (check (eql (%run program "--version") 6))
+    (delete-file named)
+    (delete-file (parse-native-namestring program))))
+
+(defvar *depth* 0
+  "How deep %DIVE went.")
+
+(defun %dive ()
+  (setq *depth* (+ *depth* 1))
+  (+ 1 (%dive)))
+
+(defun %depth-toplevel ()
+  "The toplevel of a saved world: recurse until the control stack runs out,
+write how deep that was to the file that the first argument names, and exit."
+  (handler-case (%dive)
+    (sys:control-stack-exhausted () nil))
+  (with-open-file (stream (parse-native-namestring
+                           (car (sys:program-arguments)))
+                          :direction ':output :if-exists ':supersede)
+    (print *depth* stream))
+  (sys:exit :code 0))
+
+(defun %depth (program &rest arguments)
+  "Run PROGRAM with ARGUMENTS and the name of a file, to which its world writes
+how deep it recursed, and return that depth."
+  (let ((file (native-namestring (%file "depth"))))
+    (apply '%run program (append arguments (list file)))
+    (prog1 (with-open-file (stream (parse-native-namestring file)) (read stream))
+      (delete-file (parse-native-namestring file)))))
+
+(deftest worlds-record-their-stack-size
+  ;; A world records the size of its main thread's control stack; the bare
+  ;; VM's option overrides it, as does RUN-WORLD's.
+  (let* ((vm (%primitive 'os-executable-path))
+         (small (exe:save-the-world (%file "small") :toplevel '%depth-toplevel
+                                                    :control-stack-size 4))
+         (large (exe:save-the-world (%file "large") :toplevel '%depth-toplevel
+                                                    :control-stack-size 16))
+         (program (%program-name "small-program"))
+         (shallow (%depth vm (native-namestring small)))
+         (deep (%depth vm (native-namestring large))))
+    (miser-internal/ext/executables:write-program program (native-namestring small) vm)
+    (check (> deep (* 3 shallow)))
+    (check (< (abs (- (%depth program) shallow)) (floor shallow 10)))
+    (check (> (%depth vm "--control-stack-size" "16" (native-namestring small)) (* 3 shallow)))
+    (check (handler-case (progn (exe:save-the-world (%file "bad") :control-stack-size 0) nil)
+             (type-error () t)))
+    (delete-file small)
+    (delete-file large)
+    (delete-file (parse-native-namestring program))))
+
+(defun %run-world-toplevel ()
+  "The toplevel of a saved world: run the world that the first argument names,
+with the rest of the arguments, and a control stack of 16 megabytes."
+  (let ((arguments (sys:program-arguments)))
+    (exe:run-world (parse-native-namestring (car arguments)) :arguments (cdr arguments)
+                                                             :control-stack-size 16)))
+
+(defun %file-with-word (from to index word)
+  "Copy the file whose native namestring is FROM to TO with its little-endian
+word INDEX, such as 1, an image header's ABI fingerprint, replaced by WORD."
+  (let ((bytes (%file-bytes from)))
+    (dotimes (i 8)
+      (setf (aref bytes (+ (* 8 index) i)) (ldb (byte 8 (* 8 i)) word)))
+    (with-open-file (output to :direction ':output :element-type '(unsigned-byte 8)
+                               :if-exists ':supersede)
+      (write-sequence bytes output))
+    to))
+
+(deftest running-another-world
+  ;; RUN-WORLD replaces the world with another, with new arguments; the default
+  ;; world calls it for a FILE that is a world. It leaves the program as it was if it cannot run
+  ;; the world: if there is none, or if it is built for another VM.
+  (let* ((vm (%primitive 'os-executable-path))
+         (named (native-namestring (exe:save-the-world (%file "named")
+                                                       :toplevel '%arguments-toplevel)))
+         (small (native-namestring (exe:save-the-world (%file "small")
+                                                       :toplevel '%depth-toplevel
+                                                       :control-stack-size 4)))
+         (repl (native-namestring (exe:save-the-world (%file "repl"))))
+         (runner (native-namestring (exe:save-the-world (%file "runner")
+                                                        :toplevel '%run-world-toplevel)))
+         (alien (%file-with-word named (%file "alien.mir")
+                                 1 12345)))
+    (check (eql (%run vm runner named "--x" "y") 0))
+    (check (eql (%run vm repl named "--x" "y") 0))
+    (check (> (%depth vm runner small) (* 3 (%depth vm small))))
+    (check (handler-case (progn (exe:run-world (%file "missing")) nil) (exe:world-run-error () t)))
+    (check (handler-case (progn (exe:run-world alien) nil) (exe:world-run-error () t)))
+    ;; A world cut short is found out before anything is given up.
+    (let ((bytes (%file-bytes named)))
+      (with-open-file (output (%file "short.mir") :direction ':output
+                                                  :element-type '(unsigned-byte 8)
+                                                  :if-exists ':supersede)
+        (write-sequence bytes output :end (floor (length bytes) 2)))
+      (check (handler-case (progn (exe:run-world (%file "short.mir")) nil)
+               (exe:world-run-error () t)))
+      (delete-file (%file "short.mir")))
+    (dolist (file (list named small repl runner))
+      (delete-file (parse-native-namestring file)))
+    (delete-file alien)))
+
+(deftest running-a-world-after-threads-end
+  ;; A thread that has ended, even if no one joined it, lets a world run.
+  (let ((thread (mt:make-thread (lambda () ':done))))
+    (loop :while (mt:thread-alive-p thread)
+         :do (mt:thread-yield))
+    (check (null (funcall miser-internal/kernel/system:*other-threads-hook*)))
+    (check (null (%primitive 'run-world "build/test.mir" #() nil nil)))))
+(deftest stripping-needs-exit
+  ;; Stripping that leaves the program unable to go on needs EXIT true, and
+  ;; signals an error, having done nothing, without it. Stripping only debug
+  ;; info and MISER-EXE, which are put back, lets the program go on.
+  (check (handler-case (progn (exe:save-the-world (%file "stripped") :level 2) nil)
+           (error () t)))
+  (check (null (probe-file (%file "stripped.mir"))))
+  (check (fboundp 'compile))
+  (let ((world (exe:save-the-world (%file "light") :level 2 :keep-compiler t
+                                                   :keep-debugger t :keep-documentation t
+                                                   :toplevel '%other-toplevel)))
+    (check (fboundp 'exe:save-the-world))
+    (check (eql (%run-world world) 7))
+    (delete-file world)))
+
+(deftest programs-leave-out-their-vms-worlds
+  ;; A program made from the VM of a program that holds a world is the same as
+  ;; one made from the bare VM: only the VM is copied.
+  (let* ((vm (%primitive 'os-executable-path))
+         (world (native-namestring (exe:save-the-world (%file "inner") :toplevel '%other-toplevel)))
+         (holder (%program-name "holder"))
+         (from-vm (%program-name "from-vm"))
+         (from-holder (%program-name "from-holder")))
+    (miser-internal/ext/executables:write-program holder world vm)
+    (miser-internal/ext/executables:write-program from-vm world vm)
+    (miser-internal/ext/executables:write-program from-holder world holder)
+    (check (> (length (%file-bytes holder)) (length (%file-bytes vm))))
+    (check (equalp (%file-bytes from-vm) (%file-bytes from-holder)))
+    (check (eql (%run from-holder) 7))
+    (dolist (file (list world holder from-vm from-holder))
+      (delete-file (parse-native-namestring file)))))
