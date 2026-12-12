@@ -1,0 +1,723 @@
+/* test_os.c -- The primitives for files, time, the environment,
+ * processes, and sockets. */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
+#include "test.h"
+#include "../../src/vm/miser.h"
+
+#define FIX(n) make_fixnum(n)
+#define DIRECTORY "miser-test-dir"
+#define SCRIPT "miser-test-script"
+
+static struct thread th;
+
+/* The trap that the last call of P took, or 0. */
+static int trap;
+
+/* Call primitive prim on the n arguments; return its result, or 0 if it
+ * trapped. */
+static value P(unsigned prim, int n, ...)
+{
+    value args[8], result;
+    va_list ap;
+    int i, status;
+
+    va_start(ap, n);
+    for (i = 0; i < n; i++) {
+        args[i] = va_arg(ap, value);
+        handle_push(&th, args[i]);
+    }
+    va_end(ap);
+    status = prim_call(&th, prim, args, &result);
+    handle_pop(&th, (unsigned)n);
+    trap = status == PRIM_OK ? 0 : status;
+    return status == PRIM_OK ? result : 0;
+}
+
+/* A string, kept alive until end. */
+static value S(const char *s)
+{
+    value v = make_string(&th, s, strlen(s));
+
+    handle_push(&th, v);
+    return v;
+}
+
+static int text_is(value v, const char *text)
+{
+    size_t n;
+    const unsigned char *bytes;
+
+    if (!v || !is_type(v, MISER_WIDETAG_STRING)) {
+        return 0;
+    }
+    bytes = string_bytes(v, &n);
+    return n == strlen(text) && memcmp(bytes, text, n) == 0;
+}
+
+static int ends_with(value v, const char *text)
+{
+    size_t n, k = strlen(text);
+    const unsigned char *bytes;
+
+    if (!v || !is_type(v, MISER_WIDETAG_STRING)) {
+        return 0;
+    }
+    bytes = string_bytes(v, &n);
+    return n > k && memcmp(bytes + n - k, text, k) == 0;
+}
+
+static int is_code(value v)
+{
+    return v && is_fixnum(v) && fixnum_value(v) < 0;
+}
+
+/* Make a file, write it, append to it, read it back, find it in a
+ * listing, give it a non-ASCII name, and delete it and its directory;
+ * the answers for names that do not exist are NIL. */
+int test_os_files(void)
+{
+    static const char *const names[] = {DIRECTORY "/a.txt", DIRECTORY "/\xc3\xa9.txt"};
+    value fd, v, buffer, code;
+    int i;
+
+    test_vm_init(&th, 1 << 20);
+    for (i = 0; i < 2; i++) {
+        P(MISER_PRIM_OS_DELETE_FILE, 1, S(names[i]));
+    }
+    P(MISER_PRIM_OS_DELETE_DIRECTORY, 1, S(DIRECTORY));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(DIRECTORY)) == FIX(0));
+    v = P(MISER_PRIM_OS_STAT, 1, S(DIRECTORY));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(1));
+    fd = P(MISER_PRIM_OS_OPEN, 2, S(names[0]),
+           FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
+    CHECK(fd && fd >= FIX(3));
+    CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("hello, world"), FIX(0), FIX(12)) == FIX(12));
+    CHECK(P(MISER_PRIM_OS_SEEK, 3, fd, FIX(0), FIX(1)) == FIX(12));
+    CHECK(P(MISER_PRIM_OS_FILE_SIZE, 1, fd) == FIX(12));
+    CHECK(P(MISER_PRIM_OS_TERMINAL_P, 1, fd) == vm.nil);
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_OPEN, 2, S(names[0]),
+            FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE |
+                MISER_OPEN_NIL_IF_EXISTS)) == vm.nil);
+    fd = P(MISER_PRIM_OS_OPEN, 2, S(names[0]), FIX(MISER_OPEN_OUTPUT | MISER_OPEN_APPEND));
+    CHECK(P(MISER_PRIM_OS_SEEK, 3, fd, FIX(0), FIX(1)) == FIX(12));
+    CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("!"), FIX(0), FIX(1)) == FIX(1));
+    CHECK(P(MISER_PRIM_OS_FILE_SIZE, 1, fd) == FIX(13));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+    /* A file is not given a standard descriptor that was closed. */
+    P(MISER_PRIM_OS_CLOSE, 1, FIX(0));
+    fd = P(MISER_PRIM_OS_OPEN, 2, S(names[0]), FIX(MISER_OPEN_INPUT));
+    CHECK(is_fixnum(fd) && fixnum_value(fd) > 2);
+    buffer = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 16);
+    handle_push(&th, buffer);
+    CHECK(P(MISER_PRIM_OS_SEEK, 3, fd, FIX(7), FIX(0)) == FIX(7));
+    CHECK(P(MISER_PRIM_READ_BYTES, 4, fd, buffer, FIX(0), FIX(16)) == FIX(6));
+    CHECK(memcmp(obj(buffer) + 1, "world!", 6) == 0);
+    CHECK(P(MISER_PRIM_READ_BYTES, 4, fd, buffer, FIX(0), FIX(16)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+    CHECK(is_code(P(MISER_PRIM_OS_CLOSE, 1, fd)));
+    v = P(MISER_PRIM_OS_STAT, 1, S(names[0]));
+    CHECK(v && obj(v)[1] == FIX(0) && obj(v)[2] == FIX(13));
+    CHECK(abs((int)(fixnum_value(obj(v)[3]) -
+                    fixnum_value(P(MISER_PRIM_OS_UNIVERSAL_TIME, 0)))) < 86400);
+    CHECK(P(MISER_PRIM_OS_RENAME_FILE, 2, S(names[0]), S(names[1])) == FIX(0));
+    /* Replacing a file keeps its permissions. */
+    fd = P(MISER_PRIM_OS_OPEN, 2, S(names[0]),
+           FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
+    CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("new"), FIX(0), FIX(3)) == FIX(3));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+#ifndef _WIN32
+    CHECK(chmod(names[1], 0640) == 0);
+#endif
+    CHECK(P(MISER_PRIM_OS_REPLACE_FILE, 2, S(names[0]), S(names[1])) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_STAT, 1, S(names[0])) == vm.nil);
+    v = P(MISER_PRIM_OS_STAT, 1, S(names[1]));
+    CHECK(v && obj(v)[2] == FIX(3));
+#ifndef _WIN32
+    {
+        struct stat s;
+
+        CHECK(stat(names[1], &s) == 0 && (s.st_mode & 07777) == 0640);
+    }
+#endif
+    v = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(DIRECTORY));
+    CHECK(v && header_info(obj(v)[0]) == 1 && text_is(obj(v)[1], "\xc3\xa9.txt"));
+    v = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(DIRECTORY "/"));
+    CHECK(v && header_info(obj(v)[0]) == 1 && text_is(obj(v)[1], "\xc3\xa9.txt"));
+    CHECK(ends_with(P(MISER_PRIM_OS_TRUENAME, 1, S(names[1])), "\xc3\xa9.txt"));
+    CHECK(P(MISER_PRIM_OS_DELETE_FILE, 1, S(names[1])) == FIX(0));
+    /* A name that is not Unicode, holding the lone surrogate U+D800,
+     * round trips where the file system allows it. */
+    fd = P(MISER_PRIM_OS_OPEN, 2, S(DIRECTORY "/\xed\xa0\x80"),
+           FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE));
+    if (is_fixnum(fd) && fixnum_value(fd) > 2) {
+        char path[64], *name;
+
+        CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+        v = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(DIRECTORY));
+        CHECK(v && header_info(obj(v)[0]) == 1);
+        CHECK(!OS_UTF16 || text_is(obj(v)[1], "\xed\xa0\x80"));
+        name = c_string(obj(v)[1]);
+        snprintf(path, sizeof path, DIRECTORY "/%s", name ? name : "");
+        free(name);
+        CHECK(P(MISER_PRIM_OS_DELETE_FILE, 1, S(path)) == FIX(0));
+    }
+    CHECK(P(MISER_PRIM_OS_DELETE_DIRECTORY, 1, S(DIRECTORY)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_STAT, 1, S(DIRECTORY)) == vm.nil);
+    CHECK(P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(DIRECTORY)) == vm.nil);
+    CHECK(P(MISER_PRIM_OS_OPEN, 2, S(names[0]),
+            FIX(MISER_OPEN_INPUT | MISER_OPEN_NIL_IF_MISSING)) == vm.nil);
+    code = P(MISER_PRIM_OS_OPEN, 2, S(names[0]), FIX(MISER_OPEN_INPUT));
+    CHECK(is_code(code) && is_code(P(MISER_PRIM_OS_TRUENAME, 1, S(names[0]))));
+    v = P(MISER_PRIM_OS_ERROR_MESSAGE, 1, code);
+    CHECK(v && is_type(v, MISER_WIDETAG_STRING) && header_info(obj(v)[0]) > 0);
+    test_vm_free(&th);
+    return 0;
+}
+
+/* Time, the environment, the command line, and the machine. */
+int test_os_environment(void)
+{
+    value v, start;
+    uint64_t n;
+    int i;
+
+    test_vm_init(&th, 1 << 20);
+    CHECK(fixnum_value(P(MISER_PRIM_OS_UNIVERSAL_TIME, 0)) > INT64_C(3913056000));
+    /* The time zone now and in the middle of 2000. */
+    for (i = 0; i < 2; i++) {
+        v = P(MISER_PRIM_OS_LOCAL_TIME_ZONE, 1,
+              i ? FIX(INT64_C(3171312000)) : P(MISER_PRIM_OS_UNIVERSAL_TIME, 0));
+        CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(v)[0]) == 2);
+        CHECK(is_fixnum(obj(v)[1]) && fixnum_value(obj(v)[1]) >= -14 * 3600 &&
+              fixnum_value(obj(v)[1]) <= 14 * 3600);
+        CHECK(obj(v)[2] == vm.t || obj(v)[2] == vm.nil);
+    }
+    start = P(MISER_PRIM_OS_REAL_TIME, 0);
+    CHECK(P(MISER_PRIM_OS_SLEEP, 1, FIX(20000)) == FIX(0));
+    CHECK(fixnum_value(P(MISER_PRIM_OS_REAL_TIME, 0)) - fixnum_value(start) >= 15000);
+    CHECK(fixnum_value(P(MISER_PRIM_OS_RUN_TIME, 0)) >= 0);
+    CHECK(is_type(P(MISER_PRIM_OS_GETENV, 1, S("PATH")), MISER_WIDETAG_STRING));
+    CHECK(P(MISER_PRIM_OS_GETENV, 1, S("MISER_NO_SUCH_VARIABLE")) == vm.nil);
+    /* Setting and removing a variable, and names that cannot be set. */
+    CHECK(P(MISER_PRIM_OS_SETENV, 2, S("MISER_TEST_VARIABLE"), S("a \xc3\xa9")) == FIX(0));
+    CHECK(text_is(P(MISER_PRIM_OS_GETENV, 1, S("MISER_TEST_VARIABLE")), "a \xc3\xa9"));
+    CHECK(P(MISER_PRIM_OS_SETENV, 2, S("MISER_TEST_VARIABLE"), vm.nil) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_GETENV, 1, S("MISER_TEST_VARIABLE")) == vm.nil);
+    CHECK(P(MISER_PRIM_OS_SETENV, 2, S("MISER_TEST_VARIABLE"), vm.nil) == FIX(0));
+    CHECK(is_code(P(MISER_PRIM_OS_SETENV, 2, S("A=B"), S("c"))));
+    CHECK(is_code(P(MISER_PRIM_OS_SETENV, 2, S(""), S("c"))));
+    CHECK(fixnum_value(P(MISER_PRIM_OS_PROCESS_ID, 0)) > 0);
+    v = P(MISER_PRIM_OS_COMMAND_LINE, 0);
+    CHECK(v && header_info(obj(v)[0]) >= 1 && is_type(obj(v)[1], MISER_WIDETAG_STRING));
+    n = header_info(obj(v)[0]);
+    v = P(MISER_PRIM_IMAGE_ARGUMENTS, 0);
+    CHECK(v && header_info(obj(v)[0]) == n - 1);
+    v = P(MISER_PRIM_OS_STAT, 1, P(MISER_PRIM_OS_EXECUTABLE_PATH, 0));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(0));
+    v = P(MISER_PRIM_OS_MACHINE_INFO, 0);
+    CHECK(v && header_info(obj(v)[0]) == 3);
+    for (i = 1; i <= 3; i++) {
+        CHECK(is_type(obj(v)[i], MISER_WIDETAG_STRING));
+    }
+    CHECK(header_info(obj(obj(v)[1])[0]) > 0);
+    CHECK(text_is(obj(v)[2], "x86-64") || text_is(obj(v)[2], "arm64"));
+    CHECK(is_type(P(MISER_PRIM_OS_CURRENT_DIRECTORY, 1, vm.nil), MISER_WIDETAG_STRING));
+    CHECK(P(MISER_PRIM_OS_TERMINAL_P, 1, FIX(1000)) == vm.nil);
+    /* A name with a zero in it cannot be a path. */
+    v = make_string(&th, "a\0b", 3);
+    handle_push(&th, v);
+    CHECK(is_code(P(MISER_PRIM_OS_OPEN, 2, v, FIX(MISER_OPEN_INPUT))));
+    test_vm_free(&th);
+    return 0;
+}
+
+#ifdef _WIN32
+#define PWD "cd"
+#define ECHO_VARIABLE "echo %MISER_TEST_VARIABLE%"
+#else
+#define PWD "pwd"
+#define ECHO_VARIABLE "echo $MISER_TEST_VARIABLE"
+#endif
+
+/* Run as a child by test_os_processes: write the arguments after the
+ * first two to the output, a line each, copy the input to the output,
+ * write ! to the error stream, and exit with status 7. */
+int os_test_child(int argc, char **argv)
+{
+    char buf[256];
+    long n;
+    int i;
+
+    for (i = 2; i < argc; i++) {
+        os_write(1, argv[i], strlen(argv[i]));
+        os_write(1, "\n", 1);
+    }
+    for (n = os_read(0, buf, sizeof buf); n > 0; n = os_read(0, buf, sizeof buf)) {
+        os_write(1, buf, (size_t)n);
+    }
+    os_write(2, "!", 1);
+    return 7;
+}
+
+/* Read descriptor fd to its end, close it, and return what it held. */
+static const char *drain(value fd)
+{
+    static char text[256];
+    value buffer = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, sizeof text - 1);
+    size_t n = 0;
+    value got;
+
+    handle_push(&th, buffer);
+    for (;;) {
+        got = P(MISER_PRIM_READ_BYTES, 4, fd, buffer, FIX((int64_t)n), FIX(sizeof text - 1));
+        if (!got || !is_fixnum(got) || fixnum_value(got) <= 0) {
+            break;
+        }
+        n += (size_t)fixnum_value(got);
+    }
+    memcpy(text, obj(buffer) + 1, n);
+    text[n] = 0;
+    handle_pop(&th, 1);
+    P(MISER_PRIM_OS_CLOSE, 1, fd);
+    return text;
+}
+
+/* Run this program as a child through pipes, commands through the
+ * shell, a program that does not exist, and on POSIX, a script once it
+ * is made executable; wait for processes, and kill one. */
+int test_os_processes(void)
+{
+    int argc;
+    char **argv = os_arguments(&argc, 0);
+    value self, v, fd, env, null = FIX(MISER_SPAWN_NULL);
+
+    test_vm_init(&th, 1 << 20);
+    self = alloc_object(&th, MISER_WIDETAG_SIMPLE_VECTOR, 6);
+    handle_push(&th, self);
+    obj(self)[1] = S(argv[0]);
+    obj(self)[2] = S("child");
+    obj(self)[3] = S("a \xc3\xa9");
+    obj(self)[4] = S("q\"u");
+    obj(self)[5] = S("s\\");
+    obj(self)[6] = S("");
+    v = P(MISER_PRIM_OS_SPAWN, 7, self, vm.nil, vm.nil, vm.t, vm.t, vm.t,
+          FIX(MISER_SPAWN_OUTPUT));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[4] == vm.nil);
+    handle_push(&th, v);
+    CHECK(P(MISER_PRIM_WRITE_BYTES, 4, obj(v)[2], S("ping"), FIX(0), FIX(4)) == FIX(4));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, obj(v)[2]) == FIX(0));
+    CHECK(strcmp(drain(obj(v)[3]), "a \xc3\xa9\nq\"u\ns\\\n\nping!") == 0);
+    CHECK(P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t) == FIX(7));
+    CHECK(is_code(P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t)));
+    /* A child that waits for its input until it is killed. */
+    v = P(MISER_PRIM_OS_SPAWN, 7, self, vm.nil, vm.nil, vm.t, vm.t, null, null);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR));
+    handle_push(&th, v);
+    CHECK(P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.nil) == vm.nil);
+    CHECK(P(MISER_PRIM_OS_KILL, 2, obj(v)[1], FIX(9)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t) == FIX(256 + 9));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, obj(v)[2]) == FIX(0));
+    /* The shell, in another directory. */
+    v = P(MISER_PRIM_OS_SPAWN, 7, S("exit 3"), vm.nil, vm.nil, vm.t, null, null, null);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR));
+    CHECK(P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t) == FIX(3));
+    P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(DIRECTORY));
+    v = P(MISER_PRIM_OS_SPAWN, 7, S(PWD), vm.nil, S(DIRECTORY), vm.t, null, vm.t, null);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR));
+    handle_push(&th, v);
+    CHECK(strstr(drain(obj(v)[3]), DIRECTORY) != 0);
+    CHECK(P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_DELETE_DIRECTORY, 1, S(DIRECTORY)) == FIX(0));
+    obj(self)[1] = S("miser-no-such-program");
+    v = P(MISER_PRIM_OS_SPAWN, 7, self, vm.nil, vm.nil, vm.t, vm.nil, vm.nil, vm.nil);
+    CHECK(v == vm.nil);
+    v = P(MISER_PRIM_OS_SPAWN, 7, self, vm.nil, vm.nil, vm.nil, vm.nil, vm.nil, vm.nil);
+    CHECK(v == vm.nil);
+    /* A shell in an environment of one variable. */
+    env = alloc_object(&th, MISER_WIDETAG_SIMPLE_VECTOR, 1);
+    handle_push(&th, env);
+    obj(env)[1] = S("MISER_TEST_VARIABLE=bonjour");
+    v = P(MISER_PRIM_OS_SPAWN, 7, S(ECHO_VARIABLE), env, vm.nil, vm.t, null, vm.t, null);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR));
+    handle_push(&th, v);
+    CHECK(strncmp(drain(obj(v)[3]), "bonjour", 7) == 0);
+    CHECK(P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t) == FIX(0));
+    /* A new script. Some file systems, such as WSL's view of Windows
+     * drives, make every file executable, so it may run already. */
+    P(MISER_PRIM_OS_DELETE_FILE, 1, S(SCRIPT));
+    fd = P(MISER_PRIM_OS_OPEN, 2, S(SCRIPT),
+           FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
+    CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("#!/bin/sh\nexit 5\n"), FIX(0), FIX(17)) == FIX(17));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+    obj(self)[1] = S("./" SCRIPT);
+#ifndef _WIN32
+    v = P(MISER_PRIM_OS_SPAWN, 7, self, vm.nil, vm.nil, vm.t, null, null, null);
+    CHECK(is_code(v) || (is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) &&
+                         P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t) == FIX(5)));
+#endif
+    CHECK(P(MISER_PRIM_OS_MAKE_EXECUTABLE, 1, S(SCRIPT)) == FIX(0));
+#ifndef _WIN32
+    v = P(MISER_PRIM_OS_SPAWN, 7, self, vm.nil, vm.nil, vm.t, null, null, null);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR));
+    handle_push(&th, v);
+    CHECK(P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t) == FIX(5));
+#endif
+    CHECK(P(MISER_PRIM_OS_DELETE_FILE, 1, S(SCRIPT)) == FIX(0));
+    CHECK(is_code(P(MISER_PRIM_OS_MAKE_EXECUTABLE, 1, S(SCRIPT))));
+    test_vm_free(&th);
+    return 0;
+}
+
+#define TREE "miser-test-tree"
+#define OUTSIDE "miser-test-outside"
+#define LINK "miser-test-link"
+#ifdef _WIN32
+#define LINK_INSIDE "mklink /J " TREE "\\sub\\link " OUTSIDE " >NUL"
+#define LINK_TOP "mklink /J " LINK " " OUTSIDE " >NUL"
+#else
+#define LINK_INSIDE "ln -s ../../" OUTSIDE " " TREE "/sub/link"
+#define LINK_TOP "ln -s " OUTSIDE " " LINK
+#endif
+
+/* Make the empty file name, and return whether it was made. */
+static int touch(const char *name)
+{
+    value fd = P(MISER_PRIM_OS_OPEN, 2, S(name), FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE));
+
+    return is_fixnum(fd) && fixnum_value(fd) > 2 && P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0);
+}
+
+/* Return the exit status of the shell running command. */
+static value shell(const char *command)
+{
+    value null = FIX(MISER_SPAWN_NULL);
+    value v = P(MISER_PRIM_OS_SPAWN, 7, S(command), vm.nil, vm.nil, vm.t, null, null, null);
+
+    return is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) ? P(MISER_PRIM_OS_WAIT, 2, obj(v)[1], vm.t)
+                                                   : FIX(-1);
+}
+
+/* Delete a tree that holds a link to a directory outside it, which keeps
+ * its file; a link cannot be deleted as a tree. On Windows the links are
+ * junctions, which anyone may make, and a read-only file is deleted. */
+int test_os_delete_tree(void)
+{
+    int linked;
+
+    test_vm_init(&th, 1 << 20);
+    P(MISER_PRIM_OS_DELETE_TREE, 1, S(TREE));
+    P(MISER_PRIM_OS_DELETE_TREE, 1, S(OUTSIDE));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(OUTSIDE)) == FIX(0));
+    CHECK(touch(OUTSIDE "/keep"));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(TREE)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(TREE "/sub")) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(TREE "/sub/deeper")) == FIX(0));
+    CHECK(touch(TREE "/top"));
+    CHECK(touch(TREE "/sub/deeper/file"));
+#ifdef _WIN32
+    CHECK(shell("attrib +R " TREE "\\top") == FIX(0));
+#endif
+    linked = shell(LINK_INSIDE) == FIX(0);
+    CHECK(is_code(P(MISER_PRIM_OS_DELETE_TREE, 1, S(TREE "/top"))));
+    CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(TREE)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_STAT, 1, S(TREE)) == vm.nil);
+    CHECK(is_type(P(MISER_PRIM_OS_STAT, 1, S(OUTSIDE "/keep")), MISER_WIDETAG_SIMPLE_VECTOR));
+    if (linked && shell(LINK_TOP) == FIX(0)) {
+        CHECK(is_code(P(MISER_PRIM_OS_DELETE_TREE, 1, S(LINK))));
+        CHECK(is_type(P(MISER_PRIM_OS_STAT, 1, S(OUTSIDE "/keep")),
+                      MISER_WIDETAG_SIMPLE_VECTOR));
+        CHECK(P(OS_UTF16 ? MISER_PRIM_OS_DELETE_DIRECTORY : MISER_PRIM_OS_DELETE_FILE, 1, S(LINK)) ==
+              FIX(0));
+    }
+    CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(OUTSIDE)) == FIX(0));
+    CHECK(is_code(P(MISER_PRIM_OS_DELETE_TREE, 1, S(OUTSIDE))));
+    test_vm_free(&th);
+    return 0;
+}
+
+/* The port of the socket fd. */
+static value port_of(value fd)
+{
+    value v = P(MISER_PRIM_OS_SOCKET_ADDRESS, 2, fd, vm.nil);
+
+    return is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) ? obj(v)[2] : FIX(0);
+}
+
+/* A TCP connection and a UDP datagram through the loopback interface,
+ * polling, and looking up names. */
+int test_os_sockets(void)
+{
+    value here, fds, server, client, peer, v, buffer;
+
+    test_vm_init(&th, 1 << 20);
+    here = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 4);
+    handle_push(&th, here);
+    memcpy(obj(here) + 1, "\x7f\0\0\x01", 4);
+    fds = alloc_object(&th, MISER_WIDETAG_SIMPLE_VECTOR, 1);
+    handle_push(&th, fds);
+    buffer = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 16);
+    handle_push(&th, buffer);
+    v = P(MISER_PRIM_OS_LOOKUP, 1, S("127.0.0.1"));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(v)[0]) == 1);
+    CHECK(memcmp(obj(obj(v)[1]) + 1, obj(here) + 1, 4) == 0);
+    CHECK(is_type(P(MISER_PRIM_OS_LOOKUP, 1, S("localhost")), MISER_WIDETAG_SIMPLE_VECTOR));
+    v = P(MISER_PRIM_OS_LOOKUP, 1, S("miser-no-such-host.invalid"));
+    CHECK(v == vm.nil || is_code(v));
+
+    server = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.nil);
+    CHECK(P(MISER_PRIM_OS_SOCKET_OPTION, 3, server, FIX(MISER_SOCKET_REUSE_ADDRESS), vm.t) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_BIND, 3, server, here, FIX(0)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_LISTEN, 2, server, FIX(4)) == FIX(0));
+    client = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.nil);
+    CHECK(P(MISER_PRIM_OS_CONNECT, 3, client, here, port_of(server)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_SOCKET_OPTION, 3, client, FIX(MISER_SOCKET_NODELAY), vm.t) == FIX(0));
+    obj(fds)[1] = server;
+    v = P(MISER_PRIM_OS_POLL, 2, fds, FIX(5000000));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == vm.t);
+    peer = P(MISER_PRIM_OS_ACCEPT, 1, server);
+    CHECK(is_fixnum(peer) && fixnum_value(peer) > 2);
+    v = P(MISER_PRIM_OS_SOCKET_ADDRESS, 2, peer, vm.t);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[2] == port_of(client));
+    CHECK(P(MISER_PRIM_WRITE_BYTES, 4, client, S("hi"), FIX(0), FIX(2)) == FIX(2));
+    CHECK(P(MISER_PRIM_OS_SHUTDOWN, 2, client, FIX(1)) == FIX(0));
+    CHECK(strcmp(drain(peer), "hi") == 0);
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, client) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, server) == FIX(0));
+
+    server = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.t);
+    CHECK(P(MISER_PRIM_OS_BIND, 3, server, here, FIX(0)) == FIX(0));
+    obj(fds)[1] = server;
+    v = P(MISER_PRIM_OS_POLL, 2, fds, FIX(0));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == vm.nil);
+    client = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.t);
+    CHECK(P(MISER_PRIM_OS_SEND_TO, 6, client, S("yo"), FIX(0), FIX(2), here, port_of(server)) ==
+          FIX(2));
+    v = P(MISER_PRIM_OS_RECEIVE_FROM, 4, server, buffer, FIX(0), FIX(16));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(2));
+    CHECK(memcmp(obj(buffer) + 1, "yo", 2) == 0 && obj(v)[3] == port_of(client));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, client) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, server) == FIX(0));
+    test_vm_free(&th);
+    return 0;
+}
+
+/* Shared by the threads of test_os_threads. */
+static struct {
+    void *mutex, *cond;
+    long count;
+    int go;
+} shared;
+
+static void count_up(void *unused)
+{
+    int i;
+
+    (void)unused;
+    os_mutex_lock(shared.mutex);
+    while (!shared.go) {
+        os_cond_wait(shared.cond, shared.mutex, -1);
+    }
+    os_mutex_unlock(shared.mutex);
+    for (i = 0; i < 10000; i++) {
+        os_mutex_lock(shared.mutex);
+        shared.count++;
+        os_mutex_unlock(shared.mutex);
+        if (i % 1000 == 0) {
+            os_thread_yield();
+        }
+    }
+}
+
+/* Threads wait on a condition variable for the signal to start, then
+ * count under a mutex; a wait with a timeout ends. */
+int test_os_threads(void)
+{
+    void *threads[4];
+    int i;
+
+    shared.mutex = os_mutex_new();
+    shared.cond = os_cond_new();
+    CHECK(shared.mutex && shared.cond);
+    for (i = 0; i < 4; i++) {
+        CHECK(os_thread_start(count_up, 0, &threads[i]) == 0);
+    }
+    os_mutex_lock(shared.mutex);
+    for (i = 0; i < 100 && !os_cond_wait(shared.cond, shared.mutex, 1000); i++) {
+    }
+    CHECK(i < 100);
+    shared.go = 1;
+    os_cond_broadcast(shared.cond);
+    os_mutex_unlock(shared.mutex);
+    for (i = 0; i < 4; i++) {
+        os_thread_join(threads[i]);
+    }
+    CHECK(shared.count == 40000);
+    os_cond_free(shared.cond);
+    os_mutex_free(shared.mutex);
+    return 0;
+}
+
+/* Foreign libraries, memory, and functions (docs/vm.md section 11). */
+
+#ifdef _WIN32
+/* Windows programs link the C library statically, without its exports. */
+#define C_LIBRARY S("ucrtbase.dll")
+#else
+#define C_LIBRARY vm.nil
+#endif
+
+#define F(type) FIX(MISER_FOREIGN_TYPE_##type)
+
+/* A new u8-vector or simple vector of the n arguments, kept alive until
+ * end. */
+static value vector_of(unsigned widetag, int n, ...)
+{
+    value v = alloc_object(&th, widetag, (uint64_t)n);
+    va_list ap;
+    int i;
+
+    va_start(ap, n);
+    for (i = 0; i < n; i++) {
+        value x = va_arg(ap, value);
+
+        if (widetag == MISER_WIDETAG_U8_VECTOR) {
+            ((unsigned char *)(obj(v) + 1))[i] = (unsigned char)fixnum_value(x);
+        } else {
+            obj(v)[1 + i] = x;
+        }
+    }
+    va_end(ap);
+    handle_push(&th, v);
+    return v;
+}
+
+#define TYPES(...) vector_of(MISER_WIDETAG_U8_VECTOR, __VA_ARGS__)
+#define VALUES(...) vector_of(MISER_WIDETAG_SIMPLE_VECTOR, __VA_ARGS__)
+
+static double number(value v)
+{
+    return is_flonum(v) ? flonum_value(v)
+           : is_type(v, MISER_WIDETAG_DOUBLE_FLOAT) ? bits_double(obj(v)[MISER_DOUBLE_FLOAT_BITS])
+                                                    : -1;
+}
+
+/* A foreign pointer, kept alive until end. */
+static value kept(value p)
+{
+    handle_push(&th, p);
+    return p;
+}
+
+#ifdef MISER_NO_FFI
+/* Whether every signature of five or six integer arguments with doubles
+ * among them, which the table does not have, traps instead of calling f
+ * through another signature. */
+static int no_late_doubles(value f)
+{
+    unsigned n, mask, i;
+
+    for (n = 5; n <= 6; n++) {
+        for (mask = 1; mask < 1u << n; mask++) {
+            value types = kept(alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 1 + n));
+            value values = kept(alloc_object(&th, MISER_WIDETAG_SIMPLE_VECTOR, n));
+            unsigned char *t = (unsigned char *)(obj(types) + 1);
+
+            t[0] = MISER_FOREIGN_TYPE_S64;
+            for (i = 0; i < n; i++) {
+                t[1 + i] = mask >> i & 1 ? MISER_FOREIGN_TYPE_DOUBLE : MISER_FOREIGN_TYPE_S64;
+                obj(values)[1 + i] = mask >> i & 1 ? make_double(&th, 1.0) : FIX(1);
+            }
+            if (P(MISER_PRIM_FOREIGN_CALL, 3, f, types, values) ||
+                trap != MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+#endif
+
+/* Call C library functions through a fixed signature or libffi: integers
+ * and pointers, narrow results, doubles, and a double with an integer.
+ * Read and write foreign memory, but not through a null pointer. */
+int test_foreign(void)
+{
+    value lib, p, q, s, buffer;
+
+    test_vm_init(&th, 1 << 20);
+    lib = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, C_LIBRARY));
+    CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("miser-no-such-library")),
+                  MISER_WIDETAG_STRING));
+#if defined(__GLIBC__) || defined(__APPLE__) || defined(_WIN32)
+    CHECK(is_type(lib, MISER_WIDETAG_FOREIGN_POINTER));
+#endif
+    /* A fully static build loads no libraries. */
+    if (is_type(lib, MISER_WIDETAG_FOREIGN_POINTER)) {
+#define FUNCTION(name) kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, lib, S(name)))
+        CHECK(FUNCTION("miser_no_such_symbol") == vm.nil);
+        s = S("h\xc3\xa9llo");
+        p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, s));
+        CHECK(obj(s)[0] & HEADER_FLAG(MISER_FLAG_PINNED));
+        CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("strlen"), TYPES(2, F(U64), F(POINTER)),
+                VALUES(1, p)) == FIX(6));
+        p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, S("-42")));
+        CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("atoi"), TYPES(2, F(S32), F(POINTER)),
+                VALUES(1, p)) == FIX(-42));
+        CHECK(number(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("pow"),
+                       TYPES(3, F(DOUBLE), F(DOUBLE), F(DOUBLE)),
+                       VALUES(2, make_double(&th, 2.0), make_double(&th, 10.0)))) == 1024.0);
+        CHECK(number(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("ldexp"),
+                       TYPES(3, F(DOUBLE), F(DOUBLE), F(S32)),
+                       VALUES(2, make_double(&th, 3.0), FIX(-1)))) == 1.5);
+        buffer = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 8);
+        handle_push(&th, buffer);
+        p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, buffer));
+        q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("memset"),
+              TYPES(4, F(POINTER), F(POINTER), F(S32), F(U64)), VALUES(3, p, FIX('A'), FIX(4)));
+        CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
+                       P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, p));
+        CHECK(memcmp(obj(buffer) + 1, "AAAA\0\0\0\0", 8) == 0);
+        q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("sqrtf"), TYPES(2, F(FLOAT), F(FLOAT)),
+              VALUES(1, make_single_float(4.0f)));
+#ifdef MISER_NO_FFI
+        CHECK(!q && trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+        CHECK(no_late_doubles(FUNCTION("labs")));
+#else
+        CHECK(q == make_single_float(2.0f));
+#endif
+#undef FUNCTION
+        CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, lib) == vm.t);
+    }
+    p = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(16)));
+    CHECK(is_type(p, MISER_WIDETAG_FOREIGN_POINTER));
+    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(0), F(U32), FIX(0xDEADBEEF)) == FIX(0xDEADBEEF));
+    CHECK(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(0), F(U32)) == FIX(0xDEADBEEF));
+    CHECK(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(0), F(S8)) == FIX(-0x11));
+    CHECK(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(2), F(U16)) == FIX(0xDEAD));
+    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(8), F(DOUBLE), make_double(&th, 2.5)));
+    CHECK(number(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(8), F(DOUBLE))) == 2.5);
+    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(8), F(POINTER), p) == p);
+    q = P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(8), F(POINTER));
+    CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
+                   P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, p));
+    CHECK(!P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(0), F(U8), FIX(256)) &&
+          trap == MISER_TRAP_FOREIGN_VALUE_ERROR && th.trap_args[1] == F(U8));
+    CHECK(!P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(0), F(VOID)) &&
+          trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+    CHECK(P(MISER_PRIM_FOREIGN_FREE, 1, p) == vm.nil);
+    q = kept(P(MISER_PRIM_MAKE_FOREIGN_POINTER, 1, FIX(0)));
+    CHECK(!P(MISER_PRIM_FOREIGN_REF, 3, q, FIX(8), F(U8)) &&
+          trap == MISER_TRAP_FOREIGN_VALUE_ERROR && th.trap_args[0] == q);
+    CHECK(!P(MISER_PRIM_MAKE_FOREIGN_POINTER, 1, FIX(-1)) && trap == MISER_TRAP_FOREIGN_VALUE_ERROR);
+    test_vm_free(&th);
+    return 0;
+}

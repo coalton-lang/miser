@@ -1,0 +1,312 @@
+(defpackage #:miser-internal/gray/streams
+  (:use #:cl #:miser-internal/streams/base #:miser-gray)
+  (:import-from #:miser-internal/streams/streams
+                #:%close #:%open-stream-p #:%input-stream-p #:%output-stream-p
+                #:%interactive-stream-p #:%stream-element-type)
+  (:import-from #:miser-internal/kernel/strings #:make-builder #:builder-add-char #:builder-string)
+  (:import-from #:miser-internal/pprint/pprint #:*stream-line-length-function*)
+  (:local-nicknames (#:mop #:miser-mop))
+  (:documentation
+   "Gray streams: classes of streams that programs define with CLOS, as David N.
+Gray proposed to X3J13 in STREAM-DEFINITION-BY-USER, with the generic
+functions and lambda lists that MISER-GRAY exports, and that docs/manual.md
+lists.
+
+A Gray stream is an instance of FUNDAMENTAL-STREAM, whose superclasses are
+STANDARD-OBJECT and STREAM. The standard stream functions handle the
+structures of the other kinds of streams themselves, and call the generic
+functions here, such as STREAM-READ-CHAR, only for an instance of a class.
+CLOSE, OPEN-STREAM-P, INPUT-STREAM-P, OUTPUT-STREAM-P, INTERACTIVE-STREAM-P,
+and STREAM-ELEMENT-TYPE become generic functions, whose methods on T handle
+stream structures."))
+
+(in-package #:miser-internal/gray/streams)
+
+;;;; Classes
+
+(defmethod mop:validate-superclass ((class standard-class) (superclass built-in-class))
+  (or (eq superclass (find-class 'stream)) (call-next-method)))
+
+(defclass fundamental-stream (standard-object stream)
+  ((open-p :initform t))
+  (:documentation "The class of Gray streams."))
+
+(defclass fundamental-input-stream (fundamental-stream) ()
+  (:documentation "The class of Gray streams that can be read from."))
+
+(defclass fundamental-output-stream (fundamental-stream) ()
+  (:documentation "The class of Gray streams that can be written to."))
+
+(defclass fundamental-character-stream (fundamental-stream) ()
+  (:documentation "The class of Gray streams of characters."))
+
+(defclass fundamental-binary-stream (fundamental-stream) ()
+  (:documentation "The class of Gray streams of integers."))
+
+(defclass fundamental-character-input-stream
+    (fundamental-input-stream fundamental-character-stream) ()
+  (:documentation "The class of Gray streams that characters can be read from."))
+
+(defclass fundamental-character-output-stream
+    (fundamental-output-stream fundamental-character-stream) ()
+  (:documentation "The class of Gray streams that characters can be written to."))
+
+(defclass fundamental-binary-input-stream (fundamental-input-stream fundamental-binary-stream) ()
+  (:documentation "The class of Gray streams that integers can be read from."))
+
+(defclass fundamental-binary-output-stream (fundamental-output-stream fundamental-binary-stream) ()
+  (:documentation "The class of Gray streams that integers can be written to."))
+
+(setf *gray-stream-p* (lambda (object) (typep object 'fundamental-stream)))
+
+;;;; The standard functions that become generic
+
+(fmakunbound 'close)
+(defgeneric close (stream &key abort)
+  (:documentation "Close STREAM, and return T. If ABORT is true, discard its buffered
+output and undo what opening it did to its file.")
+  (:method ((stream t) &key abort)
+    (%close stream abort))
+  (:method ((stream fundamental-stream) &key abort)
+    (declare (ignore abort))
+    (setf (slot-value stream 'open-p) nil)
+    t))
+
+(fmakunbound 'open-stream-p)
+(defgeneric open-stream-p (stream)
+  (:documentation "True if STREAM is open.")
+  (:method ((stream t))
+    (%open-stream-p stream))
+  (:method ((stream fundamental-stream))
+    (slot-value stream 'open-p)))
+
+(fmakunbound 'input-stream-p)
+(defgeneric input-stream-p (stream)
+  (:documentation "True if STREAM can be read from.")
+  (:method ((stream t))
+    (%input-stream-p stream))
+  (:method ((stream fundamental-stream))
+    (declare (ignore stream))
+    nil)
+  (:method ((stream fundamental-input-stream))
+    (declare (ignore stream))
+    t))
+
+(fmakunbound 'output-stream-p)
+(defgeneric output-stream-p (stream)
+  (:documentation "True if STREAM can be written to.")
+  (:method ((stream t))
+    (%output-stream-p stream))
+  (:method ((stream fundamental-stream))
+    (declare (ignore stream))
+    nil)
+  (:method ((stream fundamental-output-stream))
+    (declare (ignore stream))
+    t))
+
+(fmakunbound 'interactive-stream-p)
+(defgeneric interactive-stream-p (stream)
+  (:documentation "True if STREAM reads from a terminal.")
+  (:method ((stream t))
+    (%interactive-stream-p stream))
+  (:method ((stream fundamental-stream))
+    (declare (ignore stream))
+    nil))
+
+(fmakunbound 'stream-element-type)
+(defgeneric stream-element-type (stream)
+  (:documentation "Return the element type of STREAM.")
+  (:method ((stream t))
+    (%stream-element-type stream))
+  (:method ((stream fundamental-stream))
+    (error "~S does not define its element type." stream))
+  (:method ((stream fundamental-character-stream))
+    (declare (ignore stream))
+    'character))
+
+;;;; Input
+
+(defgeneric stream-read-char (stream)
+  (:documentation "Return the next character of the Gray STREAM, or :EOF at its end."))
+
+(defgeneric stream-unread-char (stream character)
+  (:documentation "Put CHARACTER, the last character read from STREAM, back, and return
+NIL."))
+
+(defgeneric stream-read-char-no-hang (stream)
+  (:documentation "Return the next character of STREAM, NIL if none is available without
+waiting, or :EOF at its end.")
+  (:method ((stream fundamental-character-input-stream))
+    (stream-read-char stream)))
+
+(defgeneric stream-peek-char (stream)
+  (:documentation "Return the next character of STREAM, or :EOF at its end, and leave it
+to be read.")
+  (:method ((stream fundamental-character-input-stream))
+    (let ((character (stream-read-char stream)))
+      (unless (eq character ':eof)
+        (stream-unread-char stream character))
+      character)))
+
+(defgeneric stream-listen (stream)
+  (:documentation "True if a character of STREAM is available without waiting.")
+  (:method ((stream fundamental-character-input-stream))
+    (let ((character (stream-read-char-no-hang stream)))
+      (cond ((characterp character)
+             (stream-unread-char stream character)
+             t)
+            (t nil)))))
+
+(defgeneric stream-read-line (stream)
+  (:documentation "Read a line of STREAM, and return it without its newline, and true if
+the stream ended before a newline.")
+  (:method ((stream fundamental-character-input-stream))
+    (let ((builder (make-builder)))
+      (loop
+        (let ((character (stream-read-char stream)))
+          (cond ((eq character ':eof) (return (values (builder-string builder) t)))
+                ((char= character #\Newline) (return (values (builder-string builder) nil)))
+                (t (builder-add-char builder character))))))))
+
+(defgeneric stream-clear-input (stream)
+  (:documentation "Discard the buffered input of STREAM, and return NIL.")
+  (:method ((stream fundamental-input-stream))
+    (declare (ignore stream))
+    nil))
+
+(defgeneric stream-read-byte (stream)
+  (:documentation "Return the next integer of the Gray STREAM, or :EOF at its end."))
+
+;;;; Output
+
+(defgeneric stream-write-char (stream character)
+  (:documentation "Write CHARACTER to the Gray STREAM, and return it."))
+
+(defgeneric stream-line-column (stream)
+  (:documentation "Return the column of STREAM, or NIL if it is not known.")
+  (:method ((stream fundamental-character-output-stream))
+    (declare (ignore stream))
+    nil))
+
+(defgeneric stream-start-line-p (stream)
+  (:documentation "True if STREAM is at the start of a line.")
+  (:method ((stream fundamental-character-output-stream))
+    (eql (stream-line-column stream) 0)))
+
+(defgeneric stream-write-string (stream string &optional start end)
+  (:documentation "Write the characters of STRING from START to END to STREAM, and return
+STRING.")
+  (:method ((stream fundamental-character-output-stream) string &optional (start 0) end)
+    (let ((end (or end (length string))))
+      (do ((i start (+ i 1)))
+          ((>= i end) string)
+        (stream-write-char stream (char string i))))))
+
+(defgeneric stream-terpri (stream)
+  (:documentation "Write a newline to STREAM, and return NIL.")
+  (:method ((stream fundamental-character-output-stream))
+    (stream-write-char stream #\Newline)
+    nil))
+
+(defgeneric stream-fresh-line (stream)
+  (:documentation "Write a newline to STREAM unless it is at the start of a line, and
+return true if it wrote one.")
+  (:method ((stream fundamental-character-output-stream))
+    (cond ((stream-start-line-p stream) nil)
+          (t (stream-terpri stream)
+             t))))
+
+(defgeneric stream-advance-to-column (stream column)
+  (:documentation "Write spaces to STREAM until it reaches COLUMN, and return true; or
+return NIL if the column of STREAM is not known.")
+  (:method ((stream fundamental-character-output-stream) column)
+    (let ((current (stream-line-column stream)))
+      (cond ((null current) nil)
+            (t (loop :repeat (- column current)
+                     :do (stream-write-char stream #\Space))
+               t)))))
+
+(defgeneric stream-finish-output (stream)
+  (:documentation "Write the buffered output of STREAM and wait until it is written, and
+return NIL.")
+  (:method ((stream fundamental-output-stream))
+    (declare (ignore stream))
+    nil))
+
+(defgeneric stream-force-output (stream)
+  (:documentation "Start writing the buffered output of STREAM, and return NIL.")
+  (:method ((stream fundamental-output-stream))
+    (declare (ignore stream))
+    nil))
+
+(defgeneric stream-clear-output (stream)
+  (:documentation "Discard the buffered output of STREAM, and return NIL.")
+  (:method ((stream fundamental-output-stream))
+    (declare (ignore stream))
+    nil))
+
+(defgeneric stream-write-byte (stream integer)
+  (:documentation "Write INTEGER to the Gray STREAM, and return it."))
+
+;;;; Sequences and the rest
+
+(defun %read-elements (stream sequence start end reader)
+  "Store the elements that READER returns from STREAM in SEQUENCE from START to
+END, until it returns :EOF, and return the index after the last one stored."
+  (let ((end (or end (length sequence)))
+        (tail (and (listp sequence) (nthcdr start sequence))))
+    (do ((i start (+ i 1)))
+        ((>= i end) end)
+      (let ((element (funcall reader stream)))
+        (when (eq element ':eof)
+          (return i))
+        (cond (tail (setf (car tail) element)
+                    (setq tail (cdr tail)))
+              (t (setf (aref sequence i) element)))))))
+
+(defun %write-elements (stream sequence start end writer)
+  "Write the elements of SEQUENCE from START to END to STREAM with WRITER, and
+return SEQUENCE."
+  (let ((end (or end (length sequence)))
+        (tail (and (listp sequence) (nthcdr start sequence))))
+    (do ((i start (+ i 1)))
+        ((>= i end) sequence)
+      (funcall writer stream (cond (tail (pop tail))
+                                   (t (aref sequence i)))))))
+
+(defgeneric stream-read-sequence (stream sequence &optional start end)
+  (:documentation "Read elements of STREAM into SEQUENCE from START to END, and return the
+index after the last one stored.")
+  (:method ((stream fundamental-character-input-stream) sequence &optional (start 0) end)
+    (%read-elements stream sequence start end 'stream-read-char))
+  (:method ((stream fundamental-binary-input-stream) sequence &optional (start 0) end)
+    (%read-elements stream sequence start end 'stream-read-byte)))
+
+(defgeneric stream-write-sequence (stream sequence &optional start end)
+  (:documentation "Write the elements of SEQUENCE from START to END to STREAM, and return
+SEQUENCE.")
+  (:method ((stream fundamental-character-output-stream) sequence &optional (start 0) end)
+    (cond ((stringp sequence)
+           (stream-write-string stream sequence start end)
+           sequence)
+          (t (%write-elements stream sequence start end 'stream-write-char))))
+  (:method ((stream fundamental-binary-output-stream) sequence &optional (start 0) end)
+    (%write-elements stream sequence start end 'stream-write-byte)))
+
+(defgeneric stream-line-length (stream)
+  (:documentation "Return the number of characters that fit on a line of STREAM, or NIL
+if it is not known.")
+  (:method ((stream fundamental-stream))
+    (declare (ignore stream))
+    nil))
+
+(defgeneric stream-file-position (stream &optional position)
+  (:documentation "Return the position of STREAM, or NIL if it has none. With POSITION,
+move there, and return true if that could be done.")
+  (:method ((stream fundamental-stream) &optional position)
+    (declare (ignore stream position))
+    nil))
+
+(setf *stream-line-length-function*
+      (lambda (stream)
+        (and (typep stream 'fundamental-stream) (stream-line-length stream))))

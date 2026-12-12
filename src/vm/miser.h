@@ -1,0 +1,620 @@
+/* miser.h -- The VM's state and the interfaces between its parts. */
+
+#ifndef MISER_MISER_H
+#define MISER_MISER_H
+
+#include <stdatomic.h>
+
+#include "value.h"
+#include "opcodes.h"
+#include "abi.h"
+#include "os.h"
+
+#define WORD_BYTES MISER_WORD_BYTES
+#define BLOCK_BYTES MISER_BLOCK_BYTES
+#define LINE_BYTES MISER_LINE_BYTES
+#define LINES_PER_BLOCK (BLOCK_BYTES / LINE_BYTES)
+#define GRANULES_PER_BLOCK (BLOCK_BYTES / WORD_BYTES)
+#define CARD_SHIFT 9
+
+_Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
+_Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
+
+/* Status returned by vm_call when the function returned normally;
+ * otherwise vm_call returns the status the process should exit with. */
+#define VM_RETURNED (-1)
+/* Status returned by vm_call when RUN-WORLD asks to replace the world with
+ * next_world. */
+#define VM_RUN_WORLD (-3)
+/* Exit status after a trap that has no handler (docs/vm.md section 6). */
+#define VM_TRAP_EXIT 70
+
+/* Bits of a thread's pending word, polled at safepoints. */
+#define PENDING_INTERRUPT 1
+#define PENDING_FINALIZERS 2
+#define PENDING_STOP 4          /* another thread is stopping the world */
+#define PENDING_CTRL_C 8        /* with PENDING_INTERRUPT: Ctrl-C is a cause */
+
+/* What a thread is doing (docs/vm.md section 10): running Lisp; safe,
+ * blocked in the system with its registers saved and touching no Lisp
+ * object; stopped at a safepoint while another thread has stopped the
+ * world; or exited, waiting to be joined. */
+enum { THREAD_RUNNING, THREAD_SAFE, THREAD_STOPPED, THREAD_EXITED };
+
+/* Control stack entries (docs/vm.md section 5): seven tagged words. */
+enum {
+    ENTRY_KIND, ENTRY_FP, ENTRY_FN, ENTRY_PC, ENTRY_BINDINGS, ENTRY_DEPTH, ENTRY_DATUM, ENTRY_WORDS
+};
+enum { KIND_CATCH, KIND_PROTECT, KIND_EXIT_POINT };
+
+/* A stack of words that is reserved large and committed as it grows.
+ * The words between limit and end are a reserve zone, opened when the
+ * stack overflows so that the handler of the trap can run. */
+struct stack {
+    value *base;
+    value *fast;      /* min(committed, limit): the bound checked inline */
+    value *committed;
+    value *limit;
+    value *end;
+    size_t reserve;   /* words in the reserve zone */
+};
+
+/* A run of memory a thread allocates from by bumping a pointer. */
+struct region {
+    uintptr_t ptr;
+    uintptr_t limit;
+    struct block *block;
+    unsigned line;    /* the next line of block to look at for a hole */
+};
+
+#define THREAD_HANDLES 1024
+
+/* Per-thread VM state (docs/design.md section 5.1). While the
+ * interpreter runs, it keeps acc, fn, fp, and pc in local variables
+ * and stores them here before anything that can collect or trap. */
+struct thread {
+    value acc;
+    value fn;
+    value *fp;
+    value *sp;
+    const unsigned char *pc;
+    unsigned nargs;
+    unsigned mv_count;
+    value *mv_buf;      /* values after the first */
+    value *bsp;         /* top of the binding stack */
+    value *csp;         /* top of the control stack */
+    /* The control stack entries that no exit can reach, which belong to
+     * the code that called the foreign function now calling back. */
+    size_t exit_floor;
+    unsigned callbacks;     /* foreign functions now calling back */
+    struct stack regs, binds, ctl;
+    unsigned nhandles;
+    value handles[THREAD_HANDLES];
+    value trap_args[3];
+    struct region small, medium, conses;
+    atomic_int pending;
+    unsigned float_traps;
+    /* The cleanups running (docs/vm.md section 5): while there are any,
+     * safepoints leave an interrupt and finalizers pending. */
+    size_t cleanup_depth;
+    int exit_code;
+    /* The last characters found in non-ASCII strings, most recent first,
+     * as (string, layout, character index, byte offset), where layout is
+     * the string's layout word when it was found; a string of 0 is unused
+     * (docs/design.md section 4.3). */
+    struct string_position {
+        value string, layout;
+        size_t character, offset;
+    } string_cache[2];
+    /* The thread's values of special variables, by thread-local index,
+     * with tls_words of them committed (docs/vm.md section 10). */
+    value *tls;
+    size_t tls_words;
+    struct thread *next;           /* in vm.threads */
+    int state;
+    int id;
+    int joining;
+    void *os_thread;               /* to join it, or 0 for the main thread */
+};
+
+/* Heap memory (docs/design.md section 6.1). */
+
+enum { BLOCK_OBJECTS, BLOCK_CONSES };
+
+struct block {
+    struct block *next;           /* in a list of blocks with free lines */
+    unsigned char kind;
+    unsigned char released;       /* pages decommitted since last used */
+    unsigned char lines[LINES_PER_BLOCK];        /* line marks */
+    uint64_t marks[GRANULES_PER_BLOCK / 64];     /* a mark bit per word */
+};
+
+#define FIRST_LINE ((sizeof(struct block) + LINE_BYTES - 1) / LINE_BYTES)
+
+/* A contiguous run of blocks from one OS reservation, at most 64. */
+struct chunk {
+    struct chunk *next;
+    char *base;
+    size_t bytes;
+    unsigned nblocks;
+    uint64_t free;      /* bit i: block i is unused */
+    uint64_t warm;      /* bit i: unused block i is still committed */
+};
+
+/* The prefix of a large object, which has its own reservation. */
+struct large {
+    struct large *next;
+    size_t bytes;
+    uint64_t mark;
+    uint64_t pad;
+};
+
+struct heap {
+    struct chunk *chunks;
+    struct block *partial[2];     /* blocks with free lines, by kind */
+    struct large *large;
+    size_t allocated;             /* bytes handed out since the last collection */
+    uint64_t total_allocated;     /* bytes handed out before it */
+    size_t threshold;             /* collect when allocated reaches this */
+    size_t live;                  /* bytes marked by the last collection */
+    size_t warm_blocks;           /* unused blocks kept committed */
+    unsigned long collections;
+    int64_t gc_time;              /* microseconds spent collecting */
+    int64_t last_gc;              /* when the last collection finished */
+    unsigned scale;               /* threshold in half-lives, 1 or 2 */
+    int verbose;                  /* print a line about each collection */
+    int stress;                   /* collect at every allocation */
+    /* Debugging: collect whenever this many bytes are allocated, if not
+     * 0, and check the write barrier at each collection. */
+    size_t fixed_threshold;
+    int verify;
+};
+
+/* The loaded image (docs/vm.md section 8). */
+struct image {
+    char *base;                   /* where the object segment is mapped */
+    int copied;                   /* if it was read into memory instead */
+    uint64_t preferred_base;      /* where it was meant to be, and saving puts it */
+    size_t objects_bytes;
+    size_t conses_offset;
+    size_t conses_bytes;
+    size_t span;                  /* bytes from base to the end of the conses */
+    const uint32_t *starts;       /* the object-start table */
+    size_t starts_count;
+    void *starts_map;
+    size_t starts_map_bytes;
+    const unsigned char *cold;    /* the cold section */
+    size_t cold_bytes;
+    void *cold_map;
+    size_t cold_map_bytes;
+    size_t cards_count;
+    atomic_uchar *cards;          /* one per CARD_BYTES of the span */
+    size_t cards_bytes;
+    unsigned long relocations;
+    size_t control_stack_bytes;   /* the main thread's, or 0 for the default */
+};
+
+/* Process-wide state, shared by every thread. */
+struct vm {
+    value roots[MISER_ROOT_COUNT];
+    value nil;
+    value t;
+    value safepoint;              /* the template safepoint traps return through */
+    struct heap heap;
+    struct image image;
+    char **argv;                  /* the command line, as OS-COMMAND-LINE returns it */
+    int argc;
+    int first_argument;           /* the index in argv of the program's first argument */
+    struct thread *threads;
+    unsigned tls_count;           /* thread-local indices given out */
+    size_t tls_words;             /* words of each thread's tls committed */
+    /* The world lock guards the threads, the heap's blocks, and the
+     * following; world_changed is broadcast when they change. */
+    void *world, *world_changed;
+    int stopping;                 /* a thread is stopping the world */
+    unsigned running;             /* threads in THREAD_RUNNING */
+    int last_thread_id;
+    value *callbacks;             /* the functions that foreign callbacks call */
+    size_t callback_count, callback_capacity;
+    void *callback_list;          /* the callbacks, which ffi.c frees */
+};
+
+extern struct vm vm;
+
+#ifdef MISER_PROFILE_IMAGE
+/* Record a store into the image (image.c). */
+void image_profile_write(const void *p);
+#endif
+
+/* The write barrier: every store of a value into an object goes
+ * through it, and it marks the card of a slot in the image
+ * (docs/design.md sections 6.1 and 6.2). */
+static inline void mark_card(const value *slot)
+{
+    uintptr_t offset = (uintptr_t)slot - (uintptr_t)vm.image.base;
+
+    if (offset < vm.image.span) {
+#ifdef MISER_PROFILE_IMAGE
+        image_profile_write(slot);
+#endif
+        atomic_store_explicit(&vm.image.cards[offset >> CARD_SHIFT], 1,
+                              memory_order_relaxed);
+    }
+}
+
+static inline void store(value *slot, value v)
+{
+    word_store(slot, v);
+    mark_card(slot);
+}
+
+/* A symbol's thread-local index, 0 if it has none. */
+#define TLS_INDEX_SHIFT (MISER_HEADER_INFO_SHIFT + MISER_TLS_INDEX_SHIFT)
+
+static inline unsigned tls_index(value symbol)
+{
+    return (unsigned)(obj(symbol)[0] >> TLS_INDEX_SHIFT);
+}
+
+/* The cell of a special variable's value in thread th: its innermost
+ * binding there, or else its global value. */
+static inline value *special_cell(const struct thread *th, value symbol)
+{
+    unsigned i = tls_index(symbol);
+
+    return i && th->tls[i] != MISER_NO_BINDING_MARKER ? &th->tls[i]
+                                                      : &obj(symbol)[MISER_SYMBOL_VALUE];
+}
+
+static inline int in_image(const void *p)
+{
+    return (uintptr_t)p - (uintptr_t)vm.image.base < vm.image.span;
+}
+
+/* A data vector: a simple vector, string, or specialized vector, which
+ * holds the elements of an array (docs/vm.md section 2). The only other
+ * widetag in their range is that of string buffers. */
+static inline int is_data_vector(value v)
+{
+    unsigned w = is_headered(v) ? widetag_of(v) : 0;
+
+    return w >= MISER_WIDETAG_SIMPLE_VECTOR && w <= MISER_WIDETAG_DOUBLE_FLOAT_VECTOR &&
+           w != MISER_WIDETAG_STRING_BUFFER;
+}
+
+/* Handles: values held by C code across an allocation. */
+static inline void handle_push(struct thread *th, value v)
+{
+    th->handles[th->nhandles++] = v;
+}
+
+static inline void handle_pop(struct thread *th, unsigned n)
+{
+    th->nhandles -= n;
+}
+
+/* Templates (docs/vm.md section 2). */
+
+static inline value *template_of(value function)
+{
+    value *p = obj(function);
+
+    return header_widetag(p[0]) == MISER_WIDETAG_CLOSURE
+               ? obj(p[MISER_CLOSURE_TEMPLATE]) : p;
+}
+
+static inline value *template_constants(value *template)
+{
+    return template + MISER_TEMPLATE_FIXED_WORDS;
+}
+
+static inline const unsigned char *template_code(value *template)
+{
+    return (const unsigned char *)(template_constants(template) + header_info(template[0]));
+}
+
+static inline size_t template_frame_size(value *template)
+{
+    return (size_t)fixnum_value(template[MISER_TEMPLATE_FRAME_SIZE]);
+}
+
+/* Collect when the bytes allocated since the last collection reach
+ * half the live data, or this, whichever is more (section 6.1). */
+#define GC_MIN_THRESHOLD ((size_t)1024 * 1024)
+
+/* alloc.c */
+void heap_init(void);
+void heap_free(void);
+value *alloc_slow(struct thread *th, size_t bytes);
+value *alloc_cons_slow(struct thread *th);
+/* Allocate words for an object with the header, which this marks as
+ * large if it is; the other words are uninitialized. Return 0 if the
+ * system has no memory. */
+static inline value *alloc_raw(struct thread *th, size_t words, value header)
+{
+    size_t bytes = words * WORD_BYTES;
+    uintptr_t p = th->small.ptr;
+    value *object;
+
+    if (bytes >= MISER_LARGE_OBJECT_BYTES) {
+        object = alloc_slow(th, bytes);
+        header |= HEADER_FLAG(MISER_FLAG_LARGE);
+    } else if (th->small.limit - p >= bytes) {
+        th->small.ptr = p + bytes;
+        object = (value *)p;
+    } else {
+        object = alloc_slow(th, bytes);
+    }
+    if (object) {
+        object[0] = header;
+    }
+    return object;
+}
+value make_cons(struct thread *th, value car, value cdr);
+/* Allocate an object of the widetag with the header info, sized by its
+ * layout, with tagged words NIL and other words zero; 0 on failure. A
+ * string is an ASCII string of zero bytes. */
+value alloc_object(struct thread *th, unsigned widetag, uint64_t info);
+/* Return the double as a flonum or a new boxed double; 0 on failure. */
+value make_double(struct thread *th, double d);
+void heap_reset_regions(struct thread *th);
+
+/* gc.c */
+/* The size in words of the headered object at p, header included. */
+size_t object_words(const value *p);
+/* Describe the words of the object at p that hold values. */
+struct shape {
+    uint32_t tagged;    /* bit i: word i (from 1) is tagged */
+    uint32_t weak;      /* bit i: word i is weak */
+    size_t tail_start;  /* the tail's tagged or weak words */
+    size_t tail_end;
+    int tail_weak;
+    size_t words;
+};
+void object_shape(const value *p, struct shape *s);
+/* object_shape for the object at p of an image, which must lie below
+ * end: return 0 if its header is not one or it does not fit, as a
+ * malformed image can have. */
+int object_shape_within(const value *p, const value *end, struct shape *s);
+/* The size in words of a new object of the widetag with the header
+ * info, or 0 if the widetag is not valid. */
+size_t layout_words(unsigned widetag, uint64_t info);
+/* The bytes that a new object of the widetag with the info would take,
+ * even an info too large for a header, at most 2^60, or 0 if the widetag
+ * is not valid. */
+uint64_t layout_bytes(unsigned widetag, uint64_t info);
+void gc_collect(struct thread *th);
+/* The bytes of the heap that are committed: the blocks in use, less the
+ * pages that a trim gave back, the unused blocks kept committed, and the
+ * large objects. */
+size_t heap_committed(void);
+/* Collect, having stopped every other thread; if full, find the image
+ * objects that nothing refers to as well, which weak objects then lose. */
+void gc_collect_all(struct thread *th, int full);
+/* WEAKEN-FROM-ROOTS: having stopped every other thread, clear the entries
+ * of weak vectors for what the roots, with initial in place of the
+ * initial function, do not reach, and then collect as gc_collect_all
+ * does when full. Return 0, or -1 if memory runs out first. */
+int gc_weaken_from_roots(struct thread *th, value initial);
+int gc_is_live(value v);
+/* Whether word i of the object at p, of shape s, is tagged and not weak. */
+int strong_word(const value *p, const struct shape *s, size_t i);
+/* The weak phases of a collection (docs/design.md section 6.3), which
+ * saving an image shares, with live judging whether an object lives.
+ * weak_trace makes live with keep the other half of each pair of the
+ * weak vector p that survives with only one half live, and returns 1 if
+ * keep made anything live. weak_clear clears the entries of the weak
+ * pointer or weak vector p whose objects are dead: a broken weak pointer
+ * holds the unbound marker, a dead element is NIL, and both words of a
+ * dead pair are tombstones. The dead-entry count grows by the number of
+ * entries cleared, and the link word becomes 0. */
+int weak_trace(value *p, int (*live)(value), int (*keep)(value));
+int weak_clear(value *p, int (*live)(value));
+_Noreturn void vm_fatal(const char *message);
+
+/* interp.c */
+/* Set up a thread and list it in the given state; thread_init lists it
+ * as running, for the thread that calls it. */
+int thread_setup(struct thread *th, size_t stack_bytes, int state);
+int thread_init(struct thread *th, size_t stack_bytes);
+/* Free what a thread uses, leaving it listed. */
+void thread_release(struct thread *th);
+void thread_free(struct thread *th);
+/* Make the template that traps at safepoints return through, if there is
+ * none yet; return 0, or -1 if memory runs out. */
+int make_safepoint(struct thread *th);
+void thread_reset(struct thread *th);
+/* Call the function f with the arguments from a fresh base frame and
+ * run until it returns (VM_RETURNED) or the program exits. */
+int vm_call(struct thread *th, value f, unsigned nargs, const value *args);
+/* Call f as vm_call does, from a foreign function that FOREIGN-CALL called
+ * on this thread, with the nargs arguments that argument(th, i, &x, data)
+ * makes, returning PRIM_OK or a trap, and set *result to its value. Exits
+ * cannot leave f, and the registers of the caller of FOREIGN-CALL are kept. */
+int vm_callback(struct thread *th, value f, unsigned nargs,
+                int (*argument)(struct thread *th, unsigned i, value *x, void *data), void *data,
+                value *result);
+/* The thread that last called vm_call on this system thread, or 0. */
+struct thread *vm_current_thread(void);
+enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
+/* Make the count words of s from from usable, committing them. Return
+ * STACK_OVERFLOW if they pass the limit, which opens the reserve
+ * zone, or STACK_EXHAUSTED if they cannot be reached at all. */
+int stack_reach(struct stack *s, value *from, size_t count);
+/* Return the committed words of s well above top to the system. */
+void stack_trim(struct stack *s, value *top);
+int float_trap(double result, double x, double y, int division, unsigned mask);
+void print_value(int fd, value v);
+
+/* prim.c */
+#define PRIM_OK (-1)
+#define PRIM_EXIT (-2)
+extern const unsigned char prim_arg_counts[];
+/* Run primitive prim; return PRIM_OK with the result in *result,
+ * PRIM_EXIT, or a trap number with its arguments in th->trap_args. */
+int prim_call(struct thread *th, unsigned prim, value *args, value *result);
+int prim_type_error(struct thread *th, value datum, unsigned class);
+int prim_heap_error(struct thread *th, size_t bytes);
+/* Trap INDEX-OUT-OF-BOUNDS: index is not an index of object, whose
+ * indices are below limit. */
+int prim_index_error(struct thread *th, value object, value index, uint64_t limit);
+/* Check that start and end are fixnums with 0 <= start <= end <= n, or
+ * trap INDEX-OUT-OF-BOUNDS for object. */
+int prim_check_range(struct thread *th, value object, value start, value end, size_t n);
+int prim_numeric_error(struct thread *th, int trap, unsigned prim, value a, value b);
+/* Numeric dispatchers are called through prim_call, which roots their arguments. */
+int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
+int float_prim(struct thread *th, unsigned prim, value *args, value *result);
+/* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
+ * a trap. */
+int integer_from_s64(struct thread *th, int64_t x, value *result);
+int integer_from_u64(struct thread *th, uint64_t x, value *result);
+/* The UTF-8 bytes of a string, and their number in *bytes. */
+const unsigned char *string_bytes(value s, size_t *bytes);
+/* The length of the UTF-8 sequence that starts with byte, and the code of
+ * the character it encodes. */
+size_t utf8_length(unsigned byte);
+uint32_t utf8_decode(const unsigned char *s);
+/* The byte offset and the code of character i of a string, which must
+ * exist. */
+size_t string_offset(struct thread *th, value s, size_t i);
+uint32_t string_char(struct thread *th, value s, size_t i);
+/* Remember that character i of the string s starts at byte offset, as
+ * after a store into s. */
+void string_remember(struct thread *th, value s, size_t i, size_t offset);
+/* The layout word of the non-ASCII string s: NIL or a fixnum that only
+ * grows, the number of its layout, so that it identifies the offsets of
+ * its characters, or an index (docs/design.md section 4.3). A change to
+ * the offsets stores string_new_layout's, the next number. */
+value string_layout(value s);
+value string_new_layout(value s);
+
+/* array.c */
+/* The element at b of a data vector with widetag w, which holds integers
+ * of 8 to 64 bits or floats, in *result; return PRIM_OK or a trap. */
+int element_load(struct thread *th, unsigned w, const unsigned char *b, value *result);
+/* Store x as such an element at b; return 0 if it is not one. */
+int element_store(unsigned w, unsigned char *b, value x);
+/* AREF1 and SET-AREF1 on anything but a simple vector: the element at
+ * index of the vector v (docs/vm.md section 2). Return PRIM_OK or a
+ * trap. */
+int vector_ref(struct thread *th, value v, value index, value *result);
+int vector_set(struct thread *th, value v, value index, value x);
+/* The primitives FILL-VECTOR and REPLACE-VECTOR. */
+int fill_vector(struct thread *th, value *args, value *result);
+int replace_vector(struct thread *th, value *args, value *result);
+int bit_boole(struct thread *th, value *args, value *result);
+/* A new string of the n bytes of text from the system, such as a file
+ * name: valid UTF-8 is kept, and each other byte b becomes the lone
+ * surrogate U+DC00 + b, as Python's surrogateescape does, except that
+ * with OS_UTF16 the text is WTF-8, with lone surrogates of its own.
+ * Return 0 if memory runs out. */
+value make_string(struct thread *th, const char *text, size_t n);
+/* The string as new UTF-8, which the caller frees, with each lone
+ * surrogate U+DC80 to U+DCFF turned back into the byte it escapes,
+ * unless OS_UTF16. Return 0 if it holds a zero character or memory
+ * runs out. */
+char *c_string(value s);
+/* Find bytes start to end of object, a u8-vector, or also a string
+ * unless the bytes are to be stored into, and the object they are in,
+ * object or the string's buffer, in *holder; return PRIM_OK, or a trap. */
+int byte_range(struct thread *th, value object, value start, value end, int into,
+               unsigned char **bytes, size_t *length, value *holder);
+/* Enter the safe state for a system call that uses bytes of holder,
+ * keeping holder live, since meanwhile a store into a string can give it
+ * another buffer and a collection can run; return PRIM_OK, or a trap if
+ * the thread has no room for the handle. Leave it after the call. */
+int enter_safe_holding(struct thread *th, value holder);
+void leave_safe_holding(struct thread *th);
+
+/* thread.c (docs/vm.md section 10) */
+int threads_init(void);
+void threads_free(void);
+void world_lock(void);
+void world_unlock(void);
+/* With the world lock held: wait while another thread stops the world;
+ * stop every other thread at its next safepoint and wait until none runs
+ * Lisp; and let them run again. */
+void world_yield(struct thread *th);
+void stop_world(struct thread *th);
+void start_world(void);
+/* Around a call that can block, after which the thread runs Lisp again
+ * once the world is not stopped. */
+void enter_safe(struct thread *th);
+void leave_safe(struct thread *th);
+/* At a safepoint with PENDING_STOP, having saved its registers. */
+void safepoint_stop(struct thread *th);
+/* OS-SLEEP: wait in the safe state for microseconds, or until the thread
+ * has an interrupt that it can take, which wakes it as it wakes PARK. */
+void thread_sleep(struct thread *th, int64_t microseconds);
+int thread_prim(struct thread *th, unsigned prim, value *args, value *result);
+
+/* ffi.c */
+/* Run one of the primitives for foreign libraries, memory, and functions,
+ * as prim_call. */
+int ffi_prim(struct thread *th, unsigned prim, value *args, value *result);
+/* Free the callbacks, as the VM is freed. */
+void ffi_free(void);
+
+/* sys.c */
+/* Run one of the primitives for the operating system, as prim_call. */
+int sys_prim(struct thread *th, unsigned prim, value *args, value *result);
+
+/* image.c */
+/* The file to load a world from (docs/vm.md section 8), as a new string,
+ * or 0 if memory runs out: name, unless no file has it, its last
+ * component has no extension, and the name with .mir added names a
+ * file. */
+char *image_world_name(const char *name);
+/* Whether the program file open on fd holds an image (docs/vm.md
+ * section 8): in its container's section, or before a trailer at its
+ * end. If so, store the image's offset in the file in *start. */
+int image_embedded(long fd, uint64_t *start);
+/* Whether the file open on fd holds, at offset start, an image that this
+ * VM can load, checking its header and sections and the structure of its
+ * objects in a mapping of its own; if not, store why not in why, of size
+ * bytes. */
+int image_check(long fd, uint64_t start, char *why, size_t bytes);
+/* Load the image at offset start of the file open on fd, or fail if fd
+ * is negative, reading and mapping only through fd, which may then be
+ * closed. Return 0, or print why not, naming the file path, and return
+ * -1. */
+int image_load(long fd, const char *path, uint64_t start);
+void image_unload(void);
+/* Write the objects reachable from the roots to an image file at path
+ * whose initial function is function, with the MISER_IMAGE_ flags, and
+ * whose main thread gets control_stack_mb megabytes of control stack, or
+ * the default if it is 0. Return 0, or a negative error code if the file
+ * cannot be written; the heap does not change. */
+long image_save(const char *path, value function, unsigned flags,
+                uint64_t control_stack_mb);
+/* Read a profile of the loaded image, which a VM built with
+ * MISER_PROFILE_IMAGE wrote, so that saving lays out first the objects
+ * that its session wrote, then those it read. Return 0, or print why
+ * not and return -1. */
+int image_read_profile(const char *path);
+/* The relocation counter (docs/vm.md section 8). */
+int64_t relocation_counter(void);
+
+/* sha256.c */
+/* Store the SHA-256 digest of bytes of data in digest. */
+void sha256(const unsigned char *data, size_t bytes, unsigned char digest[32]);
+
+/* The world that RUN-WORLD replaces the running one with, after vm_call
+ * returns VM_RUN_WORLD: its file, open on fd, which RUN-WORLD checked,
+ * its command line, whose program arguments start at index 2, and the
+ * main thread's control stack, or 0 for the world's own. */
+struct next_world {
+    char *path;
+    long fd;
+    char **argv;
+    int argc;
+    size_t control_stack_bytes;
+};
+extern struct next_world next_world;
+
+/* The VM as a whole. */
+void vm_init(void);
+void vm_free(void);
+
+#endif

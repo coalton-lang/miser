@@ -1,0 +1,1073 @@
+(defpackage #:miser-internal/tests/lisp/compiler
+  (:use #:cl #:miser-internal/tests/lisp/harness)
+  (:documentation
+   "Tests of the compiler on the VM: compiled PROGV, type declarations, multiple
+values, inline functions, proper tail calls, literal arrays, and docstrings,
+and READ, EVAL, COMPILE, COMPILE-FILE, and LOAD at run time, with files in
+build/lisp-test-compiler/."))
+
+(in-package #:miser-internal/tests/lisp/compiler)
+
+(defvar *a* 'outer)
+
+(defvar *b* 'outer)
+
+(defun %progv-values (symbols values)
+  (progv symbols values
+    (list *a* (boundp '*b*))))
+
+(deftest progv-bindings
+  (check (equal (%progv-values '(*a* *b*) '(1 2)) '(1 t)))
+  (check (equal (%progv-values '(*a* *b*) '(1)) '(1 nil)))
+  (check (and (eq *a* 'outer) (eq *b* 'outer)))
+  (check (eq (block done (progv '(*a*) '(inner) (return-from done *a*))) 'inner))
+  (check (eq (catch 'tag (progv '(*a*) '(thrown) (throw 'tag *a*))) 'thrown))
+  (check (equal (multiple-value-list (progv '(*a*) '(1) (values *a* 2))) '(1 2)))
+  (check (eq *a* 'outer)))
+
+(defun %fixnum-identity (x)
+  (declare (fixnum x))
+  x)
+
+(defun %type-error-p (function argument)
+  (handler-case (progn (funcall function argument) nil)
+    (type-error () t)))
+
+(defun %take-two (list)
+  (declare (type list list) (values list list))
+  (values list list))
+
+(deftest free-declarations
+  (let ((x :special))
+    (declare (special x))
+    (let ((x :lexical))
+      (check (eq (funcall (lambda (&aux (y x)) (declare (special x)) y)) :lexical))
+      (check (eq (funcall (lambda (&optional (y x)) (declare (special x)) y)) :lexical))
+      (check (equal (funcall (lambda (&aux (y x)) (declare (special x)) (list y x)))
+                    '(:lexical :special)))
+      (check (eql (funcall (lambda (&aux (y 1)) (declare (special y)) (symbol-value 'y))) 1)))))
+
+(deftest type-declarations
+  (check (= (%fixnum-identity 3) 3))
+  (check (%type-error-p '%fixnum-identity "three"))
+  (check (equal (multiple-value-list (%take-two '(1))) '((1) (1))))
+  (check (%type-error-p (lambda (x) (list (the string x))) 3))
+  (check (equal (funcall (lambda (x) (list (the (integer 0 9) x))) 4) '(4)))
+  (check (%type-error-p (lambda (x) (list (the (integer 0 9) x))) 10))
+  (check (%type-error-p (lambda (x)
+                          (let ((y 0))
+                            (declare (fixnum y))
+                            (setq y x)
+                            y))
+                        'not-a-fixnum))
+  ;; The type that a binding of a special variable declares constrains its
+  ;; assignments too, in the scope of the declaration, unless safety is 0.
+  (check (%type-error-p (lambda (x)
+                          (let ((*a* 0))
+                            (declare (fixnum *a*))
+                            (setq *a* x)))
+                        'not-a-fixnum))
+  (check (%type-error-p (lambda (x)
+                          (let ((*a* 0))
+                            (declare (fixnum *a*))
+                            (locally (declare (special *a*))
+                              (setf *a* x))))
+                        'not-a-fixnum))
+  (check (%type-error-p (compile nil '(lambda (x)
+                                        (let ((*a* 0))
+                                          (declare (fixnum *a*))
+                                          (setq *a* x))))
+                        'not-a-fixnum))
+  (check (eql (funcall (lambda (x)
+                         (let ((*a* 0))
+                           (declare (fixnum *a*))
+                           (setq *a* x)))
+                       5)
+              5))
+  (check (eq (funcall (lambda (x)
+                        (declare (optimize (safety 0)))
+                        (let ((*a* 0))
+                          (declare (fixnum *a*))
+                          (setq *a* x)))
+                      'trusted)
+             'trusted)))
+
+(defun %call-with-vector (function)
+  (declare (type (function (vector fixnum) (or null fixnum)) function))
+  (funcall function #(1 2) 0))
+
+(defun %call-unless-null (function)
+  (declare (type (or null (function (t) t)) function))
+  (if function (funcall function 1) 0))
+
+(deftest compound-function-types
+  ;; TYPEP cannot take a compound FUNCTION type, so a check of one, alone or
+  ;; in OR, tests only that the value is a function.
+  (check (eql (%call-with-vector (lambda (vector index) (declare (ignore vector)) index)) 0))
+  (check (%type-error-p '%call-with-vector 3))
+  (check (eql (%call-unless-null #'1+) 2))
+  (check (eql (%call-unless-null nil) 0))
+  (check (%type-error-p '%call-unless-null 'not-a-function))
+  (check (%type-error-p (lambda (f) (list (the (function (t) t) f))) 3))
+  (check (eql (funcall (compile nil '(lambda (f)
+                                    (declare (type (function (t) t) f))
+                                    (funcall f 1)))
+                     #'1+)
+            2)))
+
+(deftest multiple-values
+  (check (equal (multiple-value-bind (a b) (values 1 2 3) (list a b)) '(1 2)))
+  (check (equal (list (nth-value 0 (floor 7 2)) (nth-value 1 (floor 7 2))
+                      (nth-value 3 (values 1 2)))
+                '(3 1 nil)))
+  (check (eq (let ((n 1)) (nth-value n (values 'a 'b))) 'b))
+  (check (handler-case (progn (multiple-value-call (lambda (&optional a) a) (values 1 2)) nil)
+           (program-error () t))))
+
+(deftest inline-functions-defined-by-eval
+  ;; A function declared inline and defined by EVAL, as at the REPL or by
+  ;; LOAD of a source file, is inlined where it is later called: the caller
+  ;; keeps the old body after the function is redefined.
+  (eval '(declaim (inline %evaluated-inline)))
+  (eval '(defun %evaluated-inline (x) (+ x 1)))
+  (let ((caller (compile nil '(lambda (x) (%evaluated-inline x)))))
+    (setf (fdefinition '%evaluated-inline) (lambda (x) (- x 1)))
+    (check (= (funcall caller 1) 2))))
+
+(deftest symbol-macrolet-errors
+  ;; Both are MISER-EXT's SIMPLE-PROGRAM-ERROR, the one Miser's other errors use.
+  (flet ((signals (form)
+           (handler-case (progn (compile nil form) nil)
+             (miser-ext:simple-program-error () t))))
+    (check (signals '(lambda () (symbol-macrolet ((*print-base* 1)) *print-base*))))
+    (check (signals '(lambda () (symbol-macrolet ((x 1)) (declare (special x)) x))))))
+
+(defun %compare (a b c)
+  (list (/= a b) (< a b c) (<= a b c) (= a b c) (> a b c) (>= a b c)))
+
+(defun %signs (x)
+  (list (zerop x) (plusp x) (minusp x)))
+
+(defun %compare-characters (a b)
+  (list (char= a b) (char/= a b) (char< a b) (char> a b) (char<= a b) (char>= a b)))
+
+(deftest open-coded-comparisons
+  (check (equal (%compare 1 2 3) '(t t t nil nil nil)))
+  (check (equal (%compare 2 2 2) '(nil nil t t nil t)))
+  (check (equal (%compare 3 2 1) '(t nil nil nil t t)))
+  (check (equal (%compare 1 2.5 2) '(t nil nil nil nil nil)))
+  (check (equal (%signs 0) '(t nil nil)))
+  (check (equal (%signs -0.0) '(t nil nil)))
+  (check (equal (%signs 2/3) '(nil t nil)))
+  (check (equal (%signs -1d0) '(nil nil t)))
+  (check (equal (%compare-characters #\a #\b) '(nil t t nil t nil)))
+  (check (equal (%compare-characters #\b #\b) '(t nil nil nil t t)))
+  (check (handler-case (progn (%compare-characters #\a 1) nil)
+           (type-error () t)))
+  ;; A pair that fails early still leaves the numbers before it type-checked.
+  (check (%type-error-p (lambda (x) (< x 2 1)) 'not-a-number))
+  (check (%type-error-p (lambda (x) (> x 1 2 3)) 'not-a-number))
+  (check (%type-error-p (lambda (x) (= x 1 2)) 'not-a-number))
+  (check (null (funcall (lambda (x) (<= x 3 2)) 1))))
+
+(defun %pass-assigned-parameter ()
+  (labels ((walk (x n)
+             (cond ((zerop n) x)
+                   (t (walk x (progn (setq x 99) 0))))))
+    (walk 1 1)))
+
+(defun %add-then-throw (x)
+  (catch 'done
+    (+ x x (throw 'done ':thrown))))
+
+(deftest evaluation-order
+  (check (eql (%pass-assigned-parameter) 1))
+  (check (eq (%add-then-throw most-positive-double-float) ':thrown))
+  (check (eq (%add-then-throw 'not-a-number) ':thrown)))
+
+(declaim (inline %square))
+
+(defun %square (x)
+  (* x x))
+
+(deftest inline-functions
+  (check (= (%square 7) 49))
+  (check (= (funcall '%square 5) 25)))
+
+(defun %count-down (n)
+  (cond ((zerop n) 'done)
+        (t (%count-down (- n 1)))))
+
+(defun %even-p (n)
+  (labels ((even (n) (cond ((zerop n) t) (t (odd (- n 1)))))
+           (odd (n) (cond ((zerop n) nil) (t (even (- n 1))))))
+    (even n)))
+
+(deftest tail-calls
+  (check (eq (%count-down 1000000) 'done))
+  (check (%even-p 1000000))
+  (check (not (%even-p 999999))))
+
+(defun %fresh-cells (n)
+  (labels ((collect (i closures)
+             (cond ((zerop i) closures)
+                   (t (collect (- i 1) (cons (lambda () (setq i (* i 10))) closures))))))
+    (collect n '())))
+
+(defun %sum-plus-1000 (n)
+  (+ 1000 (labels ((sum (i total)
+                     (cond ((zerop i) total)
+                           (t (sum (- i 1) (+ total i))))))
+            (sum n 0))))
+
+(defun %first-even (list)
+  (block found
+    (labels ((scan (tail)
+               (cond ((null tail) nil)
+                     ((evenp (car tail)) (return-from found (car tail)))
+                     (t (scan (cdr tail))))))
+      (scan list))))
+
+(defun %local-setf (list)
+  (flet (((setf %local-car) (value cell)
+           (rplaca cell (* value 10)))
+         ((setf %local-cadr) (value cell)
+           (rplaca (cdr cell) value)))
+    (setf (%local-car list) 4)
+    (funcall #'(setf %local-cadr) 5 list)
+    list))
+
+(deftest local-functions
+  (check (equal (mapcar 'funcall (%fresh-cells 3)) '(10 20 30)))
+  (check (= (%sum-plus-1000 100000) 5000051000))
+  (check (eql (%first-even '(1 3 4 5)) 4))
+  (check (equal (%local-setf (list 1 2)) '(40 5))))
+
+;;; Local functions outside tail position whose only calls are tail calls,
+;;; through a RETURN-FROM to a block in tail position.
+
+(defun %count-down-through-block (x)
+  (block b
+    (list (labels ((f (y) (if (plusp y) (f (1- y)) y)))
+            (return-from b (f x))))))
+
+(defun %count-down-unless-small (x)
+  (block b
+    (list (labels ((f (y) (if (plusp y) (f (1- y)) y)))
+            (if (> x 10) (return-from b (f x)) ':small))
+          ':after)))
+
+(defun %values-through-block (x)
+  (block b
+    (multiple-value-list (flet ((f (y) (values y (* y 2))))
+                           (return-from b (f x))))))
+
+(deftest local-functions-left-through-return-from
+  (check (eql (%count-down-through-block 1000000) 0))
+  (check (equal (%count-down-unless-small 3) '(:small :after)))
+  (check (eql (%count-down-unless-small 30) 0))
+  (check (equal (multiple-value-list (%values-through-block 3)) '(3 6)))
+  (check (eql (funcall (compile nil '(lambda (x)
+                                      (block b
+                                        (list (labels ((f (y) (if (plusp y) (f (1- y)) y)))
+                                                (return-from b (f x)))))))
+                       3)
+              0)))
+
+(defun %documented (x)
+  "Return X."
+  x)
+
+(deftest debug-info
+  (destructuring-bind (name file position lambda-list documentation)
+      (miser-internal/compiler/load:function-debug-info #'%documented)
+    (check (eq name '%documented))
+    (check (equal file "tests/lisp/compiler.lisp"))
+    (check (integerp position))
+    (check (equal lambda-list '(x)))
+    (check (equal documentation "Return X.")))
+  (check (equal (fifth (miser-internal/compiler/load:function-debug-info
+                        (compile nil '(lambda (y) "Return Y." y))))
+                "Return Y.")))
+
+(defvar *%documented* nil
+  "A documented variable.")
+
+(defmacro %documented-macro ((var form) &body body &environment env)
+  "Evaluate BODY with VAR bound to the value of FORM."
+  (declare (ignore env))
+  `(let ((,var ,form)) ,@body))
+
+(defgeneric %documented-generic (object &optional stream)
+  (:documentation "Return OBJECT."))
+
+(deftest function-lambda-lists
+  (check (equal (multiple-value-list (miser-ext:function-lambda-list '%documented)) '((x) t)))
+  (check (equal (miser-ext:function-lambda-list #'%documented) '(x)))
+  (check (equal (miser-ext:function-lambda-list '%documented-macro)
+                '((var form) &body body &environment env)))
+  (check (equal (miser-ext:function-lambda-list '%documented-generic) '(object &optional stream)))
+  (check (equal (miser-ext:function-lambda-list (compile nil '(lambda (y &key z) (list y z))))
+                '(y &key z)))
+  (check (equal (multiple-value-list (miser-ext:function-lambda-list 'if)) '(nil nil)))
+  (check (equal (multiple-value-list (miser-ext:function-lambda-list (gensym))) '(nil nil))))
+
+(deftest definition-sources
+  (multiple-value-bind (file position) (miser-ext:definition-source '%documented)
+    (check (equal file "tests/lisp/compiler.lisp"))
+    (check (equal (with-open-file (stream file)
+                    (file-position stream position)
+                    (let ((*package* (find-package '#:miser-internal/tests/lisp/compiler)))
+                      (subseq (read stream) 0 2)))
+                  '(defun %documented))))
+  (check (equal (miser-ext:definition-source '%documented-macro) "tests/lisp/compiler.lisp"))
+  (check (equal (miser-ext:definition-source 'car) "src/kernel/lists.lisp"))
+  (check (equal (multiple-value-list (miser-ext:definition-source (compile nil '(lambda (y) y))))
+                '(nil nil)))
+  (check (null (miser-ext:definition-source '%documented-generic))))
+
+(deftest documentation-strings
+  (check (equal (documentation '*%documented* 'variable) "A documented variable."))
+  (check (equal (documentation '%documented 'function) "Return X."))
+  (check (equal (documentation #'%documented 'function) "Return X."))
+  (let ((package (make-package "MISER-TEST-DOCUMENTED" :use '())))
+    (unwind-protect
+         (progn
+           (check (null (documentation package t)))
+           (setf (documentation package t) "A test package.")
+           (check (equal (documentation package t) "A test package.")))
+      (delete-package package))))
+
+(deftest special-operators
+  (check (every 'special-operator-p
+                (remove 'lambda (mapcar 'car miser-internal/compiler/convert::*special-operators*))))
+  (check (notany 'special-operator-p '(lambda when defun))))
+
+(defstruct (%point (:constructor %make-point)) x y)
+
+(deftest reading
+  (check (equal (read-from-string "(:a . 1)") '(:a . 1)))
+  (check (equalp (read-from-string "#(1 #\\x \"s\")") #(1 #\x "s")))
+  (check (= (read-from-string "1/2") 1/2))
+  (check (equal (mapcar 'read-from-string '("-12/4" "+7" "-12." "#x-1F" "#b101/11" "#36rZz"))
+                '(-3 7 -12 -31 5/3 1295)))
+  (check (equal (list (read-from-string "#\\U+41") (symbolp (read-from-string "-x")))
+                '(#\A t)))
+  ;; Exponents beyond any float format give zero or an overflow at once.
+  (check (eql (read-from-string "0.0e100000000") 0.0))
+  (check (eql (read-from-string "-1.5e-100000000") -0.0))
+  (check (eql (read-from-string "1.5d-400") 0d0))
+  (check (handler-case (progn (read-from-string "1e100000000") nil)
+           (floating-point-overflow () t)))
+  (check (eql (read-from-string "25e-1") 2.5))
+  (check (equal (eval (read-from-string "`(1 ,(+ 1 1) ,@(list 3))")) '(1 2 3)))
+  (check (equal (read-from-string "#*1011") #*1011))
+  (check (equalp (read-from-string "#2A((1 2) (3 4))") #2A((1 2) (3 4))))
+  (check (equal (pathname-type (read-from-string "#P\"name.type\"")) "type"))
+  (check (= (%point-y (read-from-string "#S(miser-internal/tests/lisp/compiler::%point :x 1 :y 2)")) 2))
+  (check (handler-case (progn (read-from-string "(a ...)") nil)
+           (reader-error () t)))
+  (check (handler-case (progn (read-from-string "1/0") nil)
+           (reader-error () t)))
+  (check (handler-case (progn (read-from-string "|ab" nil nil) nil)
+           (end-of-file () t)))
+  (check (handler-case (progn (read-from-string "\\" nil nil) nil)
+           (end-of-file () t)))
+  (check (= (%point-y (read-from-string "#S(miser-internal/tests/lisp/compiler::%point \"X\" 1 #\\Y 2)"))
+            2))
+  (check (handler-case (progn (read-from-string (string (code-char 127))) nil)
+           (reader-error () t)))
+  (let ((*readtable* (copy-readtable nil)))
+    (set-syntax-from-char #\Tab #\x)
+    (check (handler-case (progn (read-from-string (format nil "a~Cb" #\Tab)) nil)
+             (reader-error () t))))
+  (let ((*read-suppress* t))
+    (check (equal (multiple-value-list (read-from-string "(1 .. 2 . 3)")) '(nil 12)))
+    (check (equal (multiple-value-list (read-from-string "(#1=a #1=b)")) '(nil 11)))
+    (check (equal (multiple-value-list (read-from-string "#0'f")) '(nil 4)))
+    (check (eq (read-from-string "" nil ':eof) ':eof))
+    (check (null (read-delimited-list #\] (make-string-input-stream "a b ]")))))
+  ;; Each call of READ-DELIMITED-LIST that is not recursive has its own labels.
+  (let ((stream (make-string-input-stream "#1=(a) #1# ] #1=(b) #1# ]")))
+    (let ((first (read-delimited-list #\] stream))
+          (second (read-delimited-list #\] stream)))
+      (check (equal (mapcar 'symbol-name (mapcar 'first first)) '("A" "A")))
+      (check (eq (first first) (second first)))
+      (check (equal (mapcar 'symbol-name (mapcar 'first second)) '("B" "B")))
+      (check (eq (first second) (second second)))))
+  (check (handler-case (progn (read-delimited-list #\] (make-string-input-stream "#1=(a) ] #1# ]"))
+                              (read-delimited-list #\] (make-string-input-stream "#1# ]"))
+                              nil)
+           (reader-error () t))))
+
+(deftest nested-feature-expressions
+  ;; In text that #+ or #- skips, a feature expression is not interpreted and
+  ;; fails: #+ there skips its form too, and #- reads its form as one object.
+  (check (equal (read-from-string "(#+nope #+nope #+nope 1 2 3 4)") '(4)))
+  (check (equal (read-from-string "(#+nope #-nope 1 2 3)") '(2 3)))
+  (check (equal (read-from-string "(#-nope #+nope 1 2 3)") '(2 3)))
+  (check (equal (read-from-string "(#+(or) #+(and) 1 2 3)") '(3)))
+  (check (equal (read-from-string "(#+(or) #+no-such-package:x 1 2 3)") '(3)))
+  (let ((*read-suppress* t))
+    (check (equal (multiple-value-list (read-from-string "#+nope 1 2")) '(nil 10)))))
+
+(deftest literal-arrays
+  (check (= (sbit #*0010 2) 1))
+  (check (= (aref #2A((1 2) (3 4)) 1 0) 3))
+  (check (equal (coerce #.(make-array 3 :element-type '(signed-byte 16)
+                                        :initial-contents '(-2 0 300))
+                        'list)
+                '(-2 0 300))))
+
+(deftest evaluation
+  (check (= (eval 42) 42))
+  (check (= (eval '(+ 1 2)) 3))
+  (check (= (eval '(let ((x 2)) (* x 21))) 42))
+  (check (equal (eval '(multiple-value-list (floor 7 2))) '(3 1)))
+  (check (eq (eval '(progn (defmacro %evaluated-macro () ''expanded) (%evaluated-macro)))
+             'expanded))
+  (check (= (eval (read-from-string "((lambda (n) (if (< n 2) 1 (* n 2))) 5)")) 10)))
+
+(deftest compilation
+  (check (= (funcall (compile nil '(lambda (x) (* x 2))) 21) 42))
+  (let ((literal (list 1 2)))
+    (check (eq (funcall (compile nil `(lambda () ',literal))) literal)))
+  (check (= (funcall (compile nil '(lambda (n)
+                                    (labels ((sum (n total)
+                                               (if (zerop n) total (sum (- n 1) (+ total n)))))
+                                      (sum n 0))))
+                     100000)
+            5000050000)))
+
+(defmacro %signals (type &body body)
+  "True if BODY signals a condition of TYPE."
+  `(handler-case (progn ,@body nil)
+     (,type () t)))
+
+(deftest malformed-forms
+  (check (%signals program-error (eval '(quote))))
+  (check (%signals program-error (eval '(quote 1 2))))
+  (check (not (constantp '(quote 1 2))))
+  (check (%signals program-error (funcall (compile nil '(lambda () (quote 1 2))))))
+  (check (%signals type-error (compile nil '(not-lambda (x) x))))
+  ;; APPLY needs a list of arguments.
+  (check (%signals program-error (funcall (compile nil '(lambda () (apply (lambda () :ran)))))))
+  (check (equal (funcall (compile nil '(lambda (f) (apply f nil))) 'list) '())))
+
+(defun %numbers (count)
+  (let ((numbers '()))
+    (dotimes (i count (nreverse numbers))
+      (push i numbers))))
+
+(defun %compilation-warnings (form)
+  "Return whether COMPILE of FORM warned, whether it failed, and whether every
+warning was a style warning."
+  (let ((style-p t))
+    (multiple-value-bind (function warnings-p failure-p)
+        (handler-bind ((warning (lambda (condition)
+                                  (unless (typep condition 'style-warning)
+                                    (setq style-p nil))
+                                  (muffle-warning condition))))
+          (compile nil form))
+      (declare (ignore function))
+      (list (and warnings-p t) (and failure-p t) style-p))))
+
+(deftest undefined-variables
+  (check (equal (%compilation-warnings '(lambda () %undefined-variable)) '(t nil t)))
+  (check (equal (%compilation-warnings '(lambda () (setq %undefined-variable 1))) '(t nil t))))
+
+(defun %undefined-functions (function)
+  "Call FUNCTION, muffling the warnings it signals, and return the names of the
+undefined functions that they report, in order, and FUNCTION's values as a list."
+  (let* ((names '())
+         (values (handler-bind ((warning
+                                  (lambda (condition)
+                                    (when (typep condition 'miser-internal/compiler/ir:undefined-function-warning)
+                                      (push (miser-internal/compiler/ir:undefined-function-warning-name condition)
+                                            names))
+                                    (muffle-warning condition))))
+                   (multiple-value-list (funcall function)))))
+    (values (reverse names) values)))
+
+(deftest undefined-functions
+  ;; At the end of COMPILE, a function that the code calls or takes, and that
+  ;; is still undefined, is reported with a style warning.
+  (multiple-value-bind (names values)
+      (%undefined-functions
+       (lambda () (compile nil '(lambda () (%undefined-call 1) #'%undefined-object))))
+    (check (equal names '(%undefined-call %undefined-object)))
+    (check (equal (rest values) '(t nil))))
+  ;; Defined functions, open-coded primitives, FUNCALL of a quoted symbol, the
+  ;; function being compiled, and declared functions are not reported.
+  (check (null (%undefined-functions
+                (lambda ()
+                  (compile nil '(lambda (x)
+                                  (list (car x) (miser-internal/kernel/primitives:%header-info x)
+                                        (funcall '%undefined-but-quoted))))
+                  (compile '%compiled-recursively
+                           '(lambda (n) (if (zerop n) 0 (%compiled-recursively (- n 1)))))
+                  (proclaim '(ftype function %declared-function))
+                  (compile nil '(lambda () (%declared-function)))))))
+  ;; WITH-COMPILATION-UNIT reports at its end, when a function defined in it
+  ;; meanwhile is defined, unless an inner one has :OVERRIDE true.
+  (check (null (%undefined-functions
+                (lambda ()
+                  (with-compilation-unit ()
+                    (compile nil '(lambda () (%defined-in-unit)))
+                    (eval '(defun %defined-in-unit () 1)))))))
+  (check (equal (%undefined-functions
+                 (lambda ()
+                   (with-compilation-unit ()
+                     (with-compilation-unit (:override t)
+                       (compile nil '(lambda () (%defined-after-override))))
+                     (eval '(defun %defined-after-override () 1)))))
+                '(%defined-after-override))))
+
+(defun %count-arguments (&rest arguments)
+  (length arguments))
+
+(defun %run (form &rest arguments)
+  (apply (compile nil form) arguments))
+
+(deftest long-argument-lists
+  ;; One instruction passes at most 255 arguments or values.
+  (dolist (count '(255 256 1000))
+    (let ((numbers (%numbers count)))
+      (check (= (%run `(lambda () (%count-arguments ,@numbers))) count))
+      (check (= (%run `(lambda (f) (funcall f ,@numbers)) '%count-arguments) count))
+      (check (= (%run `(lambda (f) (apply f ,@numbers '(a))) '%count-arguments) (+ count 1)))
+      (check (= (%run `(lambda () (flet ((local (&rest r) (length r))) (local ,@numbers))))
+                count))
+      (check (equal (%run `(lambda () (list ,@numbers))) numbers))
+      (check (equal (%run `(lambda () (list* ,@numbers '(a)))) (append numbers '(a))))
+      (check (= (%run `(lambda () (+ ,@numbers))) (/ (* count (- count 1)) 2)))
+      (check (equal (%run `(lambda () (multiple-value-list (values ,@numbers)))) numbers))))
+  (check (= (%run `(lambda (x) (%count-arguments ,@(make-list 65535 :initial-element 'x))) 0)
+            65535))
+  (check (= (length (%run `(lambda () (multiple-value-list (values ,@(%numbers 4095))))))
+            4095))
+  (let ((variables (mapcar (lambda (i) (make-symbol (format nil "V~D" i))) (%numbers 256))))
+    (check (equal (%run `(lambda (list)
+                           (multiple-value-bind ,variables (values-list list)
+                             (declare (ignorable ,@variables))
+                             (list ,(first variables) ,(car (last variables)))))
+                        (%numbers 256))
+                  '(0 255)))
+    (check (= (apply (compile nil `(lambda ,variables
+                                      (declare (ignorable ,@variables))
+                                      (+ ,(first variables) ,(car (last variables)))))
+                     (%numbers 256))
+              255))))
+
+(defparameter *distant-variables*
+  (mapcar (lambda (i) (intern (format nil "V~D" i) '#:miser-internal/tests/lisp/compiler)) (%numbers 300))
+  "V0 to V299, which %DISTANT binds.")
+
+(defun %distant (form x)
+  "Return the value of FORM, compiled where the variables V0 to V299 are bound to
+X and stay live, as X does, so that the later ones are in registers beyond 255."
+  (first (%run `(lambda (x)
+                  (let* ,(mapcar (lambda (variable) `(,variable (identity x))) *distant-variables*)
+                    (list* ,form x ,@*distant-variables* '())))
+               x)))
+
+(deftest distant-registers
+  ;; Instructions without wide forms reach registers beyond 255 through a scratch
+  ;; register.
+  (check (equal (%distant '(list (+ v299 v298) (- v299 v297) (* v299 v296) (< v295 v299)
+                                 (<= v295 v299) (= v299 v298) (eq v299 v298) (eql v299 v298)
+                                 (logand v299 v298) (logior v299 v298) (logxor v299 v298)
+                                 (ash v299 1) (rem v299 4) (cons v299 v298)
+                                 (if (eq v299 v297) :same :different)
+                                 (catch v299 (throw v299 :thrown))
+                                 (block out (funcall (lambda () (return-from out :out))))
+                                 (let ((cell v299))
+                                   (funcall (lambda () cell))
+                                   (setq cell 7)
+                                   cell)
+                                 (multiple-value-list (values v299 v298))
+                                 (multiple-value-bind (q r) (floor v299 4) (list q r)))
+                          6)
+                '(12 0 36 nil t t t t 6 6 0 12 2 (6 . 6) :same :thrown :out 7 (6 6) (1 2))))
+  (check (equal (%distant '(list (svref v299 0) (setf (svref v299 1) 9) (svref v298 1))
+                          (vector 1 2))
+                '(1 9 9)))
+  (check (equal (%distant '(list (progn (rplaca v299 0) (car v298))
+                                 (progn (rplacd v299 nil) (cdr v298)))
+                          (list 1 2))
+                '(0 nil)))
+  (check (equal (%distant '(list (schar v299 1) (char= (schar v298 0) #\a)) "ab")
+                '(#\b t)))
+  ;; Areas and PROTECT's register use the wide forms of their instructions.
+  (check (equal (%distant '(list (apply #'list v299 v298 (list v297))
+                                 (multiple-value-call #'+ (values v299 v298))
+                                 (multiple-value-list (values v299 v298 v297))
+                                 (multiple-value-bind (a b c) (values v299 v298 v297) (list a b c))
+                                 (let ((cleaned nil))
+                                   (list (unwind-protect v299 (setq cleaned t)) cleaned))
+                                 (block out (unwind-protect (return-from out v298) (setq v297 0))))
+                          6)
+                '((6 6 6) 12 (6 6 6) (6 6 6) (6 t) 6))))
+
+(deftest long-protected-bodies
+  ;; CATCH, UNWIND-PROTECT, and exit points reach targets beyond 32 KB of code.
+  (let ((body (mapcar (lambda (i) `(identity ,i)) (%numbers 6000))))
+    (check (eql (%run `(lambda () (catch 'tag ,@body (throw 'tag 1)))) 1))
+    (check (equal (%run `(lambda ()
+                           (let ((cleaned nil))
+                             (list (unwind-protect (progn ,@body 1) (setq cleaned t)) cleaned))))
+                  '(1 t)))
+    (check (eql (%run `(lambda (x)
+                         (block out
+                           (mapc (lambda (y) (when y (return-from out y))) (list x))
+                           ,@body
+                           3))
+                      2)
+                2))))
+
+(deftest many-parameters
+  ;; The parameters in the highest narrow registers move to free them for
+  ;; scratch registers.
+  (let ((parameters (mapcar (lambda (i) (make-symbol (format nil "P~D" i))) (%numbers 300))))
+    (check (equal (apply (compile nil `(lambda ,parameters (list ,@parameters))) (%numbers 300))
+                  (%numbers 300)))
+    (check (equal (apply (compile nil `(lambda (&optional ,@(mapcar (lambda (p) `(,p (identity 7)))
+                                                                    parameters))
+                                         (list ,@parameters)))
+                         (%numbers 255))
+                  (append (%numbers 255) (make-list 45 :initial-element 7))))
+    ;; A function keeps its parameters in its registers, which limits them.
+    (check (%signals program-error
+             (compile nil `(lambda ,(mapcar (lambda (i) (make-symbol (format nil "P~D" i)))
+                                            (%numbers lambda-parameters-limit))
+                             nil))))))
+
+(defstruct (%vertex (:constructor %make-vertex (x y))) x (y 0 :read-only t))
+
+(defstruct (%vertex3 (:include %vertex) (:constructor %make-vertex3 (x y z))) z)
+
+(defparameter *%specials*
+  (mapcar (lambda (i) (intern (format nil "*%SPECIAL-~D*" i) '#:miser-internal/tests/lisp/compiler))
+          (%numbers 300))
+  "Special variables, more than a narrow constant operand can name.")
+
+(deftest many-closed-variables-and-constants
+  ;; A closure can close over more than 255 variables.
+  (let ((variables (mapcar (lambda (i) (make-symbol (format nil "V~D" i))) (%numbers 300))))
+    (check (equal (funcall (%run `(lambda ()
+                                    (let ,(mapcar 'list variables (%numbers 300))
+                                      (lambda () (list ,@variables))))))
+                  (%numbers 300))))
+  ;; A function can name more than 256 special variables, global functions,
+  ;; and structures.
+  (proclaim `(special ,@*%specials*))
+  (let ((vertex (%make-vertex 1 2)))
+    (check (equal (%run `(lambda (v)
+                           (let ,(mapcar (lambda (special) `(,special 1)) *%specials*)
+                             (setq ,@(mapcan (lambda (special) (list special 2)) *%specials*))
+                             (list (+ ,@*%specials*) #'identity
+                                   (miser-internal/kernel/primitives:%struct-ref v '%vertex 0)
+                                   (miser-internal/kernel/primitives:%struct-set v '%vertex 0 9)
+                                   (miser-internal/kernel/primitives:%struct-typep v '%vertex))))
+                        vertex)
+                  (list 600 #'identity 1 9 t)))
+    (check (= (%vertex-x vertex) 9))
+    (check (not (boundp (first *%specials*))))))
+
+(deftest apply-limits
+  ;; APPLY of a circular list, or of a list that makes CALL-ARGUMENTS-LIMIT
+  ;; arguments or more, is a program error.
+  (let ((circular (list 1 2)))
+    (setf (cddr circular) circular)
+    (check (%signals program-error (apply #'+ circular))))
+  (check (%signals program-error (apply #'list 1 (make-list (1- call-arguments-limit)))))
+  (check (= (length (apply #'list 1 (make-list (- call-arguments-limit 2))))
+            (1- call-arguments-limit))))
+
+(defun %signals-type-error-p (function datum expected-type)
+  "True if calling FUNCTION signals a TYPE-ERROR with DATUM and EXPECTED-TYPE."
+  (handler-case (progn (funcall function) nil)
+    (type-error (condition)
+      (and (eql (type-error-datum condition) datum)
+           (eq (type-error-expected-type condition) expected-type)))))
+
+(deftest structure-instructions
+  ;; Accessors, writers, and predicates of structures compiled before are
+  ;; open-coded as STRUCT-REF, STRUCT-SET, and STRUCT-TYPEP.
+  (let ((p (%make-vertex 1 2))
+        (q (%make-vertex3 3 4 5)))
+    (check (= (%vertex-x p) 1))
+    (check (= (%vertex-y q) 4))
+    (check (= (%vertex3-z q) 5))
+    (check (eql (setf (%vertex-x q) 7) 7))
+    (check (= (%vertex-x q) 7))
+    (check (= (funcall '%vertex3-x q) 7))
+    (check (%vertex-p q))
+    (check (not (%vertex3-p p)))
+    (check (not (%vertex-p 5)))
+    (check (%signals-type-error-p (lambda () (%vertex3-z p)) p '%vertex3))
+    (check (%signals-type-error-p (lambda () (setf (%vertex-x 5) 1)) 5 '%vertex))
+    (check (%signals-type-error-p (lambda () (%vertex-y nil)) nil '%vertex))))
+
+(defvar *%cleaned* nil
+  "True once the cleanup of %RETURN-THROUGH-CLEANUP has run.")
+
+(defun %return-through-cleanup (x)
+  "Return 1 from a block through a cleanup if X is true."
+  (block nil
+    (unwind-protect (when x (return 1))
+      (setq *%cleaned* t))))
+
+(defun %return-from-cleanup ()
+  (block b (unwind-protect 1 (return-from b 2))))
+
+(defun %go-from-cleanup ()
+  (let ((n 0))
+    (tagbody
+     top
+       (unwind-protect (incf n)
+         (when (< n 3) (go top))))
+    n))
+
+(defun %call-from-cleanup ()
+  (block done
+    (labels ((leave (v) (return-from done v)))
+      (unwind-protect 1 (leave 99)))))
+
+(defun %return-from-cleanup-of-throw ()
+  ;; The exit from the cleanup abandons the throw that runs it.
+  (block b
+    (catch 'tag
+      (unwind-protect (throw 'tag 1)
+        (return-from b 2)))))
+
+(deftest cleanup-depth
+  ;; A cleanup defers interrupts while it runs, and an exit within the
+  ;; function through it, or out of it, must undo that.
+  (check (eql (%return-through-cleanup t) 1))
+  (check *%cleaned*)
+  (check (eql (%return-from-cleanup) 2))
+  (check (eql (%go-from-cleanup) 3))
+  (check (eql (%call-from-cleanup) 99))
+  (check (eql (%return-from-cleanup-of-throw) 2))
+  (check (eql (miser-internal/kernel/primitives:%primitive 'cleanup-depth) 0))
+  (let ((taken nil))
+    (miser-thread:interrupt-thread (miser-thread:main-thread)
+                                            (lambda () (setq taken t)))
+    (dotimes (i 1000)
+      (identity i))
+    (check taken)))
+
+(deftest macro-and-function-definitions
+  (eval '(defmacro %redefined () 1))
+  (eval '(defun %redefined () 2))
+  (check (null (macro-function '%redefined)))
+  (check (= (eval '(%redefined)) 2))
+  (eval '(defmacro %redefined () 3))
+  (check (= (eval '(%redefined)) 3))
+  (check (handler-case (progn (funcall '%redefined) nil)
+           (undefined-function () t)))
+  (setf (macro-function '%set-macro) (lambda (form environment)
+                                       (declare (ignore form environment))
+                                       4))
+  (check (= (eval '(%set-macro)) 4))
+  (check (eq (compile '%set-macro) '%set-macro)))
+
+(deftest keyword-arguments
+  (eval '(defmacro %keyed (&key x) `',x))
+  (check (eql (eval '(%keyed :x 1 :allow-other-keys nil)) 1))
+  (check (eql (destructuring-bind (&key x) '(:allow-other-keys nil :x 2) x) 2))
+  (check (handler-case (progn (destructuring-bind (&key x) '(:y 1 :allow-other-keys nil) x) nil)
+           (error () t)))
+  ;; The keys are checked before the &AUX variables are bound.
+  (check (eq (handler-case (destructuring-bind (&key x &aux (y (list x))) '(:z 1) y)
+               (error () ':caught))
+             ':caught)))
+
+(deftest proclamations
+  (check (handler-case (progn (proclaim '(optimize . speed)) nil) (error () t)))
+  (check (handler-case (progn (proclaim '(type integer . x)) nil) (error () t)))
+  (check (handler-case (progn (proclaim '()) nil) (error () t))))
+
+(defparameter *directory* "build/lisp-test-compiler/")
+
+(defvar *%loaded-from*)
+
+(deftest loading-streams
+  ;; A file stream over a descriptor has no pathname.
+  (let ((source (merge-pathnames "loaded.lisp" *directory*)))
+    (ensure-directories-exist *directory*)
+    (with-open-file (out source :direction :output :if-exists :supersede)
+      (write-line "(setq miser-internal/tests/lisp/compiler::*%loaded-from*
+                         (list *load-pathname* *load-truename*))"
+                  out))
+    (with-open-file (in source)
+      (check (load (miser-internal/streams/fd:make-fd-stream (miser-internal/streams/fd:file-stream-fd in))))
+      (check (equal *%loaded-from* '(nil nil))))))
+
+(defvar *%compiled-literal*)
+
+(defvar *%compiled-flags*)
+
+(defun %note-flags (&rest flags)
+  (setq *%compiled-flags* flags))
+
+(defun %load-without-compiler (tape)
+  "Load TAPE while functions of the compiler that loading must not need are
+undefined."
+  (let* ((names '(miser-internal/compiler/assemble:make-template miser-internal/compiler/ir:make-cell
+                  miser-internal/compiler/ir:make-cold-string miser-internal/compiler/eval::%materialize))
+         (functions (mapcar 'fdefinition names)))
+    (unwind-protect
+         (progn
+           (mapc 'fmakunbound names)
+           (load tape))
+      (mapc (lambda (name function) (setf (fdefinition name) function)) names functions))))
+
+(defun %float-bits (float)
+  "Return the exact bits of FLOAT."
+  (cond ((typep float 'single-float) (miser-internal/kernel/primitives:%primitive 'single-bits float))
+        (t (miser-internal/kernel/primitives:%primitive 'double-bits float))))
+
+(defvar *%compiled-tables*)
+
+(deftest compiling-hash-tables
+  ;; A hash table keeps its test, size, weakness, synchronization, rehash size
+  ;; and threshold, and entries, which can refer to the table itself and to an
+  ;; object that contains it.
+  (let ((source (merge-pathnames "tables.lisp" *directory*)))
+    (ensure-directories-exist *directory*)
+    (with-open-file (out source :direction :output :if-exists :supersede)
+      (write-string "(in-package #:miser-internal/tests/lisp/compiler)
+(setq *%compiled-tables*
+      '(#.(let ((table (make-hash-table :test 'eq :size 100)))
+            (setf (gethash 'a table) 1 (gethash :self table) table)
+            table)
+        #.(let ((table (make-hash-table)))
+            (setf (gethash 1.5d0 table) 'float (gethash 2 table) 'two)
+            table)
+        #.(let ((table (make-hash-table :test 'equal)))
+            (setf (gethash \"com\" table) t (gethash '(1 \"x\") table) 'list)
+            table)
+        #.(let ((table (make-hash-table :test 'equalp)))
+            (setf (gethash \"KEY\" table) 'key (gethash #(1 2) table) 'vector)
+            table)
+        #.(let* ((table (make-hash-table :test 'equal))
+                 (cell (list table)))
+            (setf (gethash (list cell) table) 'parent)
+            cell)
+        #.(let ((table (make-hash-table :weakness ':key :synchronized t :rehash-size 3.0
+                                        :rehash-threshold 0.5)))
+            (setf (gethash 'weak table) 'strong)
+            table)))" out))
+    (multiple-value-bind (tape warnings-p failure-p) (compile-file source)
+      (check (and (not warnings-p) (not failure-p)))
+      (check (%load-without-compiler tape)))
+    (destructuring-bind (eq-table eql-table equal-table equalp-table cell weak-table)
+        *%compiled-tables*
+      (check (eq (hash-table-test eq-table) 'eq))
+      (check (= (hash-table-size eq-table)
+                (hash-table-size (make-hash-table :test 'eq :size 100))))
+      (check (eql (gethash 'a eq-table) 1))
+      (check (eq (gethash :self eq-table) eq-table))
+      (check (eq (hash-table-test eql-table) 'eql))
+      (check (eq (gethash 1.5d0 eql-table) 'float))
+      (check (eq (gethash 2 eql-table) 'two))
+      (check (eq (hash-table-test equal-table) 'equal))
+      (check (eq (gethash (copy-seq "com") equal-table) t))
+      (check (eq (gethash (list 1 "x") equal-table) 'list))
+      (check (eq (hash-table-test equalp-table) 'equalp))
+      (check (eq (gethash "key" equalp-table) 'key))
+      (check (eq (gethash (vector 1 2) equalp-table) 'vector))
+      (check (eq (gethash (list cell) (first cell)) 'parent))
+      (check (eq (miser-ext:hash-table-weakness weak-table) ':key))
+      (check (miser-ext:hash-table-synchronized-p weak-table))
+      (check (eql (hash-table-rehash-size weak-table) 3.0))
+      (check (eql (hash-table-rehash-threshold weak-table) 0.5))
+      (check (eq (gethash 'weak weak-table) 'strong)))))
+
+(deftest compiling-files
+  (let ((source (merge-pathnames "compiled.lisp" *directory*)))
+    (ensure-directories-exist *directory*)
+    (with-open-file (out source :direction :output :if-exists :supersede)
+      (write-string "(in-package #:miser-internal/tests/lisp/compiler)
+(defmacro %twice (form) `(list ,form ,form))
+(defun %compiled-twice (x) (%twice (* x 2)))
+(setq *%compiled-literal* '(#1=(a) #1# #2A((1 2) (3 4))))
+(defvar *%compiled-documented* nil \"Compiled.\")
+(defun %compiled-floats ()
+  '(#.(miser-internal/kernel/primitives:%primitive 'bits-double #x7FF0000000000000)
+    #.(miser-internal/kernel/primitives:%primitive 'bits-double #xFFF0000000000000)
+    #.(miser-internal/kernel/primitives:%primitive 'bits-double #x7FF8000000000001)
+    #.(miser-internal/kernel/primitives:%primitive 'bits-single #x7F800000)
+    -0d0 -0f0))
+(defun %compiled-pathname () #.(make-pathname :directory '(:relative \"x\") :name \"a.b\"))
+(%note-flags t :key)" out))
+    (multiple-value-bind (tape warnings-p failure-p) (compile-file source)
+      (check (and (not warnings-p) (not failure-p)))
+      (check (equal tape (truename (compile-file-pathname source))))
+      (check (%load-without-compiler tape))
+      (check (equal (%compiled-twice 3) '(6 6)))
+      (check (eq (first *%compiled-literal*) (second *%compiled-literal*)))
+      (check (= (aref (third *%compiled-literal*) 1 0) 3))
+      (check (equal (mapcar '%float-bits (%compiled-floats))
+                    '(#x7FF0000000000000 #xFFF0000000000000 #x7FF8000000000001 #x7F800000
+                      #x8000000000000000 #x80000000)))
+      (check (equal (documentation '*%compiled-documented* 'variable) "Compiled."))
+      ;; Its namestring, x/a.b, would read back with the name a and the type b.
+      (let ((pathname (%compiled-pathname)))
+        (check (equal (list (pathname-directory pathname) (pathname-name pathname)
+                            (pathname-type pathname))
+                      '((:relative "x") "a.b" nil))))
+      (check (equal *%compiled-flags* '(t :key))))
+    (check (load (make-pathname :type nil :defaults source)))
+    (check (null (load (merge-pathnames "missing.lisp" *directory*) :if-does-not-exist nil)))
+    (check (with-input-from-string
+               (stream "(setq miser-internal/tests/lisp/compiler::*%compiled-literal* :streamed)")
+             (load stream)))
+    (check (eq *%compiled-literal* ':streamed))
+    (let ((script (merge-pathnames "script.lisp" *directory*)))
+      (with-open-file (out script :direction :output :if-exists :supersede)
+        (write-string "(setq miser-internal/tests/lisp/compiler::*%compiled-literal* *load-truename*)" out))
+      (with-open-file (in script)
+        (load in))
+      (check (equal *%compiled-literal* (truename script))))
+    (provide "MISER-TEST-MODULE")
+    (check (null (require "MISER-TEST-MODULE" source)))))
+
+(defun %write-source (name text)
+  "Write TEXT to the file NAME in *DIRECTORY*, and return its pathname."
+  (let ((source (merge-pathnames name *directory*)))
+    (ensure-directories-exist source)
+    (with-open-file (out source :direction :output :if-exists :supersede)
+      (write-string text out))
+    source))
+
+(deftest undefined-functions-in-files
+  ;; A function that a file defines, with any definition macro, even after it
+  ;; is called and before the file is loaded, is not undefined. One that it
+  ;; calls but does not define is, even in a top-level call.
+  (multiple-value-bind (names values)
+      (%undefined-functions
+       (lambda ()
+         (compile-file
+          (%write-source "definitions.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(defun %cf-caller ()
+  (list (%cf-later 1) (%cf-point-x (%cf-make-point)) #'copy-%cf-point (%cf-point-p 1)
+        (setf (%cf-point-y (%cf-make-point)) 2) (%cf-generic 1) (%cf-method 1)
+        (%cf-reader 1) (setf (%cf-accessor 1) 2) (%cf-condition-reader 1)
+        (setf (%cf-place 1) 2) (%cf-nested) (%cf-undefined 1)))
+(defun %cf-later (x) x)
+(defstruct (%cf-point (:constructor %cf-make-point)) x y)
+(defgeneric %cf-generic (x))
+(defmethod %cf-method ((x integer)) x)
+(defclass %cf-class () ((a :reader %cf-reader) (b :accessor %cf-accessor)))
+(define-condition %cf-condition (error) ((a :reader %cf-condition-reader)))
+(defun (setf %cf-place) (value x) (declare (ignore x)) value)
+(let ((count 0)) (defun %cf-nested () (incf count)))
+(%cf-toplevel-undefined 1 \"two\")"))))
+    (check (equal names '(%cf-undefined %cf-toplevel-undefined)))
+    (check (equal (rest values) '(t nil))))
+  ;; Within one unit, a file may call what a later file defines.
+  (let ((first (%write-source "first.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(defun %cf-first () (%cf-second))"))
+        (second (%write-source "second.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(defun %cf-second () 2)")))
+    (check (null (%undefined-functions (lambda ()
+                                         (with-compilation-unit ()
+                                           (compile-file first)
+                                           (compile-file second))))))
+    (check (equal (%undefined-functions (lambda () (compile-file first))) '(%cf-second)))))
+
+(defvar *%concatenated* '()
+  "What the concatenated tapes of CONCATENATED-TAPES record, latest first.")
+
+(deftest concatenated-tapes
+  (let* ((first (compile-file (%write-source "cat-first.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(push (list :first (package-name *package*)) *%concatenated*)
+(in-package #:cl-user)")))
+         (second (compile-file (%write-source "cat-second.lisp"
+                                              "(push (list :second (package-name *package*))
+      miser-internal/tests/lisp/compiler::*%concatenated*)")))
+         (both (miser-ext:concatenate-tapes (merge-pathnames "cat-both" *directory*)
+                                            (list first second) :if-exists :supersede))
+         (*package* (find-package '#:keyword)))
+    (check (equal (pathname-type both) "tape"))
+    (setq *%concatenated* '())
+    (load both)
+    ;; Each tape starts in the package that LOAD bound, as if loaded alone.
+    (check (equal (reverse *%concatenated*)
+                  '((:first "MISER-INTERNAL/TESTS/LISP/COMPILER") (:second "KEYWORD"))))
+    (check (eq *package* (find-package '#:keyword)))
+    ;; A concatenation can be concatenated again.
+    (let ((three (miser-ext:concatenate-tapes (merge-pathnames "cat-three.tape" *directory*)
+                                              (list both first) :if-exists :supersede)))
+      (setq *%concatenated* '())
+      (load three)
+      (check (equal (mapcar 'first (reverse *%concatenated*)) '(:first :second :first)))
+      (flet ((fails (thunk) (handler-case (progn (funcall thunk) nil) (error () t))))
+        (check (fails (lambda () (miser-ext:concatenate-tapes three (list three)
+                                                              :if-exists :supersede))))
+        (check (handler-case (progn (miser-ext:concatenate-tapes
+                                     (merge-pathnames "cat-bad" *directory*)
+                                     (list first (merge-pathnames "cat-first.lisp" *directory*))
+                                     :if-exists :supersede)
+                                    nil)
+                 (miser-ext:invalid-tape () t)))
+        ;; Bytes after the last tape that start no tape are an error.
+        (with-open-file (out three :direction :output :element-type '(unsigned-byte 8)
+                                   :if-exists :append)
+          (write-byte 0 out))
+        (check (fails (lambda () (load three))))))))
+
+(defun %file-octets (path)
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (let ((octets (make-array (file-length in) :element-type '(unsigned-byte 8))))
+      (read-sequence octets in)
+      octets)))
+
+(defun %retape (from to abi version)
+  "Copy the tape FROM to TO with a header that names ABI and VERSION, and return
+TO."
+  (let* ((octets (%file-octets from))
+         (body (subseq octets (miser-internal/compiler/load::%tape-header-end octets 0 from)))
+         (header (miser-internal/compiler/tape::%call-with-output
+                  (lambda ()
+                    (loop :for char :across miser-internal/compiler/load:*tape-magic*
+                          :do (miser-internal/compiler/tape::%byte (char-code char)))
+                    (miser-internal/compiler/tape::%uint miser-internal/compiler/load:*tape-version*)
+                    (miser-internal/compiler/tape::%uint abi)
+                    (miser-internal/compiler/tape::%text version))
+                  64)))
+    (with-open-file (out to :direction :output :element-type '(unsigned-byte 8)
+                            :if-exists :supersede)
+      (write-sequence header out)
+      (write-sequence body out))
+    to))
+
+(deftest tapes-belong-to-their-miser
+  ;; A tape's header names the ABI and the version of the Miser that wrote it,
+  ;; and no other Miser loads it.
+  (let* ((source (compile-file (%write-source "own.lisp" "(defun %own-tape () 'own)")))
+         (abi miser-internal/compiler/load:*tape-abi-fingerprint*)
+         (version (lisp-implementation-version))
+         (same (%retape source (merge-pathnames "same.tape" *directory*) abi version)))
+    (check (load same))
+    (dolist (other (list (%retape source (merge-pathnames "other-abi.tape" *directory*)
+                                  (logxor abi 1) version)
+                         (%retape source (merge-pathnames "other-version.tape" *directory*)
+                                  abi (concatenate 'string version ".1"))))
+      (let ((condition (handler-case (progn (load other) nil)
+                         (miser-ext:invalid-tape (condition) condition))))
+        (check (typep condition 'file-error))
+        (check (file-error-pathname condition)))
+      (check (handler-case (progn (miser-ext:concatenate-tapes
+                                   (merge-pathnames "joined" *directory*) (list same other)
+                                   :if-exists :supersede)
+                                  nil)
+               (miser-ext:invalid-tape () t)))))
+  ;; A file of type tape is loaded as a tape, whatever its first bytes.
+  (let ((damaged (%write-source "damaged.tape" "(defun %damaged-tape () 'source)")))
+    (check (handler-case (progn (load damaged) nil)
+             (miser-ext:invalid-tape () t)))
+    (check (not (fboundp '%damaged-tape)))))

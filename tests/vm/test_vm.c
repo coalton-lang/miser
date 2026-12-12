@@ -1,0 +1,2920 @@
+/* test_vm.c -- The VM's correctness cases, and its benchmark.
+ *
+ * Code is hand-assembled with the small assembler below. The tests
+ * cover the collector and weak objects, the tail calls of
+ * docs/design.md section 5.3 and the cases that must not be tail calls,
+ * multiple values, argument parsing, stack exhaustion, and an image
+ * round trip. "miser-test bench" runs run_benchmarks instead.
+ */
+
+/* MSVC deprecates fopen in favor of its own extensions. */
+#define _CRT_SECURE_NO_WARNINGS
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+#include "test.h"
+#include "../../src/vm/miser.h"
+
+#define FIX(n) make_fixnum(n)
+/* Check that a call returned, with v in acc. */
+#define CHECK_RESULT(status, v) CHECK((status) == VM_RETURNED && th->acc == (v))
+
+/* The thread the tests run on. */
+static struct thread the_thread;
+static struct thread *th;
+
+/* The assembler. Operands follow the opcode's format in
+ * MISER_OPCODE_LIST, and a jump operand is a label. */
+
+enum {
+#define X(name, number, format, length) name = number,
+    MISER_OPCODE_LIST(X)
+#undef X
+};
+
+static const char *const formats[] = {
+#define X(name, number, format, length) format,
+    MISER_OPCODE_LIST(X)
+#undef X
+};
+
+struct assembler {
+    unsigned char code[1024];
+    size_t length;
+    value constants[32];
+    unsigned nconstants;
+    long labels[16];
+    unsigned nlabels;
+    struct fixup {
+        size_t at, end;
+        int label, bytes;
+    } fixups[32];
+    unsigned nfixups;
+};
+
+/* Assemble into the assembler a in scope. */
+#define I(...) asm_op(&a, __VA_ARGS__)
+#define K(v) asm_constant(&a, (v))
+#define LABEL(l) (a.labels[l] = (long)a.length)
+
+static void asm_begin(struct assembler *a)
+{
+    memset(a, 0, sizeof *a);
+}
+
+static int asm_label(struct assembler *a)
+{
+    return (int)a->nlabels++;
+}
+
+static int asm_constant(struct assembler *a, value v)
+{
+    a->constants[a->nconstants] = v;
+    return (int)a->nconstants++;
+}
+
+static void asm_op(struct assembler *a, int opcode, ...)
+{
+    const char *format = formats[opcode];
+    unsigned first = a->nfixups;
+    va_list ap;
+
+    va_start(ap, opcode);
+    a->code[a->length++] = (unsigned char)opcode;
+    for (; *format; format++) {
+        int operand = va_arg(ap, int);
+        int bytes = *format == 'J' ? 4 : strchr("RKpj", *format) ? 2 : 1;
+        int i;
+
+        if (*format == 'j' || *format == 'J') {
+            struct fixup f = {a->length, 0, operand, bytes};
+
+            a->fixups[a->nfixups++] = f;
+        }
+        for (i = 0; i < bytes; i++) {
+            a->code[a->length++] = (unsigned char)(operand >> 8 * i);
+        }
+    }
+    va_end(ap);
+    while (first < a->nfixups) {
+        a->fixups[first++].end = a->length;
+    }
+}
+
+/* A handle holding NIL, which is a root until the VM is freed. */
+static value *root(void)
+{
+    handle_push(th, vm.nil);
+    return &th->handles[th->nhandles - 1];
+}
+
+/* A handle holding the list of values that keep keeps alive. */
+static value *kept_list;
+
+/* Keep v alive until the VM is freed. */
+static value keep(value v)
+{
+    *kept_list = make_cons(th, v, *kept_list);
+    return v;
+}
+
+/* Resolve the jumps, and make a template of the code with frame_size
+ * registers. Its constants must be immediates or kept. */
+static value asm_end(struct assembler *a, unsigned frame_size)
+{
+    size_t words = MISER_TEMPLATE_FIXED_WORDS + a->nconstants + (a->length + 7) / 8;
+    value *p = alloc_raw(th, words, make_header(MISER_WIDETAG_TEMPLATE, 0, a->nconstants));
+    unsigned i;
+    int j;
+
+    for (i = 0; i < a->nfixups; i++) {
+        struct fixup *f = &a->fixups[i];
+        unsigned long offset = (unsigned long)(a->labels[f->label] - (long)f->end);
+
+        for (j = 0; j < f->bytes; j++) {
+            a->code[f->at + (size_t)j] = (unsigned char)(offset >> 8 * j);
+        }
+    }
+    p[MISER_TEMPLATE_NAME] = p[MISER_TEMPLATE_DEBUG_INFO] = vm.nil;
+    p[MISER_TEMPLATE_FRAME_SIZE] = FIX(frame_size);
+    p[MISER_TEMPLATE_BYTECODE_LENGTH] = FIX((int64_t)a->length);
+    p[MISER_TEMPLATE_FLAGS] = FIX(0);
+    memcpy(p + MISER_TEMPLATE_FIXED_WORDS, a->constants, a->nconstants * sizeof(value));
+    p[words - 1] = 0;
+    memcpy(p + MISER_TEMPLATE_FIXED_WORDS + a->nconstants, a->code, a->length);
+    return keep(tag_pointer(p, MISER_FUNCTION_LOWTAG));
+}
+
+/* Setting up a VM. */
+
+static void end(void)
+{
+    test_vm_free(th);
+    th = 0;
+}
+
+/* Call primitive p on the arguments; return its result, or 0 if it
+ * trapped. */
+static value primitive(unsigned p, value a0, value a1, value a2, value a3)
+{
+    value args[4], result = 0;
+
+    args[0] = a0;
+    args[1] = a1;
+    args[2] = a2;
+    args[3] = a3;
+    return prim_call(th, p, args, &result) == PRIM_OK ? result : 0;
+}
+
+/* A new symbol, with no name, value, or function. */
+static value symbol(void)
+{
+    value s = keep(alloc_object(th, MISER_WIDETAG_SYMBOL, 0));
+
+    obj(s)[MISER_SYMBOL_VALUE] = MISER_UNBOUND_MARKER;
+    obj(s)[MISER_SYMBOL_FUNCTION] = vm.roots[MISER_ROOT_UNDEFINED_FUNCTION];
+    return s;
+}
+
+/* Start a VM with no image, making NIL, T, and the other roots in the
+ * heap, and a thread whose register stack has stack_bytes. */
+static void boot(size_t stack_bytes)
+{
+    struct assembler a;
+
+    end();
+    test_vm_init(&the_thread, stack_bytes);
+    th = &the_thread;
+    kept_list = root();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(RETURN);
+    vm.roots[MISER_ROOT_UNDEFINED_FUNCTION] = asm_end(&a, 0);
+    obj(vm.nil)[MISER_SYMBOL_FUNCTION] = obj(vm.t)[MISER_SYMBOL_FUNCTION] =
+        vm.roots[MISER_ROOT_UNDEFINED_FUNCTION];
+    vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS] = symbol();
+}
+
+/* Call f on the n arguments; return VM_RETURNED or the exit status. */
+static int call(value f, int n, ...)
+{
+    value args[48];
+    va_list ap;
+    int i;
+
+    va_start(ap, n);
+    for (i = 0; i < n; i++) {
+        args[i] = va_arg(ap, value);
+    }
+    va_end(ap);
+    return vm_call(th, f, (unsigned)n, args);
+}
+
+static void defun(value name, value f)
+{
+    obj(name)[MISER_SYMBOL_FUNCTION] = f;
+}
+
+static value nth(int n, value list)
+{
+    for (; n > 0; n--) {
+        list = cdr(list);
+    }
+    return car(list);
+}
+
+/* Whether l is a list of the n items. */
+static int list_equal(value l, int n, const value *items)
+{
+    int i;
+
+    for (i = 0; i < n && is_cons(l) && car(l) == items[i]; i++) {
+        l = cdr(l);
+    }
+    return i == n && l == vm.nil;
+}
+
+/* Check that the call returned a list of the items. */
+#define CHECK_LIST(status, ...)                                                    \
+    do {                                                                           \
+        value items_[] = {__VA_ARGS__};                                            \
+        CHECK((status) == VM_RETURNED);                                            \
+        CHECK(list_equal(th->acc, (int)(sizeof items_ / sizeof items_[0]), items_)); \
+    } while (0)
+
+/* A lambda-list descriptor for ENTRY: #(required optional rest-p key-p
+ * allow-other-keys-p defaults...). */
+static value descriptor(int required, int optional, int rest, int key, int allow, int n, ...)
+{
+    value d = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5 + (uint64_t)n));
+    value *p = obj(d);
+    va_list ap;
+    int i;
+
+    p[1] = FIX(required);
+    p[2] = FIX(optional);
+    p[3] = rest ? vm.t : vm.nil;
+    p[4] = key ? vm.t : vm.nil;
+    p[5] = allow ? vm.t : vm.nil;
+    va_start(ap, n);
+    for (i = 0; i < n; i++) {
+        p[6 + i] = va_arg(ap, value);
+    }
+    va_end(ap);
+    return d;
+}
+
+static void set_trap_handler(int trap, value f)
+{
+    if (vm.roots[MISER_ROOT_TRAP_VECTOR] == vm.nil) {
+        vm.roots[MISER_ROOT_TRAP_VECTOR] =
+            alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, MISER_TRAP_COUNT);
+    }
+    obj(vm.roots[MISER_ROOT_TRAP_VECTOR])[1 + trap] = f;
+}
+
+/* Make every trap exit with status 100 plus its number. */
+static void exit_on_traps(void)
+{
+    struct assembler a;
+    int trap;
+
+    for (trap = 0; trap < MISER_TRAP_COUNT; trap++) {
+        asm_begin(&a);
+        I(ENTRY, K(descriptor(0, 0, 1, 0, 0, 0)));
+        I(LDA_FIXNUM, 100 + trap); I(STA, 1);
+        I(CALL_PRIM, MISER_PRIM_EXIT, 1, 1);
+        set_trap_handler(trap, asm_end(&a, 2));
+    }
+}
+
+/* The collector. */
+
+static size_t heap_bytes(void)
+{
+    struct chunk *c;
+    size_t total = 0;
+
+    for (c = vm.heap.chunks; c; c = c->next) {
+        total += c->bytes;
+    }
+    return total;
+}
+
+/* Collecting at every allocation, with freed lines poisoned, finds an
+ * object freed while still reachable: here small, medium, and large
+ * vectors, boxed doubles, strings, and conses. */
+int test_gc_stress(void)
+{
+    value *chain, v;
+    int i, j;
+
+    boot(1 << 20);
+    chain = root();
+    vm.heap.stress = 1;
+    heap_reset_regions(th);
+    for (i = 0; i < 400; i++) {
+        v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5);
+        handle_push(th, v);
+        obj(v)[1] = FIX(i);
+        obj(v)[2] = make_double(th, 1e300 * (i + 1));
+        obj(v)[3] = alloc_object(th, MISER_WIDETAG_STRING, (uint64_t)(i % 40));
+        memset(obj(obj(v)[3]) + 1, 'a', (size_t)(i % 40));
+        obj(v)[4] = make_cons(th, FIX(-i), *chain);
+        obj(v)[5] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, (uint64_t)(i * 7 % 1300));
+        *chain = v;
+        handle_pop(th, 1);
+    }
+    vm.heap.stress = 0;
+    CHECK(vm.heap.collections >= 2000);
+    for (v = *chain, i = 399; i >= 0; i--, v = cdr(obj(v)[4])) {
+        value *p = obj(v);
+
+        CHECK(p[1] == FIX(i) && bits_double(obj(p[2])[MISER_DOUBLE_FLOAT_BITS]) == 1e300 * (i + 1));
+        CHECK(header_info(obj(p[3])[0]) == (uint64_t)(i % 40));
+        CHECK(i % 40 == 0 || ((unsigned char *)(obj(p[3]) + 1))[i % 40 - 1] == 'a');
+        CHECK(car(p[4]) == FIX(-i) && header_info(obj(p[5])[0]) == (uint64_t)(i * 7 % 1300));
+        for (j = 0; j < i * 7 % 1300; j++) {
+            CHECK(obj(p[5])[1 + j] == vm.nil);
+        }
+    }
+    CHECK(v == vm.nil);
+    end();
+    return 0;
+}
+
+/* Memory goes back to the system when the live data shrinks: empty
+ * chunks, and the pages of partly used blocks whose lines are all free,
+ * which are committed again when allocation reaches them. */
+int test_gc_release(void)
+{
+    value *l, *kept, x;
+    struct chunk *c;
+    size_t small;
+    unsigned i, released = 0;
+    int64_t n;
+
+    boot(1 << 20);
+    l = root();
+    kept = root();
+    *l = make_cons(th, vm.nil, vm.nil);
+    gc_collect_all(th, 0);
+    if (os_page_size() < BLOCK_BYTES) {
+        struct block *b = (struct block *)((uintptr_t)obj(*l) & ~(uintptr_t)(BLOCK_BYTES - 1));
+        unsigned pages = b->released;
+
+        /* Taking the hole commits its pages. An allocation collection
+         * with the same survivors keeps them; an explicit GC trims them. */
+        CHECK(pages && make_cons(th, vm.nil, vm.nil) && !b->released);
+        gc_collect(th);
+        CHECK(!b->released);
+        gc_collect_all(th, 0);
+        CHECK(b->released == pages);
+    }
+    small = heap_bytes();
+    /* HEAP-STATISTICS counts the bytes allocated, the vector it returns
+     * included, but not the space left in regions. */
+    x = primitive(MISER_PRIM_HEAP_STATISTICS, 0, 0, 0, 0);
+    CHECK(x && header_info(obj(x)[0]) == 6 && obj(x)[3] == FIX((int64_t)vm.heap.live));
+    CHECK(obj(x)[4] == FIX((int64_t)vm.heap.collections) && fixnum_value(obj(x)[1]) < 256);
+    CHECK(fixnum_value(obj(x)[5]) >= 0 && fixnum_value(obj(x)[6]) >= BLOCK_BYTES);
+    n = fixnum_value(obj(x)[2]);
+    for (i = 0; i < 100; i++) {
+        *l = make_cons(th, FIX(i), *l);
+    }
+    x = primitive(MISER_PRIM_HEAP_STATISTICS, 0, 0, 0, 0);
+    CHECK(x && fixnum_value(obj(x)[2]) - n >= 1600 && fixnum_value(obj(x)[2]) - n < 1600 + 256);
+    *l = vm.nil;
+    for (n = 0; n < 1000000; n++) {
+        *l = make_cons(th, FIX(n), *l);
+    }
+    CHECK(heap_bytes() >= 16000000);
+    *l = vm.nil;
+    gc_collect(th);
+    CHECK(heap_bytes() <= small + 512 * 1024);
+
+    /* Survivors 16 KB apart among garbage. */
+    *kept = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 200);
+    for (n = 0; n < 200000; n++) {
+        *l = make_cons(th, FIX(n), *l);
+        if (n % 1000 == 0) {
+            obj(*kept)[1 + n / 1000] = make_cons(th, FIX(n), vm.nil);
+        }
+    }
+    *l = vm.nil;
+    gc_collect(th);
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++) {
+            if (!(c->free >> i & 1)) {
+                for (x = ((struct block *)(c->base + (size_t)i * BLOCK_BYTES))->released; x;
+                     x >>= 1) {
+                    released += (unsigned)(x & 1);
+                }
+            }
+        }
+    }
+    CHECK(released > 0 || os_page_size() >= BLOCK_BYTES);
+    for (n = 0; n < 200000; n++) {
+        *l = make_cons(th, FIX(n), *l);
+    }
+    for (n = 0; n < 200; n++) {
+        CHECK(car(obj(*kept)[1 + n]) == FIX(n * 1000));
+    }
+    for (x = *l, n = 199999; is_cons(x); x = cdr(x), n--) {
+        CHECK(car(x) == FIX(n));
+    }
+    CHECK(n == -1);
+    end();
+    return 0;
+}
+
+/* A new object holding n, referenced only from where it is stored. */
+static value fresh(int64_t n)
+{
+    value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1);
+
+    obj(v)[1] = FIX(n);
+    return v;
+}
+
+static int intact(value v, int64_t n)
+{
+    return is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(n);
+}
+
+/* A weak vector or weak pointer, which is a root until the VM is freed. */
+static value weak_vector(unsigned kind, uint64_t n)
+{
+    value *v = root();
+
+    *v = alloc_object(th, MISER_WIDETAG_WEAK_VECTOR, n);
+    obj(*v)[0] |= (value)kind << (MISER_HEADER_FLAGS_SHIFT + MISER_WEAKNESS_SHIFT);
+    return *v;
+}
+
+static value weak_pointer(value x)
+{
+    value *w = root();
+
+    *w = alloc_object(th, MISER_WIDETAG_WEAK_POINTER, 0);
+    obj(*w)[MISER_WEAK_POINTER_VALUE] = x;
+    return *w;
+}
+
+/* Collect, poisoning the lines that it frees; the weak tests collect
+ * only when they call this. */
+static void collect(void)
+{
+    vm.heap.stress = 1;
+    gc_collect(th);
+    vm.heap.stress = 0;
+    vm.heap.threshold = (size_t)-1;
+}
+
+/* Weak pointers, weak elements, and each kind of weak pair with every
+ * combination of live and dead key and value (docs/design.md section
+ * 6.3), and a value that refers to its own key. Once FINALIZERS-PENDING
+ * has a handler, a collection in which a weak pointer's object dies
+ * makes the thread trap it at its next safepoint, once. */
+int test_weak(void)
+{
+    static const unsigned kinds[4] = {
+        MISER_WEAKNESS_KEY, MISER_WEAKNESS_VALUE, MISER_WEAKNESS_KEY_AND_VALUE,
+        MISER_WEAKNESS_KEY_OR_VALUE,
+    };
+    /* Whether pairs (live, live), (live, dead), (dead, live), (dead, dead) survive. */
+    static const int survives[4][4] = {{1, 1, 0, 0}, {1, 0, 1, 0}, {1, 0, 0, 0}, {1, 1, 1, 0}};
+    struct assembler a;
+    value live, p_live, p_dead, p_fixnum, elements, tables[4], cycle, key, count, seven;
+    value *e;
+    unsigned t, p;
+
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    live = keep(fresh(1));
+    p_live = weak_pointer(live);
+    p_dead = weak_pointer(fresh(2));
+    p_fixnum = weak_pointer(FIX(3));
+    elements = weak_vector(MISER_WEAKNESS_ELEMENT, 3);
+    e = obj(elements) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    e[0] = live;
+    e[1] = fresh(4);
+    e[2] = FIX(5);
+    for (t = 0; t < 4; t++) {
+        tables[t] = weak_vector(kinds[t], 8);
+        e = obj(tables[t]) + MISER_WEAK_VECTOR_FIXED_WORDS;
+        for (p = 0; p < 4; p++) {
+            e[2 * p] = p < 2 ? keep(fresh(10 * t + 2 * p)) : fresh(10 * t + 2 * p);
+            e[2 * p + 1] = p % 2 == 0 ? keep(fresh(10 * t + 2 * p + 1)) : fresh(10 * t + 2 * p + 1);
+        }
+    }
+    cycle = weak_vector(MISER_WEAKNESS_KEY, 2);
+    key = fresh(99);
+    e = obj(cycle) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    e[0] = key;
+    e[1] = fresh(0);
+    obj(e[1])[1] = key;
+    collect();
+    CHECK(e[0] == MISER_TOMBSTONE_MARKER && e[1] == MISER_TOMBSTONE_MARKER);
+
+    CHECK(obj(p_live)[MISER_WEAK_POINTER_VALUE] == live && intact(live, 1));
+    CHECK(obj(p_dead)[MISER_WEAK_POINTER_VALUE] == MISER_UNBOUND_MARKER);
+    CHECK(obj(p_fixnum)[MISER_WEAK_POINTER_VALUE] == FIX(3));
+    CHECK(obj(p_live)[MISER_WEAK_POINTER_LINK] == 0 && obj(p_dead)[MISER_WEAK_POINTER_LINK] == 0);
+    e = obj(elements) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    CHECK(e[0] == live && e[1] == vm.nil && e[2] == FIX(5));
+    CHECK(obj(elements)[MISER_WEAK_VECTOR_DEAD_COUNT] == FIX(1));
+    for (t = 0; t < 4; t++) {
+        int dead = 0;
+
+        e = obj(tables[t]) + MISER_WEAK_VECTOR_FIXED_WORDS;
+        for (p = 0; p < 4; p++) {
+            if (survives[t][p]) {
+                CHECK(intact(e[2 * p], 10 * t + 2 * p) && intact(e[2 * p + 1], 10 * t + 2 * p + 1));
+            } else {
+                CHECK(e[2 * p] == MISER_TOMBSTONE_MARKER && e[2 * p + 1] == MISER_TOMBSTONE_MARKER);
+                dead++;
+            }
+        }
+        CHECK(obj(tables[t])[MISER_WEAK_VECTOR_DEAD_COUNT] == FIX(dead));
+    }
+    CHECK(!(atomic_load(&th->pending) & PENDING_FINALIZERS));
+
+    count = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1));
+    obj(count)[1] = FIX(0);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(count)); I(STA, 0); I(LDA_FIXNUM, 0); I(STA, 1);
+    I(SVREF, 0); I(ADD_FIXNUM, 1); I(SET_SVREF, 0, 1); I(RETURN);
+    set_trap_handler(MISER_TRAP_FINALIZERS_PENDING, keep(asm_end(&a, 2)));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_FIXNUM, 7); I(RETURN);
+    seven = keep(asm_end(&a, 0));
+    weak_pointer(fresh(5));
+    collect();
+    CHECK(atomic_load(&th->pending) & PENDING_FINALIZERS);
+    CHECK_RESULT(call(seven, 0), FIX(7));
+    CHECK_RESULT(call(seven, 0), FIX(7));
+    CHECK(obj(count)[1] == FIX(1) && !(atomic_load(&th->pending) & PENDING_FINALIZERS));
+    collect();
+    CHECK(!(atomic_load(&th->pending) & PENDING_FINALIZERS));
+    end();
+    return 0;
+}
+
+/* A chain of two key-weak tables, the first mapping k1 to k2 and the
+ * second k2 to v, lives exactly as long as k1, whichever table the
+ * collector finds first. */
+int test_weak_chain(void)
+{
+    int order;
+
+    for (order = 0; order < 2; order++) {
+        value first, second, *k1, *e1, *e2;
+
+        boot(1 << 20);
+        vm.heap.threshold = (size_t)-1;
+        k1 = root();
+        *k1 = fresh(1);
+        if (order) {
+            second = weak_vector(MISER_WEAKNESS_KEY, 2);
+            first = weak_vector(MISER_WEAKNESS_KEY, 2);
+        } else {
+            first = weak_vector(MISER_WEAKNESS_KEY, 2);
+            second = weak_vector(MISER_WEAKNESS_KEY, 2);
+        }
+        e1 = obj(first) + MISER_WEAK_VECTOR_FIXED_WORDS;
+        e2 = obj(second) + MISER_WEAK_VECTOR_FIXED_WORDS;
+        e1[0] = *k1;
+        e1[1] = e2[0] = fresh(2);
+        e2[1] = fresh(3);
+        collect();
+        CHECK(e1[0] == *k1 && intact(e1[1], 2) && e2[0] == e1[1] && intact(e2[1], 3));
+        *k1 = vm.nil;
+        collect();
+        CHECK(e1[0] == MISER_TOMBSTONE_MARKER && e1[1] == MISER_TOMBSTONE_MARKER);
+        CHECK(e2[0] == MISER_TOMBSTONE_MARKER && e2[1] == MISER_TOMBSTONE_MARKER);
+    }
+    end();
+    return 0;
+}
+
+/* Calls. */
+
+#define ITERATIONS 10000000
+
+/* The tail-call loops of docs/design.md section 5.3, run n times. */
+static int tail_loops(long n)
+{
+    struct assembler a;
+    value f, g, other, closure, args[21];
+    value *p;
+    int done, i;
+
+    /* Self calls that permute their arguments:
+     * (defun f (a b n) (if (= n 0) (values a b) (f b a (- n 1)))) */
+    f = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 2, done);
+    I(MOVE, 1, 6); I(MOVE, 0, 7);
+    I(LDA, 2); I(ADD_FIXNUM, -1); I(STA, 8);
+    I(TAIL_CALL_GLOBAL, K(f), 6, 3);
+    LABEL(done);
+    I(VALUES, 0, 2); I(RETURN_MV);
+    defun(f, asm_end(&a, 9));
+    CHECK_RESULT(call(f, 3, FIX(1), vm.t, FIX(n + 1)), vm.t);
+    CHECK(th->mv_count == 2 && th->mv_buf[0] == FIX(1));
+
+    /* Mutual recursion into a larger frame: f, with 5 registers, calls
+     * g, with 40, which calls f; f finally returns no values. */
+    f = symbol();
+    g = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 4);
+    I(TAIL_CALL_GLOBAL, K(g), 4, 1);
+    LABEL(done);
+    I(VALUES, 0, 0); I(RETURN_MV);
+    defun(f, asm_end(&a, 5));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(MOVE, 0, 39);
+    I(TAIL_CALL_GLOBAL, K(f), 39, 1);
+    defun(g, asm_end(&a, 40));
+    CHECK_RESULT(call(f, 1, FIX(n)), vm.nil);
+    CHECK(th->mv_count == 0);
+
+    /* A closure over 2 that calls a global function that calls it:
+     * (lambda (self n acc) (if (= n 0) acc (g self (- n 2) (+ acc 2)))),
+     * and (defun g (self n acc) (funcall self self n acc)). */
+    g = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 1, done);
+    I(MOVE, 0, 6);
+    I(LDA_CLOSED, 0); I(SUB, 1); I(STA, 7);
+    I(LDA_CLOSED, 0); I(ADD, 2); I(STA, 8);
+    I(TAIL_CALL_GLOBAL, K(g), 6, 3);
+    LABEL(done);
+    I(LDA, 2); I(RETURN);
+    f = asm_end(&a, 9);
+    p = alloc_raw(th, 3, make_header(MISER_WIDETAG_CLOSURE, 0, 1));
+    p[MISER_CLOSURE_TEMPLATE] = f;
+    p[MISER_CLOSURE_FIXED_WORDS] = FIX(2);
+    closure = keep(tag_pointer(p, MISER_FUNCTION_LOWTAG));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3);
+    I(MOVE, 0, 6); I(MOVE, 1, 7); I(MOVE, 2, 8);
+    I(TAIL_CALL, 0, 6, 3);
+    defun(g, asm_end(&a, 9));
+    CHECK_RESULT(call(closure, 3, closure, FIX(2 * n), FIX(0)), FIX(2 * n));
+
+    /* APPLY: (defun f (n) (if (= n 0) t (apply #'f (list (- n 1))))) */
+    f = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 1);
+    I(LDA_NIL); I(CONS, 1); I(STA, 5);
+    I(LDA_FUNCTION, K(f)); I(STA, 1);
+    I(TAIL_APPLY, 1, 5, 1);
+    LABEL(done);
+    I(LDA_T); I(RETURN);
+    defun(f, asm_end(&a, 6));
+    CHECK_RESULT(call(f, 1, FIX(n)), vm.t);
+
+    /* APPLY into &rest, with twenty more arguments:
+     * (defun g (n &rest r) (if (= n 0) r (apply #'g (- n 1) r))) */
+    g = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY, K(descriptor(1, 0, 1, 0, 0, 0)));
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 5);
+    I(MOVE, 1, 6);
+    I(LDA_FUNCTION, K(g)); I(STA, 0);
+    I(TAIL_APPLY, 0, 5, 2);
+    LABEL(done);
+    I(LDA, 1); I(RETURN);
+    defun(g, asm_end(&a, 7));
+    for (i = 0; i < 21; i++) {
+        args[i] = FIX(i - 1);
+    }
+    args[0] = FIX(n / 10);
+    CHECK(vm_call(th, g, 21, args) == VM_RETURNED && list_equal(th->acc, 20, args + 1));
+
+    /* &optional and &key:
+     * (defun f (n &optional (step 1) &key (other 5))
+     *   (if (= n 0) other (f (- n step) step :other n))) */
+    f = symbol();
+    other = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY, K(descriptor(1, 1, 0, 1, 0, 3, FIX(1), other, FIX(5))));
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA, 1); I(SUB, 0); I(STA, 6);
+    I(MOVE, 1, 7);
+    I(LDA_CONST, K(other)); I(STA, 8);
+    I(MOVE, 0, 9);
+    I(TAIL_CALL_GLOBAL, K(f), 6, 4);
+    LABEL(done);
+    I(LDA, 2); I(RETURN);
+    defun(f, asm_end(&a, 10));
+    CHECK_RESULT(call(f, 1, FIX(n)), FIX(1));
+    CHECK_RESULT(call(f, 2, FIX(n), FIX(2)), FIX(2));
+    CHECK_RESULT(call(f, 1, FIX(0)), FIX(5));
+
+    /* (defun f (n) (if (= n 0) t (multiple-value-call #'f (- n 1)))) */
+    f = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA_FUNCTION, K(f)); I(STA, 1);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 2);
+    I(VALUES, 2, 1);
+    I(TAIL_MV_CALL, 1, 6, 0);
+    LABEL(done);
+    I(LDA_T); I(RETURN);
+    defun(f, asm_end(&a, 7));
+    CHECK_RESULT(call(f, 1, FIX(n)), vm.t);
+    return 0;
+}
+
+/* Each loop runs ten million times on a 64 KB register stack, which a
+ * tail call that did not reuse its frame would overflow. Then they run
+ * again collecting at every allocation, including the &rest lists that
+ * ENTRY conses right after a tail call moves the arguments. */
+int test_tail_calls(void)
+{
+    boot(64 * 1024);
+    CHECK(tail_loops(ITERATIONS) == 0);
+    vm.heap.stress = 1;
+    heap_reset_regions(th);
+    CHECK(tail_loops(20000) == 0 && vm.heap.collections > 40000);
+    end();
+    return 0;
+}
+
+/* A template that, closed over an exit point, exits to it with n. */
+static value exit_with(int n)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CLOSED, 0); I(STA, 0);
+    I(LDA_FIXNUM, n); I(STA, 1); I(VALUES, 1, 1);
+    I(EXIT_TO, 0);
+    return asm_end(&a, 2);
+}
+
+/* What must not be a tail call: a call inside a special binding, and
+ * nonlocal exits through unwind-protect cleanups, which continue or
+ * replace the pending exit, and through exit points captured by
+ * closures. Registers of a frame above the end of a callee's frame, which
+ * collections did not scan while the callee ran, are NIL once the callee
+ * returns or an exit from it lands in the frame. */
+int test_non_tail_calls(void)
+{
+    struct assembler a;
+    value x, f, g, a_tag, b_tag, exit_42;
+    int done, clean, land_a, land_b, tag, replace, land;
+
+    boot(1 << 20);
+    exit_on_traps();
+    x = symbol();
+    obj(x)[MISER_SYMBOL_VALUE] = FIX(-1);
+
+    /* (defun f (n) (let ((*x* n)) (if (= n 0) 0 (+ (f (- n 1)) *x*)))) */
+    f = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA, 0); I(BIND, K(x));
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 4);
+    I(CALL_GLOBAL, K(f), 4, 1);
+    I(STA, 1); I(LDA_SPECIAL, K(x)); I(ADD, 1);
+    LABEL(done);
+    I(UNBIND, 1); I(RETURN);
+    defun(f, asm_end(&a, 5));
+    CHECK_RESULT(call(f, 1, FIX(1000)), FIX(500500));
+    CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(-1) && th->bsp == th->binds.base);
+
+    /* (let ((*x* 7)) (set '*x* 8) (+ (symbol-value '*x*) *x*)): a binding
+     * is the thread's, which SET and SYMBOL-VALUE reach, and the global
+     * value stays. With no thread-local index left, BIND traps. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(x)); I(STA, 0); I(LDA_FIXNUM, 7); I(BIND, K(x));
+    I(LDA_FIXNUM, 8); I(STA, 1); I(CALL_PRIM, MISER_PRIM_SET_SYMBOL_VALUE, 0, 2);
+    I(CALL_PRIM, MISER_PRIM_SYMBOL_VALUE, 0, 1); I(STA, 2); I(LDA_SPECIAL, K(x)); I(ADD, 2);
+    I(UNBIND, 1); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 3), 0), FIX(16));
+    CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(-1) && tls_index(x) != 0);
+    vm.tls_count = MISER_TLS_INDEX_LIMIT - 1;
+    g = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_NIL); I(BIND, K(g)); I(UNBIND, 1); I(RETURN);
+    CHECK(call(asm_end(&a, 0), 0) == 100 + MISER_TRAP_SPECIAL_VARIABLES_EXHAUSTED);
+    CHECK(tls_index(g) == 0);
+    thread_reset(th);
+
+    /* (catch 'b (catch 'a (unwind-protect (throw 'a (values 1 2 3))
+     *                       (setq *x* 9) [(throw 'b 2)])))
+     * Each catch's landing code removes it, as the compiler emits it. */
+    a_tag = symbol();
+    b_tag = symbol();
+    for (replace = 0; replace < 2; replace++) {
+        asm_begin(&a);
+        land_a = asm_label(&a);
+        land_b = asm_label(&a);
+        clean = asm_label(&a);
+        I(ENTRY_EXACT, 0);
+        I(LDA_CONST, K(b_tag)); I(STA, 0); I(CATCH, 0, land_b);
+        I(LDA_CONST, K(a_tag)); I(STA, 1); I(CATCH, 1, land_a);
+        I(PROTECT, 2, clean);
+        I(LDA_FIXNUM, 1); I(STA, 3); I(LDA_FIXNUM, 2); I(STA, 4); I(LDA_FIXNUM, 3); I(STA, 5);
+        I(VALUES, 3, 3); I(THROW, 1);
+        LABEL(clean);
+        I(LDA_FIXNUM, 9); I(STA_SPECIAL, K(x));
+        if (replace) {
+            I(LDA_FIXNUM, 2); I(STA, 3); I(VALUES, 3, 1); I(THROW, 0);
+        }
+        I(CLEANUP_END, 2);
+        LABEL(land_a);
+        I(UNCATCH);
+        LABEL(land_b);
+        I(UNCATCH); I(MV_LIST); I(RETURN);
+        f = asm_end(&a, 6);
+        if (replace) {
+            CHECK_LIST(call(f, 0), FIX(2));
+        } else {
+            CHECK_LIST(call(f, 0), FIX(1), FIX(2), FIX(3));
+        }
+        CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(9) && th->csp == th->ctl.base);
+    }
+
+    /* (block nil (let ((*x* 5)) (g (lambda () (return 42)))) 99), where
+     * (defun g (f) (funcall f)): the closure exits from two frames down,
+     * undoing the binding. */
+    exit_42 = exit_with(42);
+    g = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(CALL, 0, 4, 0); I(RETURN);
+    defun(g, asm_end(&a, 4));
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(EXIT_POINT, 0, done);
+    I(LDA_FIXNUM, 5); I(BIND, K(x));
+    I(MAKE_CLOSURE, K(exit_42), 0, 1); I(STA, 4);
+    I(CALL_GLOBAL, K(g), 4, 1);
+    I(UNBIND, 1);
+    I(LDA_FIXNUM, 99);
+    LABEL(done);
+    I(EXIT_POINT_END, 0); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 5), 0), FIX(42));
+    CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(9) && th->bsp == th->binds.base);
+    CHECK(th->csp == th->ctl.base);
+
+    /* (let ((n 0)) (tagbody a (incf n) (when (< n 3) (funcall (lambda () (go a))))) n):
+     * the exit point stays established after a GO lands, so the next GO
+     * through it works. */
+    f = exit_with(0);
+    asm_begin(&a);
+    tag = asm_label(&a);
+    land_a = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_FIXNUM, 0); I(STA, 1); I(STA, 3);
+    I(EXIT_POINT, 0, land_a);
+    LABEL(tag);
+    I(LDA, 1); I(ADD_FIXNUM, 1); I(STA, 1);
+    I(LDA_FIXNUM, 3); I(LESS, 1); I(JUMP_IF_NIL, done);
+    I(MAKE_CLOSURE, K(f), 0, 1); I(STA, 2);
+    I(CALL, 2, 7, 0);
+    LABEL(land_a);
+    /* A GO lands with its tag's index, 0 for tag a, in acc. */
+    I(JUMP_IF_EQ, 3, tag);
+    LABEL(done);
+    I(EXIT_POINT_END, 0);
+    I(LDA, 1); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 7), 0), FIX(3));
+    CHECK(th->csp == th->ctl.base);
+
+    /* A closure that escapes its block cannot exit to it. */
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(EXIT_POINT, 0, done);
+    I(MAKE_CLOSURE, K(exit_42), 0, 1);
+    LABEL(done);
+    I(EXIT_POINT_END, 0); I(RETURN);
+    CHECK(call(asm_end(&a, 1), 0) == VM_RETURNED && is_function(th->acc));
+    CHECK(call(th->acc, 0) == 100 + MISER_TRAP_INVALID_EXIT);
+
+    /* (lambda () (f)) and (lambda (tag) (throw tag 2)), in frames of 1
+     * register, called at register 6 of a frame of 10 whose register 8
+     * holds 1, and returned from or thrown out of. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_NIL); I(RETURN);
+    f = asm_end(&a, 1);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA_FIXNUM, 2); I(THROW, 0); I(RETURN);
+    g = asm_end(&a, 1);
+    a_tag = symbol();
+    asm_begin(&a);
+    land = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_FIXNUM, 1); I(STA, 8);
+    I(LDA_CONST, K(f)); I(STA, 0); I(CALL, 0, 6, 0);
+    I(LDA, 8); I(STA, 9);
+    I(LDA_FIXNUM, 1); I(STA, 8);
+    I(LDA_CONST, K(a_tag)); I(STA, 1); I(CATCH, 1, land);
+    I(LDA_CONST, K(g)); I(STA, 0); I(LDA, 1); I(STA, 6); I(CALL, 0, 6, 1);
+    LABEL(land);
+    I(UNCATCH); I(LDA, 8); I(STA, 2); I(LDA, 9); I(CONS, 2); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 10), 0), th->acc);
+    CHECK(is_cons(th->acc) && car(th->acc) == vm.nil && cdr(th->acc) == vm.nil);
+    end();
+    return 0;
+}
+
+/* A function of no arguments that returns n values, 10, 11, .... */
+static value returner(int n)
+{
+    struct assembler a;
+    int i;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    for (i = 0; i < n; i++) {
+        I(LDA_FIXNUM, 10 + i); I(STA, i);
+    }
+    if (n == 1) {
+        I(RETURN);
+    } else {
+        I(VALUES, 0, n); I(RETURN_MV);
+    }
+    return asm_end(&a, 3);
+}
+
+/* Zero, one, and several values through calls, tail calls, throws,
+ * MULTIPLE-VALUE-CALL, VALUES-LIST, and MULTIPLE-VALUE-BIND. Only
+ * RETURN, RETURN-MV, VALUES, VALUES-LIST, and landing from a nonlocal
+ * exit set the values, so they survive other instructions and the
+ * traps at safepoints. */
+int test_values(void)
+{
+    struct assembler a;
+    value via_call, via_tail, via_throw, g, tag, x, count, ctrl_c, handler, list;
+    int n, land, forward, back, done, unused;
+
+    boot(1 << 20);
+    exit_on_traps();
+    tag = symbol();
+    /* (multiple-value-list (funcall f)) */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(CALL, 0, 4, 0); I(MV_LIST); I(RETURN);
+    via_call = asm_end(&a, 4);
+    /* (multiple-value-list (g f)), where (defun g (f) (funcall f)) */
+    g = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(TAIL_CALL, 0, 3, 0);
+    defun(g, asm_end(&a, 3));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(MOVE, 0, 4); I(CALL_GLOBAL, K(g), 4, 1);
+    I(MV_LIST); I(RETURN);
+    via_tail = asm_end(&a, 5);
+    /* (multiple-value-list (catch 'tag (throw 'tag (funcall f)))) */
+    asm_begin(&a);
+    land = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_CONST, K(tag)); I(STA, 1); I(CATCH, 1, land);
+    I(CALL, 0, 5, 0); I(THROW, 1);
+    LABEL(land);
+    I(UNCATCH); I(MV_LIST); I(RETURN);
+    via_throw = asm_end(&a, 5);
+    for (n = 0; n <= 3; n += n ? 2 : 1) {
+        value f = returner(n), v[3] = {FIX(10), FIX(11), FIX(12)};
+
+        CHECK(call(via_call, 1, f) == VM_RETURNED && list_equal(th->acc, n, v));
+        CHECK(call(via_tail, 1, f) == VM_RETURNED && list_equal(th->acc, n, v));
+        CHECK(call(via_throw, 1, f) == VM_RETURNED && list_equal(th->acc, n, v));
+        CHECK(call(f, 0) == VM_RETURNED && th->mv_count == (unsigned)n);
+        CHECK(th->csp == th->ctl.base);
+    }
+
+    /* (multiple-value-bind (a b c d e)
+     *     (values-list (multiple-value-call #'list 1 (values 10 11 12)))
+     *   (list a d e)) */
+    asm_begin(&a);
+    I(ENTRY, K(descriptor(0, 0, 1, 0, 0, 0)));
+    I(LDA, 0); I(RETURN);
+    list = asm_end(&a, 1);
+    g = returner(3);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(list)); I(STA, 0);
+    I(LDA_FIXNUM, 1); I(STA, 4);
+    I(LDA_CONST, K(g)); I(STA, 1); I(CALL, 1, 8, 0);
+    I(MV_CALL, 0, 4, 1);
+    I(VALUES_LIST);
+    I(MV_BIND, 0, 5);
+    I(LDA_NIL); I(CONS, 4); I(CONS, 3); I(CONS, 0); I(RETURN);
+    CHECK_LIST(call(asm_end(&a, 8), 0), FIX(1), FIX(12), vm.nil);
+
+    /* VALUES-LIST makes the elements of a list one shorter than
+     * MULTIPLE-VALUES-LIMIT the values, and traps TOO-MANY-VALUES, whose
+     * handler here returns TAG, for a list as long as the limit. */
+    {
+        value *l = root();
+        int i;
+
+        asm_begin(&a);
+        I(ENTRY_EXACT, 1); I(LDA_CONST, K(tag)); I(RETURN);
+        set_trap_handler(MISER_TRAP_TOO_MANY_VALUES, asm_end(&a, 1));
+        asm_begin(&a);
+        I(ENTRY_EXACT, 1); I(LDA, 0); I(VALUES_LIST); I(RETURN_MV);
+        g = asm_end(&a, 1);
+        *l = vm.nil;
+        for (i = MISER_MULTIPLE_VALUES_LIMIT - 2; i >= 0; i--) {
+            *l = make_cons(th, FIX(i), *l);
+        }
+        CHECK(call(g, 1, *l) == VM_RETURNED && th->acc == FIX(0) &&
+              th->mv_count == MISER_MULTIPLE_VALUES_LIMIT - 1 &&
+              th->mv_buf[MISER_MULTIPLE_VALUES_LIMIT - 3] == FIX(MISER_MULTIPLE_VALUES_LIMIT - 2));
+        *l = make_cons(th, FIX(-1), *l);
+        CHECK_RESULT(call(g, 1, *l), tag);
+    }
+
+    /* The values of (values 1 2 3) survive STA, MOVE, jumps, the ends of
+     * a binding, catch, unwind-protect with an empty cleanup, and block,
+     * and the traps for an interrupt, taken at entry, and for finalizers,
+     * taken at the backward jump, whose handlers count how often they
+     * run. The interrupt's handler keeps its argument in CTRL-C. */
+    x = symbol();
+    count = symbol();
+    ctrl_c = symbol();
+    obj(count)[MISER_SYMBOL_VALUE] = FIX(0);
+    obj(ctrl_c)[MISER_SYMBOL_VALUE] = FIX(0);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_SPECIAL, K(count)); I(ADD_FIXNUM, 1); I(STA_SPECIAL, K(count));
+    I(RETURN);
+    handler = asm_end(&a, 0);
+    set_trap_handler(MISER_TRAP_FINALIZERS_PENDING, handler);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA, 0); I(STA_SPECIAL, K(ctrl_c));
+    I(LDA_SPECIAL, K(count)); I(ADD_FIXNUM, 1); I(STA_SPECIAL, K(count));
+    I(RETURN);
+    set_trap_handler(MISER_TRAP_INTERRUPT, asm_end(&a, 1));
+    asm_begin(&a);
+    forward = asm_label(&a);
+    back = asm_label(&a);
+    done = asm_label(&a);
+    unused = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_FIXNUM, 5); I(BIND, K(x));
+    I(LDA_CONST, K(tag)); I(STA, 6); I(CATCH, 6, unused);
+    I(PROTECT, 7, unused);
+    I(EXIT_POINT, 8, unused);
+    I(LDA_FIXNUM, 1); I(STA, 0); I(LDA_FIXNUM, 2); I(STA, 1); I(LDA_FIXNUM, 3); I(STA, 2);
+    I(VALUES, 0, 3);
+    I(STA, 9); I(MOVE, 0, 10);
+    I(JUMP, forward);
+    LABEL(back);
+    I(JUMP, done);
+    LABEL(forward);
+    I(JUMP, back);
+    LABEL(done);
+    I(EXIT_POINT_END, 8); I(UNPROTECT); I(CLEANUP_END, 7); I(UNCATCH); I(UNBIND, 1);
+    I(MV_LIST); I(RETURN);
+    LABEL(unused);
+    I(RETURN);
+    atomic_store(&th->pending, PENDING_INTERRUPT | PENDING_FINALIZERS);
+    CHECK_LIST(call(asm_end(&a, 11), 0), FIX(1), FIX(2), FIX(3));
+    CHECK(obj(count)[MISER_SYMBOL_VALUE] == FIX(2) && atomic_load(&th->pending) == 0);
+    CHECK(obj(ctrl_c)[MISER_SYMBOL_VALUE] == vm.nil);
+    CHECK(th->csp == th->ctl.base && th->bsp == th->binds.base);
+    /* With no values, a safepoint keeps acc, here 42 from before the call
+     * to a function that returns acc unchanged. The interrupt comes from
+     * Ctrl-C. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(RETURN);
+    g = asm_end(&a, 0);
+    th->acc = FIX(42);
+    th->mv_count = 0;
+    atomic_store(&th->pending, PENDING_INTERRUPT | PENDING_CTRL_C);
+    CHECK_RESULT(call(g, 0), FIX(42));
+    CHECK(obj(count)[MISER_SYMBOL_VALUE] == FIX(3) && atomic_load(&th->pending) == 0);
+    CHECK(obj(ctrl_c)[MISER_SYMBOL_VALUE] == vm.t);
+    /* With room for the safepoint's frame but not the handler's, the
+     * interrupt waits behind CONTROL-STACK-EXHAUSTED, whose trap opens
+     * the reserve zone, until the next safepoint, at the entry of that
+     * trap's handler; both handlers run. */
+    set_trap_handler(MISER_TRAP_CONTROL_STACK_EXHAUSTED, handler);
+    th->regs.limit = th->regs.fast = th->sp + MISER_FRAME_HEADER_WORDS + 6;
+    atomic_store(&th->pending, PENDING_INTERRUPT);
+    CHECK_RESULT(call(g, 0), FIX(42));
+    CHECK(obj(count)[MISER_SYMBOL_VALUE] == FIX(5) && atomic_load(&th->pending) == 0);
+    CHECK(obj(ctrl_c)[MISER_SYMBOL_VALUE] == vm.nil);
+    end();
+    return 0;
+}
+
+/* Assemble a push of acc onto the list in register 0, through register 1. */
+static void push_acc(struct assembler *a)
+{
+    asm_op(a, STA, 1);
+    asm_op(a, LDA, 0);
+    asm_op(a, CONS, 1);
+    asm_op(a, STA, 0);
+}
+
+/* Assemble a backward jump, which is a safepoint. */
+static void backward_jump(struct assembler *a)
+{
+    int forward = asm_label(a), back = asm_label(a), done = asm_label(a);
+
+    asm_op(a, JUMP, forward);
+    a->labels[back] = (long)a->length;
+    asm_op(a, JUMP, done);
+    a->labels[forward] = (long)a->length;
+    asm_op(a, JUMP, back);
+    a->labels[done] = (long)a->length;
+}
+
+/* The cleanup depth counts the cleanups running, whether entered
+ * normally or by an exit, and nested; an exit restores it, also out of a
+ * cleanup. An interrupt that a cleanup raises waits through its
+ * safepoints and a PARK, until the CLEANUP-END that makes the depth 0,
+ * which takes it before it continues a pending exit, or until
+ * SET-CLEANUP-DEPTH makes the depth 0. The interrupt's handler counts
+ * how often it runs, and register 0 logs depths and counts, most recent
+ * first. */
+int test_cleanup_depth(void)
+{
+    struct assembler a;
+    value count, tag, tag2, word;
+    int kc, clean, inner, land, land2;
+
+    boot(1 << 20);
+    exit_on_traps();
+    count = symbol();
+    obj(count)[MISER_SYMBOL_VALUE] = FIX(0);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_SPECIAL, K(count)); I(ADD_FIXNUM, 1); I(STA_SPECIAL, K(count));
+    I(RETURN);
+    set_trap_handler(MISER_TRAP_INTERRUPT, asm_end(&a, 1));
+
+    /* (unwind-protect (log depth)
+     *   (interrupt-thread self) safepoint (log count)
+     *   (unwind-protect nil (log depth))
+     *   (log depth))
+     * (log count) (log depth) */
+    asm_begin(&a);
+    kc = K(count);
+    clean = asm_label(&a);
+    inner = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_NIL); I(STA, 0);
+    I(PROTECT, 2, clean);
+    I(CALL_PRIM, MISER_PRIM_CLEANUP_DEPTH, 0, 0); push_acc(&a);
+    I(UNPROTECT); I(LDA_NIL); I(STA, 2);
+    LABEL(clean);
+    I(CALL_PRIM, MISER_PRIM_CURRENT_THREAD, 0, 0); I(STA, 4);
+    I(CALL_PRIM, MISER_PRIM_INTERRUPT_THREAD, 4, 1);
+    backward_jump(&a);
+    I(LDA_SPECIAL, kc); push_acc(&a);
+    I(PROTECT, 3, inner);
+    I(UNPROTECT); I(LDA_NIL); I(STA, 3);
+    LABEL(inner);
+    I(CALL_PRIM, MISER_PRIM_CLEANUP_DEPTH, 0, 0); push_acc(&a);
+    I(CLEANUP_END, 3);
+    I(CALL_PRIM, MISER_PRIM_CLEANUP_DEPTH, 0, 0); push_acc(&a);
+    I(CLEANUP_END, 2);
+    I(LDA_SPECIAL, kc); push_acc(&a);
+    I(CALL_PRIM, MISER_PRIM_CLEANUP_DEPTH, 0, 0); push_acc(&a);
+    I(LDA, 0); I(RETURN);
+    CHECK_LIST(call(asm_end(&a, 5), 0), FIX(0), FIX(1), FIX(1), FIX(2), FIX(0), FIX(0));
+
+    /* (catch 'tag (unwind-protect (throw 'tag (values 1 2))
+     *               (interrupt-thread self) safepoint (log count) (log depth)))
+     * (log count) (log depth) (log the values) */
+    tag = symbol();
+    asm_begin(&a);
+    kc = K(count);
+    land = asm_label(&a);
+    clean = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_NIL); I(STA, 0);
+    I(LDA_CONST, K(tag)); I(STA, 5); I(CATCH, 5, land);
+    I(PROTECT, 2, clean);
+    I(LDA_FIXNUM, 1); I(STA, 6); I(LDA_FIXNUM, 2); I(STA, 7); I(VALUES, 6, 2); I(THROW, 5);
+    LABEL(clean);
+    I(CALL_PRIM, MISER_PRIM_CURRENT_THREAD, 0, 0); I(STA, 4);
+    I(CALL_PRIM, MISER_PRIM_INTERRUPT_THREAD, 4, 1);
+    backward_jump(&a);
+    I(LDA_SPECIAL, kc); push_acc(&a);
+    I(CALL_PRIM, MISER_PRIM_CLEANUP_DEPTH, 0, 0); push_acc(&a);
+    I(CLEANUP_END, 2);
+    LABEL(land);
+    I(UNCATCH); I(MV_BIND, 6, 2);
+    I(LDA_SPECIAL, kc); push_acc(&a);
+    I(CALL_PRIM, MISER_PRIM_CLEANUP_DEPTH, 0, 0); push_acc(&a);
+    I(LDA, 6); push_acc(&a);
+    I(LDA, 7); push_acc(&a);
+    I(LDA, 0); I(RETURN);
+    CHECK_LIST(call(asm_end(&a, 8), 0), FIX(2), FIX(1), FIX(0), FIX(2), FIX(1), FIX(1));
+
+    /* (catch 'tag (unwind-protect nil
+     *               (catch 'tag2 (unwind-protect nil (throw 'tag2 nil)))
+     *               (log depth)
+     *               (throw 'tag nil)))
+     * (log depth) */
+    tag2 = symbol();
+    asm_begin(&a);
+    land = asm_label(&a);
+    land2 = asm_label(&a);
+    clean = asm_label(&a);
+    inner = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_NIL); I(STA, 0);
+    I(LDA_CONST, K(tag)); I(STA, 5); I(CATCH, 5, land);
+    I(PROTECT, 2, clean);
+    I(UNPROTECT); I(LDA_NIL); I(STA, 2);
+    LABEL(clean);
+    I(LDA_CONST, K(tag2)); I(STA, 6); I(CATCH, 6, land2);
+    I(PROTECT, 3, inner);
+    I(UNPROTECT); I(LDA_NIL); I(STA, 3);
+    LABEL(inner);
+    I(VALUES, 0, 0); I(THROW, 6);
+    LABEL(land2);
+    I(UNCATCH);
+    I(CALL_PRIM, MISER_PRIM_CLEANUP_DEPTH, 0, 0); push_acc(&a);
+    I(VALUES, 0, 0); I(THROW, 5);
+    LABEL(land);
+    I(UNCATCH);
+    I(CALL_PRIM, MISER_PRIM_CLEANUP_DEPTH, 0, 0); push_acc(&a);
+    I(LDA, 0); I(RETURN);
+    CHECK_LIST(call(asm_end(&a, 7), 0), FIX(0), FIX(1));
+
+    /* (unwind-protect nil
+     *   (interrupt-thread self) (set-cleanup-depth 0) safepoint (log count)
+     *   (set-cleanup-depth 1))
+     * (log count) */
+    asm_begin(&a);
+    kc = K(count);
+    clean = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_NIL); I(STA, 0);
+    I(PROTECT, 2, clean);
+    I(UNPROTECT); I(LDA_NIL); I(STA, 2);
+    LABEL(clean);
+    I(CALL_PRIM, MISER_PRIM_CURRENT_THREAD, 0, 0); I(STA, 4);
+    I(CALL_PRIM, MISER_PRIM_INTERRUPT_THREAD, 4, 1);
+    I(LDA_FIXNUM, 0); I(STA, 4); I(CALL_PRIM, MISER_PRIM_SET_CLEANUP_DEPTH, 4, 1);
+    backward_jump(&a);
+    I(LDA_SPECIAL, kc); push_acc(&a);
+    I(LDA_FIXNUM, 1); I(STA, 4); I(CALL_PRIM, MISER_PRIM_SET_CLEANUP_DEPTH, 4, 1);
+    I(CLEANUP_END, 2);
+    I(LDA_SPECIAL, kc); push_acc(&a);
+    I(LDA, 0); I(RETURN);
+    CHECK_LIST(call(asm_end(&a, 5), 0), FIX(3), FIX(3));
+    CHECK(th->cleanup_depth == 0 && th->csp == th->ctl.base && atomic_load(&th->pending) == 0);
+
+    /* In a cleanup, an interrupt does not end a PARK, which times out. */
+    word = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1));
+    atomic_store(&th->pending, PENDING_INTERRUPT);
+    th->cleanup_depth = 1;
+    CHECK(primitive(MISER_PRIM_PARK, word, FIX(1), vm.nil, FIX(1000)) == vm.nil);
+    th->cleanup_depth = 0;
+    CHECK(primitive(MISER_PRIM_PARK, word, FIX(1), vm.nil, FIX(1000)) == vm.t);
+    atomic_store(&th->pending, 0);
+    CHECK(primitive(MISER_PRIM_SET_CLEANUP_DEPTH, FIX(-1), 0, 0, 0) == 0);
+    CHECK(primitive(MISER_PRIM_CLEANUP_DEPTH, 0, 0, 0, 0) == FIX(0));
+    end();
+    return 0;
+}
+
+/* The wide forms of VALUES, MV-BIND, APPLY, MV-CALL, their tail forms,
+ * CALL-PRIM, and PROTECT reach registers above 255. The function g
+ * returns its arguments as the digits of a decimal number. Register 0
+ * collects results, most recent first. */
+int test_wide_forms(void)
+{
+    struct assembler a;
+    value g, list3, tag;
+    int loop, done, clean, land;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY, K(descriptor(0, 0, 1, 0, 0, 0)));
+    I(LDA_FIXNUM, 0); I(STA, 1);
+    LABEL(loop);
+    I(LDA, 0); I(JUMP_IF_NIL, done);
+    I(LDA_FIXNUM, 10); I(MUL, 1); I(STA, 1);
+    I(LDA, 0); I(CAR); I(ADD, 1); I(STA, 1);
+    I(LDA, 0); I(CDR); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 1); I(RETURN);
+    g = asm_end(&a, 2);
+    list3 = keep(make_cons(th, FIX(1), make_cons(th, FIX(2), make_cons(th, FIX(3), vm.nil))));
+    tag = symbol();
+
+    /* Registers 280 to 282 hold 1, 2, and 3, and calls pass their
+     * arguments from register 400. */
+    asm_begin(&a);
+    clean = asm_label(&a);
+    land = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_NIL); I(STA, 0);
+    I(LDA_CONST, K(g)); I(STA_W, 260);
+    I(LDA_FIXNUM, 1); I(STA_W, 280); I(LDA_FIXNUM, 2); I(STA_W, 281); I(LDA_FIXNUM, 3); I(STA_W, 282);
+    I(LDA_FIXNUM, 0); I(STA_W, 400);
+    I(VALUES_W, 280, 3); I(MV_BIND_W, 270, 3); I(MV_CALL_W, 260, 400, 1); push_acc(&a);
+    I(LDA_W, 270); push_acc(&a); I(LDA_W, 271); push_acc(&a); I(LDA_W, 272); push_acc(&a);
+    I(LDA_FIXNUM, 9); I(STA_W, 400); I(LDA_CONST, K(list3)); I(STA_W, 401);
+    I(APPLY_W, 260, 400, 2); push_acc(&a);
+    I(LDA_FIXNUM, 20); I(STA_W, 400); I(LDA_FIXNUM, 22); I(STA_W, 401);
+    I(CALL_PRIM_W, MISER_PRIM_INTEGER_ADD, 400, 2); push_acc(&a);
+    /* (catch 'tag (unwind-protect (throw 'tag 7))), whose cleanup finds
+     * the pending exit in register 290. */
+    I(LDA_CONST, K(tag)); I(STA, 6); I(CATCH, 6, land);
+    I(PROTECT_W, 290, clean);
+    I(LDA_FIXNUM, 7); I(STA, 7); I(VALUES, 7, 1); I(THROW, 6);
+    LABEL(clean);
+    I(MOVE_W, 290, 5); I(CLEANUP_END, 5);
+    I(LDA_FIXNUM, 99); push_acc(&a);
+    LABEL(land);
+    I(UNCATCH); push_acc(&a);
+    I(LDA, 0); I(RETURN);
+    CHECK_LIST(call(asm_end(&a, 420), 0), FIX(7), FIX(42), FIX(9123), FIX(3), FIX(2), FIX(1),
+               FIX(123));
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(g)); I(STA_W, 260);
+    I(LDA_FIXNUM, 9); I(STA_W, 400); I(LDA_CONST, K(list3)); I(STA_W, 401);
+    I(TAIL_APPLY_W, 260, 400, 2); I(RETURN_MV);
+    CHECK_RESULT(call(asm_end(&a, 420), 0), FIX(9123));
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(g)); I(STA_W, 260);
+    I(LDA_FIXNUM, 0); I(STA_W, 400);
+    I(LDA_FIXNUM, 1); I(STA_W, 280); I(LDA_FIXNUM, 2); I(STA_W, 281); I(LDA_FIXNUM, 3); I(STA_W, 282);
+    I(VALUES_W, 280, 3); I(TAIL_MV_CALL_W, 260, 400, 1); I(RETURN_MV);
+    CHECK_RESULT(call(asm_end(&a, 420), 0), FIX(123));
+    end();
+    return 0;
+}
+
+/* A structure layout named name whose instances have length slots, and
+ * that includes the structure of the layout parent, unless it is 0. */
+static value make_layout(value name, int64_t length, value parent)
+{
+    value l = keep(alloc_object(th, MISER_WIDETAG_STRUCTURE_INSTANCE, 9));
+    value *slots = obj(l) + MISER_STRUCTURE_INSTANCE_FIXED_WORDS;
+    value from = parent ? obj(parent)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS +
+                                      MISER_LAYOUT_INHERITS_SLOT]
+                        : 0;
+    uint64_t n = from ? header_info(obj(from)[0]) : 0, i;
+    value inherits = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, n + 1));
+
+    for (i = 0; i < n; i++) {
+        obj(inherits)[1 + i] = obj(from)[1 + i];
+    }
+    obj(inherits)[1 + n] = l;
+    slots[MISER_LAYOUT_NAME_SLOT] = name;
+    slots[MISER_LAYOUT_INHERITS_SLOT] = inherits;
+    slots[MISER_LAYOUT_LENGTH_SLOT] = FIX(length);
+    return l;
+}
+
+/* An instance of the layout with n slots, holding 10, 11, and so on. */
+static value make_instance(value layout, uint64_t n)
+{
+    value s = keep(alloc_object(th, MISER_WIDETAG_STRUCTURE_INSTANCE, n));
+    uint64_t i;
+
+    obj(s)[MISER_STRUCTURE_INSTANCE_LAYOUT] = layout;
+    for (i = 0; i < n; i++) {
+        obj(s)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + i] = FIX(10 + (int64_t)i);
+    }
+    return s;
+}
+
+/* A function that returns STRUCT-REF of its argument. */
+static value struct_ref(value name, int slot)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(STRUCT_REF, K(name), slot); I(RETURN);
+    return asm_end(&a, 1);
+}
+
+/* A function that stores its second argument with STRUCT-SET into its
+ * first, and returns acc after it. */
+static value struct_set(value name, int slot)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(STRUCT_SET, 0, K(name), slot); I(RETURN);
+    return asm_end(&a, 2);
+}
+
+/* A function that returns STRUCT-TYPEP of its argument. */
+static value struct_typep(value name)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(STRUCT_TYPEP, K(name)); I(RETURN);
+    return asm_end(&a, 1);
+}
+
+/* Whether the call returned what the handler of STRUCTURE-TYPE-ERROR
+ * returns, (datum . name). */
+static int structure_trap(int status, value datum, value name)
+{
+    return status == VM_RETURNED && is_cons(th->acc) && car(th->acc) == datum &&
+           cdr(th->acc) == name;
+}
+
+/* STRUCT-REF, STRUCT-SET, and STRUCT-TYPEP accept an instance of the
+ * named structure or of one that includes it, and the slots below the
+ * length of its layout and its own number of slots; anything else traps
+ * STRUCTURE-TYPE-ERROR, or is not of the type. POINT3 includes POINT. */
+int test_structures(void)
+{
+    struct assembler a;
+    value point, point3, empty, big, l2, l3, l0, lbig, p2, p3, e, small, odd;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(CONS, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_STRUCTURE_TYPE_ERROR, asm_end(&a, 2));
+    point = symbol();
+    point3 = symbol();
+    empty = symbol();
+    big = symbol();
+    l2 = make_layout(point, 2, 0);
+    l3 = make_layout(point3, 3, l2);
+    l0 = make_layout(empty, 0, 0);
+    lbig = make_layout(big, 5, 0);
+    p2 = make_instance(l2, 2);
+    p3 = make_instance(l3, 3);
+    e = make_instance(l0, 0);
+    small = make_instance(lbig, 2);
+    odd = make_instance(make_instance(vm.nil, 2), 2);
+
+    CHECK_RESULT(call(struct_ref(point, 1), 1, p3), FIX(11));
+    CHECK_RESULT(call(struct_ref(point3, 2), 1, p3), FIX(12));
+    CHECK_RESULT(call(struct_ref(point, 2), 1, p3), FIX(12));
+    CHECK(structure_trap(call(struct_ref(point, 2), 1, p2), p2, point));
+    CHECK(structure_trap(call(struct_ref(point3, 0), 1, p2), p2, point3));
+    CHECK(structure_trap(call(struct_ref(point, 0), 1, FIX(5)), FIX(5), point));
+    CHECK(structure_trap(call(struct_ref(point, 0), 1, l2), l2, point));
+    CHECK(structure_trap(call(struct_ref(empty, 0), 1, e), e, empty));
+    /* The instance, not its layout, bounds what can be read. */
+    CHECK_RESULT(call(struct_ref(big, 1), 1, small), FIX(11));
+    CHECK(structure_trap(call(struct_ref(big, 2), 1, small), small, big));
+
+    CHECK_RESULT(call(struct_set(point, 0), 2, p3, FIX(42)), FIX(42));
+    CHECK(obj(p3)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS] == FIX(42));
+    CHECK(structure_trap(call(struct_set(point3, 0), 2, p2, FIX(1)), p2, point3));
+    CHECK(structure_trap(call(struct_set(big, 4), 2, small, FIX(1)), small, big));
+    CHECK(obj(p2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS] == FIX(10));
+
+    CHECK_RESULT(call(struct_typep(point), 1, p3), vm.t);
+    CHECK_RESULT(call(struct_typep(point3), 1, p3), vm.t);
+    CHECK_RESULT(call(struct_typep(point3), 1, p2), vm.nil);
+    CHECK_RESULT(call(struct_typep(empty), 1, e), vm.t);
+    CHECK_RESULT(call(struct_typep(point), 1, vm.nil), vm.nil);
+    CHECK_RESULT(call(struct_typep(point), 1, odd), vm.nil);
+
+    /* A layout made obsolete by a length of 0 allows no slot. */
+    obj(l2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_LENGTH_SLOT] = FIX(0);
+    CHECK(structure_trap(call(struct_ref(point, 0), 1, p2), p2, point));
+    CHECK_RESULT(call(struct_typep(point), 1, p2), vm.t);
+    end();
+    return 0;
+}
+
+/* A function with the lambda-list descriptor d that returns its n
+ * parameters as a list. */
+static value parameters(value d, int n)
+{
+    struct assembler a;
+    int i;
+
+    asm_begin(&a);
+    I(ENTRY, K(d));
+    I(LDA_NIL);
+    for (i = n - 1; i >= 0; i--) {
+        I(CONS, i);
+    }
+    I(RETURN);
+    return asm_end(&a, (unsigned)n);
+}
+
+/* Argument parsing: defaults, the leftmost of repeated keywords,
+ * :allow-other-keys, and the errors. A trap exits with 100 plus its
+ * number, and thread_reset clears what the exit left on the stacks. */
+int test_entry(void)
+{
+    value f, kx, ky, kz, aok, unbound = MISER_UNBOUND_MARKER, args[40];
+    int i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    kx = symbol();
+    ky = symbol();
+    kz = symbol();
+    aok = vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS];
+    /* (a &optional (b 10) &rest r &key (x 1) y) */
+    f = parameters(descriptor(1, 1, 1, 1, 0, 5, FIX(10), kx, FIX(1), ky, unbound), 5);
+    CHECK_LIST(call(f, 1, FIX(1)), FIX(1), FIX(10), vm.nil, FIX(1), unbound);
+    CHECK(call(f, 4, FIX(1), FIX(2), kx, FIX(5)) == VM_RETURNED);
+    CHECK(nth(1, th->acc) == FIX(2) && nth(3, th->acc) == FIX(5) && nth(0, nth(2, th->acc)) == kx);
+    CHECK(call(f, 8, FIX(1), FIX(2), ky, FIX(7), kx, FIX(5), kx, FIX(6)) == VM_RETURNED);
+    CHECK(nth(3, th->acc) == FIX(5) && nth(4, th->acc) == FIX(7));
+    CHECK(call(f, 4, FIX(1), FIX(2), kz, FIX(1)) == 100 + MISER_TRAP_UNKNOWN_KEYWORD_ARGUMENT);
+    thread_reset(th);
+    CHECK(call(f, 6, FIX(1), FIX(2), kz, FIX(1), aok, vm.t) == VM_RETURNED);
+    CHECK(call(f, 8, FIX(1), FIX(2), aok, vm.nil, aok, vm.t, kz, FIX(1)) ==
+          100 + MISER_TRAP_UNKNOWN_KEYWORD_ARGUMENT);
+    thread_reset(th);
+    CHECK(call(f, 3, FIX(1), FIX(2), kx) == 100 + MISER_TRAP_ODD_KEYWORD_ARGUMENTS);
+    thread_reset(th);
+    CHECK(call(f, 0) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
+    thread_reset(th);
+    /* (&key (x 3) &allow-other-keys) */
+    f = parameters(descriptor(0, 0, 0, 1, 1, 2, kx, FIX(3)), 1);
+    CHECK_LIST(call(f, 4, kz, FIX(1), kx, FIX(2)), FIX(2));
+    CHECK_LIST(call(f, 0), FIX(3));
+    /* (a &optional b), where the prologue would compute b's default. */
+    f = parameters(descriptor(1, 1, 0, 0, 0, 1, unbound), 2);
+    CHECK_LIST(call(f, 1, FIX(1)), FIX(1), unbound);
+    CHECK(call(f, 3, FIX(1), FIX(2), FIX(3)) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
+    thread_reset(th);
+    /* (&rest r), with 40 arguments. */
+    for (i = 0; i < 40; i++) {
+        args[i] = FIX(i);
+    }
+    f = parameters(descriptor(0, 0, 1, 0, 0, 0), 1);
+    CHECK(vm_call(th, f, 40, args) == VM_RETURNED && list_equal(car(th->acc), 40, args));
+    end();
+    return 0;
+}
+
+/* The handler of stack exhaustion throws out of a deep recursion,
+ * twice, since the reserve zone closes again after the exit: once when
+ * a function's frame reaches the zone, and once when the frame of a
+ * trap's handler does. */
+int test_stack_exhausted(void)
+{
+    struct assembler a;
+    value tag, deep, top, plain, trapping, result, id;
+    int land, round;
+
+    boot(64 * 1024);
+    tag = symbol();
+    deep = symbol();
+    /* (defun deep () (1+ (deep))) */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(CALL_GLOBAL, K(deep), 3, 0); I(ADD_FIXNUM, 1); I(RETURN);
+    plain = asm_end(&a, 3);
+    /* (defun deep () (+ t t) (deep)), whose addition traps GENERIC-ADD,
+     * and the handler returns T. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_T); I(STA, 0); I(ADD, 0);
+    I(CALL_GLOBAL, K(deep), 3, 0); I(RETURN);
+    trapping = asm_end(&a, 3);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA_T); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_ADD, asm_end(&a, 2));
+    /* (throw 'tag 'tag) */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(tag)); I(STA, 0); I(STA, 1); I(VALUES, 1, 1); I(THROW, 0);
+    set_trap_handler(MISER_TRAP_CONTROL_STACK_EXHAUSTED, asm_end(&a, 2));
+    /* (catch 'tag (deep)) */
+    asm_begin(&a);
+    land = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(tag)); I(STA, 0); I(CATCH, 0, land);
+    I(CALL_GLOBAL, K(deep), 4, 0);
+    LABEL(land);
+    I(UNCATCH); I(RETURN_MV);
+    top = asm_end(&a, 4);
+    for (round = 0; round < 2; round++) {
+        defun(deep, round ? trapping : plain);
+        CHECK_RESULT(call(top, 0), tag);
+        CHECK(th->regs.limit < th->regs.end && th->sp == th->regs.base);
+        CHECK(th->csp == th->ctl.base);
+    }
+    /* A 96 KB frame crosses the same 64 KB limit on a new thread. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_NIL); I(RETURN);
+    defun(deep, asm_end(&a, 96 * 1024 / WORD_BYTES));
+    result = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_CONST, K(top)); I(STA, 0); I(CALL, 0, 4, 0);
+    I(STA_SPECIAL, K(result)); I(RETURN);
+    id = primitive(MISER_PRIM_MAKE_THREAD, asm_end(&a, 4), 0, 0, 0);
+    CHECK(primitive(MISER_PRIM_JOIN_THREAD, id, 0, 0, 0) == vm.t);
+    CHECK(obj(result)[MISER_SYMBOL_VALUE] == tag);
+    end();
+    return 0;
+}
+
+/* Code made at run time by MAKE-TEMPLATE: (lambda (s) (progv (list s)
+ * '(7) *x*)), whose BIND-X needs a symbol, called by
+ * (lambda (s) (funcall (make-template x 1 constants bytecode) s)). */
+int test_make_template(void)
+{
+    struct assembler a;
+    value x, constants, bytecode, f;
+
+    boot(1 << 20);
+    exit_on_traps();
+    x = symbol();
+    obj(x)[MISER_SYMBOL_VALUE] = FIX(-1);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 7); I(BIND_X, 0);
+    I(LDA_SPECIAL, K(x)); I(UNBIND, 1); I(RETURN);
+    constants = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, a.nconstants));
+    memcpy(obj(constants) + 1, a.constants, a.nconstants * sizeof(value));
+    bytecode = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, a.length));
+    memcpy(obj(bytecode) + 1, a.code, a.length);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_CONST, K(x)); I(STA, 1); I(LDA_FIXNUM, 1); I(STA, 2);
+    I(LDA_CONST, K(constants)); I(STA, 3); I(LDA_CONST, K(bytecode)); I(STA, 4);
+    I(CALL_PRIM, MISER_PRIM_MAKE_TEMPLATE, 1, 4);
+    I(STA, 1); I(MOVE, 0, 8);
+    I(CALL, 1, 8, 1); I(RETURN);
+    f = asm_end(&a, 9);
+    CHECK_RESULT(call(f, 1, x), FIX(7));
+    CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(-1) && th->bsp == th->binds.base);
+    CHECK(call(f, 1, FIX(3)) == 100 + MISER_TRAP_TYPE_ERROR);
+    end();
+    return 0;
+}
+
+/* INDEX-OUT-OF-BOUNDS passes the limit, which counts what the index
+ * counts: a handler that returns it makes SVREF of a vector of 3, and
+ * BYTE-REF of a string of 2 characters in 3 bytes, return 3. BYTE-REF
+ * also reads a template's bytecode. OBJECT-REF traps with limit 0 on an
+ * object without a header, and with MISER_GC_VERIFY, OBJECT-REF-X past
+ * the 6 words of a symbol traps with limit 6. HEADER-INFO traps
+ * TYPE-ERROR with class HEADERED on an object without a header, which
+ * TYPEP-CLASS tells. */
+int test_index_limits(void)
+{
+    struct assembler a;
+    value svref, byte_ref, plist, ref_x, info, headered, s;
+    size_t length;
+
+    boot(1 << 20);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(LDA, 2); I(RETURN);
+    set_trap_handler(MISER_TRAP_INDEX_OUT_OF_BOUNDS, asm_end(&a, 3));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(RETURN);
+    set_trap_handler(MISER_TRAP_TYPE_ERROR, asm_end(&a, 2));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(SVREF, 0); I(RETURN);
+    svref = asm_end(&a, 2);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(BYTE_REF, 0); I(RETURN);
+    byte_ref = asm_end(&a, 2);
+    length = a.length;
+    CHECK_RESULT(call(svref, 2, keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3)), FIX(7)),
+                 FIX(3));
+    s = keep(make_string(th, "a\xc3\xa9", 3));
+    CHECK_RESULT(call(byte_ref, 2, s, FIX(2)), FIX(0xA9));
+    CHECK_RESULT(call(byte_ref, 2, s, FIX(3)), FIX(3));
+    CHECK_RESULT(call(byte_ref, 2, byte_ref, FIX(0)), FIX(MISER_OP_ENTRY_EXACT));
+    CHECK_RESULT(call(byte_ref, 2, byte_ref, FIX(100)), FIX((int64_t)length));
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(OBJECT_REF, 0, MISER_SYMBOL_PLIST); I(RETURN);
+    plist = asm_end(&a, 1);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(OBJECT_REF_X, 0); I(RETURN);
+    ref_x = asm_end(&a, 2);
+    CHECK_RESULT(call(plist, 1, keep(make_cons(th, FIX(1), FIX(2)))), FIX(0));
+    s = symbol();
+    vm.heap.verify = 1;
+    CHECK_RESULT(call(ref_x, 2, s, FIX(MISER_SYMBOL_PLIST)), obj(s)[MISER_SYMBOL_PLIST]);
+    CHECK_RESULT(call(ref_x, 2, s, FIX(6)), FIX(6));
+    vm.heap.verify = 0;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(HEADER_INFO); I(RETURN);
+    info = keep(asm_end(&a, 1));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(TYPEP_CLASS, MISER_CLASS_HEADERED); I(RETURN);
+    headered = keep(asm_end(&a, 1));
+    CHECK_RESULT(call(info, 1, keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3))), FIX(3));
+    CHECK_RESULT(call(info, 1, FIX(0)), FIX(MISER_CLASS_HEADERED));
+    CHECK_RESULT(call(info, 1, keep(make_cons(th, FIX(1), FIX(2)))), FIX(MISER_CLASS_HEADERED));
+    CHECK_RESULT(call(headered, 1, s), vm.t);
+    CHECK_RESULT(call(headered, 1, make_character('a')), vm.nil);
+    end();
+    return 0;
+}
+
+/* A u8-vector of the n foreign types, the result's first. */
+static value foreign_types(int n, ...)
+{
+    value v = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, (uint64_t)n));
+    va_list ap;
+    int i;
+
+    va_start(ap, n);
+    for (i = 0; i < n; i++) {
+        ((unsigned char *)(obj(v) + 1))[i] = (unsigned char)va_arg(ap, int);
+    }
+    va_end(ap);
+    return v;
+}
+
+#ifndef MISER_NO_FFI
+/* Call the callback cb, of signature two, from Lisp through FOREIGN-CALL:
+ * cb is the callback itself. Recurse through a callback 400 deep, as
+ * (defun r (n) (if (= n 0) 0 (1+ (foreign-call *r* sig (vector (1- n)))))),
+ * where *r* is r's callback. Then check that an exit cannot leave a
+ * callback: a throw to a catch outside it traps INVALID-EXIT, whose
+ * handler here returns 5 as the throw's value. */
+static int check_callbacks(value cb, value two)
+{
+    struct assembler a;
+    value args, tag, thrower, none, one, deep, r;
+    int land, zero;
+
+    args = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2));
+    obj(args)[1] = FIX(7);
+    obj(args)[2] = FIX(-3);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_FOREIGN_CALL, 0, 3); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 3), 3, cb, two, args), FIX(10));
+
+    deep = symbol();
+    one = foreign_types(2, MISER_FOREIGN_TYPE_S32, MISER_FOREIGN_TYPE_S32);
+    args = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1));
+    asm_begin(&a);
+    zero = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, zero);
+    I(LDA_FIXNUM, 1); I(SUB, 0); I(STA, 5);
+    I(LDA_CONST, K(args)); I(STA, 3); I(LDA_FIXNUM, 0); I(STA, 4);
+    I(LDA, 5); I(SET_SVREF, 3, 4);
+    I(LDA_SPECIAL, K(deep)); I(STA, 1); I(LDA_CONST, K(one)); I(STA, 2);
+    I(CALL_PRIM, MISER_PRIM_FOREIGN_CALL, 1, 3);
+    I(STA, 5); I(LDA_FIXNUM, 1); I(ADD, 5); I(RETURN);
+    LABEL(zero);
+    I(LDA_FIXNUM, 0); I(RETURN);
+    r = asm_end(&a, 6);
+    obj(deep)[MISER_SYMBOL_VALUE] = keep(primitive(MISER_PRIM_FOREIGN_CALLBACK, r, one, 0, 0));
+    CHECK_RESULT(call(r, 1, FIX(400)), FIX(400));
+
+    tag = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_CONST, K(tag)); I(STA, 0); I(LDA_FIXNUM, 1); I(THROW, 0); I(RETURN);
+    thrower = asm_end(&a, 1);
+    none = foreign_types(1, MISER_FOREIGN_TYPE_S32);
+    cb = keep(primitive(MISER_PRIM_FOREIGN_CALLBACK, thrower, none, 0, 0));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA_FIXNUM, 5); I(RETURN);
+    set_trap_handler(MISER_TRAP_INVALID_EXIT, asm_end(&a, 1));
+    asm_begin(&a);
+    land = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    I(LDA_CONST, K(tag)); I(STA, 3); I(CATCH, 3, land);
+    I(CALL_PRIM, MISER_PRIM_FOREIGN_CALL, 0, 3);
+    LABEL(land);
+    I(UNCATCH); I(RETURN);
+    args = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 0));
+    CHECK_RESULT(call(asm_end(&a, 4), 3, cb, none, args), FIX(5));
+    CHECK(th->csp == th->ctl.base && th->exit_floor == 0);
+    return 0;
+}
+#endif
+
+/* A foreign callback runs a Lisp function, here one that subtracts, when
+ * a foreign function calls it. A VM without libffi makes no callbacks. */
+int test_foreign_callbacks(void)
+{
+    struct assembler a;
+    value sub, two, cb;
+
+    boot(1 << 20);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(SUB, 0); I(RETURN);
+    sub = asm_end(&a, 2);
+    two = foreign_types(3, MISER_FOREIGN_TYPE_S32, MISER_FOREIGN_TYPE_S32, MISER_FOREIGN_TYPE_S32);
+    cb = primitive(MISER_PRIM_FOREIGN_CALLBACK, sub, two, 0, 0);
+#ifdef MISER_NO_FFI
+    CHECK(cb == vm.nil);
+#else
+    CHECK(is_type(cb, MISER_WIDETAG_FOREIGN_POINTER) && check_callbacks(keep(cb), two) == 0);
+#endif
+    end();
+    return 0;
+}
+/* Images (docs/vm.md section 8). */
+
+#define IMAGE_FILE "miser-test.mir"
+#define RESAVED_FILE "miser-test-2.mir"
+#define PROGRAM_FILE "miser-test-program"
+#define MOVED_FILE "miser-test-moved"
+
+/* A Lisp string of the C string. */
+static value text(const char *s)
+{
+    value v = keep(alloc_object(th, MISER_WIDETAG_STRING, strlen(s)));
+
+    memcpy(obj(v) + 1, s, strlen(s));
+    return v;
+}
+
+/* Start a VM whose heap holds, after garbage objects, a program whose
+ * initial function returns (* (sum-list '(1 2 3 4 5)) *scale*) and has a
+ * debug-info record made at run time, and lisp-roots #(vector
+ * weak-vector weak-pointer) for check_cards. Return
+ * (lambda (path) (let ((*scale* 99)) (save-image path #'main))), which
+ * saves *scale* with its global value, 10. Saving moves the record to
+ * the cold section, keeps the weak vector's first pair, whose key T
+ * lives, and clears its second pair and the weak pointer, whose objects
+ * nothing else refers to. */
+static value build(int garbage)
+{
+    struct assembler a;
+    value sum, scale, list, main, *r, *e;
+    int loop, done, i;
+
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    for (i = 0; i < garbage; i++) {
+        alloc_object(th, MISER_WIDETAG_U8_VECTOR, (uint64_t)i);
+    }
+    sum = symbol();
+    scale = symbol();
+    obj(scale)[MISER_SYMBOL_VALUE] = FIX(10);
+    /* (defun sum-list (l) (let ((s 0)) (dolist (x l s) (incf s x)))) */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(STA, 1);
+    LABEL(loop);
+    I(LDA, 0); I(JUMP_IF_NIL, done);
+    I(CAR); I(ADD, 1); I(STA, 1);
+    I(LDA, 0); I(CDR); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 1); I(RETURN);
+    defun(sum, asm_end(&a, 2));
+    for (list = vm.nil, i = 5; i >= 1; i--) {
+        list = make_cons(th, FIX(i), list);
+    }
+    keep(list);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(list)); I(STA, 4);
+    I(CALL_GLOBAL, K(sum), 4, 1);
+    I(STA, 0); I(LDA_SPECIAL, K(scale)); I(MUL, 0);
+    I(RETURN);
+    main = asm_end(&a, 5);
+    obj(main)[MISER_TEMPLATE_DEBUG_INFO] = alloc_object(th, MISER_WIDETAG_U8_VECTOR, 5);
+    memcpy(obj(obj(main)[MISER_TEMPLATE_DEBUG_INFO]) + 1, "debug", 5);
+    vm.roots[MISER_ROOT_LISP_ROOTS] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3);
+    r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+    r[1] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 79);
+    r[2] = weak_vector(MISER_WEAKNESS_KEY, 4);
+    e = obj(r[2]) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    e[0] = vm.t;
+    e[1] = fresh(8);
+    e[2] = fresh(9);
+    e[3] = fresh(10);
+    r[3] = weak_pointer(fresh(11));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 99); I(BIND, K(scale));
+    I(LDA_CONST, K(main)); I(STA, 1);
+    I(CALL_PRIM, MISER_PRIM_SAVE_IMAGE, 0, 2);
+    I(UNBIND, 1); I(RETURN);
+    return asm_end(&a, 2);
+}
+
+/* The bytes of the file, and their number in *size, or 0. */
+static char *slurp(const char *path, size_t *size)
+{
+    FILE *f = fopen(path, "rb");
+    long n = f && fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    char *bytes = 0;
+
+    if (n > 0 && fseek(f, 0, SEEK_SET) == 0) {
+        *size = (size_t)n;
+        bytes = malloc(*size);
+        if (bytes && fread(bytes, 1, *size, f) != *size) {
+            free(bytes);
+            bytes = 0;
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return bytes;
+}
+
+static void put_le(unsigned char *p, uint64_t word, int bytes)
+{
+    int i;
+
+    for (i = 0; i < bytes; i++) {
+        p[i] = (unsigned char)(word >> (8 * i));
+    }
+}
+
+/* Write a program file (docs/vm.md section 8): a stand-in for a VM in the
+ * first segment, the image file's bytes, and the trailer.
+ * Format p makes a plain program; w, e, and m the headers that say where
+ * the image is in a PE, ELF, or Mach-O file, which then go on with bytes
+ * that stand for a signature, so that the trailer is not at the end. */
+static int embed(const char *program, const char *image, char format)
+{
+    size_t n = 0;
+    char *bytes = slurp(image, &n);
+    unsigned char *h = calloc(1, MISER_SEGMENT_ALIGNMENT), trailer[16];
+    uint64_t segment = MISER_SEGMENT_ALIGNMENT, section = n + sizeof trailer;
+    FILE *f = fopen(program, "wb");
+    int ok = bytes && h && f;
+
+    put_le(trailer, MISER_PROGRAM_MAGIC, 8);
+    put_le(trailer + 8, n, 8);
+    if (ok && format == 'p') {
+        memcpy(h, "not a VM", 8);
+    } else if (ok && format == 'w') {
+        memcpy(h, "MZ", 2);
+        put_le(h + 0x3C, 64, 4);
+        memcpy(h + 64, "PE\0\0", 4);
+        put_le(h + 64 + 24, 0x20B, 2);
+        put_le(h + 64 + 24 + 108, 16, 4);
+        put_le(h + 64 + 24 + 144, segment + section, 4);
+        put_le(h + 64 + 24 + 148, 8, 4);
+    } else if (ok && format == 'e') {
+        memcpy(h, "\177ELF\2\1", 6);
+        put_le(h + 0x28, 1024, 8);
+        put_le(h + 0x3A, 64, 2);
+        put_le(h + 0x3C, 3, 2);
+        put_le(h + 0x3E, 1, 2);
+        memcpy(h + 512, "\0.shstrtab\0.note.miser", 23);
+        put_le(h + 1024 + 64, 1, 4);
+        put_le(h + 1024 + 64 + 4, 3, 4);
+        put_le(h + 1024 + 64 + 0x18, 512, 8);
+        put_le(h + 1024 + 64 + 0x20, 23, 8);
+        put_le(h + 1024 + 128, 11, 4);
+        put_le(h + 1024 + 128 + 4, 7, 4);
+        put_le(h + 1024 + 128 + 0x18, segment, 8);
+        put_le(h + 1024 + 128 + 0x20, section, 8);
+    } else if (ok && format == 'm') {
+        put_le(h, 0xFEEDFACF, 4);
+        put_le(h + 16, 1, 4);
+        put_le(h + 20, 152, 4);
+        put_le(h + 32, 0x19, 4);
+        put_le(h + 36, 152, 4);
+        memcpy(h + 40, "__MISER", 7);
+        put_le(h + 32 + 64, 1, 4);
+        memcpy(h + 32 + 72, "__miser", 7);
+        put_le(h + 32 + 72 + 40, section, 8);
+        put_le(h + 32 + 72 + 48, segment, 4);
+    }
+    if (ok) {
+        ok = fwrite(h, 1, MISER_SEGMENT_ALIGNMENT, f) == MISER_SEGMENT_ALIGNMENT &&
+             fwrite(bytes, 1, n, f) == n && fwrite(trailer, 1, sizeof trailer, f) == sizeof trailer &&
+             (format == 'p' || fwrite("SIGNATUR", 1, 8, f) == 8);
+    }
+    if (f) {
+        ok = fclose(f) == 0 && ok;
+    }
+    free(bytes);
+    free(h);
+    return ok;
+}
+
+/* Whether the program written by embed in format holds the image at its
+ * first segment boundary. */
+static int finds(const char *program, const char *image, char format)
+{
+    uint64_t start = 0;
+    int ok;
+    long fd;
+
+    if (!embed(program, image, format)) {
+        return 0;
+    }
+    fd = os_open(program, MISER_OPEN_INPUT);
+    ok = fd >= 0 && image_embedded(fd, &start) && start == MISER_SEGMENT_ALIGNMENT;
+    if (fd >= 0) {
+        os_close(fd);
+    }
+    return remove(program) == 0 && ok;
+}
+
+static int card_dirty(value *slot)
+{
+    return atomic_load(&vm.image.cards[((char *)slot - vm.image.base) >> CARD_SHIFT]) != 0;
+}
+
+#define BAD_FILE "miser-test-bad.mir"
+
+/* Load the image at offset start of the file at path, as main does. */
+static int load(const char *path, uint64_t start)
+{
+    long fd = os_open(path, MISER_OPEN_INPUT);
+    int status = image_load(fd, path, start);
+
+    if (fd >= 0) {
+        os_close(fd);
+    }
+    return status;
+}
+
+/* Whether loading fails, rather than crashing, for the image of n bytes
+ * with its bytes at offset, if below n, replaced by the first size bytes
+ * of word, and cut to its first keep bytes. */
+static int rejected(const char *image, size_t n, size_t keep, size_t offset, uint64_t word,
+                    size_t size)
+{
+    char *copy = malloc(n);
+    FILE *f = fopen(BAD_FILE, "wb");
+    int ok = copy && f;
+
+    if (ok) {
+        memcpy(copy, image, n);
+        if (offset < n) {
+            memcpy(copy + offset, &word, size);
+        }
+        ok = fwrite(copy, 1, keep, f) == keep;
+    }
+    if (f) {
+        ok = fclose(f) == 0 && ok;
+    }
+    free(copy);
+    return ok && load(BAD_FILE, 0) == -1;
+}
+
+/* Malformed images, loaded where they must be relocated, fail to load:
+ * one cut short, extents that overflow or pass the end of the file, a
+ * NIL outside the image, an invalid header, a wrong entry of the
+ * object-start table, a root that points into the middle of an object,
+ * and a template whose bytecode length is negative. */
+static int check_malformed(const char *image, size_t n)
+{
+    uint64_t h[MISER_IMAGE_HEADER_WORDS], last, cold, function, header;
+    uint32_t start1;
+
+    memcpy(h, image, sizeof h);
+    last = h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET] +
+           (h[MISER_IMAGE_HEADER_CONSES_BYTES]
+                ? h[MISER_IMAGE_HEADER_CONSES_OFFSET] + h[MISER_IMAGE_HEADER_CONSES_BYTES]
+                : h[MISER_IMAGE_HEADER_OBJECTS_BYTES]);
+    cold = h[MISER_IMAGE_HEADER_COLD_FILE_OFFSET] + h[MISER_IMAGE_HEADER_COLD_BYTES];
+    last = cold > last ? cold : last;
+    memcpy(&start1, image + h[MISER_IMAGE_HEADER_CARDS_FILE_OFFSET] + 4, 4);
+    function = h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET] +
+               ((h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_INITIAL_FUNCTION] &
+                 ~(uint64_t)MISER_LOWTAG_MASK) - h[MISER_IMAGE_HEADER_PREFERRED_BASE]);
+    memcpy(&header, image + function, 8);
+    CHECK(header_widetag(header) == MISER_WIDETAG_TEMPLATE);
+    CHECK(rejected(image, n, (size_t)last - 1, n, 0, 0));
+    CHECK(rejected(image, n, (size_t)h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET] + 8, n, 0, 0));
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_CARDS_COUNT, UINT64_MAX / 2, 8));
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET,
+                   (uint64_t)0 - MISER_SEGMENT_ALIGNMENT, 8));
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_COLD_BYTES, UINT64_MAX, 8));
+    CHECK(rejected(image, n, n, WORD_BYTES * (MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_NIL),
+                   h[MISER_IMAGE_HEADER_PREFERRED_BASE] + h[MISER_IMAGE_HEADER_OBJECTS_BYTES] + 3,
+                   8));
+    CHECK(rejected(image, n, n, (size_t)h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET], 0xFF, 1));
+    CHECK(rejected(image, n, n, (size_t)h[MISER_IMAGE_HEADER_CARDS_FILE_OFFSET] + 4, start1 + 1,
+                   4));
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_ABI, MISER_ABI_FINGERPRINT + 1, 8));
+    CHECK(rejected(image, n, n, WORD_BYTES * (MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_INITIAL_FUNCTION),
+                   h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_INITIAL_FUNCTION] + WORD_BYTES, 8));
+    CHECK(rejected(image, n, n, (size_t)function + WORD_BYTES * MISER_TEMPLATE_BYTECODE_LENGTH,
+                   FIX(-3), 8));
+    return 0;
+}
+
+/* Heap objects that only image objects refer to survive through dirty
+ * cards, which stay dirty while they refer to the heap. Weak image
+ * objects work with heap objects: the image's key-weak table, whose key
+ * T lives, holds a heap object that is a key in a heap table. */
+static int check_cards(void)
+{
+    value *r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+    value *slot = &obj(r[1])[70], *held = &obj(r[2])[MISER_WEAK_VECTOR_FIXED_WORDS + 1];
+    value *wp = &obj(r[3])[MISER_WEAK_POINTER_VALUE];
+    value *e = obj(weak_vector(MISER_WEAKNESS_KEY, 2)) + MISER_WEAK_VECTOR_FIXED_WORDS;
+
+    store(slot, fresh(1));
+    store(held, fresh(2));
+    store(wp, fresh(3));
+    e[0] = *held;
+    e[1] = fresh(4);
+    CHECK(card_dirty(slot));
+    collect();
+    CHECK(intact(*slot, 1) && intact(*held, 2) && *wp == MISER_UNBOUND_MARKER);
+    CHECK(e[0] == *held && intact(e[1], 4) && card_dirty(slot));
+    store(slot, vm.nil);
+    store(held, vm.nil);
+    collect();
+    CHECK(!card_dirty(slot));
+    CHECK(e[0] == MISER_TOMBSTONE_MARKER && e[1] == MISER_TOMBSTONE_MARKER);
+    return 0;
+}
+
+/* A full collection traces the image. An image object that only weak
+ * objects refer to dies, and so does an ephemeron whose key it is; the
+ * heap objects that only it refers to die, and its words that referred
+ * to them are cleared, so that its card is clean. A heap object that a
+ * live image object refers to lives, and keeps its card dirty. */
+static int check_full_collection(void)
+{
+    value *r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+    value dead = r[1], *e = obj(r[2]) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    value wp = weak_pointer(dead);
+
+    store(&obj(dead)[70], fresh(1));
+    store(&e[2], dead);
+    store(&e[3], fresh(2));
+    store(&r[1], fresh(3));
+    collect();
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == dead && intact(obj(dead)[70], 1));
+    CHECK(e[2] == dead && intact(e[3], 2));
+    CHECK(primitive(MISER_PRIM_GC, vm.t, 0, 0, 0) == vm.nil);
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == MISER_UNBOUND_MARKER);
+    CHECK(e[0] == vm.t && e[2] == MISER_TOMBSTONE_MARKER && e[3] == MISER_TOMBSTONE_MARKER);
+    CHECK(obj(r[2])[MISER_WEAK_VECTOR_DEAD_COUNT] == FIX(2));
+    CHECK(obj(dead)[70] == vm.nil && !card_dirty(&obj(dead)[70]));
+    CHECK(intact(r[1], 3) && card_dirty(&r[1]));
+    collect();
+    CHECK(intact(r[1], 3));
+    return 0;
+}
+
+/* Whether COLD-BYTES of offset and count gives the bytes of text, or NIL
+ * if text is 0. */
+static int cold_bytes(int offset, int count, const char *text)
+{
+    value args[2], v = 0;
+
+    args[0] = FIX(offset);
+    args[1] = FIX(count);
+    if (prim_call(th, MISER_PRIM_COLD_BYTES, args, &v) != PRIM_OK) {
+        return 0;
+    }
+    return !text ? v == vm.nil
+                 : is_type(v, MISER_WIDETAG_U8_VECTOR) && header_info(obj(v)[0]) == strlen(text) &&
+                       memcmp(obj(v) + 1, text, strlen(text)) == 0;
+}
+
+/* Remove the files that the image checks write, which a failed run
+ * leaves. */
+static void remove_image_files(void)
+{
+    remove(IMAGE_FILE);
+    remove(RESAVED_FILE);
+    remove(PROGRAM_FILE);
+    remove(MOVED_FILE);
+    remove(BAD_FILE);
+}
+
+/* Save the program from two heaps that hold it at different addresses,
+ * which gives the same file. Load it relocated and at its preferred
+ * base: it runs, and its weak entries for unsaved objects are cleared.
+ * Writing it again gives the same file, but for the relocation counter,
+ * which is 2 more. Written without its cold section and put in a
+ * program file, it runs from there, loaded through a descriptor opened
+ * before another image replaced the program file. Collections check its
+ * cards, and a full collection traces it. Malformed images fail to
+ * load. */
+static int image_checks(void)
+{
+    void *place = os_reserve(4 * MISER_SEGMENT_ALIGNMENT, MISER_SEGMENT_ALIGNMENT);
+    size_t counter = WORD_BYTES * (MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_RELOCATION_COUNTER);
+    size_t n = 0, m = 0;
+    char *saved, *again;
+    value save, word, *r, *e;
+    uint64_t start = 0;
+    long fd;
+    int relocate;
+
+    CHECK(place);
+    save = build(0);
+    vm.image.preferred_base = (uint64_t)(uintptr_t)place;
+    CHECK_RESULT(call(save, 1, text("no-such-directory/" IMAGE_FILE)), FIX(-1));
+    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    saved = slurp(IMAGE_FILE, &n);
+    save = build(100);
+    vm.image.preferred_base = (uint64_t)(uintptr_t)place;
+    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    again = slurp(IMAGE_FILE, &m);
+    CHECK(saved && again && m == n && memcmp(saved, again, n) == 0);
+    free(again);
+    for (relocate = 1; relocate >= 0; relocate--) {
+        struct assembler a;
+
+        end();
+        if (!relocate) {
+            os_release(place, 4 * MISER_SEGMENT_ALIGNMENT);
+        }
+        vm_init();
+        vm.heap.stress = 0;
+        if (relocate) {
+            CHECK(check_malformed(saved, n) == 0);
+        }
+        CHECK(load(IMAGE_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+        th = &the_thread;
+        kept_list = root();
+        CHECK((vm.image.base == (char *)place) == !relocate);
+        CHECK_RESULT(call(vm.roots[MISER_ROOT_INITIAL_FUNCTION], 0), FIX(150));
+        CHECK(obj(vm.roots[MISER_ROOT_INITIAL_FUNCTION])[MISER_TEMPLATE_DEBUG_INFO] == FIX(0));
+        /* SCALE, bound when the image was saved, has no thread-local index. */
+        CHECK(tls_index(template_constants(template_of(vm.roots[MISER_ROOT_INITIAL_FUNCTION]))[2]) == 0);
+        CHECK(vm.image.cold_bytes == 5 && memcmp(vm.image.cold, "debug", 5) == 0);
+        CHECK(cold_bytes(1, 3, "ebu") && cold_bytes(3, 9, "ug") && cold_bytes(5, 1, 0));
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0); I(CALL_PRIM, MISER_PRIM_RELOCATION_COUNTER, 0, 0); I(RETURN);
+        CHECK_RESULT(call(asm_end(&a, 0), 0), FIX(2 + relocate));
+        r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+        e = obj(r[2]) + MISER_WEAK_VECTOR_FIXED_WORDS;
+        CHECK(e[0] == vm.t && intact(e[1], 8) && obj(r[2])[MISER_WEAK_VECTOR_DEAD_COUNT] == FIX(1));
+        CHECK(e[2] == MISER_TOMBSTONE_MARKER && e[3] == MISER_TOMBSTONE_MARKER);
+        CHECK(obj(r[3])[MISER_WEAK_POINTER_VALUE] == MISER_UNBOUND_MARKER);
+        CHECK(primitive(MISER_PRIM_WRITE_IMAGE, text(RESAVED_FILE),
+                        vm.roots[MISER_ROOT_INITIAL_FUNCTION], FIX(0), 0) == FIX(0));
+        again = slurp(RESAVED_FILE, &m);
+        CHECK(again && m == n);
+        memcpy(&word, again + counter, WORD_BYTES);
+        memcpy(again + counter, saved + counter, WORD_BYTES);
+        CHECK(word == FIX(4) && memcmp(saved, again, n) == 0);
+        free(again);
+        CHECK(check_cards() == 0);
+        CHECK_RESULT(call(vm.roots[MISER_ROOT_INITIAL_FUNCTION], 0), FIX(150));
+    }
+    CHECK(check_full_collection() == 0);
+    word = primitive(MISER_PRIM_WRITE_IMAGE, text("no-such-directory/" IMAGE_FILE),
+                     vm.roots[MISER_ROOT_INITIAL_FUNCTION], FIX(0), 0);
+    CHECK(word && fixnum_value(word) < 0 && os_error_kind((long)fixnum_value(word)) == OS_ERROR_MISSING);
+    CHECK(primitive(MISER_PRIM_WRITE_IMAGE, text(RESAVED_FILE), vm.roots[MISER_ROOT_INITIAL_FUNCTION],
+                    FIX(MISER_IMAGE_OMIT_COLD), FIX(12)) == FIX(0));
+    end();
+    free(saved);
+    CHECK(embed(PROGRAM_FILE, RESAVED_FILE, 'p'));
+    vm_init();
+    vm.heap.stress = 0;
+    fd = os_open(IMAGE_FILE, MISER_OPEN_INPUT);
+    CHECK(fd >= 0 && !image_embedded(fd, &start) && os_close(fd) == 0);
+    CHECK(!image_embedded(os_open("no-such-file", MISER_OPEN_INPUT), &start));
+    CHECK(finds(MOVED_FILE, RESAVED_FILE, 'p'));
+    CHECK(finds(MOVED_FILE, RESAVED_FILE, 'w'));
+    CHECK(finds(MOVED_FILE, RESAVED_FILE, 'e'));
+    CHECK(finds(MOVED_FILE, RESAVED_FILE, 'm'));
+    fd = os_open(PROGRAM_FILE, MISER_OPEN_INPUT);
+    CHECK(image_embedded(fd, &start) && start == MISER_SEGMENT_ALIGNMENT);
+    CHECK(os_rename_file(PROGRAM_FILE, MOVED_FILE) == 0 &&
+          os_rename_file(IMAGE_FILE, PROGRAM_FILE) == 0);
+    if (!image_embedded(fd, &start)) {
+        /* The file system, such as WSL's DrvFS, shows the replacement
+         * through fd, so this check cannot be made there. */
+        CHECK(os_close(fd) == 0);
+        fd = os_open(MOVED_FILE, MISER_OPEN_INPUT);
+        CHECK(image_embedded(fd, &start));
+    }
+    CHECK(image_load(fd, PROGRAM_FILE, start) == 0 && os_close(fd) == 0);
+    CHECK(vm.image.control_stack_bytes == (size_t)12 << 20);
+    CHECK(thread_init(&the_thread, 1 << 20) == 0);
+    th = &the_thread;
+    kept_list = root();
+    CHECK_RESULT(call(vm.roots[MISER_ROOT_INITIAL_FUNCTION], 0), FIX(150));
+    CHECK(obj(vm.roots[MISER_ROOT_INITIAL_FUNCTION])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    CHECK(vm.image.cold_bytes == 0 && cold_bytes(0, 1, 0));
+    end();
+    CHECK(remove(RESAVED_FILE) == 0 && remove(PROGRAM_FILE) == 0 && remove(MOVED_FILE) == 0 &&
+          remove(BAD_FILE) == 0);
+    return 0;
+}
+
+/* The image checks, without the files that an earlier run left, and
+ * leaving none, even when they fail. */
+int test_image(void)
+{
+    int failed;
+
+    remove_image_files();
+    failed = image_checks();
+    end();
+    remove_image_files();
+    return failed;
+}
+
+/* Profiles and --relayout (docs/vm.md section 8). */
+
+#define PROFILE_FILE "miser-test.profile"
+#define RELAYOUT_FILE "miser-test-relayout.mir"
+
+/* Write a profile of the loaded image in which the session read the
+ * object at offset read and wrote the word at offset written, unless
+ * they are negative. */
+static int write_profile(const char *path, long read, long written)
+{
+    size_t words = vm.image.span / WORD_BYTES, n = (words + 63) / 64, i;
+    const value *p = (const value *)vm.image.base;
+    uint64_t *bits = calloc(2 * n, sizeof *bits);
+    uint64_t h[3];
+    FILE *f = fopen(path, "wb");
+    int ok;
+
+    h[0] = UINT64_C(0x465250524553494D);
+    h[1] = vm.image.span;
+    h[2] = UINT64_C(0xCBF29CE484222325);
+    for (i = 0; i < words; i++) {
+        h[2] = (h[2] ^ p[i]) * UINT64_C(0x100000001B3);
+    }
+    if (bits && read >= 0) {
+        bits[read / WORD_BYTES / 64] |= (uint64_t)1 << (read / WORD_BYTES % 64);
+    }
+    if (bits && written >= 0) {
+        bits[n + written / WORD_BYTES / 64] |= (uint64_t)1 << (written / WORD_BYTES % 64);
+    }
+    ok = f && bits && fwrite(h, sizeof h, 1, f) == 1 && fwrite(bits, sizeof *bits, 2 * n, f) == 2 * n;
+    ok = (!f || fclose(f) == 0) && ok;
+    free(bits);
+    return ok;
+}
+
+/* Lay the program out by a profile in which it read its initial function
+ * and wrote the value of *scale*: the symbol comes first, then the
+ * function, and the program runs from the new image. Laying that out
+ * with a profile in which it used nothing gives the breadth-first image
+ * again, but for the relocation counter, which is 4 more. A profile of
+ * another image is refused. */
+static int relayout_checks(void)
+{
+    size_t counter = WORD_BYTES * (MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_RELOCATION_COUNTER);
+    size_t n = 0, m = 0;
+    char *saved, *again;
+    value save, function, scale, word, first;
+    uint64_t h[MISER_IMAGE_HEADER_WORDS];
+
+    save = build(0);
+    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    saved = slurp(IMAGE_FILE, &n);
+    end();
+    vm_init();
+    CHECK(saved && load(IMAGE_FILE, 0) == 0);
+    function = vm.roots[MISER_ROOT_INITIAL_FUNCTION];
+    scale = template_constants(template_of(function))[2];
+    CHECK(write_profile(PROFILE_FILE, (long)((char *)obj(function) - vm.image.base),
+                        (long)((char *)&obj(scale)[MISER_SYMBOL_VALUE] - vm.image.base)));
+    CHECK(image_read_profile(PROFILE_FILE) == 0 && image_save(RELAYOUT_FILE, function, 0, 0) == 0);
+    end();
+    again = slurp(RELAYOUT_FILE, &m);
+    CHECK(again && m == n);
+    memcpy(h, again, sizeof h);
+    memcpy(&word, again + h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET] + WORD_BYTES * MISER_SYMBOL_VALUE,
+           WORD_BYTES);
+    CHECK(word == FIX(10));
+    CHECK((h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_INITIAL_FUNCTION] & ~(value)MISER_LOWTAG_MASK) -
+              h[MISER_IMAGE_HEADER_PREFERRED_BASE] == MISER_SYMBOL_FIXED_WORDS * WORD_BYTES);
+    free(again);
+    vm_init();
+    vm.heap.stress = 0;
+    CHECK(load(RELAYOUT_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+    th = &the_thread;
+    kept_list = root();
+    CHECK(image_read_profile(PROFILE_FILE) != 0);
+    CHECK(write_profile(PROFILE_FILE, -1, -1) && image_read_profile(PROFILE_FILE) == 0);
+    CHECK(image_save(RESAVED_FILE, vm.roots[MISER_ROOT_INITIAL_FUNCTION], 0, 0) == 0);
+    CHECK_RESULT(call(vm.roots[MISER_ROOT_INITIAL_FUNCTION], 0), FIX(150));
+    end();
+    again = slurp(RESAVED_FILE, &m);
+    CHECK(again && m == n);
+    memcpy(&word, again + counter, WORD_BYTES);
+    memcpy(&first, saved + counter, WORD_BYTES);
+    memcpy(again + counter, saved + counter, WORD_BYTES);
+    CHECK(word == first + FIX(4) && memcmp(saved, again, n) == 0);
+    free(again);
+    free(saved);
+    return 0;
+}
+
+int test_relayout(void)
+{
+    int failed;
+
+    remove_image_files();
+    failed = relayout_checks();
+    end();
+    remove_image_files();
+    remove(PROFILE_FILE);
+    remove(RELAYOUT_FILE);
+    return failed;
+}
+
+/* The names of worlds that the VM loads (docs/vm.md section 8). */
+
+#define BARE_WORLD "miser-test-world"
+#define WORLD_FILE "miser-test-world.mir"
+#define WORLD_DIRECTORY "miser-test-world.d"
+#define DIRECTORY_WORLD WORLD_DIRECTORY "/w.mir"
+#define HIDDEN_WORLD WORLD_DIRECTORY "/.w.mir"
+
+static void remove_world_files(void)
+{
+    remove(BARE_WORLD);
+    remove(WORLD_FILE);
+    remove(DIRECTORY_WORLD);
+    remove(HIDDEN_WORLD);
+    os_delete_directory(WORLD_DIRECTORY);
+}
+
+/* Whether making an empty file at path succeeds. */
+static int touch(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+
+    return f && fclose(f) == 0;
+}
+
+/* Whether the VM loads the world expected for the name. */
+static int names(const char *name, const char *expected)
+{
+    char *world = image_world_name(name);
+    int same = world && strcmp(world, expected) == 0;
+
+    free(world);
+    return same;
+}
+
+/* A name without an extension stands for the world with .mir added, if
+ * no file has the name and the world exists. A dot in a directory, or at
+ * the start of the last component, starts no extension. */
+static int world_name_checks(void)
+{
+    CHECK(touch(WORLD_FILE) && os_make_directory(WORLD_DIRECTORY) == 0 &&
+          touch(DIRECTORY_WORLD) && touch(HIDDEN_WORLD));
+    CHECK(names(BARE_WORLD, WORLD_FILE));
+    CHECK(names(WORLD_FILE, WORLD_FILE));
+    CHECK(names("miser-test-none", "miser-test-none"));
+    CHECK(names("miser-test-world.x", "miser-test-world.x"));
+    CHECK(names(WORLD_DIRECTORY "/w", DIRECTORY_WORLD));
+    CHECK(names(WORLD_DIRECTORY "/.w", HIDDEN_WORLD));
+    CHECK(touch(BARE_WORLD));
+    CHECK(names(BARE_WORLD, BARE_WORLD));
+    return 0;
+}
+
+int test_world_names(void)
+{
+    int failed;
+
+    remove_world_files();
+    failed = world_name_checks();
+    remove_world_files();
+    return failed;
+}
+
+/* Whether the SHA-256 digest of bytes of data is the hexadecimal hex. */
+static int digests(const char *data, size_t bytes, const char *hex)
+{
+    unsigned char digest[32];
+    char text[65];
+    int i;
+
+    sha256((const unsigned char *)data, bytes, digest);
+    for (i = 0; i < 32; i++) {
+        snprintf(text + 2 * i, 3, "%02x", digest[i]);
+    }
+    return strcmp(text, hex) == 0;
+}
+
+/* The test vectors of FIPS 180-4's examples, which pad into one block,
+ * two blocks, and none past whole blocks. */
+int test_sha256(void)
+{
+    char *million = malloc(1000000);
+    int ok;
+
+    CHECK(digests("", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    CHECK(digests("abc", 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    CHECK(digests("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56,
+                  "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    CHECK(million);
+    memset(million, 'a', 1000000);
+    ok = digests(million, 1000000,
+                 "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    free(million);
+    CHECK(ok);
+    return 0;
+}
+
+/* A thread that parks on word flag of results until it is not NIL, then
+ * sets word flag + 1 to T. */
+static value parker(value results, int flag)
+{
+    struct assembler a;
+    int loop;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(results)); I(STA, 0); I(LDA_FIXNUM, flag); I(STA, 1);
+    I(LDA_NIL); I(STA, 2); I(STA, 3);
+    LABEL(loop);
+    I(CALL_PRIM, MISER_PRIM_PARK, 0, 4);
+    I(OBJECT_REF, 0, flag); I(JUMP_IF_NIL, loop);
+    I(LDA_T); I(OBJECT_SET, 0, flag + 1); I(RETURN);
+    return keep(asm_end(&a, 4));
+}
+
+/* Lisp in several threads: four build lists while every allocation
+ * collects, each with its own bindings, one of a symbol it is the first
+ * to bind; a thread parks until another unparks it, and one until it is
+ * interrupted, whose handler sets the word it waits for; and a park with
+ * a timeout ends. */
+int test_threads(void)
+{
+    struct assembler a;
+    value x, results, id[6], v;
+    int i, j, loop;
+
+    boot(1 << 20);
+    exit_on_traps();
+    x = symbol();
+    obj(x)[MISER_SYMBOL_VALUE] = FIX(-1);
+    results = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 14));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_CONST, K(results)); I(STA, 0); I(LDA_T); I(OBJECT_SET, 0, 11); I(RETURN);
+    set_trap_handler(MISER_TRAP_INTERRUPT, asm_end(&a, 1));
+    vm.heap.stress = 1;
+    for (i = 0; i < 4; i++) {
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 0);
+        I(LDA_FIXNUM, i); I(BIND, K(x)); I(BIND, K(symbol()));
+        I(LDA_FIXNUM, 0); I(STA, 0); I(LDA_NIL); I(STA, 1); I(LDA_CONST, K(FIX(1000))); I(STA, 2);
+        LABEL(loop);
+        I(LDA, 1); I(CONS, 0); I(STA, 1);
+        I(LDA, 0); I(ADD_FIXNUM, 1); I(STA, 0); I(JUMP_IF_NOT_EQ, 2, loop);
+        I(LDA_CONST, K(results)); I(STA, 3);
+        I(LDA, 1); I(OBJECT_SET, 3, 1 + i);
+        I(LDA_SPECIAL, K(x)); I(OBJECT_SET, 3, 5 + i);
+        I(UNBIND, 2); I(RETURN);
+        id[i] = primitive(MISER_PRIM_MAKE_THREAD, keep(asm_end(&a, 4)), 0, 0, 0);
+    }
+    id[4] = primitive(MISER_PRIM_MAKE_THREAD, parker(results, 9), 0, 0, 0);
+    id[5] = primitive(MISER_PRIM_MAKE_THREAD, parker(results, 11), 0, 0, 0);
+    for (i = 0; i < 6; i++) {
+        CHECK(is_fixnum(id[i]) && id[i] != primitive(MISER_PRIM_CURRENT_THREAD, 0, 0, 0, 0));
+    }
+    store(&obj(results)[9], vm.t);
+    CHECK(primitive(MISER_PRIM_UNPARK, results, FIX(9), 0, 0) == vm.nil);
+    CHECK(primitive(MISER_PRIM_INTERRUPT_THREAD, id[5], 0, 0, 0) == vm.t);
+    for (i = 0; i < 6; i++) {
+        CHECK(primitive(MISER_PRIM_JOIN_THREAD, id[i], 0, 0, 0) == vm.t);
+    }
+    CHECK(primitive(MISER_PRIM_JOIN_THREAD, id[0], 0, 0, 0) == vm.nil);
+    vm.heap.stress = 0;
+    for (i = 0; i < 4; i++) {
+        for (v = obj(results)[1 + i], j = 999; j >= 0; j--, v = cdr(v)) {
+            CHECK(car(v) == FIX(j));
+        }
+        CHECK(v == vm.nil && obj(results)[5 + i] == FIX(i));
+    }
+    CHECK(obj(results)[10] == vm.t && obj(results)[12] == vm.t);
+    CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(-1));
+    CHECK(primitive(MISER_PRIM_PARK, results, FIX(13), vm.nil, FIX(1000)) == vm.nil);
+    end();
+    return 0;
+}
+/* Whether COMPARE-AND-SWAP of word i of x, with its value as the old
+ * value, traps INDEX-OUT-OF-BOUNDS with limit 0, as for a word that it
+ * must not change. */
+static int unchangeable(value x, int i)
+{
+    value args[4], result;
+
+    args[0] = x;
+    args[1] = FIX(i);
+    args[2] = obj(x)[i];
+    args[3] = FIX(0);
+    return prim_call(th, MISER_PRIM_COMPARE_AND_SWAP, args, &result) ==
+               MISER_TRAP_INDEX_OUT_OF_BOUNDS &&
+           th->trap_args[2] == FIX(0) && obj(x)[i] == args[2];
+}
+
+/* Four threads count to 8000 in two words, one with ATOMIC-ADD and one
+ * with a loop of COMPARE-AND-SWAP, which reads the word with ATOMIC-ADD
+ * of 0; CAS-SYMBOL-VALUE swaps the thread's binding, or else the global
+ * value, and fails on another value. COMPARE-AND-SWAP changes no word
+ * that the collector does not trace or that the VM relies on: the link
+ * and value of a weak pointer, a string's byte length, a bignum's digit,
+ * a template's frame size, or a closure's template. */
+int test_atomics(void)
+{
+    struct assembler a;
+    value counts, count, x, id[4], closure;
+    int i, loop, retry;
+
+    boot(1 << 20);
+    exit_on_traps();
+    counts = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2));
+    obj(counts)[1] = obj(counts)[2] = FIX(0);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    retry = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(counts)); I(STA, 0); I(STA, 3); I(STA, 9);
+    I(LDA_FIXNUM, 1); I(STA, 1); I(STA, 2); I(LDA_FIXNUM, 2); I(STA, 4); I(STA, 10);
+    I(LDA_CONST, K(FIX(2000))); I(STA, 7); I(LDA_FIXNUM, 0); I(STA, 8); I(STA, 11);
+    LABEL(loop);
+    I(CALL_PRIM, MISER_PRIM_ATOMIC_ADD, 0, 3);
+    LABEL(retry);
+    I(CALL_PRIM, MISER_PRIM_ATOMIC_ADD, 9, 3); I(STA, 5); I(ADD_FIXNUM, 1); I(STA, 6);
+    I(CALL_PRIM, MISER_PRIM_COMPARE_AND_SWAP, 3, 4); I(JUMP_IF_NOT_EQ, 5, retry);
+    I(LDA, 8); I(ADD_FIXNUM, 1); I(STA, 8); I(JUMP_IF_NOT_EQ, 7, loop);
+    I(RETURN);
+    count = keep(asm_end(&a, 12));
+    for (i = 0; i < 4; i++) {
+        id[i] = primitive(MISER_PRIM_MAKE_THREAD, count, 0, 0, 0);
+    }
+    for (i = 0; i < 4; i++) {
+        CHECK(primitive(MISER_PRIM_JOIN_THREAD, id[i], 0, 0, 0) == vm.t);
+    }
+    CHECK(obj(counts)[1] == FIX(8000) && obj(counts)[2] == FIX(8000));
+
+    x = symbol();
+    obj(x)[MISER_SYMBOL_VALUE] = FIX(-1);
+    CHECK(primitive(MISER_PRIM_CAS_SYMBOL_VALUE, x, FIX(-1), FIX(3), 0) == FIX(-1));
+    CHECK(primitive(MISER_PRIM_CAS_SYMBOL_VALUE, x, FIX(-1), FIX(4), 0) == FIX(3));
+    /* (let ((x 7)) (+ (cas-symbol-value 'x 7 9) x)) */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(x)); I(STA, 0); I(LDA_FIXNUM, 7); I(STA, 1); I(BIND, K(x));
+    I(LDA_FIXNUM, 9); I(STA, 2); I(CALL_PRIM, MISER_PRIM_CAS_SYMBOL_VALUE, 0, 3);
+    I(STA, 3); I(LDA_SPECIAL, K(x)); I(ADD, 3); I(UNBIND, 1); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 4), 0), FIX(16));
+    CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(3));
+    CHECK(primitive(MISER_PRIM_MEMORY_BARRIER, 0, 0, 0, 0) == vm.nil);
+
+    x = weak_pointer(keep(fresh(1)));
+    CHECK(unchangeable(x, MISER_WEAK_POINTER_LINK) && unchangeable(x, MISER_WEAK_POINTER_VALUE));
+    CHECK(unchangeable(keep(make_string(th, "\xc3\xa9t\xc3\xa9", 5)), 1));
+    CHECK(unchangeable(keep(primitive(MISER_PRIM_INTEGER_ASH, FIX(1), FIX(100), 0, 0)), 1));
+    CHECK(unchangeable(count, MISER_TEMPLATE_FRAME_SIZE));
+    closure = keep(alloc_object(th, MISER_WIDETAG_CLOSURE, 1));
+    obj(closure)[MISER_CLOSURE_TEMPLATE] = count;
+    obj(closure)[2] = FIX(1);
+    CHECK(unchangeable(closure, MISER_CLOSURE_TEMPLATE));
+    CHECK(primitive(MISER_PRIM_COMPARE_AND_SWAP, closure, FIX(2), FIX(1), FIX(2)) == FIX(1));
+    CHECK(obj(closure)[2] == FIX(2));
+    end();
+    return 0;
+}
+
+/* Whether every thread but this one is safe, as in a blocking system
+ * call, or has exited. */
+static int others_wait(void)
+{
+    struct thread *t;
+    int wait = 1;
+
+    world_lock();
+    for (t = vm.threads; t; t = t->next) {
+        wait &= t == th || t->state == THREAD_SAFE || t->state == THREAD_EXITED;
+    }
+    world_unlock();
+    return wait;
+}
+
+/* A thread blocked writing a string to a socket that nothing reads yet
+ * keeps the string's buffer live, though meanwhile a store gives the
+ * string another buffer and a full collection runs: the reader then
+ * receives every byte as it was. */
+int test_blocked_write(void)
+{
+    const size_t n = (size_t)1 << 22;
+    char *text = malloc(n);
+    unsigned char *got = malloc(n + 2);
+    struct assembler a;
+    value here, server, client, peer, s, id;
+    size_t total = 0, i;
+    int ok, tries;
+    long r;
+
+    CHECK(text && got);
+    boot(1 << 20);
+    exit_on_traps();
+    memset(text, 'a', n);
+    s = keep(make_string(th, text, n));
+    /* An e with an acute accent gives the string a buffer. */
+    CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character(0xE9), FIX(0), FIX(1)) == s);
+    here = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 4));
+    memcpy(obj(here) + 1, "\x7f\0\0\x01", 4);
+    server = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
+    CHECK(primitive(MISER_PRIM_OS_BIND, server, here, FIX(0), 0) == FIX(0));
+    CHECK(primitive(MISER_PRIM_OS_LISTEN, server, FIX(1), 0, 0) == FIX(0));
+    client = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
+    id = primitive(MISER_PRIM_OS_SOCKET_ADDRESS, server, vm.nil, 0, 0);
+    CHECK(is_type(id, MISER_WIDETAG_SIMPLE_VECTOR));
+    CHECK(primitive(MISER_PRIM_OS_CONNECT, client, here, obj(id)[2], 0) == FIX(0));
+    peer = primitive(MISER_PRIM_OS_ACCEPT, server, 0, 0, 0);
+    CHECK(is_fixnum(peer) && fixnum_value(peer) >= 0);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(client)); I(STA, 0); I(LDA_CONST, K(s)); I(STA, 1);
+    I(LDA_FIXNUM, 0); I(STA, 2); I(LDA_CONST, K(FIX((int64_t)n + 1))); I(STA, 3);
+    I(CALL_PRIM, MISER_PRIM_WRITE_BYTES, 0, 4); I(STA, 4);
+    I(LDA_FIXNUM, 1); I(STA, 1); I(CALL_PRIM, MISER_PRIM_OS_SHUTDOWN, 0, 2);
+    I(LDA, 4); I(RETURN);
+    id = primitive(MISER_PRIM_MAKE_THREAD, keep(asm_end(&a, 5)), 0, 0, 0);
+    for (tries = 0; tries < 5000 && !others_wait(); tries++) {
+        os_sleep(1000);
+    }
+    os_sleep(50000);
+    /* Characters of four bytes need more than the buffer's room. */
+    CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character(0x10000), FIX(0),
+                    FIX((int64_t)n / 4)) == s);
+    CHECK(primitive(MISER_PRIM_GC, vm.t, 0, 0, 0) == vm.nil);
+    while ((r = os_read((long)fixnum_value(peer), got + total, n + 2 - total)) > 0) {
+        total += (size_t)r;
+    }
+    CHECK(primitive(MISER_PRIM_JOIN_THREAD, id, 0, 0, 0) == vm.t);
+    ok = total == n + 1 && got[0] == 0xC3 && got[1] == 0xA9;
+    for (i = 2; ok && i < total; i++) {
+        ok = got[i] == 'a';
+    }
+    CHECK(ok);
+    CHECK(primitive(MISER_PRIM_OS_CLOSE, peer, 0, 0, 0) == FIX(0));
+    CHECK(primitive(MISER_PRIM_OS_CLOSE, client, 0, 0, 0) == FIX(0));
+    CHECK(primitive(MISER_PRIM_OS_CLOSE, server, 0, 0, 0) == FIX(0));
+    free(text);
+    free(got);
+    end();
+    return 0;
+}
+
+/* A thread's last positions in strings are not used once another thread
+ * moves their characters. The main thread reads character 10 of
+ * "é123456789X" and character 1 of "éaX". Then another thread replaces
+ * the é of the first with a character of four bytes, which moves the
+ * bytes to a new buffer, and characters 0 and 1 of the second with "aé",
+ * which keeps its length. The same reads find X and é. */
+int test_string_layouts(void)
+{
+    struct assembler a;
+    value s, t, id;
+
+    boot(1 << 20);
+    exit_on_traps();
+    s = keep(make_string(th, "\xc3\xa9" "123456789X", 12));
+    t = keep(make_string(th, "\xc3\xa9" "aX", 4));
+    CHECK(string_char(th, s, 10) == 'X' && string_char(th, t, 1) == 'a');
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(s)); I(STA, 0); I(LDA_CONST, K(make_character(0x10000))); I(STA, 1);
+    I(LDA_FIXNUM, 0); I(STA, 2); I(LDA_FIXNUM, 1); I(STA, 3);
+    I(CALL_PRIM, MISER_PRIM_FILL_VECTOR, 0, 4);
+    I(LDA_CONST, K(t)); I(STA, 0); I(LDA_FIXNUM, 0); I(STA, 1);
+    I(LDA_CONST, K(keep(make_string(th, "a\xc3\xa9", 3)))); I(STA, 2);
+    I(LDA_FIXNUM, 0); I(STA, 3); I(LDA_FIXNUM, 2); I(STA, 4);
+    I(CALL_PRIM, MISER_PRIM_REPLACE_VECTOR, 0, 5); I(RETURN);
+    id = primitive(MISER_PRIM_MAKE_THREAD, keep(asm_end(&a, 5)), 0, 0, 0);
+    CHECK(primitive(MISER_PRIM_JOIN_THREAD, id, 0, 0, 0) == vm.t);
+    CHECK(string_char(th, s, 10) == 'X' && string_char(th, t, 1) == 0xE9);
+    CHECK(string_char(th, s, 0) == 0x10000 && string_char(th, t, 0) == 'a');
+    end();
+    return 0;
+}
+/* The benchmark (docs/design.md section 5.1): how fast the switch
+ * dispatch is on a fixnum loop and a recursive fib. */
+
+static double now(void)
+{
+    struct timespec t;
+
+    timespec_get(&t, TIME_UTC);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+/* Report the fastest of three runs of f on n, which runs instructions
+ * instructions and makes calls calls. */
+static int time_runs(const char *name, value f, int64_t n, value expected, double instructions,
+                     double calls)
+{
+    double best = 1e30;
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        double start = now();
+        int status = call(f, 1, FIX(n));
+        double elapsed = now() - start;
+
+        if (status != VM_RETURNED || th->acc != expected) {
+            fprintf(stderr, "%s: wrong result\n", name);
+            return 1;
+        }
+        best = elapsed < best ? elapsed : best;
+    }
+    printf("%-12s %6.3f s  %5.2f ns/instruction", name, best, best * 1e9 / instructions);
+    if (calls > 0) {
+        printf("  %5.1f ns/call", best * 1e9 / calls);
+    }
+    printf("\n");
+    return 0;
+}
+
+int run_benchmarks(void)
+{
+    struct assembler a;
+    value fib;
+    int loop, done, recurse;
+    int64_t n = 100000000, leaves = 3524578;
+
+    boot((size_t)16 << 20);
+    /* (defun sum (n) (let ((s 0)) (loop (if (= n 0) (return s)) (incf s n) (decf n))))
+     * runs 9 instructions per iteration. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(STA, 1);
+    LABEL(loop);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA, 1); I(ADD, 0); I(STA, 1);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 1); I(RETURN);
+    if (time_runs("fixnum loop", asm_end(&a, 2), n, FIX(n * (n + 1) / 2), 9.0 * (double)n, 0)) {
+        return 1;
+    }
+    /* (defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) runs
+     * 6 instructions in a leaf and 15 in another call; fib(32) makes
+     * fib(33) leaves and one fewer other calls. */
+    fib = symbol();
+    asm_begin(&a);
+    recurse = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 2); I(LESS, 0); I(JUMP_IF_NIL, recurse);
+    I(LDA, 0); I(RETURN);
+    LABEL(recurse);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 5);
+    I(CALL_GLOBAL, K(fib), 5, 1); I(STA, 1);
+    I(LDA, 0); I(ADD_FIXNUM, -2); I(STA, 5);
+    I(CALL_GLOBAL, K(fib), 5, 1); I(ADD, 1);
+    I(RETURN);
+    defun(fib, asm_end(&a, 6));
+    if (time_runs("fib(32)", fib, 32, FIX(2178309), 6.0 * (double)leaves + 15.0 * (double)(leaves - 1),
+                  (double)(2 * leaves - 1))) {
+        return 1;
+    }
+    end();
+    return 0;
+}

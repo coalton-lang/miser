@@ -1,0 +1,464 @@
+(defpackage #:miser-internal/numbers/arithmetic
+  (:use #:cl)
+  (:local-nicknames (#:rep #:miser-internal/numbers/representation)
+                    (#:prim #:miser-internal/kernel/primitives)
+                    (#:traps #:miser-internal/kernel/traps))
+  (:export #:add2 #:subtract2 #:multiply2 #:divide2 #:compare2 #:equal2
+           #:quotient-remainder #:generic-arithmetic)
+  (:documentation
+   "Generic arithmetic and VM slow paths. One dispatch selects rational,
+floating, or complex arithmetic; operand pairs do not have a dispatch matrix.
+The VM's ordinary generic traps call the corresponding standard functions."))
+
+(in-package #:miser-internal/numbers/arithmetic)
+
+(defun %rational-op (op a b)
+  "Add, subtract, multiply, or divide the rationals A and B. As in Knuth's
+TAOCP 4.5.1, the GCDs are taken of the factors before they are multiplied, so
+the result is in lowest terms without the GCD of its large terms."
+  (let ((an (numerator a)) (ad (denominator a))
+        (bn (numerator b)) (bd (denominator b)))
+    (case op
+      ((:add :subtract)
+       (let* ((g (rep:i-gcd ad bd))
+              (x (rep:i-divide ad g)) (y (rep:i-divide bd g))
+              (left (rep:i* an y)) (right (rep:i* bn x))
+              (sum (if (eq op ':add) (rep:i+ left right) (rep:i- left right))))
+         (if (eql g 1)
+             (rep:%make-reduced-ratio sum (rep:i* ad bd))
+             (let ((h (rep:i-gcd sum g)))
+               (rep:%make-reduced-ratio (rep:i-divide sum h)
+                                        (rep:i* x (rep:i-divide bd h)))))))
+      ((:multiply)
+       (let ((x (rep:i-gcd an bd)) (y (rep:i-gcd bn ad)))
+         (rep:%make-reduced-ratio (rep:i* (rep:i-divide an x) (rep:i-divide bn y))
+                                  (rep:i* (rep:i-divide ad y) (rep:i-divide bd x)))))
+      (otherwise
+       (when (eql bn 0)
+         (error 'division-by-zero :operation '/ :operands (list a b)))
+       (let* ((x (rep:i-gcd an bn)) (y (rep:i-gcd ad bd))
+              (numerator (rep:i* (rep:i-divide an x) (rep:i-divide bd y)))
+              (denominator (rep:i* (rep:i-divide ad y) (rep:i-divide bn x))))
+         (if (eql (rep:i-compare denominator 0) -1)
+             (rep:%make-reduced-ratio (rep:i-negate numerator) (rep:i-negate denominator))
+             (rep:%make-reduced-ratio numerator denominator)))))))
+
+(defun %float-op (op a b format)
+  (let ((x (rep:to-float a format)) (y (rep:to-float b format)))
+    (case op
+      ((:add) (prim:%primitive 'float-add x y))
+      ((:subtract) (prim:%primitive 'float-subtract x y))
+      ((:multiply) (prim:%primitive 'float-multiply x y))
+      (otherwise (prim:%primitive 'float-divide x y)))))
+
+(defun %finite-real-p (x)
+  (or (rationalp x) (< (rep:float-category x) 3)))
+
+(defun %signed-unit (x format)
+  (cond ((floatp x)
+         (float-sign x (rep:to-float (if (eql (rep:float-category x) 0) 0 1) format)))
+        (t (rep:to-float (cond ((eql x 0) 0) ((minusp x) -1) (t 1)) format))))
+
+(defun %complex-op (op a b)
+  (let ((ar (realpart a)) (ai (imagpart a))
+        (br (realpart b)) (bi (imagpart b)))
+    (case op
+      ((:add) (complex (add2 ar br) (add2 ai bi)))
+      ((:subtract) (complex (subtract2 ar br) (subtract2 ai bi)))
+      ((:multiply)
+       (complex (subtract2 (multiply2 ar br) (multiply2 ai bi))
+                (add2 (multiply2 ar bi) (multiply2 ai br))))
+      (otherwise
+       (let* ((format (cond ((or (eql (rep:kind ar) 3) (eql (rep:kind ai) 3)
+                                (eql (rep:kind br) 3) (eql (rep:kind bi) 3)) 3)
+                            ((or (floatp ar) (floatp ai) (floatp br) (floatp bi)) 2)
+                            (t nil)))
+              (exact (and (%finite-real-p ar) (%finite-real-p ai)
+                          (%finite-real-p br) (%finite-real-p bi))))
+         ;; Exact intermediates avoid spurious float overflow and underflow
+         ;; in complex division; only the two final components are rounded.
+         (when exact
+           (setq ar (rational ar) ai (rational ai)
+                 br (rational br) bi (rational bi)))
+         (let* ((den (add2 (multiply2 br br) (multiply2 bi bi)))
+                (real (divide2 (add2 (multiply2 ar br) (multiply2 ai bi)) den))
+                (imag (divide2 (subtract2 (multiply2 ai br) (multiply2 ar bi)) den)))
+           (when (and format exact (or (zerop real) (zerop imag)))
+             ;; Rational intermediates discard zero signs. Unit magnitudes
+             ;; recover them without overflowing the original float products.
+             (let ((x (%signed-unit (realpart a) format))
+                   (y (%signed-unit (imagpart a) format))
+                   (u (%signed-unit (realpart b) format))
+                   (v (%signed-unit (imagpart b) format)))
+               (when (zerop real)
+                 (setq real (%float-op ':add (%float-op ':multiply x u format)
+                                       (%float-op ':multiply y v format) format)))
+               (when (zerop imag)
+                 (setq imag (%float-op ':subtract (%float-op ':multiply y u format)
+                                       (%float-op ':multiply x v format) format)))))
+           (if format
+               (complex (rep:to-float real format) (rep:to-float imag format))
+               (complex real imag))))))))
+
+(defun %binary (op a b)
+  (rep:check-number a)
+  (rep:check-number b)
+  (let ((ak (rep:kind a)) (bk (rep:kind b)))
+    (cond ((or (> ak 3) (> bk 3)) (%complex-op op a b))
+          ((or (> ak 1) (> bk 1))
+           (%float-op op a b (if (or (eql ak 3) (eql bk 3)) 3 2)))
+          ((and (eql ak 0) (eql bk 0))
+           (case op
+             ((:add) (rep:i+ a b))
+             ((:subtract) (rep:i- a b))
+             ((:multiply) (rep:i* a b))
+             (otherwise (%rational-op op a b))))
+          (t (%rational-op op a b)))))
+
+(defun add2 (a b)
+  "Add two numbers, including VM fast-path overflows."
+  (%binary ':add a b))
+
+(defun subtract2 (a b)
+  "Subtract two numbers."
+  (%binary ':subtract a b))
+
+(defun multiply2 (a b)
+  "Multiply two numbers."
+  (%binary ':multiply a b))
+
+(defun divide2 (a b)
+  "Divide two numbers, retaining exact rational results."
+  (%binary ':divide a b))
+
+(defun %negate (x)
+  (rep:check-number x)
+  (case (rep:kind x)
+    ((0) (rep:i-negate x))
+    ((1) (rep:make-ratio (rep:i-negate (numerator x)) (denominator x)))
+    ((2 3) (prim:%primitive 'float-multiply x (float -1 x)))
+    (otherwise (complex (%negate (realpart x)) (%negate (imagpart x))))))
+
+(defun + (&rest numbers)
+  "Return the sum of NUMBERS, or zero with no arguments."
+  (cond ((null numbers) 0)
+        (t (let ((result (rep:check-number (car numbers))))
+             (dolist (x (cdr numbers) result)
+               (setq result (add2 result x)))))))
+
+(defun * (&rest numbers)
+  "Return the product of NUMBERS, or one with no arguments."
+  (cond ((null numbers) 1)
+        (t (let ((result (rep:check-number (car numbers))))
+             (dolist (x (cdr numbers) result)
+               (setq result (multiply2 result x)))))))
+
+(defun - (number &rest more)
+  "Negate NUMBER, or subtract MORE from it in order."
+  (cond ((null more) (%negate number))
+        (t (let ((result (rep:check-number number)))
+             (dolist (x more result)
+               (setq result (subtract2 result x)))))))
+
+(defun / (number &rest more)
+  "Return NUMBER's reciprocal, or divide it by MORE in order."
+  (cond ((null more) (divide2 1 number))
+        (t (let ((result (rep:check-number number)))
+             (dolist (x more result)
+               (setq result (divide2 result x)))))))
+
+(defun 1+ (number)
+  "Add one to NUMBER."
+  (add2 number 1))
+
+(defun 1- (number)
+  "Subtract one from NUMBER."
+  (subtract2 number 1))
+
+(defun %parts (x)
+  "Return the sign of the finite real X, -1, 0, or 1, and nonnegative integers M,
+E, and D such that the magnitude of X is M times two to the E divided by D."
+  (cond ((floatp x)
+         (let ((parts (prim:%primitive 'float-decode x)))
+           (values (cond ((eql (svref parts 0) 0) 0) (t (svref parts 2)))
+                   (svref parts 0) (svref parts 1) 1)))
+        (t (let ((n (numerator x)))
+             (values (rep:i-compare n 0) (rep:i-abs n) 0 (denominator x))))))
+
+(defun %compare-scaled (a ea b eb)
+  "Compare A times two to the EA with B times two to the EB, for positive
+integers A and B, returning -1, 0, or 1."
+  (let ((la (+ (integer-length a) ea))
+        (lb (+ (integer-length b) eb)))
+    (cond ((< la lb) -1)
+          ((> la lb) 1)
+          ((>= ea eb) (rep:i-compare (rep:i-ash a (- ea eb)) b))
+          (t (rep:i-compare a (rep:i-ash b (- eb ea)))))))
+
+(defun %single-key (x)
+  "Return an integer that orders the finite single-float X as its value does."
+  (let ((bits (prim:%primitive 'single-bits x)))
+    (cond ((< bits #x80000000) bits)
+          (t (- #x80000000 bits)))))
+
+(defun compare2 (a b)
+  "Compare reals exactly, returning -1/0/1, or NIL for an unordered NaN."
+  (when (and (integerp a) (integerp b))
+    (return-from compare2 (rep:i-compare a b)))
+  (rep:check-real a)
+  (rep:check-real b)
+  (let ((ac (if (floatp a) (rep:float-category a) 0))
+        (bc (if (floatp b) (rep:float-category b) 0)))
+    (cond ((or (eql ac 4) (eql bc 4)) nil)
+          ((eql ac 3)
+           (if (eql bc 3)
+               (cond ((eq (rep:float-negative-p a) (rep:float-negative-p b)) 0)
+                     ((rep:float-negative-p a) -1)
+                     (t 1))
+               (if (rep:float-negative-p a) -1 1)))
+          ((eql bc 3) (if (rep:float-negative-p b) 1 -1))
+          ((and (eql (rep:kind a) 2) (eql (rep:kind b) 2))
+           (let ((x (%single-key a)) (y (%single-key b)))
+             (cond ((< x y) -1) ((> x y) 1) (t 0))))
+          (t (multiple-value-bind (as am ae ad) (%parts a)
+               (multiple-value-bind (bs bm be bd) (%parts b)
+                 (cond ((not (eql as bs)) (if (< as bs) -1 1))
+                       ((eql as 0) 0)
+                       (t (let ((c (%compare-scaled (rep:i* am bd) ae (rep:i* bm ad) be)))
+                            (if (eql as 1) c (- c)))))))))))
+
+(defun equal2 (a b)
+  "Return true if numbers A and B have equal mathematical values."
+  (rep:check-number a)
+  (rep:check-number b)
+  (cond ((or (complexp a) (complexp b))
+         (and (eql (compare2 (realpart a) (realpart b)) 0)
+              (eql (compare2 (imagpart a) (imagpart b)) 0)))
+        (t (eql (compare2 a b) 0))))
+
+(defun %chain (op first rest)
+  (cond ((eq op ':equal) (rep:check-number first))
+        (t (rep:check-real first)))
+  (let ((result t) (previous first))
+    (dolist (next rest result)
+      (cond ((eq op ':equal) (rep:check-number next))
+            (t (rep:check-real next)))
+      (setq result
+            (and result
+                 (if (eq op ':equal)
+                     (equal2 previous next)
+                     (case (compare2 previous next)
+                       ((-1) (or (eq op ':less) (eq op ':less-equal)))
+                       ((0) (or (eq op ':less-equal) (eq op ':greater-equal)))
+                       ((1) (or (eq op ':greater) (eq op ':greater-equal)))
+                       (otherwise nil)))))
+      (setq previous next))))
+
+(defun = (number &rest more)
+  "Return true if every argument has the same mathematical value."
+  (%chain ':equal number more))
+
+(defun /= (number &rest more)
+  "Return true if the arguments have pairwise distinct values."
+  (rep:check-number number)
+  (dolist (x more) (rep:check-number x))
+  (let ((tail (cons number more)))
+    (loop
+      (when (null tail) (return t))
+      (dolist (x (cdr tail))
+        (when (equal2 (car tail) x) (return-from /= nil)))
+      (setq tail (cdr tail)))))
+
+(defun < (number &rest more)
+  "Return true if the real arguments are strictly increasing."
+  (%chain ':less number more))
+
+(defun > (number &rest more)
+  "Return true if the real arguments are strictly decreasing."
+  (%chain ':greater number more))
+
+(defun <= (number &rest more)
+  "Return true if the real arguments are nondecreasing."
+  (%chain ':less-equal number more))
+
+(defun >= (number &rest more)
+  "Return true if the real arguments are nonincreasing."
+  (%chain ':greater-equal number more))
+
+(defun %extreme (direction number more)
+  (rep:check-real number)
+  (let ((result number) (format (if (floatp number) (rep:kind number) 0)))
+    (dolist (x more)
+      (rep:check-real x)
+      (when (eql (compare2 x result) direction) (setq result x))
+      (when (and (floatp x) (> (rep:kind x) format))
+        (setq format (rep:kind x))))
+    (if (eql format 0) result (rep:to-float result format))))
+
+(defun min (number &rest more)
+  "Return the least argument, with float contagion."
+  (%extreme -1 number more))
+
+(defun max (number &rest more)
+  "Return the greatest argument, with float contagion."
+  (%extreme 1 number more))
+
+(defun zerop (number)
+  "Return true if NUMBER is zero."
+  (equal2 number 0))
+
+(defun plusp (real)
+  "Return true if REAL is positive."
+  (eql (compare2 real 0) 1))
+
+(defun minusp (real)
+  "Return true if REAL is negative."
+  (eql (compare2 real 0) -1))
+
+(defun evenp (integer)
+  "Return true if INTEGER is even."
+  (eql 0 (prim:%primitive 'integer-logand integer 1)))
+
+(defun oddp (integer)
+  "Return true if INTEGER is odd."
+  (not (evenp integer)))
+
+(defun abs (number)
+  "Return the nonnegative magnitude of NUMBER without squaring large floats."
+  (rep:check-number number)
+  (cond ((complexp number)
+         (let* ((a (abs (realpart number))) (b (abs (imagpart number))))
+           (cond ((and (rationalp a) (rationalp b))
+                  (sqrt (add2 (multiply2 a a) (multiply2 b b))))
+                 ((zerop a) b)
+                 ((zerop b) a)
+                 (t (let* ((large (max a b)) (small (min a b))
+                           (ratio (divide2 small large)))
+                      (multiply2 large (sqrt (add2 1 (multiply2 ratio ratio)))))))))
+        ((floatp number) (float-sign (float 1 number) number))
+        ((minusp number) (%negate number))
+        (t number)))
+
+(defun signum (number)
+  "Return NUMBER if zero, otherwise the number with the same phase and unit size."
+  (rep:check-number number)
+  (cond ((zerop number) number)
+        ((complexp number) (divide2 number (abs number)))
+        ((floatp number) (float-sign number))
+        ((minusp number) -1)
+        (t 1)))
+
+(defun %integer-quotient-remainder (operation number divisor)
+  "Return the quotient of the integer NUMBER by the nonzero integer DIVISOR,
+rounded as OPERATION says, and the remainder."
+  (multiple-value-bind (q r)
+      (cond ((and (prim:%typep number ':fixnum) (prim:%typep divisor ':fixnum)
+                  (not (eql divisor -1)))
+             (values (prim:%quotient number divisor) (rem number divisor)))
+            (t (rep:i-divide number divisor)))
+    (let ((same-sign (eq (< r 0) (< divisor 0))))
+      (cond ((eql r 0) (values q r))
+            ((case operation
+               ((floor) (not same-sign))
+               ((ceiling) same-sign)
+               ((round)
+                (let ((comparison (rep:i-compare (rep:i-ash (rep:i-abs r) 1)
+                                                 (rep:i-abs divisor))))
+                  (or (eql comparison 1) (and (eql comparison 0) (oddp q)))))
+               (otherwise nil))
+             ;; Move the quotient one step toward NUMBER/DIVISOR.
+             (cond (same-sign (values (+ q 1) (- r divisor)))
+                   (t (values (- q 1) (+ r divisor)))))
+            (t (values q r))))))
+
+(defun %float-quotient (operation float floating)
+  "Return the quotient of the finite FLOAT by one, rounded as OPERATION says,
+as an integer, or as a float of FLOAT's format if FLOATING; and the remainder."
+  (let* ((down (prim:%primitive 'float-floor float))
+         (q (case operation
+              ((floor) down)
+              ((ceiling) (prim:%primitive 'float-ceiling float))
+              ((truncate)
+               (cond ((rep:float-negative-p float) (prim:%primitive 'float-ceiling float))
+                     (t down)))
+              (otherwise
+               ;; FLOAT minus its floor is exact, and so is the floor plus one
+               ;; whenever that difference is not zero.
+               (let ((fraction (prim:%primitive 'float-subtract float down))
+                     (half (prim:%primitive 'float-scale (rep:to-float 1 (rep:kind float)) -1)))
+                 (case (compare2 fraction half)
+                   ((-1) down)
+                   ((1) (prim:%primitive 'float-add down (rep:to-float 1 (rep:kind float))))
+                   (otherwise
+                    (cond ((evenp (prim:%primitive 'float-to-integer down)) down)
+                          (t (prim:%primitive 'float-add down
+                                              (rep:to-float 1 (rep:kind float))))))))))))
+    (values (cond ((not floating) (prim:%primitive 'float-to-integer q))
+                  ;; A zero quotient has the sign of FLOAT.
+                  ((eql (rep:float-category q) 0) (float-sign float q))
+                  (t q))
+            (cond ((eql (rep:float-category float) 0) float)
+                  (t (prim:%primitive 'float-subtract float q))))))
+
+(defun quotient-remainder (operation number divisor &optional floating)
+  "Round NUMBER/DIVISOR exactly, optionally returning a float quotient.
+Convert a float remainder only after computing the exact rational result."
+  (when (and (integerp number) (integerp divisor) (not floating))
+    (when (eql divisor 0)
+      (error 'division-by-zero :operation operation :operands (list number divisor)))
+    (return-from quotient-remainder
+      (%integer-quotient-remainder operation number divisor)))
+  (rep:check-real number)
+  (rep:check-real divisor)
+  (when (and (eql divisor 1) (floatp number) (< (rep:float-category number) 3))
+    (return-from quotient-remainder (%float-quotient operation number floating)))
+  (when (zerop divisor)
+    (error 'division-by-zero :operation operation :operands (list number divisor)))
+  (let* ((format (cond ((or (eql (rep:kind number) 3) (eql (rep:kind divisor) 3)) 3)
+                       ((or (floatp number) (floatp divisor)) 2)
+                       (t nil)))
+         (a (rational number))
+         (b (rational divisor))
+         (ratio (divide2 a b)))
+    (multiple-value-bind (q r) (rep:i-divide (numerator ratio) (denominator ratio))
+      (case operation
+        ((floor) (when (minusp r) (setq q (rep:i- q 1))))
+        ((ceiling) (when (plusp r) (setq q (rep:i+ q 1))))
+        ((round)
+         (let ((comparison (rep:i-compare (rep:i-ash (rep:i-abs r) 1)
+                                          (denominator ratio))))
+           (when (or (eql comparison 1) (and (eql comparison 0) (oddp q)))
+             (setq q (rep:i+ q (if (minusp r) -1 1)))))))
+      (let ((remainder (subtract2 a (multiply2 q b))))
+        (when floating
+          (let ((result-format (or format 2)))
+            (setq q (rep:to-float q result-format))
+            (when (eql (rep:float-category q) 0)
+              (setq q (float-sign
+                       (%float-op ':multiply (%signed-unit number result-format)
+                                  (%signed-unit divisor result-format) result-format)
+                       q)))))
+        (values q
+                (if format
+                    (rep:to-float (if (zerop number) number remainder) format)
+                    remainder))))))
+
+(defun generic-arithmetic (operation a b)
+  "Handle the VM's arithmetic opcodes without reexecuting the trapping instruction."
+  (case operation
+    ((#.(miser-internal/layout:opcode 'miser-internal/layout::quotient))
+     (values (quotient-remainder 'truncate a b)))
+    ((#.(miser-internal/layout:opcode 'miser-internal/layout::remainder))
+     (multiple-value-bind (q r) (quotient-remainder 'truncate a b)
+       (declare (ignore q))
+       r))
+    ((#.(miser-internal/layout:opcode 'miser-internal/layout::logand))
+     (prim:%primitive 'integer-logand a b))
+    ((#.(miser-internal/layout:opcode 'miser-internal/layout::logior))
+     (prim:%primitive 'integer-logior a b))
+    ((#.(miser-internal/layout:opcode 'miser-internal/layout::logxor))
+     (prim:%primitive 'integer-logxor a b))
+    ((#.(miser-internal/layout:opcode 'miser-internal/layout::ash)) (rep:i-ash a b))
+    (otherwise (error "Unknown arithmetic opcode ~S." operation))))
+
+(traps:set-trap-handler 'generic-arithmetic 'generic-arithmetic)

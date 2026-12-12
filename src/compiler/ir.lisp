@@ -1,0 +1,392 @@
+(defpackage #:miser-internal/compiler/ir
+  (:use #:cl)
+  (:export
+   #:var #:make-var #:var-p #:var-name #:var-special-p #:var-lambda #:var-captured-p
+   #:var-assigned-p #:var-constant-function #:var-cell-p #:var-type #:var-type-verified-p
+   #:var-ignore #:var-referenced-p #:var-local-function
+   #:node #:node-p
+   #:constant-node #:make-constant-node #:constant-node-p #:constant-node-value
+   #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var
+   #:set-node #:make-set-node #:set-node-p #:set-node-var #:set-node-value
+   #:global-ref-node #:make-global-ref-node #:global-ref-node-p #:global-ref-node-symbol
+   #:global-set-node #:make-global-set-node #:global-set-node-p #:global-set-node-symbol
+   #:global-set-node-value
+   #:function-node #:make-function-node #:function-node-p #:function-node-name
+   #:if-node #:make-if-node #:if-node-p #:if-node-test #:if-node-then #:if-node-else
+   #:progn-node #:make-progn-node #:progn-node-p #:progn-node-forms
+   #:let-node #:make-let-node #:let-node-p #:let-node-vars #:let-node-values
+   #:let-node-body #:let-node-recursive-p #:let-node-functions-p
+   #:lambda-node #:make-lambda-node #:lambda-node-p #:lambda-node-name
+   #:lambda-node-required #:lambda-node-optional #:lambda-node-rest #:lambda-node-key-p
+   #:lambda-node-keys #:lambda-node-allow-other-keys-p #:lambda-node-body
+   #:lambda-node-parent #:lambda-node-free-vars #:lambda-node-template
+   #:lambda-node-lambda-list #:lambda-node-documentation #:lambda-node-debug
+   #:lambda-node-group #:lambda-frame #:lambda-parameters
+   #:local-group #:make-local-group #:local-group-p #:local-group-lambdas #:local-group-mode
+   #:local-group-continuation
+   #:call-node #:make-call-node #:call-node-p #:call-node-function #:call-node-args
+   #:call-node-jump-p
+   #:apply-node #:make-apply-node #:apply-node-p #:apply-node-function #:apply-node-args
+   #:mv-call-node #:make-mv-call-node #:mv-call-node-p #:mv-call-node-function
+   #:mv-call-node-form
+   #:mv-prog1-node #:make-mv-prog1-node #:mv-prog1-node-p #:mv-prog1-node-first
+   #:mv-prog1-node-forms
+   #:mv-bind-node #:make-mv-bind-node #:mv-bind-node-p #:mv-bind-node-vars
+   #:mv-bind-node-form #:mv-bind-node-body
+   #:block-node #:make-block-node #:block-node-p #:block-node-block #:block-node-body
+   #:return-node #:make-return-node #:return-node-p #:return-node-block #:return-node-value
+   #:tagbody-node #:make-tagbody-node #:tagbody-node-p #:tagbody-node-info
+   #:tagbody-node-items
+   #:go-node #:make-go-node #:go-node-p #:go-node-tag
+   #:catch-node #:make-catch-node #:catch-node-p #:catch-node-tag #:catch-node-body
+   #:throw-node #:make-throw-node #:throw-node-p #:throw-node-tag #:throw-node-value
+   #:protect-node #:make-protect-node #:protect-node-p #:protect-node-form
+   #:protect-node-cleanup
+   #:progv-node #:make-progv-node #:progv-node-p #:progv-node-symbols #:progv-node-values
+   #:progv-node-body
+   #:the-node #:make-the-node #:the-node-p #:the-node-form #:the-node-type #:the-node-check
+   #:the-node-binding-p #:the-node-var
+   #:ltv-node #:make-ltv-node #:ltv-node-p #:ltv-node-cell
+   #:block-info #:make-block-info #:block-info-lambda
+   #:block-info-escapes-p #:block-info-token
+   #:tagbody-info #:make-tagbody-info #:tagbody-info-lambda #:tagbody-info-escapes-p
+   #:tagbody-info-token #:tagbody-info-tags
+   #:tag-info #:make-tag-info #:tag-info-p #:tag-info-name #:tag-info-tagbody
+   #:tag-info-index #:tag-info-escapes-p
+   #:cell #:make-cell #:cell-p #:cell-value
+   #:function-cell #:function-cell-p #:function-cell-name
+   #:cold-string #:make-cold-string #:cold-string-p #:cold-string-text
+   #:map-children
+   #:simple-style-warning
+   #:undefined-function-warning #:undefined-function-warning-name
+   #:undefined-function-warning-user #:undefined-function-warning-file)
+  (:documentation
+   "The compiler's intermediate representation.
+
+Conversion turns a form into a tree of nodes: constants, references to and
+assignments of lexical and special variables, IF, PROGN, LET (lexical and
+special bindings), LAMBDA, calls, BLOCK and RETURN-FROM, TAGBODY and GO,
+CATCH and THROW, UNWIND-PROTECT, and the multiple value forms. A lexical
+variable is a VAR, which analysis annotates; blocks and tagbodies are
+described by BLOCK-INFO and TAGBODY-INFO. A CELL is the host object for a
+target value cell, used for load-time values, and a COLD-STRING is a
+constant string that the cold world keeps in its cold section.
+SIMPLE-STYLE-WARNING is the condition of the compiler's style warnings, and
+UNDEFINED-FUNCTION-WARNING that of a function still undefined at the end of a
+compilation unit."))
+
+(in-package #:miser-internal/compiler/ir)
+
+(define-condition simple-style-warning (style-warning simple-condition)
+  ()
+  (:documentation "A style warning described by a format control and its arguments."))
+
+(define-condition undefined-function-warning (style-warning)
+  ((name :initarg :name :reader undefined-function-warning-name)
+   (user :initarg :user :initform nil :reader undefined-function-warning-user)
+   (file :initarg :file :initform nil :reader undefined-function-warning-file))
+  (:report (lambda (condition stream)
+             (format stream "Undefined function ~S~@[, used by ~S~]~@[ in ~A~]."
+                     (undefined-function-warning-name condition)
+                     (undefined-function-warning-user condition)
+                     (undefined-function-warning-file condition))))
+  (:documentation
+   "The style warning that code refers to the function NAME, which is undefined
+at the end of the compilation unit, from the function USER and the file FILE
+if they are known."))
+
+(defstruct (var (:constructor make-var (name &optional special-p lambda)))
+  "A variable bound by a lambda list, LET, or a local function definition."
+  name
+  special-p
+  ;; The lambda-node whose code binds the variable.
+  lambda
+  ;; True if a function other than LAMBDA refers to the variable.
+  (captured-p nil)
+  ;; True if the variable is assigned after it is bound.
+  (assigned-p nil)
+  ;; The lambda-node of a local function without free variables that the
+  ;; variable names; references to the variable become the function's template.
+  (constant-function nil)
+  ;; The declared type, or NIL, and whether every binding and assignment of the
+  ;; variable checks it (docs/design.md section 7.2).
+  (type nil)
+  (type-verified-p t)
+  ;; NIL, IGNORE, or IGNORABLE, as declared; variables that the compiler makes
+  ;; are IGNORABLE.
+  (ignore 'ignorable)
+  ;; True if the variable is read or assigned.
+  (referenced-p nil)
+  ;; The lambda-node of the local function that the variable names, if it is
+  ;; compiled as code in its parent function (docs/design.md section 5.2).
+  (local-function nil))
+
+(defun var-cell-p (var)
+  "True if VAR lives in a value cell: it is captured and assigned."
+  (and (var-captured-p var) (var-assigned-p var)))
+
+(defstruct node
+  "A node of the intermediate representation.")
+
+(defstruct (constant-node (:include node) (:constructor make-constant-node (value)))
+  "A constant."
+  value)
+
+(defstruct (ref-node (:include node) (:constructor make-ref-node (var)))
+  "A reference to a lexical variable."
+  var)
+
+(defstruct (set-node (:include node) (:constructor make-set-node (var value)))
+  "An assignment of a lexical variable."
+  var value)
+
+(defstruct (global-ref-node (:include node) (:constructor make-global-ref-node (symbol)))
+  "A reference to a special variable."
+  symbol)
+
+(defstruct (global-set-node (:include node) (:constructor make-global-set-node (symbol value)))
+  "An assignment of a special variable."
+  symbol value)
+
+(defstruct (function-node (:include node) (:constructor make-function-node (name)))
+  "The global function of a symbol."
+  name)
+
+(defstruct (if-node (:include node) (:constructor make-if-node (test then else)))
+  "A conditional."
+  test then else)
+
+(defstruct (progn-node (:include node) (:constructor make-progn-node (forms)))
+  "A sequence."
+  forms)
+
+(defstruct (let-node (:include node)
+                     (:constructor make-let-node (vars values body
+                                                  &optional recursive-p functions-p)))
+  "Bindings of VARS to VALUES around BODY, in parallel, or, if RECURSIVE-P, as
+LABELS binds functions. FUNCTIONS-P says that FLET or LABELS binds VARS, which
+name local functions."
+  vars values body recursive-p functions-p)
+
+(defstruct (lambda-node (:include node) (:constructor make-lambda-node (name parent)))
+  "A function. OPTIONAL is a list of (var default supplied-var), and KEYS a list
+of (keyword var default supplied-var)."
+  name
+  parent
+  (required '())
+  (optional '())
+  (rest nil)
+  (key-p nil)
+  (keys '())
+  (allow-other-keys-p nil)
+  (body nil)
+  ;; The variables of enclosing functions that the function refers to.
+  (free-vars '())
+  ;; The template, once code generation has made it.
+  (template nil)
+  ;; The lambda list as written and the docstring, for the debug info, and the
+  ;; DEBUG optimize quality of the body.
+  (lambda-list nil)
+  (documentation nil)
+  (debug 1)
+  ;; The local-group of a local function compiled as code in its parent, or NIL.
+  (group nil))
+
+(defun lambda-frame (lambda)
+  "Return the lambda-node whose frame the code of LAMBDA runs in: LAMBDA itself,
+or the frame of its parent if it is a local function compiled as code there."
+  (cond ((lambda-node-group lambda) (lambda-frame (lambda-node-parent lambda)))
+        (t lambda)))
+
+(defun %optional-vars (entry)
+  (remove nil (list (first entry) (third entry))))
+
+(defun %key-vars (entry)
+  (remove nil (list (second entry) (fourth entry))))
+
+(defun lambda-parameters (node)
+  "Return the variables that the lambda list of the lambda-node NODE binds."
+  (append (lambda-node-required node)
+          (mapcan '%optional-vars (lambda-node-optional node))
+          (and (lambda-node-rest node) (list (lambda-node-rest node)))
+          (mapcan '%key-vars (lambda-node-keys node))))
+
+(defstruct (local-group (:constructor make-local-group (lambdas mode continuation)))
+  "Local functions that call one another and are compiled as code in their
+parent function, entered by jumps, rather than as closures. In MODE :return,
+they return from the frame of CONTINUATION, a lambda-node; in MODE :site,
+CONTINUATION is the only call of them from outside the group, and their code
+takes its place."
+  lambdas mode continuation)
+
+(defstruct (call-node (:include node) (:constructor make-call-node (function args)))
+  "A call of a global function, named by a symbol, or of the value of a node.
+JUMP-P says that it calls a local function compiled as code in the frame of
+the call, so that it is a jump."
+  function args (jump-p nil))
+
+(defstruct (apply-node (:include node) (:constructor make-apply-node (function args)))
+  "A call that spreads its last argument."
+  function args)
+
+(defstruct (mv-call-node (:include node) (:constructor make-mv-call-node (function form)))
+  "A call with the values of FORM as arguments."
+  function form)
+
+(defstruct (mv-prog1-node (:include node) (:constructor make-mv-prog1-node (first forms)))
+  "MULTIPLE-VALUE-PROG1."
+  first forms)
+
+(defstruct (mv-bind-node (:include node) (:constructor make-mv-bind-node (vars form body)))
+  "A binding of VARS to the values of FORM around BODY."
+  vars form body)
+
+(defstruct (block-node (:include node) (:constructor make-block-node (block body)))
+  "A block."
+  block body)
+
+(defstruct (return-node (:include node) (:constructor make-return-node (block value)))
+  "A return from a block."
+  block value)
+
+(defstruct (tagbody-node (:include node) (:constructor make-tagbody-node (info items)))
+  "A tagbody. ITEMS are TAG-INFOs and nodes."
+  info items)
+
+(defstruct (go-node (:include node) (:constructor make-go-node (tag)))
+  "A transfer to a tag."
+  tag)
+
+(defstruct (catch-node (:include node) (:constructor make-catch-node (tag body)))
+  "A catch."
+  tag body)
+
+(defstruct (throw-node (:include node) (:constructor make-throw-node (tag value)))
+  "A throw."
+  tag value)
+
+(defstruct (protect-node (:include node) (:constructor make-protect-node (form cleanup)))
+  "An unwind-protect."
+  form cleanup)
+
+(defstruct (progv-node (:include node) (:constructor make-progv-node (symbols values body)))
+  "Dynamic bindings of the symbols in the list SYMBOLS to the values in the list
+VALUES around BODY."
+  symbols values body)
+
+(defstruct (the-node (:include node)
+                     (:constructor make-the-node (form type check binding-p &optional var)))
+  "The value of FORM, checked to be of TYPE except in tail position. CHECK is a
+type class, as a keyword, for a CHECK-CLASS instruction, or a node that checks
+the value of the variable VAR and returns it. BINDING-P says that the check
+verifies the binding of a variable, so that it is never omitted."
+  form type check binding-p var)
+
+(defstruct (ltv-node (:include node) (:constructor make-ltv-node (cell)))
+  "The value of a load-time value, held in CELL."
+  cell)
+
+(defstruct (block-info (:constructor make-block-info (lambda token)))
+  "A block: its lambda-node, the variable that holds its exit point token, and
+whether an exit reaches it from another function."
+  lambda token (escapes-p nil))
+
+(defstruct (tagbody-info (:constructor make-tagbody-info (lambda token)))
+  "A tagbody: its lambda-node, the variable that holds its exit point token,
+its tags, and whether a GO reaches it from another function."
+  lambda token (tags '()) (escapes-p nil))
+
+(defstruct (tag-info (:constructor make-tag-info (name tagbody)))
+  "A tag of a tagbody. INDEX numbers the tags that GOs from outside reach."
+  name tagbody (index nil) (escapes-p nil))
+
+(defstruct (cell (:constructor make-cell (&optional value)))
+  "A value cell constant, such as the one that holds a load-time value."
+  value)
+
+(defstruct (function-cell (:constructor %make-function-cell (name)))
+  "The constant that stands for the function cell of NAME, a function name
+(setf symbol)."
+  name)
+
+(defvar *function-cells* (make-hash-table :test 'equal)
+  "The function-cells, by name.")
+
+(defun function-cell (name)
+  "Return the function-cell of NAME, a function name (setf symbol)."
+  (or (gethash name *function-cells*)
+      (setf (gethash name *function-cells*) (%make-function-cell name))))
+
+(defstruct (cold-string (:constructor make-cold-string (text)))
+  "The constant of (%cold-string TEXT), where TEXT is a literal string: in the
+cold world, the offset of a record of TEXT in the image's cold section, and
+TEXT itself everywhere else."
+  text)
+
+(defun map-children (function node)
+  "Call FUNCTION on each child node of NODE, in evaluation order. The kinds of
+nodes are tested in about the order of how common they are."
+  (etypecase node
+    ((or ref-node constant-node) nil)
+    (call-node
+     (when (node-p (call-node-function node))
+       (funcall function (call-node-function node)))
+     (dolist (child (call-node-args node))
+       (funcall function child)))
+    (let-node
+     (dolist (child (let-node-values node))
+       (funcall function child))
+     (funcall function (let-node-body node)))
+    (if-node
+     (funcall function (if-node-test node))
+     (funcall function (if-node-then node))
+     (funcall function (if-node-else node)))
+    (lambda-node
+     (dolist (entry (lambda-node-optional node))
+       (funcall function (second entry)))
+     (dolist (entry (lambda-node-keys node))
+       (funcall function (third entry)))
+     (funcall function (lambda-node-body node)))
+    (block-node (funcall function (block-node-body node)))
+    (progn-node
+     (dolist (child (progn-node-forms node))
+       (funcall function child)))
+    (set-node (funcall function (set-node-value node)))
+    ((or go-node global-ref-node function-node ltv-node) nil)
+    (tagbody-node
+     (dolist (item (tagbody-node-items node))
+       (unless (tag-info-p item)
+         (funcall function item))))
+    (return-node (funcall function (return-node-value node)))
+    (global-set-node (funcall function (global-set-node-value node)))
+    (apply-node
+     (funcall function (apply-node-function node))
+     (dolist (child (apply-node-args node))
+       (funcall function child)))
+    (mv-bind-node
+     (funcall function (mv-bind-node-form node))
+     (funcall function (mv-bind-node-body node)))
+    (the-node
+     (funcall function (the-node-form node))
+     (when (node-p (the-node-check node))
+       (funcall function (the-node-check node))))
+    (mv-call-node
+     (funcall function (mv-call-node-function node))
+     (funcall function (mv-call-node-form node)))
+    (mv-prog1-node
+     (funcall function (mv-prog1-node-first node))
+     (dolist (child (mv-prog1-node-forms node))
+       (funcall function child)))
+    (catch-node
+     (funcall function (catch-node-tag node))
+     (funcall function (catch-node-body node)))
+    (throw-node
+     (funcall function (throw-node-tag node))
+     (funcall function (throw-node-value node)))
+    (protect-node
+     (funcall function (protect-node-form node))
+     (funcall function (protect-node-cleanup node)))
+    (progv-node
+     (funcall function (progv-node-symbols node))
+     (funcall function (progv-node-values node))
+     (funcall function (progv-node-body node)))))

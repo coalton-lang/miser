@@ -1,0 +1,2003 @@
+/* os_win32.c -- The OS interface for Windows.
+ *
+ * On other platforms this file compiles to a single placeholder
+ * declaration, because ISO C forbids an empty translation unit. That
+ * lets every platform build the same list of files (docs/design.md
+ * section 12.3).
+ */
+
+#ifdef _WIN32
+
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "layout.h"
+#include "os.h"
+#include "os_socket.h"
+
+size_t os_page_size(void)
+{
+    SYSTEM_INFO info;
+
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+}
+
+void *os_reserve(size_t bytes, size_t align)
+{
+    /* Reservations are aligned to the allocation granularity, 64 KB. */
+    if (align > 65536) {
+        return 0;
+    }
+    return VirtualAlloc(0, bytes, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+int os_commit(void *p, size_t bytes)
+{
+    return VirtualAlloc(p, bytes, MEM_COMMIT, PAGE_READWRITE) ? 0 : -1;
+}
+
+void os_decommit(void *p, size_t bytes)
+{
+    VirtualFree(p, bytes, MEM_DECOMMIT);
+}
+
+void os_release(void *p, size_t bytes)
+{
+    (void)bytes;
+    VirtualFree(p, 0, MEM_RELEASE);
+}
+
+/* Strings cross the boundary in WTF-8, UTF-8 extended to lone
+ * surrogates, so that names that are not valid UTF-16 round trip
+ * (docs/vm.md section 9). */
+
+/* Convert the n units at w to WTF-8 at out, which has room for 3n
+ * bytes; return the number of bytes. */
+static size_t to_wtf8(const wchar_t *w, size_t n, char *out)
+{
+    unsigned char *o = (unsigned char *)out;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        uint32_t c = w[i];
+
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && w[i + 1] >= 0xDC00 && w[i + 1] < 0xE000) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (w[++i] - 0xDC00u);
+        }
+        o = utf8_encode(c, o);
+    }
+    return (size_t)(o - (unsigned char *)out);
+}
+
+/* Convert the WTF-8 string s to UTF-16 at out, which has room for
+ * strlen(s) + 1 units, and end it with a zero. A byte that does not
+ * begin a sequence becomes U+FFFD. */
+static void from_wtf8(const char *s, wchar_t *out)
+{
+    static const uint32_t least[] = {0, 0x80, 0x800, 0x10000};
+    const unsigned char *b = (const unsigned char *)s;
+
+    while (*b) {
+        uint32_t c = *b;
+        int k = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2
+                : c >= 0xF0 && c < 0xF5 ? 3 : -1;
+        int j;
+
+        c &= k <= 0 ? 0xFF : 0x3Fu >> k;
+        for (j = 1; j <= k && (b[j] & 0xC0) == 0x80; j++) {
+            c = c << 6 | (b[j] & 0x3Fu);
+        }
+        if (k < 0 || j <= k || c < least[k] || c > 0x10FFFF) {
+            c = 0xFFFD;
+            j = 1;
+        }
+        b += j;
+        if (c >= 0x10000) {
+            *out++ = (wchar_t)(0xD800 + ((c - 0x10000) >> 10));
+            *out++ = (wchar_t)(0xDC00 + (c & 0x3FF));
+        } else {
+            *out++ = (wchar_t)c;
+        }
+    }
+    *out = 0;
+}
+
+/* The UTF-16 form of a WTF-8 path, which the caller frees, or 0. */
+static wchar_t *wide(const char *path)
+{
+    wchar_t *w = malloc((strlen(path) + 1) * sizeof *w);
+
+    if (w) {
+        from_wtf8(path, w);
+    }
+    return w;
+}
+
+/* The WTF-8 form of a UTF-16 string, which the caller frees, or 0. */
+static char *narrow(const wchar_t *w)
+{
+    size_t n = wcslen(w);
+    char *s = malloc(3 * n + 1);
+
+    if (s) {
+        s[to_wtf8(w, n, s)] = 0;
+    }
+    return s;
+}
+
+static HANDLE open_file(const char *path, DWORD access, DWORD disposition)
+{
+    wchar_t *w = wide(path);
+    HANDLE h = INVALID_HANDLE_VALUE;
+
+    if (w) {
+        h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                        disposition, FILE_ATTRIBUTE_NORMAL, 0);
+    }
+    free(w);
+    return h;
+}
+
+/* Errors. */
+
+static long fail(void)
+{
+    return -(long)GetLastError();
+}
+
+int os_error_kind(long code)
+{
+    switch ((DWORD)-code) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_DRIVE:
+    case ERROR_BAD_NETPATH:
+    case ERROR_BAD_NET_NAME:
+        return OS_ERROR_MISSING;
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:
+        return OS_ERROR_EXISTS;
+    case ERROR_OPERATION_ABORTED:
+        return OS_ERROR_INTERRUPTED;
+    default:
+        return OS_ERROR_OTHER;
+    }
+}
+
+long os_invalid(void)
+{
+    return -(long)ERROR_INVALID_NAME;
+}
+
+long os_no_memory(void)
+{
+    return -(long)ERROR_NOT_ENOUGH_MEMORY;
+}
+
+void os_error_message(long code, char *buf, size_t size)
+{
+    wchar_t w[512];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, 0,
+                             (DWORD)-code, 0, w, 512, 0);
+    int length;
+
+    /* Drop the line break and period that end the system's messages. */
+    while (n > 0 && (w[n - 1] == L'\r' || w[n - 1] == L'\n' || w[n - 1] == L' ' ||
+                     w[n - 1] == L'.')) {
+        n--;
+    }
+    length = n ? WideCharToMultiByte(CP_UTF8, 0, w, (int)n, buf, (int)size - 1, 0, 0) : 0;
+    if (length <= 0) {
+        snprintf(buf, size, "error %ld", -code);
+    } else {
+        buf[length] = 0;
+    }
+}
+
+/* Descriptors. 0, 1, and 2 are the standard handles, and the others
+ * index this table of the files, pipes, and sockets that the VM made. */
+
+static struct file {
+    HANDLE handle;
+    int socket;
+} *files;
+static long nfiles;
+
+/* Threads open, close, and look up descriptors, and start and wait for
+ * processes, at once. */
+static SRWLOCK tables = SRWLOCK_INIT;
+
+static HANDLE std_handle(long fd)
+{
+    return GetStdHandle(fd == 0 ? STD_INPUT_HANDLE
+                        : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+}
+
+/* The handle of fd, or 0 if fd is not open, having set the last error. */
+static HANDLE handle_of(long fd)
+{
+    HANDLE h = 0;
+
+    if (fd >= 0 && fd <= 2) {
+        h = std_handle(fd);
+    } else if (fd > 2) {
+        AcquireSRWLockShared(&tables);
+        h = fd < nfiles ? files[fd].handle : 0;
+        ReleaseSRWLockShared(&tables);
+    }
+    if (!h || h == INVALID_HANDLE_VALUE) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return h;
+}
+
+/* The socket of fd, or INVALID_SOCKET if fd is not one. */
+static SOCKET socket_of(long fd)
+{
+    SOCKET s = INVALID_SOCKET;
+
+    if (fd > 2) {
+        AcquireSRWLockShared(&tables);
+        if (fd < nfiles && files[fd].handle && files[fd].socket) {
+            s = (SOCKET)files[fd].handle;
+        }
+        ReleaseSRWLockShared(&tables);
+    }
+    return s;
+}
+
+/* Give h, a socket if socket is nonzero, the lowest free descriptor
+ * above 2. */
+static long new_descriptor(HANDLE h, int socket)
+{
+    long fd;
+    int ok;
+
+    AcquireSRWLockExclusive(&tables);
+    for (fd = 3; fd < nfiles && files[fd].handle; fd++) {
+    }
+    if (fd >= nfiles) {
+        long n = nfiles ? 2 * nfiles : 16;
+        struct file *grown = realloc(files, (size_t)n * sizeof *grown);
+
+        if (grown) {
+            memset(grown + nfiles, 0, (size_t)(n - nfiles) * sizeof *grown);
+            files = grown;
+            nfiles = n;
+        }
+    }
+    ok = fd < nfiles;
+    if (ok) {
+        files[fd].handle = h;
+        files[fd].socket = socket;
+    }
+    ReleaseSRWLockExclusive(&tables);
+    if (!ok) {
+        if (socket) {
+            closesocket((SOCKET)h);
+        } else {
+            CloseHandle(h);
+        }
+        return -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    return fd;
+}
+
+long os_open(const char *path, unsigned flags)
+{
+    DWORD access = 0, disposition;
+    HANDLE h;
+
+    if (flags & MISER_OPEN_INPUT) {
+        access |= GENERIC_READ;
+    }
+    if (flags & MISER_OPEN_OUTPUT) {
+        access |= flags & MISER_OPEN_APPEND
+                      ? FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE : GENERIC_WRITE;
+    }
+    if (flags & MISER_OPEN_CREATE) {
+        disposition = flags & MISER_OPEN_EXCLUSIVE ? CREATE_NEW
+                      : flags & MISER_OPEN_TRUNCATE ? CREATE_ALWAYS : OPEN_ALWAYS;
+    } else {
+        disposition = flags & MISER_OPEN_TRUNCATE ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    }
+    h = open_file(path, access, disposition);
+    if (h == INVALID_HANDLE_VALUE) {
+        return fail();
+    }
+    if (flags & MISER_OPEN_APPEND) {
+        LARGE_INTEGER zero;
+
+        zero.QuadPart = 0;
+        SetFilePointerEx(h, zero, 0, FILE_END);
+    }
+    return new_descriptor(h, 0);
+}
+
+long os_close(long fd)
+{
+    HANDLE h = 0;
+    int socket = 0;
+
+    if (fd > 2) {
+        /* Empty the slot first, so that no other thread uses the handle. */
+        AcquireSRWLockExclusive(&tables);
+        if (fd < nfiles) {
+            h = files[fd].handle;
+            socket = files[fd].socket;
+            files[fd].handle = 0;
+        }
+        ReleaseSRWLockExclusive(&tables);
+        if (!h) {
+            SetLastError(ERROR_INVALID_HANDLE);
+            return fail();
+        }
+        return (socket ? closesocket((SOCKET)h) == 0 : CloseHandle(h) != 0) ? 0 : fail();
+    }
+    h = handle_of(fd);
+    if (!h || !CloseHandle(h)) {
+        return fail();
+    }
+    SetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, 0);
+    return 0;
+}
+
+/* A console is written and read in UTF-16 with WriteConsoleW and
+ * ReadConsoleW, so Unicode works in a terminal; anything else is a byte
+ * stream (docs/design.md section 12.1). */
+
+/* Bytes of an unfinished UTF-8 sequence held back from each console,
+ * which threads write in turn. */
+static char held[3][4];
+static size_t held_count[3];
+static SRWLOCK console_out = SRWLOCK_INIT;
+
+/* Return the number of bytes at the end of s[0..n) that begin a UTF-8
+ * sequence they do not finish. */
+static size_t unfinished(const unsigned char *s, size_t n)
+{
+    size_t i = n;
+
+    while (i > 0 && n - i < 3 && (s[i - 1] & 0xC0) == 0x80) {
+        i--;
+    }
+    if (i > 0) {
+        unsigned lead = s[i - 1];
+        size_t length = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+
+        if (length > n - i + 1) {
+            return n - i + 1;
+        }
+    }
+    return 0;
+}
+
+static long write_console(HANDLE h, long fd, const char *s, size_t bytes)
+{
+    enum { CHUNK = 1024 };
+    char chunk[CHUNK + 4];
+    wchar_t wide[CHUNK + 4];
+    size_t done = 0;
+
+    while (done < bytes) {
+        size_t n = held_count[fd];
+        size_t take = bytes - done < CHUNK ? bytes - done : CHUNK;
+        size_t keep;
+        int count;
+        DWORD written;
+
+        memcpy(chunk, held[fd], n);
+        memcpy(chunk + n, s + done, take);
+        done += take;
+        n += take;
+        keep = unfinished((const unsigned char *)chunk, n);
+        n -= keep;
+        memcpy(held[fd], chunk + n, keep);
+        held_count[fd] = keep;
+        count = n ? MultiByteToWideChar(CP_UTF8, 0, chunk, (int)n, wide, CHUNK + 4) : 0;
+        if (count > 0 && !WriteConsoleW(h, wide, (DWORD)count, &written, 0)) {
+            return fail();
+        }
+    }
+    return (long)bytes;
+}
+
+long os_write(long fd, const void *buf, size_t bytes)
+{
+    HANDLE h = handle_of(fd);
+    SOCKET s = socket_of(fd);
+    const char *at = buf;
+    size_t done = 0;
+    DWORD mode;
+
+    if (!h) {
+        return fail();
+    }
+    /* A long, which returns the count, has 32 bits on Windows. */
+    bytes = bytes > LONG_MAX ? LONG_MAX : bytes;
+    while (s != INVALID_SOCKET && done < bytes) {
+        int n = send(s, at + done, (int)(bytes - done), 0);
+
+        if (n < 0) {
+            return fail();
+        }
+        done += (size_t)n;
+    }
+    if (s != INVALID_SOCKET) {
+        return (long)done;
+    }
+    if (fd <= 2 && GetConsoleMode(h, &mode)) {
+        long n;
+
+        AcquireSRWLockExclusive(&console_out);
+        n = write_console(h, fd, at, bytes);
+        ReleaseSRWLockExclusive(&console_out);
+        return n;
+    }
+    while (done < bytes) {
+        DWORD n;
+        DWORD want = bytes - done > 0x40000000 ? 0x40000000 : (DWORD)(bytes - done);
+
+        if (!WriteFile(h, at + done, want, &n, 0)) {
+            return fail();
+        }
+        done += n;
+    }
+    return (long)done;
+}
+
+/* Signaled by Ctrl-C, after the interrupt handler has run, to end a
+ * wait of the thread that takes Ctrl-C. That thread alone waits for
+ * it, since a wait resets it. */
+static HANDLE interrupted;
+static DWORD interrupted_thread;
+
+/* The event that ends the calling thread's waits for Ctrl-C, or 0. */
+static HANDLE my_interrupt(void)
+{
+    return GetCurrentThreadId() == interrupted_thread ? interrupted : 0;
+}
+
+/* WTF-8 read from the console and not yet returned, and a high
+ * surrogate read without the low one that the next read brings. */
+static char typed[4096];
+static size_t typed_start, typed_end;
+static wchar_t held_high;
+static SRWLOCK console_in = SRWLOCK_INIT;
+
+static long read_console(HANDLE h, void *buf, size_t bytes)
+{
+    size_t count;
+    DWORD n;
+
+    /* A read that brings only a high surrogate is held, and read again. */
+    while (typed_start == typed_end) {
+        wchar_t units[1025];
+        DWORD start = held_high ? 1 : 0;
+
+        units[0] = held_high;
+        if (!ReadConsoleW(h, units + start, 1024, &n, 0)) {
+            return fail();
+        }
+        /* Ctrl-C returns nothing, perhaps before the system's thread for
+         * it has run the handler, so wait for that, and Ctrl-Z at the
+         * start of a line ends the input. */
+        if (n == 0) {
+            if (my_interrupt()) {
+                WaitForSingleObject(my_interrupt(), 100);
+            }
+            return -(long)ERROR_OPERATION_ABORTED;
+        }
+        if (!start && units[0] == 26) {
+            return 0;
+        }
+        n += start;
+        held_high = 0;
+        if (units[n - 1] >= 0xD800 && units[n - 1] < 0xDC00) {
+            held_high = units[--n];
+        }
+        typed_start = 0;
+        typed_end = to_wtf8(units, n, typed);
+    }
+    count = typed_end - typed_start < bytes ? typed_end - typed_start : bytes;
+    memcpy(buf, typed + typed_start, count);
+    typed_start += count;
+    return (long)count;
+}
+
+long os_read(long fd, void *buf, size_t bytes)
+{
+    HANDLE h = handle_of(fd);
+    SOCKET s = socket_of(fd);
+    DWORD mode;
+    DWORD n;
+    long count;
+
+    if (!h) {
+        return fail();
+    }
+    if (s != INVALID_SOCKET) {
+        int got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
+
+        return got < 0 ? fail() : got;
+    }
+    if (fd != 0 || !GetConsoleMode(h, &mode)) {
+        DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+
+        if (!ReadFile(h, buf, want, &n, 0)) {
+            return GetLastError() == ERROR_BROKEN_PIPE ? 0 : fail();
+        }
+        return (long)n;
+    }
+    AcquireSRWLockExclusive(&console_in);
+    count = read_console(h, buf, bytes);
+    ReleaseSRWLockExclusive(&console_in);
+    return count;
+}
+
+int64_t os_seek(long fd, int64_t offset, int whence)
+{
+    HANDLE h = handle_of(fd);
+    LARGE_INTEGER to, at;
+
+    to.QuadPart = offset;
+    /* SetFilePointerEx can succeed on a pipe or console, which has no position. */
+    if (h && GetFileType(h) != FILE_TYPE_DISK) {
+        SetLastError(ERROR_SEEK_ON_DEVICE);
+        return fail();
+    }
+    if (!h || !SetFilePointerEx(h, to, &at, whence == 0 ? FILE_BEGIN
+                                            : whence == 1 ? FILE_CURRENT : FILE_END)) {
+        return fail();
+    }
+    return at.QuadPart;
+}
+
+int64_t os_file_size(long fd)
+{
+    HANDLE h = handle_of(fd);
+    LARGE_INTEGER size;
+
+    return h && GetFileSizeEx(h, &size) ? size.QuadPart : fail();
+}
+
+int os_terminal(long fd)
+{
+    HANDLE h = handle_of(fd);
+    DWORD mode;
+
+    return h && GetConsoleMode(h, &mode);
+}
+
+int os_read_file(long fd, uint64_t offset, void *buf, size_t bytes)
+{
+    HANDLE h = handle_of(fd);
+    char *at = buf;
+
+    if (!h) {
+        return -1;
+    }
+    while (bytes > 0) {
+        OVERLAPPED where;
+        DWORD n = 0;
+        DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+
+        memset(&where, 0, sizeof where);
+        where.Offset = (DWORD)offset;
+        where.OffsetHigh = (DWORD)(offset >> 32);
+        if (!ReadFile(h, at, want, &n, &where) || n == 0) {
+            return -1;
+        }
+        at += n;
+        offset += n;
+        bytes -= n;
+    }
+    return 0;
+}
+
+void *os_map_file(long fd, uint64_t offset, size_t bytes, void *want)
+{
+    HANDLE file = handle_of(fd);
+    HANDLE map = file ? CreateFileMappingW(file, 0, PAGE_WRITECOPY, 0, 0, 0) : 0;
+    void *p = 0;
+
+    if (map) {
+        DWORD high = (DWORD)(offset >> 32);
+        DWORD low = (DWORD)offset;
+
+        p = MapViewOfFileEx(map, FILE_MAP_COPY, high, low, bytes, want);
+        if (!p && want) {
+            p = MapViewOfFileEx(map, FILE_MAP_COPY, high, low, bytes, 0);
+        }
+        CloseHandle(map);
+    }
+    return p;
+}
+
+void os_unmap_file(void *p, size_t bytes)
+{
+    (void)bytes;
+    UnmapViewOfFile(p);
+}
+
+size_t os_map_alignment(void)
+{
+    /* Views start at multiples of the allocation granularity. */
+    return 65536;
+}
+
+/* Files by name. */
+
+/* Seconds from 1601, where FILETIME starts, to 1970. */
+#define FILETIME_UNIX_SECONDS INT64_C(11644473600)
+
+static int64_t filetime_seconds(FILETIME t)
+{
+    return (int64_t)(((uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime) / 10000000) -
+           FILETIME_UNIX_SECONDS;
+}
+
+long os_stat(const char *path, struct os_stat *st)
+{
+    wchar_t *w = wide(path);
+    /* Opening the file follows links, as stat does on POSIX. */
+    HANDLE h = w ? CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+                 : INVALID_HANDLE_VALUE;
+    long code = !w ? os_invalid() : h == INVALID_HANDLE_VALUE ? fail() : 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    WIN32_FIND_DATAW entry;
+    HANDLE find;
+
+    memset(&info, 0, sizeof info);
+    if (h != INVALID_HANDLE_VALUE) {
+        code = GetFileInformationByHandle(h, &info) ? 0 : fail();
+        CloseHandle(h);
+    } else if (code == -(long)ERROR_SHARING_VIOLATION || code == -(long)ERROR_ACCESS_DENIED) {
+        /* A file that no one may open, such as the page file, is
+         * described by its directory entry. */
+        find = FindFirstFileW(w, &entry);
+        if (find != INVALID_HANDLE_VALUE) {
+            FindClose(find);
+            info.dwFileAttributes = entry.dwFileAttributes;
+            info.nFileSizeHigh = entry.nFileSizeHigh;
+            info.nFileSizeLow = entry.nFileSizeLow;
+            info.ftLastWriteTime = entry.ftLastWriteTime;
+            code = 0;
+        }
+    }
+    free(w);
+    if (code == 0) {
+        st->kind = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 1
+                   : info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE ? 2 : 0;
+        st->size = (int64_t)((uint64_t)info.nFileSizeHigh << 32 | info.nFileSizeLow);
+        st->modified = filetime_seconds(info.ftLastWriteTime);
+    }
+    return code;
+}
+
+/* Apply the function of one path to path. */
+static long by_name(BOOL (WINAPI *f)(LPCWSTR), const char *path)
+{
+    wchar_t *w = wide(path);
+    long code = !w ? os_invalid() : f(w) ? 0 : fail();
+
+    free(w);
+    return code;
+}
+
+static BOOL WINAPI create_directory(LPCWSTR path)
+{
+    return CreateDirectoryW(path, 0);
+}
+
+long os_delete_file(const char *path)
+{
+    return by_name(DeleteFileW, path);
+}
+
+/* Windows runs a file for its name, not for a mode of the file. */
+static BOOL WINAPI file_exists(LPCWSTR path)
+{
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+long os_make_executable(const char *path)
+{
+    return by_name(file_exists, path);
+}
+
+long os_make_directory(const char *path)
+{
+    return by_name(create_directory, path);
+}
+
+long os_delete_directory(const char *path)
+{
+    return by_name(RemoveDirectoryW, path);
+}
+
+/* Whether a file with the attributes and reparse tag is a link: a
+ * symbolic link, a junction, or another reparse point that stands for
+ * another name. Other reparse points, such as a file kept in the cloud,
+ * are the files they seem to be. */
+static int is_link(DWORD attributes, DWORD tag)
+{
+    return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(tag);
+}
+
+/* The parts of the native API that open a file by its name in an open
+ * directory, which never looks up the directory's own name again. */
+typedef struct {
+    USHORT length;
+    USHORT room;
+    PWSTR buffer;
+} nt_string;
+
+typedef struct {
+    ULONG length;
+    HANDLE root;
+    nt_string *name;
+    ULONG attributes;
+    PVOID security;
+    PVOID quality;
+} nt_object;
+
+typedef struct {
+    union {
+        LONG status;
+        PVOID pointer;
+    } u;
+    ULONG_PTR information;
+} nt_status_block;
+
+typedef LONG(NTAPI *nt_create_file)(PHANDLE, ACCESS_MASK, nt_object *, nt_status_block *,
+                                    PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+typedef ULONG(NTAPI *nt_status_to_error)(LONG);
+
+#define NT_FILE_OPEN 1
+#define NT_DIRECTORY_FILE 0x1
+#define NT_SYNCHRONOUS_IO_NONALERT 0x20
+#define NT_OPEN_FOR_BACKUP_INTENT 0x4000
+#define NT_OPEN_REPARSE_POINT 0x200000
+#define NT_CASE_INSENSITIVE 0x40
+#define NT_DONT_REPARSE 0x1000
+
+/* What a file opened to be deleted is opened for: to delete it and read
+ * its attributes, and for a directory, to list it, as long as a file
+ * that may not be read can still be deleted. While it is open no one
+ * else can delete or rename it. */
+#define DELETE_ACCESS (DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+#define DELETE_SHARING (FILE_SHARE_READ | FILE_SHARE_WRITE)
+
+/* Open the entry name of the directory open as parent, without
+ * following it if it is a link. */
+static HANDLE open_child(HANDLE parent, const wchar_t *name, DWORD access)
+{
+    static nt_create_file create;
+    static nt_status_to_error to_error;
+    static ULONG dont_reparse = NT_DONT_REPARSE;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    nt_string string;
+    nt_object object;
+    nt_status_block block;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    LONG status;
+    FARPROC f;
+
+    if (!create && nt) {
+        f = GetProcAddress(nt, "NtCreateFile");
+        memcpy(&create, &f, sizeof create);
+        f = GetProcAddress(nt, "RtlNtStatusToDosError");
+        memcpy(&to_error, &f, sizeof to_error);
+    }
+    if (!create || !to_error) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    string.length = (USHORT)(wcslen(name) * sizeof *name);
+    string.room = string.length;
+    string.buffer = (PWSTR)name;
+    for (;;) {
+        memset(&object, 0, sizeof object);
+        object.length = sizeof object;
+        object.root = parent;
+        object.name = &string;
+        /* Systems before Windows 10 1703 reject OBJ_DONT_REPARSE. */
+        object.attributes = NT_CASE_INSENSITIVE | dont_reparse;
+        status = create(&h, access, &object, &block, 0, 0, DELETE_SHARING, NT_FILE_OPEN,
+                        NT_SYNCHRONOUS_IO_NONALERT | NT_OPEN_FOR_BACKUP_INTENT |
+                            NT_OPEN_REPARSE_POINT,
+                        0, 0);
+        if (status == (LONG)0xC000000DL && dont_reparse) {
+            dont_reparse = 0;
+            continue;
+        }
+        break;
+    }
+    if (status < 0) {
+        SetLastError(to_error(status));
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+/* Open the file at path, or the entry name of the directory open as
+ * parent, to delete it, and set *info to its attributes and reparse
+ * tag. */
+static HANDLE open_entry(HANDLE parent, const wchar_t *name, FILE_ATTRIBUTE_TAG_INFO *info)
+{
+    DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    HANDLE h = parent ? open_child(parent, name, DELETE_ACCESS | FILE_LIST_DIRECTORY)
+                      : CreateFileW(name, DELETE_ACCESS | FILE_LIST_DIRECTORY, DELETE_SHARING, 0,
+                                    OPEN_EXISTING, flags, 0);
+
+    if (h == INVALID_HANDLE_VALUE &&
+        (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_SHARING_VIOLATION)) {
+        h = parent ? open_child(parent, name, DELETE_ACCESS)
+                   : CreateFileW(name, DELETE_ACCESS, DELETE_SHARING, 0, OPEN_EXISTING, flags, 0);
+    }
+    if (h != INVALID_HANDLE_VALUE &&
+        !GetFileInformationByHandleEx(h, FileAttributeTagInfo, info, sizeof *info)) {
+        DWORD e = GetLastError();
+
+        CloseHandle(h);
+        SetLastError(e);
+        h = INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+/* Delete the file open as h, which has the attributes. Its name goes at
+ * once, even if others have it open, and even if it is read-only; where
+ * the file system cannot do that, it goes when the last handle to it is
+ * closed, made writable first if it is read-only and not a link, as
+ * Windows deletes no read-only file. */
+static long remove_open(HANDLE h, DWORD attributes, int link)
+{
+    FILE_DISPOSITION_INFO_EX now;
+    FILE_DISPOSITION_INFO later;
+    FILE_BASIC_INFO basic;
+    HANDLE writer;
+    DWORD e;
+
+    now.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+    if (SetFileInformationByHandle(h, FileDispositionInfoEx, &now, sizeof now)) {
+        return 0;
+    }
+    e = GetLastError();
+    if (e != ERROR_INVALID_PARAMETER && e != ERROR_INVALID_FUNCTION && e != ERROR_NOT_SUPPORTED) {
+        return -(long)e;
+    }
+    if (!link && (attributes & FILE_ATTRIBUTE_READONLY)) {
+        writer = ReOpenFile(h, FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                            DELETE_SHARING | FILE_SHARE_DELETE,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        memset(&basic, 0, sizeof basic);
+        basic.FileAttributes = attributes & ~(DWORD)FILE_ATTRIBUTE_READONLY;
+        basic.FileAttributes = basic.FileAttributes ? basic.FileAttributes : FILE_ATTRIBUTE_NORMAL;
+        if (writer == INVALID_HANDLE_VALUE ||
+            !SetFileInformationByHandle(writer, FileBasicInfo, &basic, sizeof basic)) {
+            e = GetLastError();
+            if (writer != INVALID_HANDLE_VALUE) {
+                CloseHandle(writer);
+            }
+            return -(long)e;
+        }
+        CloseHandle(writer);
+    }
+    later.DeleteFile = TRUE;
+    return SetFileInformationByHandle(h, FileDispositionInfo, &later, sizeof later) ? 0 : fail();
+}
+
+static long delete_entry(HANDLE parent, const wchar_t *name);
+
+/* Delete everything in the directory open as h, without following
+ * links. The names are read through the handle, all of them before any
+ * is deleted, since a directory changed while it is read may not list
+ * every name, and each is opened in the directory through the handle. */
+static long empty_directory(HANDLE h)
+{
+    char **names = 0;
+    size_t n = 0, room = 0, i;
+    union {
+        FILE_FULL_DIR_INFO info;
+        unsigned char bytes[65536];
+    } *buffer = malloc(sizeof *buffer);
+    long code = buffer ? 0 : -(long)ERROR_NOT_ENOUGH_MEMORY;
+
+    while (!code) {
+        FILE_FULL_DIR_INFO *e = &buffer->info;
+
+        if (!GetFileInformationByHandleEx(h, FileFullDirectoryInfo, buffer, sizeof *buffer)) {
+            code = GetLastError() == ERROR_NO_MORE_FILES ? 1 : fail();
+            break;
+        }
+        for (;;) {
+            size_t units = e->FileNameLength / sizeof(wchar_t);
+            wchar_t *w = malloc((units + 1) * sizeof *w);
+
+            if (!w) {
+                code = -(long)ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
+            memcpy(w, e->FileName, units * sizeof *w);
+            w[units] = 0;
+            if (wcscmp(w, L".") == 0 || wcscmp(w, L"..") == 0) {
+                free(w);
+            } else if (os_add_string(&names, &n, &room, (char *)w) != 0) {
+                code = -(long)ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
+            if (!e->NextEntryOffset) {
+                break;
+            }
+            e = (FILE_FULL_DIR_INFO *)((unsigned char *)e + e->NextEntryOffset);
+        }
+    }
+    code = code == 1 ? 0 : code;
+    free(buffer);
+    for (i = 0; i < n && !code; i++) {
+        code = delete_entry(h, (wchar_t *)names[i]);
+    }
+    os_free_strings(names, n);
+    return code;
+}
+
+/* Delete the file at path, or the entry name of the directory open as
+ * parent: a directory with everything in it, or anything else, links
+ * included, by itself. The file at path must be a directory that is not
+ * a link. */
+static long delete_entry(HANDLE parent, const wchar_t *name)
+{
+    FILE_ATTRIBUTE_TAG_INFO info;
+    HANDLE h = open_entry(parent, name, &info);
+    long code = h != INVALID_HANDLE_VALUE ? 0 : fail();
+    int link = !code && is_link(info.FileAttributes, info.ReparseTag);
+    int directory = !code && !link && (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+
+    if (!code && !parent && !directory) {
+        code = -(long)ERROR_DIRECTORY;
+    }
+    if (!code && directory) {
+        code = empty_directory(h);
+    }
+    if (!code) {
+        code = remove_open(h, info.FileAttributes, link);
+    }
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+    return code;
+}
+
+long os_delete_tree(const char *path)
+{
+    wchar_t *w = wide(path);
+    size_t n = w ? wcslen(w) : 0;
+    long code;
+
+    if (!w) {
+        return os_invalid();
+    }
+    /* A final separator would make the system follow a link. */
+    while (n > 1 && (w[n - 1] == L'\\' || w[n - 1] == L'/') && w[n - 2] != L':') {
+        w[--n] = 0;
+    }
+    code = delete_entry(0, w);
+    free(w);
+    return code;
+}
+long os_set_current_directory(const char *path)
+{
+    return by_name(SetCurrentDirectoryW, path);
+}
+
+long os_rename_file(const char *from, const char *to)
+{
+    wchar_t *a = wide(from);
+    wchar_t *b = wide(to);
+    long code = !a || !b ? os_invalid() : MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
+
+    free(a);
+    free(b);
+    return code;
+}
+
+long os_replace_file(const char *from, const char *to)
+{
+    wchar_t *a = wide(from);
+    wchar_t *b = wide(to);
+    long code;
+
+    if (!a || !b) {
+        code = os_invalid();
+    } else if (ReplaceFileW(b, a, 0, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
+                            0, 0)) {
+        code = 0;
+    } else {
+        /* ReplaceFileW can fail where a rename does not, as on some
+         * network file systems, and can leave the file to replace gone. */
+        code = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
+    }
+    free(a);
+    free(b);
+    return code;
+}
+
+long os_list_directory(const char *path, char ***names, size_t *count)
+{
+    size_t length = strlen(path);
+    char *pattern = malloc(length + 3);
+    const char *suffix;
+    wchar_t *w;
+    WIN32_FIND_DATAW entry;
+    HANDLE find;
+    char **list = 0;
+    size_t n = 0, capacity = 0;
+    long status = 0;
+
+    if (!pattern) {
+        return -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    memcpy(pattern, path, length);
+    suffix = length && strchr("/\\:", path[length - 1]) ? "*" : "\\*";
+    memcpy(pattern + length, suffix, strlen(suffix) + 1);
+    w = wide(pattern);
+    free(pattern);
+    find = w ? FindFirstFileW(w, &entry) : INVALID_HANDLE_VALUE;
+    status = !w ? os_invalid() : find != INVALID_HANDLE_VALUE ? 0
+             : GetLastError() == ERROR_FILE_NOT_FOUND ? 1 : fail();
+    free(w);
+    while (status == 0) {
+        if (wcscmp(entry.cFileName, L".") != 0 && wcscmp(entry.cFileName, L"..") != 0 &&
+            os_add_string(&list, &n, &capacity, narrow(entry.cFileName)) != 0) {
+            status = -(long)ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+        if (!FindNextFileW(find, &entry)) {
+            status = GetLastError() == ERROR_NO_MORE_FILES ? 1 : fail();
+        }
+    }
+    if (find != INVALID_HANDLE_VALUE) {
+        FindClose(find);
+    }
+    if (status < 0) {
+        os_free_strings(list, n);
+        return status;
+    }
+    *names = list;
+    *count = n;
+    return 0;
+}
+
+long os_current_directory(char **name)
+{
+    DWORD n = GetCurrentDirectoryW(0, 0);
+    wchar_t *w = n ? malloc(n * sizeof *w) : 0;
+    long code = !n ? fail() : !w ? -(long)ERROR_NOT_ENOUGH_MEMORY
+                : GetCurrentDirectoryW(n, w) ? 0 : fail();
+
+    if (code == 0) {
+        *name = narrow(w);
+        code = *name ? 0 : -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    free(w);
+    return code;
+}
+
+long os_truename(const char *path, char **name)
+{
+    wchar_t *w = wide(path);
+    HANDLE h = w ? CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+                 : INVALID_HANDLE_VALUE;
+    DWORD n = h != INVALID_HANDLE_VALUE ? GetFinalPathNameByHandleW(h, 0, 0, 0) : 0;
+    wchar_t *full = n ? malloc((n + 1) * sizeof *full) : 0;
+    long code = !w ? os_invalid() : !n ? fail() : !full ? -(long)ERROR_NOT_ENOUGH_MEMORY
+                : GetFinalPathNameByHandleW(h, full, n + 1, 0) ? 0 : fail();
+
+    if (code == 0) {
+        /* Drop the \\?\ prefix, keeping a UNC name's leading \\. */
+        wchar_t *at = full;
+
+        if (wcsncmp(at, L"\\\\?\\UNC\\", 8) == 0) {
+            at += 6;
+            at[0] = L'\\';
+        } else if (wcsncmp(at, L"\\\\?\\", 4) == 0) {
+            at += 4;
+        }
+        *name = narrow(at);
+        code = *name ? 0 : -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+    free(full);
+    free(w);
+    return code;
+}
+
+/* Time. */
+
+int64_t os_unix_time(void)
+{
+    FILETIME now;
+
+    GetSystemTimeAsFileTime(&now);
+    return filetime_seconds(now);
+}
+
+long os_time_zone(int64_t time, int64_t *seconds_west, int *dst)
+{
+    /* A FILETIME counts 100 ns from 1601 to about the year 30000. */
+    int in_range = time >= -FILETIME_UNIX_SECONDS && time < INT64_C(900000000000);
+    uint64_t ticks = in_range ? (uint64_t)(time + FILETIME_UNIX_SECONDS) * 10000000 : 0;
+    TIME_ZONE_INFORMATION zone;
+    FILETIME utc, local;
+    SYSTEMTIME utc_parts, local_parts;
+    USHORT year;
+    int tries;
+
+    utc.dwLowDateTime = (DWORD)ticks;
+    utc.dwHighDateTime = (DWORD)(ticks >> 32);
+    if (!in_range) {
+        return -(long)ERROR_INVALID_PARAMETER;
+    }
+    if (!FileTimeToSystemTime(&utc, &utc_parts)) {
+        return fail();
+    }
+    /* The zone's rules for the year of the time, which can differ from
+     * this year's, give its local time and its standard offset; near New
+     * Year, the year is the local one. */
+    year = utc_parts.wYear;
+    for (tries = 0; tries < 2; tries++) {
+        if (!GetTimeZoneInformationForYear(year, 0, &zone) ||
+            !SystemTimeToTzSpecificLocalTime(&zone, &utc_parts, &local_parts) ||
+            !SystemTimeToFileTime(&local_parts, &local)) {
+            return fail();
+        }
+        if (local_parts.wYear == year) {
+            break;
+        }
+        year = local_parts.wYear;
+    }
+    *seconds_west = filetime_seconds(utc) - filetime_seconds(local);
+    *dst = *seconds_west != (int64_t)(zone.Bias + zone.StandardBias) * 60;
+    return 0;
+}
+
+int64_t os_real_time(void)
+{
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER count;
+
+    if (!frequency.QuadPart) {
+        QueryPerformanceFrequency(&frequency);
+    }
+    QueryPerformanceCounter(&count);
+    return count.QuadPart / frequency.QuadPart * 1000000 +
+           count.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart;
+}
+
+int64_t os_run_time(void)
+{
+    FILETIME created, exited, kernel, user;
+
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    return (int64_t)((((uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
+                      ((uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime)) / 10);
+}
+
+void os_sleep(int64_t microseconds)
+{
+    int64_t ms = (microseconds + 999) / 1000;
+    DWORD wait = ms > 0x7FFFFFFE ? 0x7FFFFFFE : (DWORD)ms;
+
+    if (my_interrupt()) {
+        WaitForSingleObject(my_interrupt(), wait);
+    } else {
+        Sleep(wait);
+    }
+}
+
+/* Other processes. */
+
+/* The processes that os_spawn started and os_wait has not seen end. */
+static struct child {
+    DWORD id;
+    HANDLE process;
+} *children;
+static size_t nchildren, children_room;
+
+/* Make room in the table for one more child; the caller holds the
+ * tables lock. Return 0 if memory runs out. */
+static int child_room(void)
+{
+    struct child *grown;
+
+    if (nchildren < children_room) {
+        return 1;
+    }
+    grown = realloc(children, (2 * children_room + 8) * sizeof *grown);
+    if (!grown) {
+        return 0;
+    }
+    children = grown;
+    children_room = 2 * children_room + 8;
+    return 1;
+}
+
+/* The child with the id; the caller holds the tables lock. */
+static struct child *find_child(long pid)
+{
+    size_t i;
+
+    for (i = 0; i < nchildren; i++) {
+        if (children[i].id == (DWORD)pid) {
+            return &children[i];
+        }
+    }
+    return 0;
+}
+
+/* Append arg to the command line at out, quoted if it must be, so that
+ * the C runtime's parser reads it back as one argument; return the end. */
+static char *quote(char *out, const char *arg)
+{
+    if (*arg && !strpbrk(arg, " \t\n\v\"")) {
+        size_t n = strlen(arg);
+
+        memcpy(out, arg, n);
+        return out + n;
+    }
+    *out++ = '"';
+    for (;; arg++) {
+        size_t slashes = 0;
+
+        while (*arg == '\\') {
+            slashes++;
+            arg++;
+        }
+        /* Backslashes are literal except before a quote, the closing
+         * one included, where each pair stands for one. */
+        if (!*arg || *arg == '"') {
+            slashes = 2 * slashes + (*arg == '"');
+        }
+        memset(out, '\\', slashes);
+        out += slashes;
+        if (!*arg) {
+            break;
+        }
+        *out++ = *arg;
+    }
+    *out++ = '"';
+    return out;
+}
+
+/* The command line for argv, or for the shell running argv[0]. */
+static wchar_t *command_line(char **argv, int shell)
+{
+    size_t size = 32, i;
+    char *line, *at;
+    wchar_t *w;
+
+    for (i = 0; argv[i]; i++) {
+        size += 2 * strlen(argv[i]) + 3;
+    }
+    line = malloc(size);
+    if (!line) {
+        return 0;
+    }
+    if (shell) {
+        /* With /s, cmd runs what is between the outer quotes as it is. */
+        snprintf(line, size, "cmd.exe /d /s /c \"%s\"", argv[0]);
+    } else {
+        for (at = line, i = 0; argv[i]; i++) {
+            if (i) {
+                *at++ = ' ';
+            }
+            at = quote(at, argv[i]);
+        }
+        *at = 0;
+    }
+    w = wide(line);
+    free(line);
+    return w;
+}
+
+/* Find the handle that stream i of a new process gets from, and for a
+ * pipe, the VM's end, and what to close once the process has started. */
+static long child_stream(int i, long stream, HANDLE from[3], HANDLE *ours, HANDLE *owned)
+{
+    if (stream == OS_STREAM_PIPE) {
+        HANDLE r, w;
+
+        if (!CreatePipe(&r, &w, 0, 0)) {
+            return fail();
+        }
+        /* The process reads its input and writes the others. */
+        *ours = i == 0 ? w : r;
+        *owned = i == 0 ? r : w;
+        from[i] = *owned;
+    } else if (stream == OS_STREAM_NULL) {
+        from[i] = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
+        if (from[i] == INVALID_HANDLE_VALUE) {
+            from[i] = 0;
+            return fail();
+        }
+        *owned = from[i];
+    } else if (stream == OS_STREAM_OUTPUT) {
+        from[i] = from[1];
+    } else if (stream == OS_STREAM_INHERIT) {
+        from[i] = std_handle(i);
+    } else {
+        from[i] = handle_of(stream);
+        if (!from[i]) {
+            return fail();
+        }
+    }
+    return 0;
+}
+
+/* The environment block of the NAME=VALUE strings of env, which ends
+ * with 0, for CreateProcessW, or 0 if memory runs out. */
+static wchar_t *environment_block(char **env)
+{
+    size_t size = 2, i;
+    wchar_t *block, *at;
+
+    for (i = 0; env[i]; i++) {
+        size += strlen(env[i]) + 1;
+    }
+    block = malloc(size * sizeof *block);
+    if (!block) {
+        return 0;
+    }
+    for (at = block, i = 0; env[i]; i++) {
+        from_wtf8(env[i], at);
+        at += wcslen(at) + 1;
+    }
+    /* An empty block still ends with two zeros. */
+    at[0] = 0;
+    at[at == block] = 0;
+    return block;
+}
+
+long os_spawn(char **argv, char **env, int shell, int search, const char *directory,
+              long streams[3])
+{
+    HANDLE self = GetCurrentProcess(), from[3] = {0, 0, 0}, ours[3] = {0, 0, 0};
+    HANDLE owned[3] = {0, 0, 0}, given[3] = {0, 0, 0}, list[3];
+    wchar_t *line = command_line(argv, shell), *dir = directory ? wide(directory) : 0;
+    wchar_t *block = env ? environment_block(env) : 0;
+    wchar_t *program = !shell && !search ? wide(argv[0]) : 0;
+    wchar_t cmd[MAX_PATH + 16];
+    STARTUPINFOEXW si;
+    PROCESS_INFORMATION pi;
+    SIZE_T size = 0;
+    DWORD n = 0, length;
+    long code = 0;
+    int i, listed = 0;
+
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    if (!line || (directory && !dir) || (env && !block) || (!shell && !search && !program)) {
+        code = -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    for (i = 0; i < 3 && !code; i++) {
+        code = child_stream(i, streams[i], from, &ours[i], &owned[i]);
+    }
+    /* The process inherits copies of its streams' handles, and only
+     * those, so that it holds no other end of another process's pipe. */
+    for (i = 0; i < 3 && !code; i++) {
+        if (from[i] && from[i] != INVALID_HANDLE_VALUE) {
+            if (DuplicateHandle(self, from[i], self, &given[i], 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+                list[n++] = given[i];
+            } else {
+                given[i] = 0;
+            }
+        }
+    }
+    if (!code && n) {
+        InitializeProcThreadAttributeList(0, 1, 0, &size);
+        si.lpAttributeList = malloc(size);
+        listed = si.lpAttributeList &&
+                 InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
+        if (!listed || !UpdateProcThreadAttribute(si.lpAttributeList, 0,
+                                                  PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
+                                                  n * sizeof *list, 0, 0)) {
+            code = fail();
+        }
+    }
+    if (!code && shell) {
+        length = GetSystemDirectoryW(cmd, MAX_PATH);
+        if (!length || length >= MAX_PATH) {
+            code = fail();
+        } else {
+            memcpy(cmd + length, L"\\cmd.exe", sizeof L"\\cmd.exe");
+        }
+    }
+    if (!code) {
+        si.StartupInfo.cb = listed ? sizeof si : sizeof si.StartupInfo;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = given[0];
+        si.StartupInfo.hStdOutput = given[1];
+        si.StartupInfo.hStdError = given[2];
+        if (CreateProcessW(shell ? cmd : program, line, 0, 0, listed,
+                           (listed ? EXTENDED_STARTUPINFO_PRESENT : 0) |
+                               (block ? CREATE_UNICODE_ENVIRONMENT : 0),
+                           block, dir, &si.StartupInfo, &pi)) {
+            CloseHandle(pi.hThread);
+            AcquireSRWLockExclusive(&tables);
+            if (child_room()) {
+                children[nchildren].id = pi.dwProcessId;
+                children[nchildren++].process = pi.hProcess;
+            } else {
+                /* It runs on, but cannot be waited for. */
+                CloseHandle(pi.hProcess);
+                code = -(long)ERROR_NOT_ENOUGH_MEMORY;
+            }
+            ReleaseSRWLockExclusive(&tables);
+        } else {
+            code = fail();
+        }
+    }
+    if (listed) {
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+    }
+    free(si.lpAttributeList);
+    for (i = 0; i < 3; i++) {
+        if (given[i]) {
+            CloseHandle(given[i]);
+        }
+        if (owned[i]) {
+            CloseHandle(owned[i]);
+        }
+        streams[i] = -1;
+        if (ours[i] && code) {
+            CloseHandle(ours[i]);
+        } else if (ours[i]) {
+            streams[i] = new_descriptor(ours[i], 0);
+        }
+    }
+    free(line);
+    free(dir);
+    free(block);
+    free(program);
+    return code ? code : (long)pi.dwProcessId;
+}
+
+long os_wait(long pid, int block, int64_t *status)
+{
+    HANDLE self = GetCurrentProcess(), waits[2];
+    struct child *c;
+    DWORD r, code = 0;
+    long result;
+    int found;
+
+    /* Wait on a copy of the handle, which another thread waiting for the
+     * same process cannot close. */
+    AcquireSRWLockShared(&tables);
+    c = find_child(pid);
+    found = c && DuplicateHandle(self, c->process, self, &waits[0], 0, FALSE,
+                                 DUPLICATE_SAME_ACCESS);
+    result = c ? (found ? 0 : fail()) : -(long)ERROR_INVALID_PARAMETER;
+    ReleaseSRWLockShared(&tables);
+    if (!found) {
+        return result;
+    }
+    waits[1] = my_interrupt();
+    r = WaitForMultipleObjects(waits[1] ? 2 : 1, waits, FALSE, block ? INFINITE : 0);
+    result = r == WAIT_FAILED ? fail()
+             : r != WAIT_OBJECT_0 ? 0 : GetExitCodeProcess(waits[0], &code) ? 1 : fail();
+    CloseHandle(waits[0]);
+    if (result == 1) {
+        AcquireSRWLockExclusive(&tables);
+        c = find_child(pid);
+        if (c) {
+            CloseHandle(c->process);
+            *c = children[--nchildren];
+        }
+        ReleaseSRWLockExclusive(&tables);
+        result = c ? 1 : -(long)ERROR_INVALID_PARAMETER;
+        *status = code;
+    }
+    return result;
+}
+
+long os_kill(long pid, int sig)
+{
+    struct child *c;
+    HANDLE h;
+    long code = 1;
+
+    AcquireSRWLockShared(&tables);
+    c = find_child(pid);
+    if (c) {
+        code = TerminateProcess(c->process, 256 + (UINT)sig) ? 0 : fail();
+    }
+    ReleaseSRWLockShared(&tables);
+    if (code != 1) {
+        return code;
+    }
+    h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
+    code = h && TerminateProcess(h, 256 + (UINT)sig) ? 0 : fail();
+    if (h) {
+        CloseHandle(h);
+    }
+    return code;
+}
+
+/* Sockets. */
+
+#define NOT_SOCKET (-(long)WSAENOTSOCK)
+
+static long net_fail(void)
+{
+    return -(long)WSAGetLastError();
+}
+
+long os_socket(int ipv6, int datagram)
+{
+    SOCKET s = WSASocketW(ipv6 ? AF_INET6 : AF_INET, datagram ? SOCK_DGRAM : SOCK_STREAM, 0, 0,
+                          0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+
+    return s == INVALID_SOCKET ? net_fail() : new_descriptor((HANDLE)s, 1);
+}
+
+long os_bind(long fd, const struct os_address *a)
+{
+    SOCKET s = socket_of(fd);
+    union address u;
+    int n = to_sockaddr(a, &u);
+
+    return s == INVALID_SOCKET ? NOT_SOCKET : bind(s, &u.sa, n) == 0 ? 0 : net_fail();
+}
+
+long os_listen(long fd, int backlog)
+{
+    SOCKET s = socket_of(fd);
+
+    return s == INVALID_SOCKET ? NOT_SOCKET : listen(s, backlog) == 0 ? 0 : net_fail();
+}
+
+long os_connect(long fd, const struct os_address *a)
+{
+    SOCKET s = socket_of(fd);
+    union address u;
+    int n = to_sockaddr(a, &u);
+
+    return s == INVALID_SOCKET ? NOT_SOCKET : connect(s, &u.sa, n) == 0 ? 0 : net_fail();
+}
+
+long os_accept(long fd)
+{
+    SOCKET s = socket_of(fd), c;
+
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    c = accept(s, 0, 0);
+    return c == INVALID_SOCKET ? net_fail() : new_descriptor((HANDLE)c, 1);
+}
+
+long os_socket_address(long fd, int peer, struct os_address *a)
+{
+    SOCKET s = socket_of(fd);
+    union address u;
+    int n = (int)sizeof u;
+
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    if ((peer ? getpeername(s, &u.sa, &n) : getsockname(s, &u.sa, &n)) != 0) {
+        return net_fail();
+    }
+    from_sockaddr(&u, a);
+    return 0;
+}
+
+long os_send_to(long fd, const void *buf, size_t bytes, const struct os_address *to)
+{
+    SOCKET s = socket_of(fd);
+    union address u;
+    int n = to_sockaddr(to, &u), sent;
+
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    sent = sendto(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0, &u.sa, n);
+    return sent < 0 ? net_fail() : sent;
+}
+
+long os_receive_from(long fd, void *buf, size_t bytes, struct os_address *from)
+{
+    SOCKET s = socket_of(fd);
+    union address u;
+    int n = (int)sizeof u, want = bytes > INT_MAX ? INT_MAX : (int)bytes, got;
+
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    got = recvfrom(s, buf, want, 0, &u.sa, &n);
+    /* A datagram too long for the buffer is cut short, as on POSIX. */
+    if (got < 0 && WSAGetLastError() != WSAEMSGSIZE) {
+        return net_fail();
+    }
+    from_sockaddr(&u, from);
+    return got < 0 ? want : got;
+}
+
+long os_lookup(const char *host, struct os_address **list, size_t *count)
+{
+    ADDRINFOW hints, *found;
+    wchar_t *w = wide(host);
+    long status = 0;
+    int e;
+
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    *list = 0;
+    *count = 0;
+    if (!w) {
+        return os_invalid();
+    }
+    e = GetAddrInfoW(w, 0, &hints, &found);
+    free(w);
+    if (e) {
+        return e == WSAHOST_NOT_FOUND || e == WSANO_DATA ? 0 : -(long)e;
+    }
+    if (collect_addresses(found, list, count) != 0) {
+        status = -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    FreeAddrInfoW(found);
+    return status;
+}
+
+long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *ready)
+{
+    WSAPOLLFD *p = malloc(n * sizeof *p + 1);
+    int64_t left = microseconds;
+    long count = 0;
+    size_t i;
+
+    if (!p) {
+        return -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    for (i = 0; i < n; i++) {
+        p[i].fd = socket_of(fds[i]);
+        p[i].events = POLLRDNORM;
+        p[i].revents = 0;
+        count = p[i].fd == INVALID_SOCKET ? NOT_SOCKET : count;
+    }
+    /* Wait in slices, so that Ctrl-C can end the wait. */
+    while (count == 0) {
+        int slice = left < 0 || left > 100000 ? 100 : (int)((left + 999) / 1000);
+
+        count = WSAPoll(p, (ULONG)n, slice);
+        if (count < 0) {
+            count = net_fail();
+        } else if (count == 0 && my_interrupt() &&
+                   WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
+            count = -(long)ERROR_OPERATION_ABORTED;
+        } else if (count == 0 && left >= 0 && (left -= (int64_t)slice * 1000) <= 0) {
+            break;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        ready[i] = count > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR | POLLNVAL));
+    }
+    free(p);
+    return count;
+}
+
+long os_socket_option(long fd, int option, int on)
+{
+    SOCKET s = socket_of(fd);
+    int level = option == MISER_SOCKET_NODELAY ? IPPROTO_TCP : SOL_SOCKET;
+    int name = option == MISER_SOCKET_REUSE_ADDRESS ? SO_REUSEADDR
+               : option == MISER_SOCKET_NODELAY ? TCP_NODELAY
+               : option == MISER_SOCKET_KEEPALIVE ? SO_KEEPALIVE : SO_BROADCAST;
+
+    return s == INVALID_SOCKET ? NOT_SOCKET
+           : setsockopt(s, level, name, (const char *)&on, (int)sizeof on) == 0 ? 0 : net_fail();
+}
+
+long os_shutdown(long fd, int how)
+{
+    SOCKET s = socket_of(fd);
+
+    return s == INVALID_SOCKET ? NOT_SOCKET
+           : shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0
+                                                                              : net_fail();
+}
+
+/* Threads. */
+
+struct start {
+    void (*run)(void *);
+    void *arg;
+};
+
+static DWORD WINAPI start_thread(LPVOID p)
+{
+    struct start s = *(struct start *)p;
+
+    free(p);
+    s.run(s.arg);
+    return 0;
+}
+
+long os_thread_start(void (*run)(void *), void *arg, void **thread)
+{
+    struct start *s = malloc(sizeof *s);
+    HANDLE h;
+
+    if (!s) {
+        return -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    s->run = run;
+    s->arg = arg;
+    h = CreateThread(0, 0, start_thread, s, 0, 0);
+    if (!h) {
+        free(s);
+        return fail();
+    }
+    *thread = h;
+    return 0;
+}
+
+void os_thread_join(void *thread)
+{
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+}
+
+void os_thread_yield(void)
+{
+    SwitchToThread();
+}
+
+void *os_mutex_new(void)
+{
+    SRWLOCK *m = malloc(sizeof *m);
+
+    if (m) {
+        InitializeSRWLock(m);
+    }
+    return m;
+}
+
+void os_mutex_free(void *mutex)
+{
+    free(mutex);
+}
+
+void os_mutex_lock(void *mutex)
+{
+    AcquireSRWLockExclusive(mutex);
+}
+
+void os_mutex_unlock(void *mutex)
+{
+    ReleaseSRWLockExclusive(mutex);
+}
+
+void *os_cond_new(void)
+{
+    CONDITION_VARIABLE *c = malloc(sizeof *c);
+
+    if (c) {
+        InitializeConditionVariable(c);
+    }
+    return c;
+}
+
+void os_cond_free(void *cond)
+{
+    free(cond);
+}
+
+int os_cond_wait(void *cond, void *mutex, int64_t microseconds)
+{
+    DWORD ms = microseconds < 0 ? INFINITE
+               : microseconds / 1000 >= INFINITE - 1 ? INFINITE - 1
+               : (DWORD)((microseconds + 999) / 1000);
+
+    return !SleepConditionVariableSRW(cond, mutex, ms, 0) && GetLastError() == ERROR_TIMEOUT;
+}
+
+void os_cond_broadcast(void *cond)
+{
+    WakeAllConditionVariable(cond);
+}
+
+/* The process. */
+
+char **os_arguments(int *argc, char **argv)
+{
+    static char **args;
+    static int count;
+
+    (void)argv;
+    if (!args) {
+        int n, i;
+        wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+
+        args = w ? calloc((size_t)n + 1, sizeof *args) : 0;
+        for (i = 0; args && i < n; i++) {
+            args[i] = narrow(w[i]);
+        }
+        count = args ? n : 0;
+        LocalFree(w);
+    }
+    *argc = count;
+    return args;
+}
+
+long os_executable_path(char **path)
+{
+    DWORD size, n;
+
+    for (size = MAX_PATH;; size *= 2) {
+        wchar_t *w = malloc(size * sizeof *w);
+        long code;
+
+        if (!w) {
+            return -(long)ERROR_NOT_ENOUGH_MEMORY;
+        }
+        n = GetModuleFileNameW(0, w, size);
+        code = n ? 0 : fail();
+        /* The name is cut short when it fills the buffer. */
+        if (n && n < size) {
+            *path = narrow(w);
+            code = *path ? 0 : -(long)ERROR_NOT_ENOUGH_MEMORY;
+        }
+        free(w);
+        if (!n || n < size) {
+            return code;
+        }
+    }
+}
+
+void *os_library_open(const char *path, char **why)
+{
+    wchar_t *w = path ? wide(path) : 0;
+    HMODULE library = !path ? GetModuleHandleW(0) : w ? LoadLibraryW(w) : 0;
+    long code = library ? 0 : path && !w ? os_invalid() : fail();
+    char message[256];
+
+    free(w);
+    *why = 0;
+    if (!library) {
+        os_error_message(code, message, sizeof message);
+        *why = malloc(strlen(message) + 1);
+        if (*why) {
+            memcpy(*why, message, strlen(message) + 1);
+        }
+    }
+    return library;
+}
+
+void *os_library_symbol(void *library, const char *name)
+{
+    FARPROC f = GetProcAddress(library, name);
+    void *address;
+
+    /* ISO C has no conversion from a function pointer to void *. */
+    memcpy(&address, &f, sizeof address);
+    return address;
+}
+
+int os_library_close(void *library)
+{
+    /* The program's own module was not loaded, so it is not freed. */
+    if (library == (void *)GetModuleHandleW(0)) {
+        return 0;
+    }
+    return FreeLibrary(library) ? 0 : -1;
+}
+
+char *os_getenv(const char *name)
+{
+    wchar_t *w = wide(name);
+    DWORD n = w ? GetEnvironmentVariableW(w, 0, 0) : 0;
+    wchar_t *v = n ? malloc(n * sizeof *v) : 0;
+    char *s = 0;
+
+    /* The count is 0 both for an empty value and for failure. */
+    if (v) {
+        v[0] = 0;
+        s = GetEnvironmentVariableW(w, v, n) < n ? narrow(v) : 0;
+    }
+
+    free(v);
+    free(w);
+    return s;
+}
+
+long os_setenv(const char *name, const char *value)
+{
+    wchar_t *n = wide(name), *v = value ? wide(value) : 0;
+    long code = !n || (value && !v) ? os_invalid() : !*n || wcschr(n, L'=')
+                ? -(long)ERROR_INVALID_PARAMETER : 0;
+
+    if (!code) {
+        /* Keep the C runtime's copy of the environment, which getenv
+         * reads, the same, though it cannot hold an empty value. */
+        _wputenv_s(n, v ? v : L"");
+        code = SetEnvironmentVariableW(n, v) || (!v && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+                   ? 0 : fail();
+    }
+    free(n);
+    free(v);
+    return code;
+}
+
+long os_process_id(void)
+{
+    return (long)GetCurrentProcessId();
+}
+
+void os_machine(char *os, char *arch, char *host, size_t size)
+{
+    SYSTEM_INFO info;
+    wchar_t name[256];
+    DWORD n = 256;
+    char *s;
+
+    GetNativeSystemInfo(&info);
+    snprintf(os, size, "windows");
+    snprintf(arch, size, "%s",
+             info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? "x86-64"
+             : info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? "arm64" : "unknown");
+    s = GetComputerNameExW(ComputerNameDnsHostname, name, &n) ? narrow(name) : 0;
+    snprintf(host, size, "%s", s ? s : "");
+    free(s);
+}
+
+static void (*interrupt_handler)(void);
+
+static BOOL WINAPI on_control(DWORD event)
+{
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) {
+        return FALSE;
+    }
+    interrupt_handler();
+    SetEvent(interrupted);
+    return TRUE;
+}
+
+void os_catch_interrupts(void (*handler)(void))
+{
+    interrupt_handler = handler;
+    interrupted_thread = GetCurrentThreadId();
+    interrupted = CreateEventW(0, FALSE, FALSE, 0);
+    SetConsoleCtrlHandler(on_control, TRUE);
+}
+
+void os_init(void)
+{
+    WSADATA data;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+}
+
+#else
+
+typedef int os_win32_placeholder;
+
+#endif

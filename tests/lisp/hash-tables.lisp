@@ -1,0 +1,231 @@
+(defpackage #:miser-internal/tests/lisp/hash-tables
+  (:use #:cl #:miser-internal/tests/lisp/harness)
+  (:local-nicknames (#:hash #:miser-internal/kernel/hash-tables))
+  (:documentation "Tests of hash tables, weak pointers, and weak vectors."))
+
+(in-package #:miser-internal/tests/lisp/hash-tables)
+
+(deftest tests-and-growth
+  (dolist (test '(eq eql equal equalp))
+    (let ((table (make-hash-table :test test)))
+      (check (hash-table-p table))
+      (check (eq (hash-table-test table) test))
+      (dotimes (i 100)
+        (setf (gethash i table) (* i i)))
+      (check (= (hash-table-count table) 100))
+      (check (= (gethash 7 table) 49))
+      (check (equal (multiple-value-list (gethash 100 table :none)) '(:none nil)))
+      (dotimes (i 50)
+        (remhash (* 2 i) table))
+      (check (= (hash-table-count table) 50))
+      (check (null (gethash 8 table)))
+      (check (= (gethash 9 table) 81))
+      (clrhash table)
+      (check (= (hash-table-count table) 0)))))
+
+(deftest keys
+  (let ((equal (make-hash-table :test 'equal))
+        (equalp (make-hash-table :test 'equalp))
+        (eq (make-hash-table :test 'eq))
+        (key (list 1 2)))
+    (setf (gethash "abc" equal) 1
+          (gethash '(1 (2 "x")) equal) 2
+          (gethash "ABC" equalp) 3
+          (gethash #\a equalp) 4
+          (gethash key eq) 5
+          (gethash 'sym eq) 6)
+    (check (= (gethash (copy-seq-string "abc") equal) 1))
+    (check (= (gethash (list 1 (list 2 "x")) equal) 2))
+    (check (= (gethash "abc" equalp) 3))
+    (check (= (gethash #\A equalp) 4))
+    (setf (gethash (list 1 #(2 3) 4.0) equalp) 7
+          (gethash (expt 10 30) equal) 8)
+    (check (= (gethash (list 1.0 (make-array 2 :element-type 'fixnum :initial-contents '(2 3)) 4)
+                       equalp)
+              7))
+    (check (= (gethash (expt 10 30) equal) 8))
+    (check (equalp (make-array '(2 1) :initial-contents '((#\a) (1)))
+                   (make-array '(2 1) :initial-contents '((#\A) (1.0)))))
+    (check (not (equalp (make-array '(1 2) :initial-contents '((1 2))) #(1 2))))
+    (check (equalp (pathname "/a/b") (pathname "/a/b")))
+    (check (not (equalp (pathname "/a/B") (pathname "/a/b"))))
+    (check (equal (make-array 3 :element-type 'bit :initial-contents '(1 0 1))
+                  (make-array 3 :element-type 'bit :initial-contents '(1 0 1) :fill-pointer 3)))    (check (= (gethash key eq) 5))
+    (check (null (gethash (list 1 2) eq)))
+    (check (= (gethash 'sym eq) 6))
+    (incf (gethash 'counter eq 0))
+    (incf (gethash 'counter eq 0))
+    (check (= (gethash 'counter eq) 2))))
+
+(defun copy-seq-string (string)
+  (with-output-to-string (stream) (write-string string stream)))
+
+(defstruct hashed-point x)
+
+(deftest number-and-identity-hashes
+  ;; EQUALP finds a number under any key = to it, and spreads fractions.
+  (let ((table (make-hash-table :test 'equalp)))
+    (setf (gethash (/ 1 2) table) 'half
+          (gethash 3 table) 'three
+          (gethash (/ 1 3) table) 'third)
+    (check (eq (gethash .5 table) 'half))
+    (check (eq (gethash -.5d0 table 'none) 'none))
+    (check (eq (gethash 3d0 table) 'three))
+    (check (eq (gethash (complex 3.0 0.0) table) 'three))
+    (check (eq (gethash (/ 1 3) table) 'third)))
+  (let ((hashes (loop :for i :from 1 :to 100
+                      :collect (hash::%equalp-hash (/ i 101) 4))))
+    (check (> (length (remove-duplicates hashes)) 90)))
+  ;; SXHASH tells apart objects that EQUAL compares by identity, and keeps
+  ;; each one's hash.
+  (let* ((points (loop :repeat 100 :collect (make-hashed-point)))
+         (hashes (mapcar 'sxhash points)))
+    (check (> (length (remove-duplicates hashes)) 90))
+    (check (every (lambda (hash) (typep hash '(and fixnum unsigned-byte))) hashes))
+    (miser-ext:gc :full t)
+    (check (equal (mapcar 'sxhash points) hashes))
+    (check (= (sxhash (list (first points) "a")) (sxhash (list (first points) "a"))))))
+
+(deftest iteration
+  (let ((table (make-hash-table))
+        (sum 0)
+        (count 0))
+    (dotimes (i 10)
+      (setf (gethash i table) i))
+    (maphash (lambda (key value) (incf sum (+ key value))) table)
+    (check (= sum 90))
+    (with-hash-table-iterator (next table)
+      (loop
+        (multiple-value-bind (more key value) (next)
+          (unless more
+            (return))
+          (check (= key value))
+          (incf count))))
+    (check (= count 10)))
+  (let ((table (make-hash-table :size 0))
+        (visited '()))
+    (dolist (key '(0 8 16 3))
+      (setf (gethash key table) key))
+    (maphash (lambda (key value)
+               (declare (ignore value))
+               (push key visited)
+               (remhash key table))
+             table)
+    (check (= (hash-table-count table) 0))
+    (check (equal (sort visited '<) '(0 3 8 16))))
+  (let ((table (make-hash-table :size 0))
+        (count 0))
+    (dolist (key '(0 8 16))
+      (setf (gethash key table) key))
+    (with-hash-table-iterator (next table)
+      (loop
+        (multiple-value-bind (more key) (next)
+          (unless more
+            (return))
+          (incf count)
+          (remhash key table))))
+    (check (= count 3))
+    (check (= (hash-table-count table) 0))))
+
+(deftest insertion-order
+  ;; Entries are kept in the order they were added, not by their addresses, and
+  ;; before a world is saved, the index, which depends on addresses, is dropped.
+  (let* ((keys (loop :repeat 100 :collect (list 'key)))
+         (added (reverse keys))
+         (table (make-hash-table :test 'eq))
+         (order '()))
+    (dolist (key added)
+      (setf (gethash key table) t))
+    (remhash (first added) table)
+    (setf (gethash (first added) table) t)
+    (maphash (lambda (key value)
+               (declare (ignore value))
+               (push key order))
+             table)
+    (check (every 'eq (nreverse order) (append (rest added) (list (first added)))))
+    (check (hash:call-saving (lambda () (null (hash::%table-index table)))))
+    (check (every (lambda (key) (gethash key table)) keys))
+    (check (= (hash-table-count table) 100))))
+
+(deftest runs-of-fixnum-keys
+  ;; A fixnum's hash is its value, so runs of consecutive keys far apart overlap
+  ;; modulo the size of the index; probing must not walk them entry by entry.
+  ;; Before probing scrambled the hash, this took minutes.
+  (let ((table (make-hash-table))
+        (start (get-internal-real-time)))
+    (dolist (base '(#x20000 #x30000 #xE0000 #xF0000 #x100000))
+      (loop :for key :from base :below (+ base #xFFFE)
+            :do (setf (gethash key table) key)))
+    (check (= (hash-table-count table) (* 5 #xFFFE)))
+    (check (= (gethash #x100005 table) #x100005))
+    (check (< (- (get-internal-real-time) start) (* 20 internal-time-units-per-second)))))
+
+(defun mod-3-equal (a b) (= (mod a 3) (mod b 3)))
+(miser-ext:define-hash-table-test mod-3-equal (lambda (x) (mod x 3)))
+
+(deftest custom-tests
+  (let ((table (make-hash-table :test 'mod-3-equal)))
+    (setf (gethash 1 table) :one)
+    (check (eq (gethash 4 table) :one))
+    (check (null (gethash 5 table))))
+  ;; A defined test may be given by its function, and is named.
+  (let ((table (make-hash-table :test #'mod-3-equal)))
+    (check (eq (hash-table-test table) 'mod-3-equal))
+    (setf (gethash 2 table) :two)
+    (check (eq (gethash 5 table) :two)))
+  (check (handler-case (progn (make-hash-table :test #'string-lessp) nil) (error () t)))
+  (let ((table (make-hash-table :test 'string-equal :hash-function
+                                (lambda (string) (sxhash (string-upcase string))))))
+    (setf (gethash "Key" table) 1)
+    (check (= (gethash "KEY" table) 1))))
+
+(deftest weak-objects
+  (let ((pointer (miser-ext:make-weak-pointer (list 1))))
+    (check (miser-ext:weak-pointer-p pointer))
+    (check (equal (miser-ext:weak-pointer-value pointer) '(1)))
+    (check (handler-case (progn (miser-ext:weak-pointer-value #(first second)) nil)
+             (type-error () t)))
+    ;; Weak objects have their own types and classes.
+    (check (eq (type-of pointer) 'miser-ext:weak-pointer))
+    (check (typep pointer 'miser-ext:weak-pointer))
+    (check (eq (class-of pointer) (find-class 'miser-ext:weak-pointer)))
+    (check (not (typep pointer 'miser-ext:weak-vector)))
+    (check (equal (multiple-value-list (subtypep 'miser-ext:weak-pointer 'standard-object))
+                  '(nil t))))
+  (let ((vector (miser-ext:make-weak-vector 2)))
+    (setf (miser-ext:weak-vector-ref vector 0) 'kept)
+    (check (eq (miser-ext:weak-vector-ref vector 0) 'kept))
+    (check (handler-case (progn (miser-ext:weak-vector-ref (list 1) 0) nil) (type-error () t)))
+    (check (handler-case (progn (miser-ext:weak-vector-ref vector 2) nil) (type-error () t)))
+    (check (= (miser-ext:weak-vector-length vector) 2))
+    (check (handler-case (progn (miser-ext:weak-vector-length #(1 2)) nil) (type-error () t)))
+    (check (eq (type-of vector) 'miser-ext:weak-vector))
+    (check (typep vector 'miser-ext:weak-vector))
+    (check (not (typep vector 'vector)))
+    (check (eq (class-of vector) (find-class 'miser-ext:weak-vector))))
+  (let ((table (make-hash-table :test 'eq :weakness ':key))
+        (key (list 'kept)))
+    (setf (gethash key table) 1)
+    (dotimes (i 20)
+      (setf (gethash (list i) table) i))
+    (miser-internal/kernel/primitives:%gc nil)
+    (check (= (gethash key table) 1))
+    (check (<= 1 (hash-table-count table) 21))))
+
+(defun register-garbage (box)
+  (miser-ext:finalize (list 1 2 3) (lambda () (setf (car box) ':finalized)))
+  nil)
+
+(deftest finalizers
+  (let ((box (list nil)))
+    (register-garbage box)
+    (miser-ext:gc)
+    (check (eq (car box) ':finalized))))
+
+(deftest bytes-consed
+  ;; The count grows with allocation and does not fall when garbage is collected.
+  (let ((before (miser-ext:get-bytes-consed)))
+    (check (typep before '(integer 0)))
+    (check (plusp (length (make-array 100000))))
+    (miser-ext:gc)
+    (check (>= (miser-ext:get-bytes-consed) (+ before 800000)))))

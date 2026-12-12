@@ -1,0 +1,9 @@
+/build/
+*.tape
+*.obj
+*.o
+*.exe
+*.pdb
+*.ilk
+miser-test.mir
+miser-test-dir/

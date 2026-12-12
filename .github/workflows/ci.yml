@@ -1,0 +1,261 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch makes older runs moot; the ANSI step alone
+# takes about half an hour.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The release world, which every platform runs (docs/design.md section
+  # 12.1), for the jobs that make and test executables without SBCL.
+  world:
+    name: Release world
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SBCL
+        run: sudo apt-get update && sudo apt-get install -y sbcl
+      - name: Build the release world
+        run: make release-world
+      - uses: actions/upload-artifact@v4
+        with:
+          name: world
+          path: build/miser.mir
+          retention-days: 3
+
+  posix:
+    name: ${{ matrix.os }} ${{ matrix.cc }}${{ matrix.static && ' static' || '' }}${{ matrix.ffi && ' libffi' || '' }}
+    needs: world
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, cc: gcc, vm: linux-x86-64 }
+          - { os: ubuntu-latest, cc: gcc, ffi: true }
+          - { os: ubuntu-latest, cc: clang }
+          - { os: ubuntu-latest, cc: musl-gcc, static: true }
+          - { os: ubuntu-24.04-arm, cc: gcc, vm: linux-arm64 }
+          - { os: macos-latest, cc: clang, vm: macos-arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl
+        if: matrix.cc == 'musl-gcc'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install libffi
+        if: matrix.ffi
+        run: sudo apt-get update && sudo apt-get install -y libffi-dev
+      - name: Build and test
+        run: make test CC=${{ matrix.cc }} ${{ matrix.static && 'LDFLAGS=-static' || '' }} ${{ matrix.ffi && 'FFI=1' || '' }}
+      - name: C runtime baseline
+        run: make rss-baseline CC=${{ matrix.cc }} ${{ matrix.static && 'LDFLAGS=-static' || '' }} ${{ matrix.ffi && 'FFI=1' || '' }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: world
+          path: build
+      - name: The miser executable and a saved executable
+        run: sh tools/check-executables.sh
+      - name: Code signatures
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --strict --verbose=2 build/miser build/hello
+          codesign --display --verbose=2 build/hello
+          cp build/hello build/hello-resigned
+          codesign --force --sign - build/hello-resigned
+          codesign --verify --strict build/hello-resigned
+          test "$(./build/hello-resigned)" = "Hello, world!"
+      - name: Stripped executables
+        if: runner.os == 'Linux'
+        run: |
+          cp build/miser build/miser-stripped
+          cp build/hello build/hello-stripped
+          # The notes parse, with no warning, before and after stripping.
+          test -z "$(readelf -n build/hello 2>&1 >/dev/null)"
+          strip build/miser-stripped build/hello-stripped
+          test -z "$(readelf -n build/hello-stripped 2>&1 >/dev/null)"
+          test "$(./build/hello-stripped)" = "Hello, world!"
+          test "$(printf '(* 6 7)\n' | ./build/miser-stripped)" = 42
+          ls -l build/miser-stripped build/hello-stripped
+          sudo apt-get update -qq && sudo apt-get install -y -qq elfutils
+          cp build/hello build/hello-eu-stripped
+          eu-strip build/hello-eu-stripped
+          test -z "$(readelf -n build/hello-eu-stripped 2>&1 >/dev/null)"
+          test "$(./build/hello-eu-stripped)" = "Hello, world!"
+      - uses: actions/upload-artifact@v4
+        if: matrix.vm
+        with:
+          name: vm-${{ matrix.vm }}
+          path: build/miser-vm
+          retention-days: 3
+
+  windows:
+    name: ${{ matrix.os }} ${{ matrix.tool }}
+    needs: world
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, tool: msvc, vm: windows-x86-64 }
+          - { os: windows-latest, tool: clang-cl }
+          - { os: windows-11-arm, tool: msvc, vm: windows-arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        shell: cmd
+        run: build.bat ${{ matrix.tool }} test
+      - uses: actions/download-artifact@v4
+        with:
+          name: world
+          path: build
+      - name: The miser executable and a saved executable
+        shell: bash
+        run: sh tools/check-executables.sh
+      - name: Authenticode signatures
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Miser CI" -CertStoreLocation Cert:\CurrentUser\My
+          # Trust the certificate on this runner only, so that its signatures verify.
+          $root = New-Object System.Security.Cryptography.X509Certificates.X509Store 'Root', 'LocalMachine'
+          $root.Open('ReadWrite')
+          $root.Add($cert)
+          $root.Close()
+          foreach ($file in 'miser', 'hello') {
+            Copy-Item "build\$file.exe" "build\$file-signed.exe"
+            $signing = Set-AuthenticodeSignature -FilePath "build\$file-signed.exe" -Certificate $cert -HashAlgorithm SHA256
+            if ($signing.Status -ne 'Valid') { throw "$file was not signed: $($signing.StatusMessage)" }
+            $signature = Get-AuthenticodeSignature "build\$file-signed.exe"
+            if ($signature.Status -ne 'Valid') { throw "$file's signature is not valid: $($signature.StatusMessage)" }
+            if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+              throw "$file was signed by $($signature.SignerCertificate.Subject), not $($cert.Subject)"
+            }
+          }
+          if (((& build\hello-signed.exe) -join '').Trim() -ne 'Hello, world!') { throw 'the signed hello failed' }
+          if ((('(* 6 7)' | & build\miser-signed.exe) -join '').Trim() -ne '42') { throw 'the signed miser failed' }
+      - uses: actions/upload-artifact@v4
+        if: matrix.vm
+        with:
+          name: vm-${{ matrix.vm }}
+          path: build/miser-vm.exe
+          retention-days: 3
+
+  # Each platform saves an executable for every platform, from its bare VM.
+  cross-save:
+    name: Save executables on ${{ matrix.os }}
+    needs: [posix, windows]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: build
+          pattern: '{world,vm-*}'
+      - name: Save an executable for every platform
+        shell: bash
+        run: sh tools/check-executables.sh cross "${{ runner.os }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saved-on-${{ runner.os }}
+          path: build/saved/
+          retention-days: 3
+
+  cross-run:
+    name: Run saved executables on ${{ matrix.os }}
+    needs: cross-save
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, vm: linux-x86-64 }
+          - { os: ubuntu-24.04-arm, vm: linux-arm64 }
+          - { os: macos-latest, vm: macos-arm64 }
+          - { os: windows-latest, vm: windows-x86-64 }
+          - { os: windows-11-arm, vm: windows-arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: build/saved
+          pattern: saved-on-*
+          merge-multiple: true
+      - name: Run what each platform saved for this one
+        shell: bash
+        run: sh tools/check-executables.sh run "${{ matrix.vm }}"
+
+  lisp:
+    name: Lisp checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SBCL
+        run: sudo apt-get update && sudo apt-get install -y sbcl
+      - name: Generated headers are up to date
+        run: make check-headers
+      - name: Cross-compiler tests
+        run: make test-xc
+      - name: Library tests in the host
+        run: make test-host
+      - name: LOOP, FORMAT, and pretty-printer tests
+        run: make test-loop test-format test-pprint
+      - name: Boot the cold world
+        run: |
+          make world build/miser-vm
+          ./build/miser-vm build/cold.mir
+      - name: SBCL and Clozure CL produce identical tapes and cold worlds
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o ccl.tar.gz https://github.com/Clozure/ccl/releases/download/v1.13/ccl-1.13-linuxx86.tar.gz
+          echo '70069ee74c6f0685df83eb6224ce22f3e7919e17b233476c784e440d60e26bf1  ccl.tar.gz' | sha256sum -c -
+          tar -xzf ccl.tar.gz ccl/lx86cl64 ccl/lx86cl64.image
+          cd "$GITHUB_WORKSPACE"
+          mv build/xc build/xc-sbcl
+          mv build/cold.mir build/sbcl.mir
+          "$RUNNER_TEMP/ccl/lx86cl64" --no-init --batch --load tools/build-world.lisp --eval '(quit)'
+          diff -qr build/xc-sbcl build/xc
+          cmp build/sbcl.mir build/cold.mir
+      - name: Restart the release world
+        run: |
+          make release
+          test "$(printf '(progn (defun square (x) (* x x)) (+ (square 6) 6))\n' | ./build/miser)" = 42
+          test "$(printf '(+ 1 2)\n' | ./build/miser-vm build/miser.mir)" = 3
+      - name: Lisp tests on the VM
+        run: make test-lisp
+      - name: Stripped worlds and executables
+        run: make test-stripping
+      - name: Self-hosting, stages 1, 2, and 3 identical
+        run: make self-host
+      - name: ANSI conformance (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 45
+        run: make ansi-test
+      - name: ANSI conformance summary
+        if: always()
+        continue-on-error: true
+        run: |
+          if test -f build/ansi-test-summary.md; then
+            cat build/ansi-test-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::ANSI conformance report unavailable; see the conformance step."
+            echo "ANSI conformance report unavailable; see the conformance step." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: ANSI conformance logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ansi-conformance
+          path: |
+            build/ansi-test-summary.md
+            build/ansi-test-results.tsv
+            build/ansi-test-results/
+          retention-days: 7

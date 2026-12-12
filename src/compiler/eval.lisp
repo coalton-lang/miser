@@ -1,0 +1,160 @@
+(defpackage #:miser-internal/compiler/eval
+  (:use #:cl)
+  (:local-nicknames (#:ir #:miser-internal/compiler/ir)
+                    (#:env #:miser-internal/compiler/env)
+                    (#:convert #:miser-internal/compiler/convert)
+                    (#:compile-file #:miser-internal/compiler/compile-file)
+                    (#:assemble #:miser-internal/compiler/assemble)
+                    (#:load #:miser-internal/compiler/load))
+  (:documentation
+   "EVAL and COMPILE.
+
+There is no interpreter: EVAL compiles. Like a top-level form, a form given
+to EVAL has the bodies of PROGN, LOCALLY, MACROLET, SYMBOL-MACROLET, and
+EVAL-WHEN forms processed one form at a time, so that a macro that one form
+defines is defined before the next is expanded. Constants, variables, and
+calls of global functions whose arguments are constants or variables are
+evaluated without compiling, once it is clear that no symbol among them is a
+symbol macro. Other forms are compiled as COMPILE compiles and then called.
+
+COMPILE compiles a lambda expression in memory. Literal objects are used as
+they are, and LOAD-TIME-VALUE forms are evaluated at compile time.
+
+The compiler represents templates, value cells, and function cells by host
+objects, which work in the cross-compiler too; Miser's own objects are made
+from them only here, when compiled code is about to run. EVAL and COMPILE are
+therefore Miser's only; the cross-compiler uses the host's."))
+
+(in-package #:miser-internal/compiler/eval)
+
+(defun %symbol-macro-p (symbol environment)
+  "True if SYMBOL is a symbol macro in ENVIRONMENT."
+  (nth-value 1 (macroexpand-1 symbol environment)))
+
+(defun %simple-argument-p (form environment)
+  "True if FORM is a constant or a variable that is not a symbol macro."
+  (cond ((symbolp form) (not (%symbol-macro-p form environment)))
+        ((consp form) (eq (first form) 'quote))
+        (t t)))
+
+(defun %simple-call-p (form environment)
+  "True if FORM, a macroexpanded compound form, is a call of a global function
+with constant and variable arguments."
+  (and (symbolp (first form))
+       (not (special-operator-p (first form)))
+       (fboundp (first form))
+       (every (lambda (argument) (%simple-argument-p argument environment)) (rest form))))
+
+(defun %eval-forms (forms environment)
+  "Evaluate FORMS in order and return the values of the last, or NIL."
+  (cond ((null forms) nil)
+        ((null (rest forms)) (%eval (first forms) environment))
+        (t (%eval (first forms) environment)
+           (%eval-forms (rest forms) environment))))
+
+(defun %eval-body (body environment)
+  (multiple-value-bind (declarations forms) (convert:parse-body body)
+    (%eval-forms forms (convert:add-declarations environment declarations))))
+
+(defun %eval (form environment)
+  "Evaluate FORM in ENVIRONMENT, which binds only macros and symbol macros."
+  (let ((form (macroexpand form environment)))
+    (cond ((symbolp form) (symbol-value form))
+          ((atom form) form)
+          (t (case (first form)
+               ((quote) (convert:quoted-object form))
+               ((progn) (%eval-forms (rest form) environment))
+               ((locally) (%eval-body (rest form) environment))
+               ((macrolet)
+                (%eval-body (cddr form) (convert:macrolet-environment (second form) environment)))
+               ((symbol-macrolet)
+                (%eval-body (cddr form)
+                            (convert:symbol-macrolet-environment (second form) (cddr form)
+                                                                 environment)))
+               ((eval-when)
+                (cond ((intersection (second form) '(:execute eval))
+                       (%eval-forms (cddr form) environment))
+                      (t nil)))
+               (otherwise
+                (compile-file:note-inline-definition form environment)
+                (cond ((%simple-call-p form environment)
+                       (apply (first form) (mapcar (lambda (argument) (%eval argument environment))
+                                                   (rest form))))
+                      (t (%call-compiled form environment)))))))))
+
+#-miser-xc-host
+(defun %materialize (object table)
+  "Return the object of Miser that OBJECT, a constant as the compiler represents
+it, stands for: a template, value cell, or function cell for the compiler's,
+the string of a cold string, and OBJECT itself otherwise. TABLE holds the
+templates and cells already made, so that sharing and cycles survive."
+  (cond ((assemble:template-p object)
+         (or (gethash object table)
+             (let* ((constants (assemble:template-constants object))
+                    (template (load:miser-object ':template (assemble:template-name object)
+                                                 (assemble:template-frame-size object)
+                                                 (make-array (length constants)
+                                                             :initial-element nil)
+                                                 (assemble:template-bytecode object)
+                                                 (assemble:template-debug-info object))))
+               (setf (gethash object table) template)
+               (dotimes (index (length constants) template)
+                 (load:miser-object ':patch template (1+ index)
+                                    (%materialize (svref constants index) table))))))
+        ((ir:cell-p object)
+         (or (gethash object table)
+             (let ((cell (setf (gethash object table) (load:miser-object ':cell nil))))
+               (load:miser-object ':patch cell 0 (%materialize (ir:cell-value object) table))
+               cell)))
+        ((ir:function-cell-p object)
+         (load:miser-object ':function-cell (ir:function-cell-name object)))
+        ((ir:cold-string-p object) (ir:cold-string-text object))
+        (t object)))
+
+#-miser-xc-host
+(defun %function (template)
+  "Return the function of TEMPLATE, as the compiler represents it."
+  (%materialize template (make-hash-table :test 'eq)))
+
+#-miser-xc-host
+(defun %call-compiled (form environment)
+  "Compile FORM in ENVIRONMENT, as COMPILE does, and call it."
+  (let ((convert:*load-time-value-hook* 'compile-file:compile-time-value))
+    (funcall (%function (compile-file:template nil '() (list form) environment)))))
+
+#-miser-xc-host
+(setq env:*evaluator* '%eval)
+
+#-miser-xc-host
+(defun eval (form)
+  "Evaluate FORM in the null lexical environment and the current dynamic
+environment."
+  (%eval form nil))
+
+#-miser-xc-host
+(defun compile (name &optional definition)
+  "Compile DEFINITION, a lambda expression or a function, or else the definition
+of NAME, and make the function NAME's definition if NAME is not NIL. Return
+NAME, or the function if NAME is NIL, whether there were warnings, and whether
+there were warnings other than style warnings. Compiling is a compilation
+unit, unless one is in progress, in which NAME counts as defined."
+  (let* ((warnings-p nil)
+         (failure-p nil)
+         (macrop (and name (symbolp name) (macro-function name)))
+         (function
+           (handler-bind ((warning (lambda (condition)
+                                     (setf warnings-p t)
+                                     (unless (typep condition 'style-warning)
+                                       (setf failure-p t)))))
+             (compile-file:call-with-compilation-unit
+              (lambda ()
+                (unless macrop
+                  (convert:note-function-definition name))
+                (cond ((functionp definition) definition)
+                      (definition (%function (compile-file:compile-template definition name)))
+                      (macrop (macro-function name))
+                      (t (fdefinition name))))))))
+    (cond ((null name) nil)
+          (macrop (setf (macro-function name) function))
+          (t (setf (fdefinition name) function)))
+    (values (or name function) warnings-p failure-p)))
