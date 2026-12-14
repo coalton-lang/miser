@@ -503,6 +503,17 @@ index 3a03de5e..c6a06563 100644
     (error "Don't know from which package this lisp supplies the local-package-nicknames API.")
     #:remove-package-local-nickname #:package-local-nicknames #:add-package-local-nickname)
    (:export
+diff --git a/uiop/pathname.lisp b/uiop/pathname.lisp
+index e69f557d..5b9be4f6 100644
+--- a/uiop/pathname.lisp
++++ b/uiop/pathname.lisp
+@@ -92,5 +92,5 @@
+   ;; This will be :unspecific if supported, or NIL if not.
+   (defparameter *unspecific-pathname-type*
+-    #+(or abcl allegro clozure cmucl lispworks sbcl scl) :unspecific
++    #+(or abcl allegro clozure cmucl lispworks miser sbcl scl) :unspecific
+     #+(or genera clasp clisp ecl mkcl gcl xcl #|These haven't been tested:|# cormanlisp mcl mezzano) nil
+     "Unspecific type component to use with the underlying implementation's MAKE-PATHNAME")
 diff --git a/uiop/run-program.lisp b/uiop/run-program.lisp
 index ff0f87dc..1a9e0135 100644
 --- a/uiop/run-program.lisp

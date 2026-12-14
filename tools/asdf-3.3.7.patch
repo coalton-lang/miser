@@ -76,6 +76,11 @@
 +      #+miser (setf (miser-sys:current-directory) x)
 +      #-(or abcl allegro clasp clisp clozure cmucl cormanlisp ecl gcl genera lispworks miser mkcl sbcl scl xcl)
        (not-implemented-error 'chdir))))
+@@ -2560,3 +2570,3 @@
+   (defparameter *unspecific-pathname-type*
+-    #+(or abcl allegro clozure cmucl lispworks sbcl scl) :unspecific
++    #+(or abcl allegro clozure cmucl lispworks miser sbcl scl) :unspecific
+     #+(or genera clasp clisp ecl mkcl gcl xcl #|These haven't been tested:|# cormanlisp mcl mezzano) nil
 @@ -3266,3 +3276,4 @@ you need to still be able to use compile-op on that lisp file."))
          #+sbcl (sb-ext:native-namestring p)
 -        #-(or clozure cmucl sbcl scl)
