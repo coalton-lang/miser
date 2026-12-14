@@ -4,7 +4,7 @@
   (:import-from #:miser-internal/clos/syntax #:next-method-call #:define-short
                 #:define-long #:group-methods #:effective-arguments #:effective-option-form)
   (:local-nicknames (#:mop #:miser-mop))
-  (:export #:combination-for #:effective-form #:effective-function #:invoke-method
+  (:export #:combination-for #:effective-form #:effective-function #:cached-effective-function #:invoke-method
            #:lowers-without-compiler-p)
   (:documentation "Method combination and the precompiled effective-method closure templates."))
 
@@ -173,14 +173,18 @@ forms that only the compiler can lower."
            method))
         (t designator)))
 
-(defun %call-template (gf form)
+(defun %call-template (gf form &optional fixed-context)
   ;; A method's code is fixed once the method belongs to a generic function.
   (let* ((method (%method-object (second form) gf))
          (next (mapcar (lambda (m) (%method-object m gf)) (third form)))
          (code (m-code method)))
-    (if (consp code)
-        (let ((entry (car code))) (lambda (args context) (funcall entry args next method context)))
-        (lambda (args context) (declare (ignore context)) (funcall code args next)))))
+    (cond ((consp code)
+           (let ((entry (car code)))
+             (if fixed-context
+                 (lambda (args) (funcall entry args next method fixed-context))
+                 (lambda (args context) (funcall entry args next method context)))))
+          (fixed-context (lambda (args) (funcall code args next)))
+          (t (lambda (args context) (declare (ignore context)) (funcall code args next))))))
 
 (defun %sequence-template (op fs)
   (lambda (args context)
@@ -227,3 +231,10 @@ forms that only the compiler can lower."
   "Lower FORM to a function of the argument list and its fixed applicability context."
   (cond (options (%compiled-effective (effective-option-form gf form options) gf))
         (t (or (%template form gf) (%compiled-effective form gf)))))
+
+(defun cached-effective-function (form gf options context)
+  "Close over CONTEXT in the call itself when FORM is just a CALL-METHOD."
+  (if (and (null options) (consp form) (eq (car form) 'call-method))
+      (%call-template gf form context)
+      (let ((fn (effective-function form gf options)))
+        (lambda (args) (funcall fn args context)))))
