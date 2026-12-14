@@ -577,6 +577,18 @@
       (check (eq *package* (funcall reader condition)))
       (check (handler-case (progn (funcall reader condition nil) nil) (program-error () t)))))
 
+  (deftest unspecialized-dispatch
+    (defgeneric middle-pair (a b c d))
+    (defmethod middle-pair (a b c d) (declare (ignore a d)) (values b c))
+    (check (equal '(1 2) (multiple-value-list (middle-pair nil 1 2 nil))))
+    (check (equal '(a b) (multiple-value-list (middle-pair 1 'a 'b 2))))
+    (check (handler-case (progn (funcall #'middle-pair 1 2 3) nil) (program-error () t)))
+    (let ((method (defmethod middle-pair (a (b integer) c d)
+                    (declare (ignore a d)) (values c b))))
+      (check (equal '(2 1) (multiple-value-list (middle-pair nil 1 2 nil))))
+      (remove-method #'middle-pair method)
+      (check (equal '(1 2) (multiple-value-list (middle-pair nil 1 2 nil))))))
+
   (deftest generic-keyword-arguments
     (defgeneric keyed (x &key common))
     (defmethod keyed (x &key common inherited) (list common inherited))
