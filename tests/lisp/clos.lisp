@@ -310,7 +310,7 @@
     (defclass watched-class (standard-class) ((stamp :initform 'ready :reader meta-stamp)))
     (defmethod mop:validate-superclass ((class watched-class) (super standard-class))
       (declare (ignore class super)) t)
-    (defclass watched () ((note :initarg :note)) (:metaclass watched-class))
+    (defclass watched () ((note :initarg :note :initform 'initial)) (:metaclass watched-class))
     (check (eq 'ready (meta-stamp (find-class 'watched))))
     (let ((object (make-instance 'watched :note 4)))
       (check (= 4 (%note object)))
@@ -330,6 +330,8 @@
       (let ((method (defmethod mop:slot-boundp-using-class :around ((class watched-class) object slot)
                       (declare (ignore class object slot)) nil)))
         (check (not (%note-boundp object)))
+        (shared-initialize object t)
+        (check (eq 'initial (%note object)))
         (remove-method #'mop:slot-boundp-using-class method)
         (check (%note-boundp object)))))
 
@@ -598,6 +600,15 @@
       (shared-initialize object t :unknown 1 :value 2)
       (check (= 2 (slot-value object 'value)))))
 
+  (deftest initform-changes-class
+    (defclass after-init () (padding value))
+    (let ((object nil))
+      (defclass before-init () ((value :initform (progn (change-class object 'after-init) 42))))
+      (setf object (allocate-instance (find-class 'before-init)))
+      (shared-initialize object t)
+      (check (= 42 (slot-value object 'value)))
+      (check (not (slot-boundp object 'padding)))))
+
   (deftest initargs-follow-initialization-methods
     ;; MAKE-INSTANCE accepts the keyword parameters of an INITIALIZE-INSTANCE
     ;; method from when it is added until it is removed.
@@ -655,7 +666,7 @@
       (let ((class (find-class 'noted)))
         (check (equal '(old new) (slot-value class 'notes)))
         (check (equal '(blue green) (slot-value (first (mop:class-direct-slots class)) 'notes)))
-        (check (= 9 (slot-value (make-instance 'noted :second 9) 'value))))
+        (check (= 9 (slot-value (make-instance 'noted :second 9 :first 8) 'value))))
       (dolist (form '((defclass noted () () (:documentation "a") (:documentation "b"))
                       (defclass noted () () (:default-initargs x nil x t))
                       (defclass noted () ((x :initform nil :initform nil)))
