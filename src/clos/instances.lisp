@@ -226,6 +226,7 @@ or CLASS's own class changes."
 
 (defun start-instance (name keys cache)
   "Return a fresh instance, its slots and the positions for KEYS, or NIL to call MAKE-INSTANCE."
+  (declare (inline allocate-slots raw-instance))
   (let ((plan (car cache)))
     (cond ((and plan (eql (constructor-epoch plan) *constructor-epoch*)
                 (eql (constructor-slot-epoch plan) *slot-epoch*))
