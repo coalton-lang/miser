@@ -370,8 +370,10 @@ A world file, `.mir` by convention, holds an image. It starts with
 `IMAGE-HEADER-WORDS` little-endian words, whose fields are listed in
 `*image-header*`. The object segment is mapped at the
 preferred base, and the cons segment at the preferred base plus
-`conses-offset`. Both offsets and the preferred base are multiples of
-`SEGMENT-ALIGNMENT`. Tagged words in the segments and the roots are valid
+`conses-offset`. The preferred base and the object segment's file offset are
+multiples of `SEGMENT-ALIGNMENT`. Both segments share one mapping, so the cons
+segment need only start on a fresh `CARD-BYTES` boundary.
+Tagged words in the segments and the roots are valid
 when the image is mapped at the preferred base; if it is mapped elsewhere,
 the loader adds the difference to every word that `layout.lisp` marks as
 tagged (or weak) and that points into the image.
@@ -428,7 +430,7 @@ program (`src/ext/executables.lisp` writes them):
 | Format | Where the image and trailer are | Signing and stripping |
 |---|---|---|
 | PE (Windows) | The overlay after the last section; the file is a multiple of 8 bytes long | Authenticode appends the certificate table right after the trailer. The VM's own certificate table is dropped, and the checksum computed again |
-| ELF (Linux) | The SHT_NOTE section `.note.miser`, named `Miser`, aligned to 8 bytes as notes are, at a multiple of `SEGMENT-ALIGNMENT` in the file, whose first 64 KB hold the note's header; the trailer ends it | GNU `strip` and `eu-strip` keep notes, but can move the section to another multiple of 8 bytes, and then the VM reads the image into memory rather than map it |
+| ELF (Linux) | The 8-byte-aligned SHT_NOTE section `.note.miser`, named `Miser`, with padding after the note header and name to align the image; the trailer ends it | GNU `strip` and `eu-strip` keep notes, but can move the section to another multiple of 8 bytes, and then the VM reads the image into memory rather than map it |
 | Mach-O (macOS) | Section `__miser` of segment `__MISER`, which the VM is linked with as a placeholder before `__LINKEDIT`; the trailer ends the section | `__LINKEDIT` and the offsets into it move as the segment grows or shrinks, and the program is signed ad hoc, as Apple's linker signs: a CodeDirectory of SHA-256 hashes of every 4 KB page before the signature, the last one partial. `codesign` can sign it again |
 | Other | After the VM, at the end of the file | None |
 

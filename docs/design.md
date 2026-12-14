@@ -569,8 +569,8 @@ flowchart TB
 ```
 
 A *world* is a file, `.mir` by convention, that holds an image: a 64-word
-header holding the roots, an object segment and a cons segment starting at
-multiples of 64 KB, an *object-start table*, and the
+header holding the roots, an object segment aligned to 64 KB, a cons segment
+starting on the next free 512-byte card, an *object-start table*, and the
 *cold section* (vm.md section 8). The VM maps the segments copy-on-write at
 the preferred base, `#x1000000000`, so processes share the pages until they
 write them, and untouched pages are never read. If that address is taken,
@@ -930,9 +930,9 @@ section 8):
   `signtool` or `osslsigncode` puts the certificate table right after it,
   where the VM looks. The template's signature is dropped and the checksum
   recomputed.
-- **Linux**: the image is in the SHT_NOTE section `.note.miser`, aligned to
-  64 KB, which `strip`, `eu-strip`, and distribution packaging keep; they
-  would drop appended bytes.
+- **Linux**: the image is aligned to 64 KB inside the 8-byte-aligned SHT_NOTE
+  section `.note.miser`. `strip`, `eu-strip`, and distribution packaging
+  keep notes but would drop appended bytes.
 - **macOS**: the VM is linked with a placeholder segment `__MISER` before
   `__LINKEDIT` (`-sectcreate`), which grows to hold the image, moving
   `__LINKEDIT` and the offsets into it. Apple's tools require `__LINKEDIT`

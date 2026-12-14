@@ -105,7 +105,7 @@
 #define MISER_LARGE_OBJECT_BYTES 8192
 /* Bytes of image covered by one card byte. */
 #define MISER_CARD_BYTES 512
-/* Alignment of image segments in the file and in memory. */
+/* Alignment of the image mapping in the file and in memory. */
 #define MISER_SEGMENT_ALIGNMENT 65536
 /* The first word of an image file: the bytes "MISERIMG" read as a little-endian word. */
 #define MISER_IMAGE_MAGIC UINT64_C(5137843367598836045)
@@ -1311,7 +1311,7 @@
 #define MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET 3
 /* Size of the object segment. */
 #define MISER_IMAGE_HEADER_OBJECTS_BYTES 4
-/* Offset of the cons segment from the preferred base, a multiple of SEGMENT-ALIGNMENT. */
+/* Offset of the cons segment from the preferred base, a multiple of CARD-BYTES. */
 #define MISER_IMAGE_HEADER_CONSES_OFFSET 5
 /* Size of the cons segment, which follows the object segment in the file at the same distance. */
 #define MISER_IMAGE_HEADER_CONSES_BYTES 6
