@@ -26,9 +26,9 @@
                 #:type-expand
                 #:expand-typep)
   (:import-from #:miser-internal/types/classes
+                #:*classp-hook*
                 #:*class-typep-hook*
                 #:symbol-class-typep
-                #:class-specifier-p
                 #:normalize-class-specifier
                 #:class-instance-typep
                 #:instance-type-of)
@@ -164,7 +164,8 @@ Return (values result-p handled-p)."
     (otherwise (values nil nil))))
 
 (defun target-typep (object type-specifier &optional environment)
-  "Test whether OBJECT is of type TYPE-SPECIFIER in Miser."
+  "True if OBJECT is of the type TYPE-SPECIFIER, whose type names are looked up
+in ENVIRONMENT."
   (when (%typep type-specifier ':symbol)
     (do ((plist (%object-ref type-specifier ':symbol ':plist) (cddr plist)))
         ((null plist))
@@ -180,8 +181,7 @@ Return (values result-p handled-p)."
                                 (miser-internal/kernel/defstruct:layout-includes-p actual layout)))))))
                (return nil))
               ((eq k 'miser-internal/types/deftype::%type-expander)
-               (return nil))))))
-  (when (symbolp type-specifier)
+               (return nil)))))
     (multiple-value-bind (res handled-p)
         (%atomic-typep object type-specifier)
       (when handled-p
@@ -191,8 +191,11 @@ Return (values result-p handled-p)."
         (error "Type specifier ~S is not permitted in TYPEP." type-specifier))
       (return-from target-typep
         (symbol-class-typep object type-specifier type-specifier environment))))
-  (let ((exp (type-expand type-specifier environment)))
-    (%check-typep-allowed exp type-specifier)
+  (let ((exp type-specifier))
+    ;; A class object can neither expand nor name a forbidden type.
+    (when (or (symbolp exp) (consp exp))
+      (setq exp (type-expand exp environment))
+      (%check-typep-allowed exp type-specifier))
     (cond ((symbolp exp)
            (multiple-value-bind (res handled-p)
                (%atomic-typep object exp)
@@ -290,7 +293,7 @@ Return (values result-p handled-p)."
                          (%dims-subsumes-p pattern obj-dims)))))
                (otherwise
                 (error "Unknown compound type specifier ~S." exp)))))
-          ((class-specifier-p exp environment)
+          ((and *classp-hook* (funcall *classp-hook* exp))
            ;; An ordinary instance's class precedence list answers the question
            ;; directly. Other representations may need the named type's test.
            (when (and *class-typep-hook* (eq (%type-code object) +widetag-standard-instance+))
@@ -541,11 +544,7 @@ a common sequence, character, or float type; otherwise return (values NIL NIL)."
 ;;;; Target CL functions
 
 (let ((install '%defun))
-  (funcall install 'typep
-    (lambda (object type-specifier &optional environment)
-      "True if OBJECT is of the type TYPE-SPECIFIER, whose type names are looked up
-in ENVIRONMENT."
-      (target-typep object type-specifier environment)))
+  (funcall install 'typep #'target-typep)
   (funcall install 'type-of
     (lambda (object)
       "Return a type specifier for a type of which OBJECT is an element."

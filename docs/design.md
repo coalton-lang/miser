@@ -809,12 +809,12 @@ that are not constant, and its compiler macro in `types/deftype.lisp`
 open-codes constant ones with the VM's type tests; that file is the only part
 of the type system in the cross-compiler (section 3.5 gives the caveat). The
 type system precedes CLOS, which it reaches through hooks that CLOS sets.
-For ordinary instances, TYPEP tests a class object directly against the
-class precedence list. For a quoted user class name the compiler gives each
-call its own cache. The first test looks up the class at run time; rebinding
-or removing the name invalidates the lookup, without affecting a test against
-the old class object. A derived type, structure layout, or condition definition
-on the symbol takes precedence over the cache.
+Class objects skip type expansion. For an ordinary instance, TYPEP looks for
+the class in the instance's class precedence list. Each call with a quoted
+user class name gets a cache. The first test looks up the class at run time;
+rebinding or removing the name invalidates the lookup, without affecting a
+test against the old class object. A derived type, structure layout, or
+condition definition on the symbol takes precedence over the cache.
 
 The cache remembers two wrappers for each answer. The position records the
 answer, so a thread can replace a wrapper in one store. The references are
