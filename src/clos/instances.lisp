@@ -196,17 +196,37 @@ or CLASS's own class changes."
       (apply #'initialize-instance object args)
       object)))
 
+(defun %slot-initarg (args keys)
+  "Return the tail of ARGS starting at the leftmost initarg in KEYS."
+  (cond ((null keys) nil)
+        ((cdr keys) (nth-value 2 (get-properties args keys)))
+        (t (do ((tail args (cddr tail))) ((null tail))
+             (when (eq (car tail) (car keys)) (return tail))))))
+
+(declaim (inline %direct-init-p))
+(defun %direct-init-p (instance wrapper epoch)
+  ;; An initform can change the class or install a slot access method.
+  (and (eq epoch *slot-epoch*) (eq wrapper (wrapper-of instance))
+       (c-fast-slots (class-of (wrapper-class wrapper)))))
+
 (defun shared-init (instance names args)
   "Apply supplied initargs to all slots and evaluate initforms for unbound slots in NAMES."
   (%check-initarg-list args)
-  (dolist (s (wrapper-slots (current-wrapper instance)))
-    (let ((name (s-name s))
-          (tail (do ((tail args (cddr tail))) ((null tail))
-                  (when (member (car tail) (s-initargs s)) (return tail)))))
-      (cond (tail (setf (slot-value instance name) (second tail)))
-            ((and (or (eq names t) (member name names))
-                  (s-initfunction s) (not (slot-boundp instance name)))
-             (setf (slot-value instance name) (funcall (s-initfunction s)))))))
+  (let* ((wrapper (current-wrapper instance))
+         (class (wrapper-class wrapper))
+         (epoch *slot-epoch*))
+    (dolist (s (wrapper-slots wrapper))
+      (let* ((tail (and args (%slot-initarg args (s-initargs s))))
+             (init (and names (not tail) (s-initfunction s))))
+        (when (or tail
+                  (and init (or (eq names t) (member (s-name s) names))
+                       (not (if (%direct-init-p instance wrapper epoch)
+                                (bound-slot-p class instance s)
+                                (slot-boundp instance (s-name s))))))
+          (let ((value (if tail (second tail) (funcall init))))
+            (if (%direct-init-p instance wrapper epoch)
+                (write-slot value class instance s)
+                (setf (slot-value instance (s-name s)) value)))))))
   instance)
 
 (defun change-standard (object class args)
