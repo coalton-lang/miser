@@ -570,17 +570,6 @@ of those that lost methods or dispatched on EQL specializers."
          (function (mop:compute-effective-method-function gf form options)))
     (lambda (args) (apply function args))))
 
-(defun %sole-method-code (form options)
-  "Return the two-argument function of the method that FORM, an effective method
-form with no OPTIONS, only calls, with no next methods, or NIL if it does more
-or the method's function needs its applicability context."
-  (when (and (null options) (consp form) (eq (first form) 'call-method)
-             (consp (rest form)) (null (cddr form)))
-    (let ((method (second form)))
-      (when (and (not (consp method)) (instance-of-p method 'method))
-        (let ((code (m-code method)))
-          (and (functionp code) code))))))
-
 (defun %effective (gf methods ground)
   (cond ((null methods) (lambda (args) (apply #'no-applicable-method gf args)))
         (t
@@ -590,10 +579,7 @@ or the method's function needs its applicability context."
            (let ((context (cons gf methods)))
              (%keyword-checker gf methods
                (if ground
-                   (let ((code (%sole-method-code form options)))
-                     (cond (code (lambda (args) (funcall code args nil)))
-                           (t (let ((fn (comb:effective-function form gf options)))
-                                (lambda (args) (funcall fn args context))))))
+                   (comb:cached-effective-function form gf options context)
                    (%custom-effective gf form options context))))))))
 
 (defun %miss (gf args)
