@@ -3,8 +3,9 @@
  * The test program is built from every file in src/vm/ except main.c,
  * plus every file in tests/vm/. Each test file defines test functions
  * returning 0 on success, and tests.def lists them. With the argument
- * "bench", it runs the benchmark in test_vm.c instead, and with "child",
- * the child process of test_os.c.
+ * "bench", it runs the benchmark in test_vm.c instead, with "child",
+ * the child process of test_os.c, and with "mapped", it checks that a
+ * saved executable's image loads without copying.
  */
 
 #include <stdio.h>
@@ -78,6 +79,20 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "child") == 0) {
         return os_test_child(argc, argv);
+    }
+    if (argc > 1 && strcmp(argv[1], "mapped") == 0) {
+        uint64_t start;
+        long fd;
+
+        CHECK(argc == 3);
+        vm_init();
+        fd = os_open(argv[2], MISER_OPEN_INPUT);
+        CHECK(fd >= 0 && image_embedded(fd, &start));
+        CHECK(image_load(fd, argv[2], start) == 0);
+        CHECK(os_close(fd) == 0);
+        CHECK(!vm.image.copied);
+        vm_free();
+        return 0;
     }
     for (i = 0; i < sizeof TESTS / sizeof TESTS[0]; i++) {
         int result = TESTS[i].run();
