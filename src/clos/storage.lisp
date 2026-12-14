@@ -77,6 +77,7 @@ records again as it needs them."
   (cond ((%callable-storage-p instance) (prim:%object-set instance ':funcallable-instance ':slots value))
         (t (prim:%object-set instance ':standard-instance ':slots value))))
 
+(declaim (inline allocate-slots raw-instance))
 (defun allocate-slots (size unbound)
   "Allocate a simple vector of SIZE slots, each holding UNBOUND."
   (prim:%primitive 'fill-vector (prim:%allocate-vector ':simple-vector size) unbound 0 size))
@@ -93,6 +94,8 @@ records again as it needs them."
            (prim:%object-set object ':standard-instance ':wrapper wrapper)
            (prim:%object-set object ':standard-instance ':slots slots)
            object))))
+
+(declaim (notinline allocate-slots raw-instance))
 
 (defun %require-callable-instance (instance)
   (unless (eq (instance-kind instance) ':funcallable)
