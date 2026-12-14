@@ -19,12 +19,14 @@
                 #:+widetag-u8-vector+
                 #:+widetag-weak-pointer+
                 #:+widetag-weak-vector+
+                #:+widetag-standard-instance+
                 #:+widetag-funcallable-instance+)
   (:import-from #:miser-internal/types/deftype
                 #:type-expander
                 #:type-expand
                 #:expand-typep)
   (:import-from #:miser-internal/types/classes
+                #:*class-typep-hook*
                 #:symbol-class-typep
                 #:class-specifier-p
                 #:normalize-class-specifier
@@ -289,6 +291,10 @@ Return (values result-p handled-p)."
                (otherwise
                 (error "Unknown compound type specifier ~S." exp)))))
           ((class-specifier-p exp environment)
+           ;; An ordinary instance's class precedence list answers the question
+           ;; directly. Other representations may need the named type's test.
+           (when (and *class-typep-hook* (eq (%type-code object) +widetag-standard-instance+))
+             (return-from target-typep (and (funcall *class-typep-hook* object exp) t)))
            (let ((norm (normalize-class-specifier exp environment)))
              (cond ((and (symbolp norm) (not (eq norm exp)))
                     (target-typep object norm environment))

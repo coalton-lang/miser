@@ -794,9 +794,12 @@ types), and SUBTYPEP is boolean algebra over them. TYPEP interprets types
 that are not constant, and its compiler macro in `types/deftype.lisp`
 open-codes constant ones with the VM's type tests; that file is the only part
 of the type system in the cross-compiler (section 3.5 gives the caveat). The
-type system precedes CLOS, which it reaches through hooks that CLOS sets, and
-it replaces the quick UPGRADED-ARRAY-ELEMENT-TYPE of `arrays/storage.lisp`
-with its own.
+type system precedes CLOS, which it reaches through hooks that CLOS sets.
+For ordinary instances, TYPEP tests a class object directly against the
+class precedence list. It looks up a class name at run time, so rebinding
+the name does not change the meaning of a test against the old class object.
+The type system replaces the quick UPGRADED-ARRAY-ELEMENT-TYPE of
+`arrays/storage.lisp` with its own.
 
 ## 9. Extensions and libraries
 
