@@ -228,7 +228,7 @@ Miser's own may keep it as the offset of a string record in the image's cold sec
   (unless (c-cpl class) (mop:finalize-inheritance class))
   (let ((wrapper (c-wrapper class)))
     (unless wrapper (error "Class ~S is not finalized." (c-name class)))
-    (raw-instance wrapper (make-array (wrapper-size wrapper) :initial-element *unbound*)
+    (raw-instance wrapper (allocate-slots (wrapper-size wrapper) *unbound*)
                   (subclassp (class-of class) (find-class 'mop:funcallable-standard-class)))))
 
 (defun current-wrapper (object)
@@ -248,7 +248,7 @@ Miser's own may keep it as the offset of a string record in the image's cold sec
            (new (wrapper-successor old)))
       (unless new (return))
       (let ((old-slots (raw-slots object))
-            (slots (make-array (wrapper-size new) :initial-element *unbound*))
+            (slots (allocate-slots (wrapper-size new) *unbound*))
             (added nil) (discarded nil) (plist nil))
         (dolist (slot (wrapper-slots new))
           (let ((name (s-name slot)) (to (s-location slot)))
