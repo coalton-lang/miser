@@ -136,7 +136,7 @@ room left for the others its body needs.")
     (line-bytes 128 "Size of a line within a heap block.")
     (large-object-bytes 8192 "Size from which an object gets its own allocation.")
     (card-bytes 512 "Bytes of image covered by one card byte.")
-    (segment-alignment 65536 "Alignment of image segments in the file and in memory.")
+    (segment-alignment 65536 "Alignment of the image mapping in the file and in memory.")
 
     ;; Image files (section 6.2).
     (image-magic #.(%little-endian-word "MISERIMG")
@@ -950,7 +950,7 @@ hash of the generated layout.h and opcodes.h.")
     (preferred-base "Address where the object segment is meant to be mapped.")
     (objects-file-offset "File offset of the object segment, a multiple of SEGMENT-ALIGNMENT.")
     (objects-bytes "Size of the object segment.")
-    (conses-offset "Offset of the cons segment from the preferred base, a multiple of SEGMENT-ALIGNMENT.")
+    (conses-offset "Offset of the cons segment from the preferred base, a multiple of CARD-BYTES.")
     (conses-bytes "Size of the cons segment, which follows the object segment in the file at the same distance.")
     (cards-file-offset
      "File offset of the object-start table: one little-endian u32 per CARD-BYTES of the object

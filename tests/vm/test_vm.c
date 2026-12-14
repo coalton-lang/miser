@@ -2268,6 +2268,7 @@ static int image_checks(void)
             CHECK(check_malformed(saved, n) == 0);
         }
         CHECK(load(IMAGE_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+        CHECK(vm.image.conses_offset == vm.image.starts_count * MISER_CARD_BYTES);
         th = &the_thread;
         kept_list = root();
         CHECK((vm.image.base == (char *)place) == !relocate);

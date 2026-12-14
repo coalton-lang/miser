@@ -15,8 +15,8 @@ format, so that the platform's tools can still sign, verify, and strip it:
                    any, is dropped and the checksum computed again.
   ELF (Linux)      The image is in an SHT_NOTE section, .note.miser, aligned
                    to 8 bytes as notes are, which strip keeps; the trailer
-                   ends it. The section starts at a multiple of
-                   SEGMENT-ALIGNMENT, but strip can move it, and then the
+                   ends it. The image within the note starts at a multiple
+                   of SEGMENT-ALIGNMENT, but strip can move it, and then the
                    VM reads the image rather than map it.
   Mach-O (macOS)   The image is in section __miser of segment __MISER, which
                    the VM is linked with, before __LINKEDIT; the segment
@@ -296,7 +296,7 @@ without its symbol table if STRIP-SYMBOLS is true."
                                    (cond (note 0)
                                          (t 1)))))
            (names-end (+ end (length new-names)))
-           (start (%round-up names-end +segment-alignment+))
+           (start (%round-up names-end 8))
            ;; The note's header, and its name, Miser, padded to 8 bytes, as a
            ;; note aligned to 8 bytes has them.
            (length (%payload-length start 24 world))
@@ -316,7 +316,6 @@ without its symbol table if STRIP-SYMBOLS is true."
       (%put header 4 4 +sht-note+)
       (%put header #x18 8 start)
       (%put header #x20 8 length)
-      ;; The image is placed at SEGMENT-ALIGNMENT by the section's offset.
       (%put header #x30 8 8)
       (cond (note (setf (nth note headers) header))
             (t (setq headers (append headers (list header)))))

@@ -476,7 +476,7 @@ static const char *read_header(long fd, uint64_t start, uint64_t *h, struct imag
     im->span = im->conses_bytes ? im->conses_offset + im->conses_bytes : im->objects_bytes;
     if (base % MISER_SEGMENT_ALIGNMENT || start % WORD_BYTES ||
         h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET] % MISER_SEGMENT_ALIGNMENT ||
-        im->conses_offset % MISER_SEGMENT_ALIGNMENT || im->objects_bytes % WORD_BYTES ||
+        im->conses_offset % MISER_CARD_BYTES || im->objects_bytes % WORD_BYTES ||
         im->conses_bytes % (2 * WORD_BYTES) || e->starts % 4 || !im->span ||
         (im->conses_bytes && im->conses_offset < im->objects_bytes) ||
         (im->conses_bytes && im->span < im->conses_offset) || base + im->span < base ||
@@ -1163,7 +1163,7 @@ static void write_image(void)
 {
     uint64_t h[MISER_IMAGE_HEADER_WORDS] = {0};
     uint64_t cards = (sv.objects_bytes + MISER_CARD_BYTES - 1) / MISER_CARD_BYTES;
-    uint64_t cards_offset = MISER_SEGMENT_ALIGNMENT + sv.conses_offset + sv.conses_bytes;
+    uint64_t cards_offset;
     uint32_t *starts = calloc((size_t)cards + 1, sizeof *starts);
     uint64_t at = 0, card = 0;
     size_t i;
@@ -1172,6 +1172,9 @@ static void write_image(void)
         sv.failed = 1;
         return;
     }
+    /* Both segments share a mapping, but scan_card handles only one kind per card. */
+    sv.conses_offset = cards * MISER_CARD_BYTES;
+    cards_offset = MISER_SEGMENT_ALIGNMENT + sv.conses_offset + sv.conses_bytes;
     h[MISER_IMAGE_HEADER_MAGIC] = MISER_IMAGE_MAGIC;
     h[MISER_IMAGE_HEADER_ABI] = MISER_ABI_FINGERPRINT;
     h[MISER_IMAGE_HEADER_PREFERRED_BASE] = sv.base;
@@ -1251,8 +1254,6 @@ long image_save(const char *path, value function, unsigned flags, uint64_t contr
             order(&sv.conses);
         }
     }
-    sv.conses_offset = (sv.objects_bytes + MISER_SEGMENT_ALIGNMENT - 1) / MISER_SEGMENT_ALIGNMENT *
-                       MISER_SEGMENT_ALIGNMENT;
     if (!sv.failed) {
         /* Write a new file and rename it, so that a failure leaves no
          * partial image, the file of a running image is not overwritten
