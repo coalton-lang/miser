@@ -140,6 +140,16 @@
     (check (matches "three"))
     (setf (find-class 'late-type) nil)))
 
+(deftest typep-without-a-wrapper
+  ;; Conditions share a representation, not a class.
+  (flet ((matches (x) (typep x 'warning-alias)))
+    (setf (find-class 'warning-alias) (find-class 'warning))
+    (let ((warning (make-condition 'warning)) (other (make-condition 'error)))
+      (dotimes (i 2)
+        (check (matches warning))
+        (check (not (matches other)))))
+    (setf (find-class 'warning-alias) nil)))
+
 (deftest subtypep-algebra
   (check (%check-sub 'fixnum 'integer t t))
   (check (%check-sub '(or fixnum bignum) 'integer t t))
@@ -532,7 +542,10 @@
   (multiple-value-bind (s c) (subtypep 'type-test-funcallable 'generic-function)
     (check (and (null s) c)))
   (let ((fi (make-instance 'type-test-funcallable :tag 'ok)))
-    (check (typep fi 'type-test-funcallable))
+    (flet ((matches (x) (typep x 'type-test-funcallable)))
+      (dotimes (i 2)
+        (check (matches fi))
+        (check (not (matches #'print-object)))))
     (check (typep fi 'function))
     (check (typep fi 'standard-object))
     (check (not (typep fi 'generic-function)))
