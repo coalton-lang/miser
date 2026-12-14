@@ -420,9 +420,10 @@ six hook variables (or REGISTER-CLASS-HOOKS):
                       (and obj-cc
                            (not (null (%memq sym (condition-class-precedence obj-cc)))))))
                    ((not (eq sym 'stream))
-                    (let ((resolved (%resolve-clos-class sym environment))
+                    ;; FIND-CLASS already returns a class or NIL.
+                    (let ((resolved (%find-clos-class sym environment))
                           (typep-fn *class-typep-hook*))
-                      (cond ((and resolved typep-fn (%clos-class-p resolved))
+                      (cond ((and resolved typep-fn)
                              (and (funcall typep-fn object resolved) t))
                             ((class-specifier-p sym environment)
                              (and (class-instance-typep object sym) t))
