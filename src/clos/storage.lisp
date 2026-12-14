@@ -3,7 +3,7 @@
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives) (#:st #:miser-internal/kernel/defstruct)
                     (#:mop #:miser-mop))
   (:export #:instance-kind #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:note-built-in-wrapper
-           #:forget-built-in-wrappers
+           #:forget-built-in-wrappers #:allocate-slots
            #:storage-class-name #:replace-wrapper #:replace-slots #:copy-callable-function)
   (:documentation "The CLOS boundary with the VM. No dispatch or class lookup here."))
 
@@ -75,6 +75,10 @@ records again as it needs them."
   "Replace the native slot-vector pointer of INSTANCE."
   (cond ((%callable-storage-p instance) (prim:%object-set instance ':funcallable-instance ':slots value))
         (t (prim:%object-set instance ':standard-instance ':slots value))))
+
+(defun allocate-slots (size unbound)
+  "Allocate a simple vector of SIZE slots, each holding UNBOUND."
+  (prim:%primitive 'fill-vector (prim:%allocate-vector ':simple-vector size) unbound 0 size))
 
 (defun raw-instance (wrapper slots callable)
   "Allocate a native instance with WRAPPER and SLOTS, optionally funcallable."
