@@ -24,6 +24,7 @@
    #:*class-typep-hook*
    #:*class-of-name-hook*
    #:register-class-hooks
+   #:class-type-name-p
    #:symbol-class-typep
    #:class-specifier-p
    #:normalize-class-specifier
@@ -169,6 +170,16 @@ six hook variables (or REGISTER-CLASS-HOOKS):
 (defun %find-condition-class (name)
   "Return the description of the condition type NAME, a symbol, or NIL."
   (%symbol-get name 'conditions::condition-class))
+
+(declaim (inline class-type-name-p))
+(defun class-type-name-p (name)
+  "True if NAME, a nonstandard type name, has no definition that takes
+precedence over a class. Most class names have no properties at all."
+  (do ((plist (%object-ref name ':symbol ':plist) (cddr plist)))
+      ((null plist) t)
+    (case (car plist)
+      ((defstruct::layout conditions::condition-class miser-internal/types/deftype::%type-expander)
+       (return nil)))))
 
 (defun %condition-instance-class (object)
   "Return the description of the type of OBJECT if it is a condition, or NIL."

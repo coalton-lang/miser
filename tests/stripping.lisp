@@ -131,7 +131,9 @@ signals."
   ;; condition types and the pretty printer's entries for classes go with their
   ;; names.
   (dotimes (i 3)
-    (check (eq (stripping-shaken::kind (make-instance 'stripping-shaken::used)) ':used)))
+    (let ((object (make-instance 'stripping-shaken::used)))
+      (check (typep object 'stripping-shaken::used))
+      (check (eq (stripping-shaken::kind object) ':used))))
   (check (= (length (miser-mop:generic-function-methods #'stripping-shaken::kind))
             (cond ((= *level* 3) 1)
                   (t 3))))
