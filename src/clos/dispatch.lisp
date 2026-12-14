@@ -646,6 +646,14 @@ of those that lost methods or dispatched on EQL specializers."
                  (%miss gf args))
              args)))
 
+(declaim (inline %dispatch-or-hit))
+(defun %dispatch-or-hit (gf profile cell args)
+  ;; Without specialized positions the sole possible entry is (NIL . function).
+  ;; Read the cell on every call: a method change can empty it.
+  (if profile
+      (%dispatch gf profile cell args)
+      (funcall (or (cdar cell) (%miss gf args)) args)))
+
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
   (let* ((ll (g-lambda-list gf)) (min (length (g-indices gf)))
@@ -659,7 +667,9 @@ of those that lost methods or dispatched on EQL specializers."
       (cond ((and (= min 1) (or (null max) (= max 1)))
              (lambda (&rest args)
                (unless (and args (or (null max) (null (cdr args)))) (count-error args))
-               (funcall (or (%single-key-hit (and profile (%key (car args) (cdar profile))) (car cell))
+               (funcall (or (if profile
+                                (%single-key-hit (%key (car args) (cdar profile)) (car cell))
+                                (cdar cell))
                             (%miss gf args))
                         args)))
             ((and (= min 2) (eql max 2) profile (null (cdr profile)))
@@ -671,11 +681,12 @@ of those that lost methods or dispatched on EQL specializers."
                           args))))
             ((and (eql max 2) (= min 2))
              (lambda (&rest args)
-               (if (and (cdr args) (null (cddr args))) (%dispatch gf profile cell args) (count-error args))))
+               (unless (and (cdr args) (null (cddr args))) (count-error args))
+               (%dispatch-or-hit gf profile cell args)))
             (t (lambda (&rest args)
                  (let ((n (length args)))
                    (unless (and (>= n min) (or (not max) (<= n max))) (count-error args)))
-                 (%dispatch gf profile cell args)))))))
+                 (%dispatch-or-hit gf profile cell args)))))))
 
 (defun discriminator (gf)
   "Build the standard discriminator and remember it for constructor eligibility."

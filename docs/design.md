@@ -762,14 +762,16 @@ of a system and everything it depends on.
 
 A generic function is a funcallable instance whose function, its
 *discriminator*, is a Lisp closure over the argument positions its methods
-specialize and a cache. A generic function of exactly one or two arguments
-gets a discriminator that checks their number without counting them. With
-one required argument and either no others or a rest argument, or with two
-arguments but only one specialized position, it looks up the single key
-itself. Each specialized argument's key is its class's
-wrapper, or the EQL specializer it matches. An instance's header holds its
-wrapper, a structure's layout keeps it once CLOS has looked the structure
-up, and a table keeps it by type code for other objects. A one-entry cache
+specialize and a cache. For exactly one or two arguments the discriminator
+checks arity without counting the arguments. If no position is specialized,
+it can call the sole cached effective method directly. If just one position
+is specialized, it looks up the key itself for fixed arities of one and two
+and for one required argument followed by a rest list.
+
+Each specialized argument's key is its class's wrapper or the EQL specializer
+it matches. An instance's header holds its wrapper, a structure's layout
+keeps it once CLOS has looked the structure up, and a table keeps it by type
+code for other objects. A one-entry cache
 is compared directly; a larger one is probed by a hash each wrapper carries,
 grows on demand up to 128 entries, and tail-calls the effective method on a
 hit. Adding or removing a method clears the cache, and redefining a class
