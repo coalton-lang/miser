@@ -5,6 +5,7 @@
 #   sh tools/check-executables.sh
 #       From build/miser-vm and build/miser.mir, make the miser executable,
 #       build/miser, check it, and save build/hello from it at level 3.
+#       Use build/miser-test to check that both images map without copying.
 #   sh tools/check-executables.sh cross HOST
 #       With the bare VMs that CI's jobs made, in build/vm-NAME/, and the
 #       world in build/world/, save a program for each platform into
@@ -50,10 +51,12 @@ case "${1-}" in
     "")
         ./build/miser-vm$exe build/miser.mir tools/build-executable.lisp \
             build/miser$exe build/miser.mir build/miser-vm$exe
+        ./build/miser-test$exe mapped build/miser$exe
         output ./build/miser$exe --version
         expect "$(printf '(* 6 7)\n' | output ./build/miser$exe)" 42
         expect "$(printf '(+ 1 2)\n' | output ./build/miser$exe build/miser.mir)" 3
         save_hello ./build/miser$exe build/hello$exe "Hello, world!"
+        ./build/miser-test$exe mapped build/hello$exe
         expect "$(output ./build/hello$exe)" "Hello, world!"
         line="| $(uname -s) $(uname -m) | $(size build/miser-vm$exe) | $(size build/miser$exe) | $(size build/hello$exe) |"
         echo "$line"
