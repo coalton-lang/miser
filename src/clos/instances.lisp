@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/clos/instances
   (:use #:cl #:miser-internal/clos/metaobjects #:miser-internal/clos/storage)
-  (:import-from #:miser-internal/clos/syntax #:cached-slot-value #:clos-program-error)
+  (:import-from #:miser-internal/clos/syntax #:cached-slot-value #:cached-slot-boundp #:clos-program-error)
   (:local-nicknames (#:mop #:miser-mop) (#:dispatch #:miser-internal/clos/dispatch)
                     (#:struct #:miser-internal/clos/structures))
   (:export #:read-slot #:write-slot #:bound-slot-p #:unbind-slot #:cached-slot-value
@@ -44,41 +44,55 @@
     (if (eq value *unbound*) (values (slot-unbound class instance (s-name slot))) value)))
 
 (defun %slot (wrapper name)
-  (find name (wrapper-slots wrapper) :key 's-name))
+  (dolist (slot (wrapper-slots wrapper))
+    (when (eq name (s-name slot)) (return slot))))
 
-(declaim (inline %cached-location))
-(defun %cached-location (object cache)
-  ;; The slot location that CACHE remembers for OBJECT's wrapper, if still valid.
-  (let ((entry (car cache)))
-    (and entry (eq (car entry) (wrapper-of object)) (eq (cadr entry) *slot-epoch*) (cddr entry))))
+(defun %cache-location (object name cache)
+  ;; Resolve a miss once, including migration, before using the location.
+  (when (instance-kind object)
+    (let* ((epoch *slot-epoch*)
+           (wrapper (current-wrapper object))
+           (slot (and (c-fast-slots (class-of (wrapper-class wrapper))) (%slot wrapper name))))
+      (when (and slot (eq (s-allocation slot) ':instance) (not (wrapper-successor wrapper)))
+        (let ((location (s-location slot)))
+          ;; Keep the previous entry for alternating classes. Publish whole entries.
+          (setf (cdr cache) (car cache)
+                (car cache) (list* wrapper epoch location))
+          location)))))
 
-(defun %remember-location (object name cache epoch)
-  ;; Only a local slot of an instance whose metaclass allows direct access.
-  (let* ((wrapper (wrapper-of object)) (slot (and (instance-kind object) (%slot wrapper name))))
-    (when (and slot (eq (s-allocation slot) ':instance)
-               (c-fast-slots (class-of (wrapper-class wrapper))))
-      (setf (car cache) (list* wrapper epoch (s-location slot))))))
+(declaim (inline %entry-location %cached-location))
+(defun %entry-location (entry wrapper)
+  (and entry (eq (car entry) wrapper) (eq (cadr entry) *slot-epoch*) (cddr entry)))
+
+(defun %cached-location (object name cache)
+  (let ((wrapper (wrapper-of object)))
+    (or (%entry-location (car cache) wrapper)
+        (%entry-location (cdr cache) wrapper)
+        (%cache-location object name cache))))
 
 (defun cached-slot-value (object name cache)
-  "Read NAME through CACHE, a cons whose car remembers the slot's location in one class."
+  "Read NAME through CACHE, a cons holding up to two slot locations by wrapper."
   (declare (inline raw-slots))
-  (let ((location (%cached-location object cache)))
+  (let ((location (%cached-location object name cache)))
     (if location
         (let ((value (svref (raw-slots object) location)))
           (if (eq value *unbound*) (slot-value object name) value))
-        (let ((epoch *slot-epoch*))
-          (prog1 (slot-value object name)
-            (%remember-location object name cache epoch))))))
+        (slot-value object name))))
 
 (defun (setf cached-slot-value) (value object name cache)
   (declare (inline raw-slots))
-  (let ((location (%cached-location object cache)))
+  (let ((location (%cached-location object name cache)))
     (if location
         (setf (svref (raw-slots object) location) value)
-        (let ((epoch *slot-epoch*))
-          (setf (slot-value object name) value)
-          (%remember-location object name cache epoch)
-          value))))
+        (setf (slot-value object name) value))))
+
+(defun cached-slot-boundp (object name cache)
+  "Test whether NAME is bound, caching its location as CACHED-SLOT-VALUE does."
+  (declare (inline raw-slots))
+  (let ((location (%cached-location object name cache)))
+    (if location
+        (not (eq (svref (raw-slots object) location) *unbound*))
+        (slot-boundp object name))))
 
 (defun slot-value (object name)
   "Return the value of the named slot of OBJECT."
