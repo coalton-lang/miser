@@ -629,10 +629,16 @@ of those that lost methods or dispatched on EQL specializers."
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
-      ;; The commonest fixed argument lists need no LENGTH.
-      (cond ((and (eql max 1) (= min 1))
+      ;; With one required argument only the first position can contribute a key.
+      (cond ((and (= min 1) (or (null max) (= max 1)))
              (lambda (&rest args)
-               (if (and args (null (cdr args))) (%dispatch gf profile cell args) (count-error args))))
+               (unless (and args (or (null max) (null (cdr args)))) (count-error args))
+               (let* ((key (and profile (%key (car args) (cdar profile))))
+                      (cache (car cell)))
+                 (funcall (or (cond ((consp cache) (and (eq key (caar cache)) (cdr cache)))
+                                    (cache (%probe cache key nil nil)))
+                              (%miss gf args))
+                          args))))
             ((and (eql max 2) (= min 2))
              (lambda (&rest args)
                (if (and (cdr args) (null (cddr args))) (%dispatch gf profile cell args) (count-error args))))

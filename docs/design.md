@@ -763,8 +763,9 @@ of a system and everything it depends on.
 A generic function is a funcallable instance whose function, its
 *discriminator*, is a Lisp closure over the argument positions its methods
 specialize and a cache. A generic function of exactly one or two arguments
-gets a discriminator that checks their number without counting them. The
-discriminator takes each specialized argument's key once: its class's
+gets a discriminator that checks their number without counting them. With
+one required argument and either no others or a rest argument, it looks up
+the single possible key itself. Each specialized argument's key is its class's
 wrapper, or the EQL specializer it matches. An instance's header holds its
 wrapper, a structure's layout keeps it once CLOS has looked the structure
 up, and a table keeps it by type code for other objects. A one-entry cache
@@ -772,17 +773,19 @@ is compared directly; a larger one is probed by a hash each wrapper carries,
 grows on demand up to 128 entries, and tail-calls the effective method on a
 hit. Adding or removing a method clears the cache, and redefining a class
 clears every cache. CLOS has no instructions of its own.
+
 An effective method whose form uses only `call-method`, `make-method`, and a
-few simple operators becomes closures without the compiler, and method
-functions take the argument list and the list of next methods, so escaping
+few simple operators becomes closures without the compiler. A lone
+`call-method` captures its applicability context in the call's own closure.
+Method functions take the argument list and the list of next methods, so escaping
 `call-next-method` closures keep working; a method makes those closures only
 if its body uses them. `slot-value` and `slot-boundp` with constant slot names,
 and each accessor method `defclass` makes, cache the slot's location for up to
-two wrappers. Finalizing a class or changing the slot-access methods invalidates those
-caches. Apart from effective methods that must be compiled, the runtime
-needs the compiler only for `compile`, `compile-file`, `eval`, loading
-source, and coercing a lambda expression to a function: accessors are
-closures, and `format` and `typep` interpret what is not constant. A
+two wrappers. Finalizing a class or changing the slot-access methods
+invalidates those caches. Apart from effective methods that must be compiled,
+the runtime needs the compiler only for `compile`, `compile-file`, `eval`,
+loading source, and coercing a lambda expression to a function: accessors
+are closures, and `format` and `typep` interpret what is not constant. A
 one-method call takes about 0.17 µs.
 
 ### 8.2 The type system
