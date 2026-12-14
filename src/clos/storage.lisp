@@ -105,7 +105,8 @@ records again as it needs them."
 (defvar *constructor-generics* nil
   "The calls a constructor can bypass, as (generic-function discriminator name . kernel-methods).")
 (defvar *constructor-epoch* 0
-  "Changes when a class name is rebound or a constructor's dispatch changes.")
+  "Changes when a class name, a class precedence list, or a constructor's
+dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
 
 (defun constructor-bindings-p ()
   "False if a function has been replaced or wrapped, for example by TRACE."

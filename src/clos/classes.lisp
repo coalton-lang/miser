@@ -134,11 +134,17 @@
       (when (eq (s-allocation slot) ':instance)
         (setf size (max size (1+ (s-location slot))))))))
 
+(defun %set-precedence-list (class cpl)
+  ;; COMPUTE-SLOTS can call TYPEP before the new wrapper is installed.
+  (setf (c-cpl class) cpl)
+  (incf *constructor-epoch*))
+
 (defun finalize-class (class)
   "Finalize CLASS. Old wrappers retain just enough information for lazy migration."
   (dolist (super (c-supers class))
     (unless (c-cpl super) (mop:finalize-inheritance super)))
-  (setf (c-cpl class) (if *booting* (standard-cpl class) (mop:compute-class-precedence-list class)))
+  (%set-precedence-list class (if *booting* (standard-cpl class)
+                                 (mop:compute-class-precedence-list class)))
   (let* ((slots (if *booting* (assign-slot-locations class (effective-slots class))
                     (mop:compute-slots class)))
          (old (c-wrapper class))
@@ -298,7 +304,8 @@ refers to it. Return NAME."
         (unless next (error "Circular class graph at ~S." (c-name class)))
         (setf pending (remove next pending))
         (cond ((some (lambda (c) (instance-of-p c 'mop:forward-referenced-class)) (%ancestry next))
-               (setf (c-cpl next) nil (c-prototype next) nil))
+               (%set-precedence-list next nil)
+               (setf (c-prototype next) nil))
               (t (mop:finalize-inheritance next)))))))
 
 (defun obsolete-class (class)

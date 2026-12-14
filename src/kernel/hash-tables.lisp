@@ -15,6 +15,7 @@
    #:run-pending-finalizers
    #:call-saving
    #:call-deferring-finalizers
+   #:raw-weak-vector-ref
    #:make-ephemeron
    #:published)
   (:documentation
@@ -106,10 +107,15 @@ indices."
   (unless (and (integerp index) (< -1 index (%header-info vector)))
     (error 'type-error :datum index :expected-type `(integer 0 (,(%header-info vector))))))
 
+(declaim (inline raw-weak-vector-ref))
+(defun raw-weak-vector-ref (vector index)
+  "Read element INDEX of VECTOR, known to be a weak vector with that element."
+  (%object-ref-x vector (+ index 3)))
+
 (defun weak-vector-ref (vector index)
   "Return element INDEX of the weak VECTOR."
   (%check-weak-vector-index vector index)
-  (%object-ref-x vector (+ index 3)))
+  (raw-weak-vector-ref vector index))
 
 (defun %set-weak-vector-ref (vector index value)
   (%check-weak-vector-index vector index)

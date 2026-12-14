@@ -815,6 +815,14 @@ call its own cache. The first test looks up the class at run time; rebinding
 or removing the name invalidates the lookup, without affecting a test against
 the old class object. A derived type, structure layout, or condition definition
 on the symbol takes precedence over the cache.
+
+The cache remembers two wrappers for each answer. The position records the
+answer, so a thread can replace a wrapper in one store. The references are
+weak so that testing an object does not keep its class alive during stripping.
+Changing a class precedence list invalidates the results before any methods
+that compute slots run. TYPEP need not migrate an obsolete instance: even
+its old wrapper points to the class with the new precedence list.
+
 The type system replaces the quick UPGRADED-ARRAY-ELEMENT-TYPE of
 `arrays/storage.lisp` with its own.
 

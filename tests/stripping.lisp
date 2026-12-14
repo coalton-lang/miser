@@ -31,6 +31,11 @@ nothing refers to but what level 3 makes weak."))
 
 (defclass stripping-shaken::used () ())
 (defclass stripping-shaken::unused () ())
+(defun %used-p (object) (typep object 'stripping-shaken::used))
+
+;; A negative TYPEP result must not keep an otherwise unused class alive.
+(%used-p (make-instance 'stripping-shaken::unused))
+
 (defgeneric stripping-shaken::kind (object))
 (defmethod stripping-shaken::kind ((object stripping-shaken::used)) ':used)
 (defmethod stripping-shaken::kind ((object stripping-shaken::unused)) ':unused)
@@ -132,7 +137,7 @@ signals."
   ;; names.
   (dotimes (i 3)
     (let ((object (make-instance 'stripping-shaken::used)))
-      (check (typep object 'stripping-shaken::used))
+      (check (%used-p object))
       (check (eq (stripping-shaken::kind object) ':used))))
   (check (= (length (miser-mop:generic-function-methods #'stripping-shaken::kind))
             (cond ((= *level* 3) 1)
