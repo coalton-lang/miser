@@ -10,7 +10,7 @@
                     (#:comb #:miser-internal/clos/combination) (#:prim #:miser-internal/kernel/primitives))
   (:export #:weaken-class-links #:restore-class-links #:weaken-methods #:restore-methods
            #:generics-needing-compiler
-           #:method-keys #:initialize-method #:install-method-entry
+           #:method-keys #:initialize-method #:install-method-entry #:standard-construction-p
            #:standard-ensure-generic #:initialize-generic #:standard-add #:standard-remove #:standard-find-method
            #:applicable #:applicable-classes #:effective-method-function #:discriminator #:warm-dispatch
            #:*boot-generics* #:accessor-methods)
@@ -308,6 +308,27 @@ of those that lost methods or dispatched on EQL specializers."
 (defun %standard-protocol-p (gf)
   (and (eq (class-of gf) (find-class 'standard-generic-function))
        (notany (lambda (s) (%applicable-p s gf)) *dispatch-overrides*)))
+
+(defun %kernel-call-p (gf &rest classes)
+  ;; APPLICABLE-CLASSES returns no methods if an EQL match is uncertain.
+  (let ((entry (assoc gf *constructor-generics*)))
+    (and entry (eq (second entry) (callable-function gf))
+         (%standard-protocol-p gf)
+         (eq (mc-name (g-combination gf)) 'standard)
+         (let ((methods (applicable-classes gf classes)))
+           (and methods (null (rest methods)) (member (first methods) (cdddr entry)))))))
+
+(defun standard-construction-p (class)
+  "True if constructing CLASS by name calls only the original kernel methods."
+  (let ((meta (class-of class)) (symbol (find-class 'symbol)))
+    (and (eq meta (find-class 'standard-class))
+         (c-fast-slots meta)
+         (%kernel-call-p #'make-instance symbol)
+         (%kernel-call-p #'make-instance meta)
+         (%kernel-call-p #'mop:class-prototype meta)
+         (%kernel-call-p #'allocate-instance meta)
+         (%kernel-call-p #'initialize-instance class)
+         (%kernel-call-p #'shared-initialize class symbol))))
 
 (defun %invalidate (gf &optional all-positions)
   ;; Empty the old cell too: the old discriminator runs until the new one is installed.
@@ -620,7 +641,7 @@ of those that lost methods or dispatched on EQL specializers."
                  (%miss gf args))
              args)))
 
-(defun discriminator (gf)
+(defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
   (let* ((ll (g-lambda-list gf)) (min (length (g-indices gf)))
          (max (and (not (%restp ll)) (+ min (length (section-parameters ll '&optional)))))
@@ -646,6 +667,13 @@ of those that lost methods or dispatched on EQL specializers."
                  (let ((n (length args)))
                    (unless (and (>= n min) (or (not max) (<= n max))) (count-error args)))
                  (%dispatch gf profile cell args)))))))
+
+(defun discriminator (gf)
+  "Build the standard discriminator and remember it for constructor eligibility."
+  (let ((function (%discriminator gf))
+        (entry (assoc gf *constructor-generics*)))
+    (when entry (setf (second entry) function))
+    function))
 
 (defun warm-dispatch (gf)
   "Seed class-only cache entries directly, without calling a kernel generic function."

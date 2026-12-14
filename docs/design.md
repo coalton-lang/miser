@@ -788,6 +788,14 @@ loading source, and coercing a lambda expression to a function: accessors
 are closures, and `format` and `typep` interpret what is not constant. A
 one-method call takes about 0.17 µs.
 
+Repeated `make-instance` calls with a quoted class name and literal keywords
+can cache the wrapper and the slot location for each argument. This requires
+an ordinary standard class, only the kernel methods, and a one-to-one mapping
+from supplied keys to local slots, with no defaults or initforms to run.
+The values are evaluated once, in order, before checking the cache. A class
+rebinding, layout change or change to the initialization protocol invalidates
+the plan. Other calls run the full protocol, as do calls through `notinline`.
+
 ### 8.2 The type system
 
 `types/ctype.lisp` parses type specifiers into canonical types, structures

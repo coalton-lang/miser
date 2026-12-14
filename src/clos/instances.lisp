@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/clos/instances
   (:use #:cl #:miser-internal/clos/metaobjects #:miser-internal/clos/storage)
-  (:import-from #:miser-internal/clos/syntax #:cached-slot-value #:cached-slot-boundp #:clos-program-error)
+  (:import-from #:miser-internal/clos/syntax
+                #:cached-slot-value #:cached-slot-boundp #:clos-program-error #:start-instance)
   (:local-nicknames (#:mop #:miser-mop) (#:dispatch #:miser-internal/clos/dispatch)
                     (#:struct #:miser-internal/clos/structures))
   (:export #:read-slot #:write-slot #:bound-slot-p #:unbind-slot #:cached-slot-value
@@ -197,6 +198,50 @@ or CLASS's own class changes."
     (let ((object (apply #'allocate-instance class args)))
       (apply #'initialize-instance object args)
       object)))
+
+(defstruct (constructor (:constructor %constructor (epoch slot-epoch wrapper meta locations))
+                        (:copier nil) (:predicate nil))
+  epoch slot-epoch wrapper meta locations)
+
+(defun %constructor-locations (wrapper keys)
+  ;; Each supplied key must initialize exactly one local slot. Leave defaults,
+  ;; unsupplied initforms, shared slots and ambiguous keys to the protocol.
+  (let ((locations (make-array (length keys) :initial-element nil)))
+    (dolist (slot (wrapper-slots wrapper))
+      (unless (eq (s-allocation slot) ':instance) (return-from %constructor-locations nil))
+      (let ((i (position-if (lambda (key) (member key (s-initargs slot))) keys)))
+        (cond (i (when (svref locations i) (return-from %constructor-locations nil))
+                 (setf (svref locations i) (s-location slot)))
+              ((s-initfunction slot) (return-from %constructor-locations nil)))))
+    (and (every #'identity locations) locations)))
+
+(defun %plan-constructor (name keys)
+  (let* ((epoch *constructor-epoch*)
+         (slot-epoch *slot-epoch*)
+         (class (find-class name nil))
+         (wrapper (and class (c-cpl class) (not (c-defaults class))
+                       (dispatch:standard-construction-p class) (c-wrapper class)))
+         (locations (and wrapper (%constructor-locations wrapper keys))))
+    (%constructor epoch slot-epoch (and locations wrapper) (and locations (wrapper-of class)) locations)))
+
+(defun start-instance (name keys cache)
+  "Return a fresh instance, its slots and the positions for KEYS, or NIL to call MAKE-INSTANCE."
+  (let ((plan (car cache)))
+    (cond ((and plan (eql (constructor-epoch plan) *constructor-epoch*)
+                (eql (constructor-slot-epoch plan) *slot-epoch*))
+           (let ((wrapper (constructor-wrapper plan)))
+             (when (and wrapper (eq (constructor-meta plan) (wrapper-of (wrapper-class wrapper)))
+                        (constructor-bindings-p))
+               (let ((slots (allocate-slots (wrapper-size wrapper) *unbound*)))
+                 (values (raw-instance wrapper slots nil) slots (constructor-locations plan))))))
+          ((eql (cdr cache) *slot-epoch*)
+           ;; Publish the whole plan, including a negative result, at once.
+           (setf (car cache) (%plan-constructor name keys))
+           nil)
+          (t
+           ;; Don't compute applicable methods at one-shot call sites.
+           (setf (cdr cache) *slot-epoch*)
+           nil))))
 
 (defun %slot-initarg (args keys)
   "Return the tail of ARGS starting at the leftmost initarg in KEYS."

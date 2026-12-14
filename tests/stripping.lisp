@@ -130,7 +130,8 @@ signals."
   ;; something else refers to, such as an EQL specializer's object, and
   ;; condition types and the pretty printer's entries for classes go with their
   ;; names.
-  (check (eq (stripping-shaken::kind (make-instance 'stripping-shaken::used)) ':used))
+  (dotimes (i 3)
+    (check (eq (stripping-shaken::kind (make-instance 'stripping-shaken::used)) ':used)))
   (check (= (length (miser-mop:generic-function-methods #'stripping-shaken::kind))
             (cond ((= *level* 3) 1)
                   (t 3))))

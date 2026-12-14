@@ -143,8 +143,9 @@ compiled defines at compile time."
 (defun (setf find-class) (value symbol &optional errorp environment)
   (declare (ignore errorp environment))
   (unless (symbolp symbol) (error 'type-error :datum symbol :expected-type 'symbol))
-  (cond (value (setf (gethash symbol *classes*) value))
-        (t (remhash symbol *classes*) nil)))
+  (prog1 (cond (value (setf (gethash symbol *classes*) value))
+               (t (remhash symbol *classes*) nil))
+    (incf *constructor-epoch*)))
 
 (defun class-for (designator)
   "Resolve a class name or return an already resolved class."

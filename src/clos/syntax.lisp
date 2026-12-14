@@ -7,7 +7,7 @@
            #:method-lambda-protocol
            #:next-method-call #:install-method #:define-generic #:define-short
            #:define-long #:group-methods #:effective-arguments #:effective-option-form #:cached-slot-value
-           #:cached-slot-boundp #:note-class)
+           #:cached-slot-boundp #:start-instance #:note-class)
   (:documentation "The CLOS definition forms. All user initforms and method functions close over the definition environment."))
 
 (in-package #:miser-internal/clos/syntax)
@@ -157,6 +157,27 @@ file (NOTE-CLASS)."
 
 (define-compiler-macro slot-boundp (&whole form object name)
   (%cached-slot-form form 'cached-slot-boundp object name))
+
+(define-compiler-macro make-instance (&whole form &optional class &rest args)
+  ;; Evaluate the values before looking up the class: they may redefine it.
+  (unless (and (consp class) (eq (car class) 'quote) (consp (cdr class)) (null (cddr class))
+               (second class) (symbolp (second class))
+               (evenp (length args))
+               (loop :for key :in args :by #'cddr
+                     :always (and (keywordp key) (not (eq key ':allow-other-keys)))))
+    (return-from make-instance form))
+  (let* ((keys (loop :for key :in args :by #'cddr :collect key))
+         (vars (loop :repeat (length keys) :collect (gensym "INITARG")))
+         (object (gensym "INSTANCE")) (slots (gensym "SLOTS")) (locations (gensym "LOCATIONS")))
+    `(let ,(loop :for var :in vars :for value :in (cdr args) :by #'cddr :collect `(,var ,value))
+       (multiple-value-bind (,object ,slots ,locations)
+           (start-instance ,class ',keys (load-time-value (list nil)))
+         (declare (ignorable ,slots ,locations))
+         (cond (,object
+                ,@(loop :for var :in vars :for i :from 0
+                        :collect `(setf (svref ,slots (svref ,locations ,i)) ,var))
+                ,object)
+               (t (funcall 'make-instance ,class ,@(mapcan #'list keys vars))))))))
 
 (defun mop:extract-specializer-names (ll)
   "Extract required parameter specializer names from a specialized lambda list."

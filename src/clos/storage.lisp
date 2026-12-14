@@ -4,7 +4,8 @@
                     (#:mop #:miser-mop))
   (:export #:instance-kind #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:note-built-in-wrapper
            #:forget-built-in-wrappers #:allocate-slots
-           #:storage-class-name #:replace-wrapper #:replace-slots #:copy-callable-function)
+           #:storage-class-name #:replace-wrapper #:replace-slots #:callable-function #:copy-callable-function
+           #:*constructor-generics* #:*constructor-epoch* #:constructor-bindings-p)
   (:documentation "The CLOS boundary with the VM. No dispatch or class lookup here."))
 
 (in-package #:miser-internal/clos/storage)
@@ -98,17 +99,33 @@ records again as it needs them."
     (error 'type-error :datum instance :expected-type 'mop:funcallable-standard-object))
   instance)
 
+(defvar *constructor-generics* nil
+  "The calls a constructor can bypass, as (generic-function discriminator name . kernel-methods).")
+(defvar *constructor-epoch* 0
+  "Changes when a class name is rebound or a constructor's dispatch changes.")
+
+(defun constructor-bindings-p ()
+  "False if a function has been replaced or wrapped, for example by TRACE."
+  (dolist (entry *constructor-generics* t)
+    (unless (eq (car entry) (prim:%object-ref (third entry) ':symbol ':function))
+      (return nil))))
+
+(defun callable-function (instance)
+  "Return the function that calls of INSTANCE invoke."
+  (prim:%object-ref (%require-callable-instance instance) ':funcallable-instance ':function))
+
 (defun mop:set-funcallable-instance-function (instance function)
   "Make calls to the funcallable INSTANCE invoke FUNCTION, preserving identity."
   (%require-callable-instance instance)
   (unless (functionp function)
     (error 'type-error :datum function :expected-type 'function))
-  (prim:%object-set instance ':funcallable-instance ':function function))
+  (prog1 (prim:%object-set instance ':funcallable-instance ':function function)
+    (when (assoc instance *constructor-generics*) (incf *constructor-epoch*))))
 
 (defun copy-callable-function (from to)
   "Copy the native call target from one funcallable instance to another."
   (prim:%object-set (%require-callable-instance to) ':funcallable-instance ':function
-                    (prim:%object-ref (%require-callable-instance from) ':funcallable-instance ':function)))
+                    (callable-function from)))
 
 (defun mop:standard-instance-access (instance location)
   "Read an instance slot at a known LOCATION. The caller ensures a current layout."
