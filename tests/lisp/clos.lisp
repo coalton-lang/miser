@@ -588,6 +588,11 @@
     (check (handler-case (progn (method-keys-only 0 :value) nil) (program-error () t)))
     (defmethod rest-data (x &rest tail) tail)
     (check (equal '(1 2 3) (rest-data nil 1 2 3)))
+    (defmethod rest-data ((x (eql 0)) &rest tail) (cons 'zero tail))
+    (check (equal '(zero 1) (rest-data 0 1)))
+    (check (equal '(2 3) (rest-data 1 2 3)))
+    (check (equal '(zero) (rest-data 0)))
+    (check (handler-case (progn (funcall #'rest-data) nil) (program-error () t)))
     (check (handler-case (progn (make-instance 'standard-object :unknown 1) nil) (error () t))))
 
   (deftest shared-initarg-syntax
