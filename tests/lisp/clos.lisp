@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/tests/lisp/clos
   (:use #:cl #:miser-internal/tests/lisp/harness)
+  (:import-from #:miser-internal/clos/metaobjects #:subclassp)
   (:local-nicknames (#:mop #:miser-mop) (#:storage #:miser-internal/clos/storage)
                     (#:prim #:miser-internal/kernel/primitives))
   (:documentation "Integration cases for CLOS storage, dispatch, redefinition and the MOP."))
@@ -87,6 +88,18 @@
         (check (eq new-name (class-name old)))
         (check (eq old (class-of instance)))
         (check (not (typep instance new)))))))
+
+(deftest subclass-precedence-tail
+  (defclass pending-child (pending-parent) ())
+  (let ((child (find-class 'pending-child))
+        (parent (find-class 'pending-parent)))
+    (check (null (subclassp child child)))
+    (check (null (subclassp child parent)))
+    (defclass pending-parent () ())
+    (let ((cpl (mop:class-precedence-list child)))
+      (check (eq cpl (subclassp child child)))
+      (check (eq (cdr cpl) (subclassp child parent)))
+      (check (null (subclassp parent child))))))
 
 (deftest public-mop-interface
   (let ((class (find-class 'integer)))
