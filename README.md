@@ -148,3 +148,20 @@ A build reports the version `dev` unless the environment variable
 built with the same one.
 
 Testing is described in [docs/testing.md](docs/testing.md).
+
+### WebAssembly
+
+To run the bare VM under Node.js with WebAssembly memory64 (tested with
+Emscripten 4.0.20 and Node.js 26), build the world natively first. Miser
+requires 64-bit pointers, so Emscripten's default wasm32 target won't work.
+
+```sh
+make release-world
+emcc -O2 -std=c11 -DMISER_NO_FFI -sMEMORY64=1 -sALLOW_MEMORY_GROWTH \
+    -sSTACK_SIZE=2MB -sNODERAWFS src/vm/*.c -o build/miser.js
+node build/miser.js --control-stack-size 16 build/miser.mir -e '(print (+ 20 22))'
+```
+
+This single-threaded build uses Node's filesystem directly. The smaller
+Lisp stack matters because WebAssembly allocates the entire reservation
+up front and cannot return individual pages to the host.

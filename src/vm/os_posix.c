@@ -106,6 +106,11 @@ int os_commit(void *p, size_t bytes)
 
 void os_decommit(void *p, size_t bytes)
 {
+#ifdef __EMSCRIPTEN__
+    /* Linear memory cannot be remapped at a fixed address. Restore the
+     * zeroes that a later commit would see, keeping the reservation. */
+    memset(p, 0, bytes);
+#else
 #ifdef __linux__
     /* Discard private anonymous pages without replacing the mapping:
      * mprotect preserves its huge-page advice, MAP_FIXED does not. */
@@ -118,6 +123,7 @@ void os_decommit(void *p, size_t bytes)
         perror("miser: cannot decommit pages");
         abort();
     }
+#endif
 }
 
 void os_release(void *p, size_t bytes)
@@ -281,6 +287,9 @@ int os_read_file(long fd, uint64_t offset, void *buf, size_t bytes)
 
 void *os_map_file(long fd, uint64_t offset, size_t bytes, void *want)
 {
+#ifdef __EMSCRIPTEN__
+    want = NULL; /* Emscripten rejects address hints. The loader can relocate. */
+#endif
     void *p = mmap(want, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, (int)fd, (off_t)offset);
 
     return p == MAP_FAILED ? 0 : p;
