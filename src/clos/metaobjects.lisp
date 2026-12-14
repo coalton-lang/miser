@@ -189,7 +189,10 @@ compiled defines at compile time."
 
 (defun mop:classp (object)
   "True if OBJECT is a class metaobject."
-  (and (instance-kind object) (instance-of-p object 'class)))
+  (and (instance-kind object)
+       (let ((meta (class-of object)))
+         (or (eq meta *standard-class*)
+             (subclassp meta (find-class 'class))))))
 
 (defun mop:ensure-finalized (class &optional (errorp t))
   "Finalize CLASS if necessary and return it. With ERRORP false, pass nonclasses through."
