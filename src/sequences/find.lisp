@@ -38,10 +38,26 @@ whose key satisfies PREDICATE, and its index; or NIL and NIL."
                    (return (values element index))))))))
         (t (sequence-error sequence))))
 
+(defun %find-item (item sequence from-end test test-not start end key)
+  "Return the element and index as in %FIND. For a character in a simple string,
+EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."
+  (cond ((and (characterp item) (simple-string-p sequence)
+              (eql start 0) (null end) (null key) (null test-not)
+              (or (null test) (eq test 'char=) (eq test #'char=)
+                  (eq test 'eql) (eq test #'eql)))
+         (let* ((length (%header-info sequence))
+                (limit (if from-end -1 length))
+                (step (if from-end -1 1)))
+           (do ((i (if from-end (1- length) 0) (+ i step)))
+               ((= i limit) (values nil nil))
+             (when (eql item (schar sequence i))
+               (return (values item i))))))
+        (t (%find (item-predicate item test test-not) sequence from-end start end key))))
+
 (defun find (item sequence &key from-end test test-not (start 0) end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
 whose key satisfies the test against ITEM, or NIL."
-  (values (%find (item-predicate item test test-not) sequence from-end start end key)))
+  (values (%find-item item sequence from-end test test-not start end key)))
 
 (defun find-if (predicate sequence &key from-end (start 0) end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
@@ -56,7 +72,7 @@ whose key does not satisfy PREDICATE, or NIL."
 (defun position (item sequence &key from-end test test-not (start 0) end key)
   "Return the index of the first element of SEQUENCE from START to END, or the last
 if FROM-END, whose key satisfies the test against ITEM, or NIL."
-  (nth-value 1 (%find (item-predicate item test test-not) sequence from-end start end key)))
+  (nth-value 1 (%find-item item sequence from-end test test-not start end key)))
 
 (defun position-if (predicate sequence &key from-end (start 0) end key)
   "Return the index of the first element of SEQUENCE from START to END, or the last

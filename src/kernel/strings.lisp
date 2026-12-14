@@ -282,7 +282,16 @@ index in STRING-1 of the first difference, or of the end of the shorter."
 
 (defun string-equal (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
   "True if the substrings are the same, ignoring case."
-  (= 0 (%compare string-1 string-2 start1 end1 start2 end2 t)))
+  (cond ((and (simple-string-p string-1) (simple-string-p string-2)
+              (eql start1 0) (null end1) (eql start2 0) (null end2))
+         (let ((length (%header-info string-1)))
+           (and (= length (%header-info string-2))
+                (dotimes (i length t)
+                  (let ((a (schar string-1 i))
+                        (b (schar string-2 i)))
+                    (unless (or (eql a b) (eql (char-upcase a) (char-upcase b)))
+                      (return nil)))))))
+        (t (= 0 (%compare string-1 string-2 start1 end1 start2 end2 t)))))
 
 (macrolet ((define-comparison (name predicate fold documentation)
              `(defun ,name (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
