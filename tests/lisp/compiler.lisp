@@ -674,6 +674,15 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
     (check (= (%vertex-x vertex) 9))
     (check (not (boundp (first *%specials*))))))
 
+(deftest apply-rest-arguments
+  (flet ((collect (first &optional second &rest tail) (list first second tail))
+         (keyed (&rest tail &key x) (list x tail)))
+    (check (equal '(1 2 (3 4)) (apply #'collect 1 2 3 '(4))))
+    (check (equal '(1 2 (3 4)) (apply #'collect 1 '(2 3 4))))
+    (check (equal '(1 nil nil) (apply #'collect '(1))))
+    (check (equal '(2 (:x 2 :x 3)) (apply #'keyed :x '(2 :x 3))))
+    (check (%signals program-error (apply #'keyed '(:x))))))
+
 (deftest apply-limits
   ;; APPLY of a circular list, or of a list that makes CALL-ARGUMENTS-LIMIT
   ;; arguments or more, is a program error.
@@ -681,6 +690,7 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
     (setf (cddr circular) circular)
     (check (%signals program-error (apply #'+ circular))))
   (check (%signals program-error (apply #'list 1 (make-list (1- call-arguments-limit)))))
+  (check (%signals program-error (apply #'%count-arguments 1 (make-list (1- call-arguments-limit)))))
   (check (= (length (apply #'list 1 (make-list (- call-arguments-limit 2))))
             (1- call-arguments-limit))))
 

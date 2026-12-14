@@ -1304,13 +1304,17 @@ number of arguments, and (n) at least n.")
 
 (defun %descriptor (node)
   "Return the ENTRY descriptor of NODE's lambda list."
-  (let ((items (append (list (length (lambda-node-required node))
-                             (length (lambda-node-optional node))
-                             (and (lambda-node-rest node) t)
-                             (lambda-node-key-p node)
-                             (lambda-node-allow-other-keys-p node))
-                       (mapcar '%optional-default (lambda-node-optional node))
-                       (mapcan '%key-defaults (lambda-node-keys node)))))
+  (let* ((required (length (lambda-node-required node)))
+         (optional (length (lambda-node-optional node)))
+         ;; LIST returns its rest list and LIST* splices it. Both need fresh
+         ;; conses. Keyword parsing needs the individual arguments in registers.
+         (rest (cond ((null (lambda-node-rest node)) nil)
+                     ((or (lambda-node-key-p node) (member (lambda-node-name node) '(list list*))) t)
+                     (t (+ required optional))))
+         (items (append (list required optional rest (lambda-node-key-p node)
+                              (lambda-node-allow-other-keys-p node))
+                        (mapcar '%optional-default (lambda-node-optional node))
+                        (mapcan '%key-defaults (lambda-node-keys node)))))
     (make-array (length items) :initial-contents items)))
 
 (defun %finish-parameter (var)
