@@ -322,17 +322,23 @@ word INDEX, such as 1, an image header's ABI fingerprint, replaced by WORD."
 
 (deftest programs-leave-out-their-vms-worlds
   ;; A program made from the VM of a program that holds a world is the same as
-  ;; one made from the bare VM: only the VM is copied.
+  ;; one made from the bare VM: only the VM is copied. Give both programs the
+  ;; same basename because the Mach-O code signature includes it.
   (let* ((vm (%primitive 'os-executable-path))
          (world (native-namestring (exe:save-the-world (%file "inner") :toplevel '%other-toplevel)))
          (holder (%program-name "holder"))
-         (from-vm (%program-name "from-vm"))
-         (from-holder (%program-name "from-holder")))
+         (from-vm (%program-name "from-vm/program"))
+         (from-holder (%program-name "from-holder/program")))
+    (ensure-directories-exist (parse-native-namestring from-vm))
+    (ensure-directories-exist (parse-native-namestring from-holder))
     (miser-internal/ext/executables:write-program holder world vm)
     (miser-internal/ext/executables:write-program from-vm world vm)
     (miser-internal/ext/executables:write-program from-holder world holder)
     (check (> (length (%file-bytes holder)) (length (%file-bytes vm))))
-    (check (equalp (%file-bytes from-vm) (%file-bytes from-holder)))
+    (let ((direct (%file-bytes from-vm))
+          (indirect (%file-bytes from-holder)))
+      (check (= (length direct) (length indirect)))
+      (check (null (mismatch direct indirect))))
     (check (eql (%run from-holder) 7))
     (dolist (file (list world holder from-vm from-holder))
       (delete-file (parse-native-namestring file)))))
