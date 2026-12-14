@@ -470,8 +470,14 @@
     (defgeneric shape-kind (a b))
     (defmethod shape-kind ((a integer) b) 'integer)
     (check (eq 'integer (shape-kind 1 'x)))
+    (check (eq 'integer (shape-kind 1 "s")))
     (defmethod shape-kind ((a integer) (b string)) 'string)
-    (check (equal '(integer string) (list (shape-kind 1 'x) (shape-kind 1 "s")))))
+    (check (equal '(integer string) (list (shape-kind 1 'x) (shape-kind 1 "s"))))
+    (defgeneric by-marker (value marker))
+    (defmethod by-marker (value marker) (declare (ignore marker)) value)
+    (defmethod by-marker (value (marker (eql 'special))) (list value))
+    (check (equal '(1 (2) 3 (4)) (mapcar #'by-marker '(1 2 3 4) '(plain special plain special))))
+    (check (handler-case (progn (funcall #'by-marker 1) nil) (program-error () t))))
 
   (deftest accessor-location-cache
     (defclass located () ((a :initarg :a :accessor located-a) (b :initarg :b :accessor located-b)))
