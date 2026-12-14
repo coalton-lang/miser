@@ -236,7 +236,8 @@
         (setf (raw-wrapper class) (c-wrapper (find-class (second entry))))
         (dolist (s (c-direct-slots class)) (setf (raw-wrapper s) direct))
         (dolist (s (wrapper-slots (c-wrapper class))) (setf (raw-wrapper s) effective)))))
-  (setf (c-fast-slots (find-class 'condition-class)) nil))
+  (setf *standard-class* (find-class 'standard-class)
+        (c-fast-slots (find-class 'condition-class)) nil))
 
 (defun empty-class (name metaclass)
   "Allocate a class shell, leaving user-defined metaclass slots unbound."

@@ -9,7 +9,7 @@
    #:wrapper #:make-wrapper #:wrapper-p #:wrapper-class #:wrapper-slots #:wrapper-size
    #:wrapper-successor #:wrapper-hash #:wrapper-initargs
    #:*unbound* #:*booting* #:*classes* #:*compile-time-classes* #:*fixed-layouts* #:*structure-lookup*
-   #:*slot-epoch* #:*initarg-epoch*
+   #:*standard-class* #:*slot-epoch* #:*initarg-epoch*
    #:record-generic #:forget-generics #:map-generics #:flush-dispatch-caches
    #:class-for #:subclassp #:instance-of-p #:allocate-raw #:current-wrapper #:notify-dependents
    #:direct-methods #:c-name #:c-supers #:c-subs #:c-direct-slots #:c-wrapper #:c-cpl
@@ -38,6 +38,7 @@ spreads wrappers over the buckets of dispatch caches."
 (defvar *unbound* (list 'unbound) "Private identity for an unbound instance slot.")
 (defvar *booting* t "True until the metaobject protocol can dispatch on itself.")
 (defvar *classes* (make-hash-table :test 'eq) "The FIND-CLASS namespace.")
+(defvar *standard-class* nil "The kernel STANDARD-CLASS metaclass, set by BOOTSTRAP-CLASSES.")
 (defvar *compile-time-classes* '()
   "The classes that the DEFCLASS forms of the file being compiled define at compile
 time, as (name . class) entries. COMPILE-FILE binds it for each file.")
@@ -227,10 +228,11 @@ Miser's own may keep it as the offset of a string record in the image's cold sec
 (defun allocate-raw (class)
   "Allocate uninitialized storage for an instance of the finalized CLASS."
   (unless (c-cpl class) (mop:finalize-inheritance class))
-  (let ((wrapper (c-wrapper class)))
+  (let ((wrapper (c-wrapper class)) (meta (class-of class)))
     (unless wrapper (error "Class ~S is not finalized." (c-name class)))
     (raw-instance wrapper (allocate-slots (wrapper-size wrapper) *unbound*)
-                  (subclassp (class-of class) (find-class 'mop:funcallable-standard-class)))))
+                  (and (not (eq meta *standard-class*))
+                       (subclassp meta (find-class 'mop:funcallable-standard-class))))))
 
 (defun current-wrapper (object)
   "Return the valid dispatch wrapper of OBJECT, updating obsolete instances first."
