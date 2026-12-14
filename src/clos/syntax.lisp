@@ -25,12 +25,17 @@
 #+miser
 (define-condition implicit-generic-function-warning (style-warning simple-condition) ())
 
-(defun method-body-form (ll body args)
-  "Bind LL to the argument list named ARGS, without a second template for required-only methods."
-  (cond ((some (lambda (p) (member p lambda-list-keywords)) ll) `(apply (lambda ,ll ,@body) ,args))
-        (t (let ((place args))
-             `(let ,(mapcar (lambda (p) (prog1 `(,p (car ,place)) (setf place `(cdr ,place)))) ll)
-                ,@body)))))
+(defun method-body-form (ll body args &key share-rest)
+  "Bind LL directly to ARGS for required parameters. Kernel methods that
+leave the argument list intact may also bind &REST to its tail."
+  (let* ((place args)
+         (bindings (required-args ll (lambda (p)
+                                      (prog1 `(,p (car ,place)) (setf place `(cdr ,place))))))
+         (tail (nthcdr (length bindings) ll)))
+    (cond ((null tail) `(let ,bindings ,@body))
+          ((and share-rest (eq (car tail) '&rest) (null (cddr tail)))
+           `(let (,@bindings (,(second tail) ,place)) ,@body))
+          (t `(apply (lambda ,ll ,@body) ,args)))))
 
 (defun %method-entry-form (form &optional options)
   (let ((args (gensym "ARGS")) (next (gensym "NEXT"))

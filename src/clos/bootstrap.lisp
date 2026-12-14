@@ -47,7 +47,7 @@
         (push `(%kernel-method ,gf ',ll ',(car method)
                  (lambda (,args ,next)
                    (declare (ignore ,next))
-                   ,(syntax:method-body-form ll (cdr method) args)))
+                   ,(syntax:method-body-form ll (cdr method) args :share-rest t)))
               forms)))
     `(let ((,gf (ensure-generic-function ',name :lambda-list ',(append ll keys)
                                          ,@(and order `(:argument-precedence-order ',order)))))
