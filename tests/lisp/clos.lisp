@@ -44,6 +44,8 @@
 
 (defun %note (object) (slot-value object 'note))
 
+(defun %note-boundp (object) (slot-boundp object 'note))
+
 (defun %pair (a b) (list b a))
 
 (defun %numeric-qualifier-p (qualifiers)
@@ -319,7 +321,17 @@
         (check (= 1 *reads*))
         (remove-method #'mop:slot-value-using-class method)
         (check (= 4 (%note object)))
-        (check (= 1 *reads*)))))
+        (check (= 1 *reads*)))
+      (check (%note-boundp object))
+      (slot-makunbound object 'note)
+      (check (not (%note-boundp object)))
+      (setf (slot-value object 'note) nil)
+      (check (%note-boundp object))
+      (let ((method (defmethod mop:slot-boundp-using-class :around ((class watched-class) object slot)
+                      (declare (ignore class object slot)) nil)))
+        (check (not (%note-boundp object)))
+        (remove-method #'mop:slot-boundp-using-class method)
+        (check (%note-boundp object)))))
 
   (deftest slot-cache-publication
     (defclass note-first () ((note :initform 'first) (padding :initform nil)))

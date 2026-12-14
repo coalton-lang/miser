@@ -7,7 +7,7 @@
            #:method-lambda-protocol
            #:next-method-call #:install-method #:define-generic #:define-short
            #:define-long #:group-methods #:effective-arguments #:effective-option-form #:cached-slot-value
-           #:note-class)
+           #:cached-slot-boundp #:note-class)
   (:documentation "The CLOS definition forms. All user initforms and method functions close over the definition environment."))
 
 (in-package #:miser-internal/clos/syntax)
@@ -142,10 +142,16 @@ file (NOTE-CLASS)."
                        ,@(mapcan '%class-option options)
                        ,@(if (assoc ':default-initargs options) nil '(:direct-default-initargs nil)))))
 
-(define-compiler-macro slot-value (&whole form object name)
+(defun %cached-slot-form (form function object name)
   (cond ((and (consp name) (eq (car name) 'quote) (symbolp (second name)))
-         `(cached-slot-value ,object ,name (load-time-value (list nil))))
+         `(,function ,object ,name (load-time-value (list nil))))
         (t form)))
+
+(define-compiler-macro slot-value (&whole form object name)
+  (%cached-slot-form form 'cached-slot-value object name))
+
+(define-compiler-macro slot-boundp (&whole form object name)
+  (%cached-slot-form form 'cached-slot-boundp object name))
 
 (defun mop:extract-specializer-names (ll)
   "Extract required parameter specializer names from a specialized lambda list."

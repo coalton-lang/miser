@@ -776,9 +776,9 @@ An effective method whose form uses only `call-method`, `make-method`, and a
 few simple operators becomes closures without the compiler, and method
 functions take the argument list and the list of next methods, so escaping
 `call-next-method` closures keep working; a method makes those closures only
-if its body uses them. `slot-value` with a constant slot name, and each
-accessor method `defclass` makes, cache the slot's location by wrapper;
-finalizing a class or changing the slot-access methods invalidates those
+if its body uses them. `slot-value` and `slot-boundp` with constant slot names,
+and each accessor method `defclass` makes, cache the slot's location for up to
+two wrappers. Finalizing a class or changing the slot-access methods invalidates those
 caches. Apart from effective methods that must be compiled, the runtime
 needs the compiler only for `compile`, `compile-file`, `eval`, loading
 source, and coercing a lambda expression to a function: accessors are
