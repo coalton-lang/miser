@@ -60,14 +60,16 @@
                 (car cache) (list* wrapper epoch location))
           location)))))
 
-(declaim (inline %entry-location %cached-location))
-(defun %entry-location (entry wrapper)
-  (and entry (eq (car entry) wrapper) (eq (cadr entry) *slot-epoch*) (cddr entry)))
-
+(declaim (inline %cached-location))
 (defun %cached-location (object name cache)
-  (let ((wrapper (wrapper-of object)))
-    (or (%entry-location (car cache) wrapper)
-        (%entry-location (cdr cache) wrapper)
+  (let ((entry (car cache))
+        (wrapper (wrapper-of object)))
+    (unless (eq (car entry) wrapper)
+      (let ((other (cdr cache)))
+        (setf entry (and (eq (car other) wrapper) other))))
+    ;; An empty entry has NIL in place of the numeric epoch.
+    (if (eq (cadr entry) *slot-epoch*)
+        (cddr entry)
         (%cache-location object name cache))))
 
 (defun cached-slot-value (object name cache)
