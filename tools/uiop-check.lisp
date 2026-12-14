@@ -88,6 +88,12 @@
 
 ;;;; File names and directories
 
+(check "program-op build pathname"
+       (let ((system (make-instance 'asdf:system :name "miser-check" :pathname *work*
+                                                 :build-operation 'asdf:program-op
+                                                 :build-pathname "my-program")))
+         (equal (file-namestring (asdf:output-file 'asdf:program-op system))
+                (if (windows-p) "my-program.exe" "my-program"))))
 (let ((pathname (merge-pathnames "a b/c.d" *work*)))
   (check "native-namestring" (equal (uiop:native-namestring pathname)
                                     (miser-sys:native-namestring pathname)))
