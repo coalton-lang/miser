@@ -628,6 +628,55 @@
         (remove-method #'initialize-instance method)
         (check (not (accepts-extra-p))))))
 
+  (deftest constructor-call-site
+    (defclass parcel () ((x :initarg :x) (y :initarg :y) spare))
+    (defclass other-parcel () (spare (y :initarg :y) (x :initarg :x)))
+    (let ((n 0) (original (find-class 'parcel)))
+      (flet ((new () (make-instance 'parcel :y (incf n) :x (incf n))))
+        (dotimes (i 4)
+          (let ((p (new)))
+            (check (= (1+ (* i 2)) (slot-value p 'y)))
+            (check (= (+ 2 (* i 2)) (slot-value p 'x)))
+            (check (not (slot-boundp p 'spare)))))
+        (unwind-protect
+             (progn
+               (setf (find-class 'parcel) (find-class 'other-parcel))
+               (dotimes (i 3)
+                 (let ((p (new)))
+                   (check (eq (find-class 'other-parcel) (class-of p)))
+                   (check (= n (slot-value p 'x))))))
+          (setf (find-class 'parcel) original))
+        (dotimes (i 3) (new))
+        (defclass parcel () (spare (y :initarg :y) (x :initarg :x)))
+        (let ((p (new)))
+          (check (= n (slot-value p 'x)))
+          (check (not (slot-boundp p 'spare)))))))
+
+  (deftest constructor-method-changes
+    (defclass ticket () ((value :initarg :value)))
+    (flet ((new () (make-instance 'ticket :value 7)))
+      (dotimes (i 3) (new))
+      (let ((method (defmethod initialize-instance :after ((x ticket) &key)
+                      (incf (slot-value x 'value)))))
+        (unwind-protect
+             (dotimes (i 3) (check (= 8 (slot-value (new) 'value))))
+          (remove-method #'initialize-instance method)))
+      (dotimes (i 3) (check (= 7 (slot-value (new) 'value))))
+      (let ((method (defmethod make-instance :around ((name (eql 'ticket)) &rest args)
+                      (declare (ignore args)) (values (call-next-method) 'wrapped))))
+        (unwind-protect
+             (dotimes (i 3) (check (eq 'wrapped (nth-value 1 (new)))))
+          (remove-method #'make-instance method)))
+      (check (null (nth-value 1 (new))))))
+
+  (deftest constructor-initforms
+    (let ((count 0))
+      (defclass numbered () ((serial :initform (incf count)) (value :initarg :v)))
+      (dotimes (i 4)
+        (let ((x (make-instance 'numbered :v nil)))
+          (check (= (1+ i) (slot-value x 'serial)))
+          (check (null (slot-value x 'value)))))))
+
   (deftest value-sensitive-applicability
     (defclass selective-generic (standard-generic-function) ()
       (:metaclass mop:funcallable-standard-class))

@@ -355,6 +355,13 @@
 (kernel-generic shared-initialize (object names &rest args)
   (:generic-keys &allow-other-keys)
   ((standard-object t) (instances:shared-init object names args)))
+
+;; Remember the kernel primaries before adding the metaobject initializers.
+(setf *constructor-generics*
+      (mapcar (lambda (gf) (list* gf (callable-function gf) (g-name gf) (g-methods gf)))
+              (list #'make-instance #'allocate-instance #'initialize-instance
+                    #'shared-initialize #'mop:class-prototype)))
+
 (kernel-generic change-class (object class &rest args)
   (:generic-keys &allow-other-keys)
   ((standard-object symbol) (apply #'change-class object (find-class class) args))
