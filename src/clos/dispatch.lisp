@@ -321,7 +321,7 @@ of those that lost methods or dispatched on EQL specializers."
 (defun standard-construction-p (class)
   "True if constructing CLASS by name calls only the original kernel methods."
   (let ((meta (class-of class)) (symbol (find-class 'symbol)))
-    (and (eq meta (find-class 'standard-class))
+    (and (eq meta *standard-class*)
          (c-fast-slots meta)
          (%kernel-call-p #'make-instance symbol)
          (%kernel-call-p #'make-instance meta)
