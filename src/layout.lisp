@@ -407,6 +407,8 @@ byte in order, little-endian.")
 
     ;; Function entry.
     (entry-exact (count) "Check that exactly count arguments were passed, and set up the frame.")
+    ;; REST-P is a generalized boolean. A register number permits APPLY
+    ;; to share its tail; T always requires a fresh rest list.
     (entry (const)
      "Parse the arguments with the lambda-list descriptor constant, a simple vector:
 #(required optional rest-p key-p allow-other-keys-p defaults...), where defaults

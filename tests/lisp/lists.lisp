@@ -6,7 +6,13 @@
 
 (deftest list-basics
   (check (equal (list 1 2 3) '(1 2 3)))
+  (let* ((tail (list 2 3)) (result (apply #'list 1 tail)))
+    (setf (second result) 4)
+    (check (equal tail '(2 3))))
   (check (equal (list* 1 2 '(3)) '(1 2 3)))
+  (let ((tail (list 2 3 4)))
+    (check (equal (apply #'list* 1 tail) '(1 2 3 . 4)))
+    (check (equal tail '(2 3 4))))
   (check (equal (append '(1) '(2 3) '() '(4)) '(1 2 3 4)))
   (let ((list (list 1 2)))
     (check (not (eq (append list '()) list)))

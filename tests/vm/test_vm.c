@@ -1593,6 +1593,39 @@ int test_entry(void)
     return 0;
 }
 
+/* (apply #'rest-list 1 2 (apply #'rest-list suffix)). Both calls
+ * forward the tail, even when each prefix cons triggers collection. */
+int test_apply_rest(void)
+{
+    struct assembler a;
+    value d, f, g, suffix;
+
+    boot(64 * 1024);
+    exit_on_traps();
+    d = descriptor(0, 0, 1, 0, 0, 0);
+    obj(d)[3] = FIX(0);
+    asm_begin(&a);
+    I(ENTRY, K(d));
+    I(LDA, 0); I(RETURN);
+    f = asm_end(&a, 1);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_CONST, K(f)); I(STA, 1);
+    I(MOVE, 0, 5); I(APPLY, 1, 5, 1); I(STA, 7);
+    I(LDA_FIXNUM, 1); I(STA, 5); I(LDA_FIXNUM, 2); I(STA, 6);
+    I(TAIL_APPLY, 1, 5, 3); I(RETURN_MV);
+    g = asm_end(&a, 8);
+    vm.heap.stress = 1;
+    heap_reset_regions(th);
+    suffix = make_cons(th, FIX(3), vm.nil);
+    CHECK_LIST(call(g, 1, suffix), FIX(1), FIX(2), FIX(3));
+    CHECK(cdr(cdr(th->acc)) == suffix);
+    CHECK_LIST(call(g, 1, vm.nil), FIX(1), FIX(2));
+    CHECK(call(g, 1, make_cons(th, FIX(3), FIX(4))) == 100 + MISER_TRAP_TYPE_ERROR);
+    end();
+    return 0;
+}
+
 /* The handler of stack exhaustion throws out of a deep recursion,
  * twice, since the reserve zone closes again after the exit: once when
  * a function's frame reaches the zone, and once when the frame of a

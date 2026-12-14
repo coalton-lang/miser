@@ -205,7 +205,13 @@ tail call with `RETURN-MV`.
 **Apply and values.** `APPLY` and `TAIL-APPLY` spread their last argument, a
 proper list, as further arguments. An improper list traps `TYPE-ERROR`, and
 a circular list, or one that would make `CALL-ARGUMENTS-LIMIT` arguments or
-more, traps `TOO-MANY-ARGUMENTS`. `MV-CALL` and `TAIL-MV-CALL` append the
+more, traps `TOO-MANY-ARGUMENTS`. If the `ENTRY` descriptor gives a rest
+register number and the fixed arguments fill all earlier registers, the VM
+leaves the checked list in the last argument register instead of spreading
+it. `ENTRY` then conses only the excess fixed arguments onto that list.
+Descriptors with `T` instead of a register number always build a fresh list,
+as `list`, `list*`, and keyword parsing require.
+`MV-CALL` and `TAIL-MV-CALL` append the
 current values after the `count` fixed arguments.
 
 **Wide forms.** An instruction whose name ends in `-W` is a wide form of the

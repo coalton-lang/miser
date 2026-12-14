@@ -926,6 +926,20 @@ static int spread_length(struct thread *th, value function, value list, size_t f
     return -1;
 }
 
+/* A rest register number in the descriptor permits sharing when the
+ * fixed arguments already supply every required and optional parameter. */
+static int can_forward_rest(value *tp, size_t fixed)
+{
+    const unsigned char *code = template_code(tp);
+    value rest;
+
+    if (code[0] != MISER_OP_ENTRY) {
+        return 0;
+    }
+    rest = obj(template_constants(tp)[code[1]])[3];
+    return is_fixnum(rest) && (size_t)fixnum_value(rest) <= fixed;
+}
+
 /* Run the function th->fn, whose frame is at th->fp, until it returns
  * to the base frame or the program exits. */
 static int run(struct thread *th)
@@ -944,6 +958,7 @@ static int run(struct thread *th)
     const unsigned char *code = template_code(tp);
     const unsigned char *pc = code;
     unsigned nargs = th->nargs;
+    unsigned rest_tail = 0;
     /* What an instruction passes to the shared paths after the switch. */
     value f = nil, callee = nil, name = nil, a = nil, b = nil;
     value *ctp = tp;
@@ -1855,9 +1870,11 @@ static int run(struct thread *th)
         size_t size = template_frame_size(tp);
         size_t top = nargs > size ? nargs : size;
         size_t extra = nargs > req + opt ? nargs - req - opt : 0;
+        size_t prefix = nargs - rest_tail;
         value *scratch = fp + top;
         size_t i, j;
 
+        rest_tail = 0;
         trapno = -1;
         if ((size_t)(th->regs.fast - fp) < top + 1 + nkeys) {
             status = stack_reach(&th->regs, fp, top + 1 + nkeys);
@@ -1918,8 +1935,13 @@ static int run(struct thread *th)
             }
         }
         if (rest && extra) {
+            /* APPLY left its validated tail in the last argument register.
+             * Keep it rooted in scratch while consing the fixed arguments. */
+            if (prefix < nargs) {
+                scratch[0] = fp[prefix];
+            }
             SAVE();
-            for (i = nargs; i > req + opt; i--) {
+            for (i = prefix; i > req + opt; i--) {
                 b = make_cons(th, fp[i - 1], scratch[0]);
                 if (!b) {
                     th->trap_args[0] = make_fixnum(2 * WORD_BYTES);
@@ -1962,21 +1984,26 @@ static int run(struct thread *th)
         }
         if (op == MISER_OP_APPLY || op == MISER_OP_TAIL_APPLY) {
             /* Check the list is proper and fits before writing anything. */
-            value *at = fp + first + (count ? count - 1 : 0);
+            size_t fixed = count ? count - 1 : 0;
+            value *at = fp + first + fixed;
             value list = count ? *at : nil;
             size_t length;
 
-            trapno = spread_length(th, callee, list, count ? count - 1 : 0, &length);
+            trapno = spread_length(th, callee, list, fixed, &length);
             if (trapno >= 0) {
                 goto trap;
             }
-            if (stack_reach(&th->regs, at, length) != STACK_OK) {
-                TRAP1(MISER_TRAP_CONTROL_STACK_EXHAUSTED, nil);
+            if (length && can_forward_rest(ctp, fixed)) {
+                rest_tail = 1;
+            } else {
+                if (stack_reach(&th->regs, at, length) != STACK_OK) {
+                    TRAP1(MISER_TRAP_CONTROL_STACK_EXHAUSTED, nil);
+                }
+                for (f = list; is_cons(f); f = cdr(f)) {
+                    *at++ = car(f);
+                }
+                count = (size_t)(at - (fp + first));
             }
-            for (f = list; is_cons(f); f = cdr(f)) {
-                *at++ = car(f);
-            }
-            count = (size_t)(at - (fp + first));
         } else if (op == MISER_OP_MV_CALL || op == MISER_OP_TAIL_MV_CALL) {
             value *at = fp + first + count;
             size_t i;
