@@ -155,8 +155,11 @@ compiled defines at compile time."
         (t (error 'type-error :datum designator :expected-type '(or symbol class)))))
 
 (defun subclassp (class super)
-  "True if CLASS is SUPER or inherits from it in the finalized hierarchy."
-  (member super (c-cpl class)))
+  "Return the tail of CLASS's precedence list starting at SUPER, or NIL."
+  (do ((tail (c-cpl class) (cdr tail)))
+      ((null tail) nil)
+    (when (eq super (car tail))
+      (return tail))))
 
 (defun notify-dependents (object args)
   "Notify dependents of a change to OBJECT, once the protocol is live."
