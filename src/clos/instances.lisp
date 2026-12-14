@@ -159,7 +159,7 @@ argument name of ARGS."
   (unless (or (null args) (getf args ':allow-other-keys))
     (%check-initarg-names class args (%initarg-names class calls))))
 
-(defun %make-instance-initarg-names (class prototype)
+(defun %make-instance-initarg-names (class)
   "Return the initialization argument names that MAKE-INSTANCE accepts for CLASS,
 as %INITARG-NAMES does, which CLASS's wrapper remembers until a method of
 ALLOCATE-INSTANCE, INITIALIZE-INSTANCE, or SHARED-INITIALIZE is added or removed,
@@ -167,11 +167,12 @@ or CLASS's own class changes."
   (let* ((wrapper (c-wrapper class))
          (cache (wrapper-initargs wrapper))
          (epoch *initarg-epoch*)
-         (meta (raw-wrapper class)))
+         (meta (wrapper-of class)))
     (cond ((and cache (eql (car cache) epoch) (eq (cadr cache) meta)) (cddr cache))
-          (t (let ((names (%initarg-names class (list (list 'allocate-instance class)
-                                                      (list 'initialize-instance prototype)
-                                                      (list 'shared-initialize prototype t)))))
+          (t (let* ((prototype (mop:class-prototype class))
+                    (names (%initarg-names class (list (list 'allocate-instance class)
+                                                       (list 'initialize-instance prototype)
+                                                       (list 'shared-initialize prototype t)))))
                (setf (wrapper-initargs wrapper) (list* epoch meta names))
                names)))))
 
@@ -181,16 +182,16 @@ or CLASS's own class changes."
       (when (eq (getf args (first default) *unbound*) *unbound*)
         (push (first default) extra)
         (push (funcall (third default)) extra)))
-    (append args (nreverse extra))))
+    (if extra (append args (nreverse extra)) args)))
 
 (defun make-standard (class initargs)
   "Allocate and initialize an instance using the class's effective default initargs."
   (unless (c-cpl class) (mop:finalize-inheritance class))
-  (let* ((args (%defaulted class initargs))
-         (prototype (mop:class-prototype class)))
-    (%check-initarg-list args)
-    (unless (or (null args) (getf args ':allow-other-keys))
-      (%check-initarg-names class args (%make-instance-initarg-names class prototype)))
+  (let ((args (%defaulted class initargs)))
+    (when args
+      (%check-initarg-list args)
+      (unless (getf args ':allow-other-keys)
+        (%check-initarg-names class args (%make-instance-initarg-names class))))
     (let ((object (apply #'allocate-instance class args)))
       (apply #'initialize-instance object args)
       object)))
