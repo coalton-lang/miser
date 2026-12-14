@@ -110,6 +110,36 @@
   (check (not (typep 16 'small-index)))
   (check (typep 25 '(small-index 30))))
 
+(deftest typep-class-binding
+  (defclass named-type () ())
+  (let ((object (make-instance 'named-type))
+        (calls 0))
+    (flet ((matches (&optional replacement)
+             (typep (progn
+                      (incf calls)
+                      (when replacement (setf (find-class 'type-alias) replacement))
+                      object)
+                    'type-alias)))
+      (check (matches (class-of object)))
+      (check (matches))
+      (check (not (matches (find-class 'integer))))
+      (check (not (matches)))
+      (setf (find-class 'type-alias) nil)
+      (check (%signals-p 'simple-error #'matches))
+      (check (= calls 5)))))
+
+(deftest typep-late-deftype
+  (flet ((matches (x) (typep x 'late-type)))
+    (setf (find-class 'late-type) (find-class 'integer))
+    (check (matches 2))
+    (deftype late-type () '(satisfies oddp))
+    (check (not (matches 2)))
+    (check (matches 3))
+    (deftype late-type () 'string)
+    (check (not (matches 3)))
+    (check (matches "three"))
+    (setf (find-class 'late-type) nil)))
+
 (deftest subtypep-algebra
   (check (%check-sub 'fixnum 'integer t t))
   (check (%check-sub '(or fixnum bignum) 'integer t t))
@@ -374,7 +404,7 @@
                  keyword boolean null list cons atom sequence string simple-string vector
                  simple-vector (simple-vector 2) array (simple-array (unsigned-byte 8) (*))
                  (simple-array (unsigned-byte 8) (3)) (simple-array t (*))
-                 simple-bit-vector function compiled-function hash-table condition
+                 simple-bit-vector function compiled-function hash-table condition type-test-condition
                  standard-object type-test-parent type-test-child (cons integer t)
                  (cons symbol) (or symbol number) (and integer (not (eql 0)))
                  (member 1 a "abc") (eql 1) (satisfies %even-int-p) (pair-of t)

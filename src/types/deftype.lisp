@@ -18,6 +18,7 @@
    #:type-expander
    #:type-expand-1
    #:type-expand
+   #:cached-typep
    #:expand-typep)
   (:documentation
    "Type specifier expansion, the DEFTYPE macro, and the compiler macro of TYPEP,
@@ -25,7 +26,8 @@ for host and target.
 
 The compiler macro open-codes (typep object 'type) with VM instructions for
 the standard types that have them, structure types, and the compound types
-built from them, and calls TYPEP for the rest. It needs only type expansion
+built from them. It leaves possible class names to CACHED-TYPEP, defined by
+CLOS, and calls TYPEP for the rest. It needs only type expansion
 and the structure descriptions that DEFSTRUCT records at compile time as well
 as load time, so the cross-compiler, which loads this file, expands TYPEP
 from the first file it compiles just as Miser does, and the expansions run
@@ -411,7 +413,13 @@ no part of TYPE has a test of its own."
 (defun %expand-typep (object type env)
   (let* ((var (gensym "OBJECT"))
          (test (%type-test var type env)))
-    (and test `(let ((,var ,object)) ,test))))
+    (cond (test `(let ((,var ,object)) ,test))
+          ;; Leave COMMON-LISP names to the built-in tests. A user name,
+          ;; not an expansion, might name a class only when the test runs.
+          ((and (symbolp type) (not (type-expander type))
+                (not (eq type (find-symbol (symbol-name type) (find-package '#:common-lisp)))))
+           `(cached-typep ,object ',type (load-time-value (list nil))))
+          (t nil))))
 
 (defun expand-typep (object-form type-specifier &optional environment)
   "Return a form that tests whether the value of OBJECT-FORM is of the type
