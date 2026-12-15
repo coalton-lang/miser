@@ -37,15 +37,25 @@ leave the argument list intact may also bind &REST to its tail."
            `(let (,@bindings (,(second tail) ,place)) ,@body))
           (t `(apply (lambda ,ll ,@body) ,args)))))
 
+(defun %contextual-form (form args next self context)
+  `(lambda (,args ,next &optional ,self ,context)
+     (declare (ignorable ,self ,context))
+     (macrolet ((%call-next (next args new)
+                  (list 'next-method-call ',self ',context next args new)))
+       ;; Applying a lambda expression directly makes no closure.
+       (,@(if (and (consp form) (eq (car form) 'lambda)) '() '(funcall)) ,form ,args ,next))))
+
+(defvar *entry-candidate* nil
+  "During DEFMETHOD, the expression and the fresh names of the inner and
+outer lambdas. Reconstruct both to detect even destructive changes by
+MAKE-METHOD-LAMBDA methods.")
+
 (defun %method-entry-form (form &optional options)
   (let ((args (gensym "ARGS")) (next (gensym "NEXT"))
         (self (gensym "METHOD")) (context (gensym "CONTEXT")))
-    (values `(lambda (,args ,next &optional ,self ,context)
-               (declare (ignorable ,self ,context))
-               (macrolet ((%call-next (next args new)
-                            (list 'next-method-call ',self ',context next args new)))
-                 ;; Applying a lambda expression directly makes no closure.
-                 (,@(if (and (consp form) (eq (car form) 'lambda)) '() '(funcall)) ,form ,args ,next)))
+    (when *entry-candidate*
+      (setf (third *entry-candidate*) (list args next self context)))
+    (values (%contextual-form form args next self context)
             (list* ':contextual-function t options))))
 
 (defun method-lambda-protocol (function)
@@ -54,15 +64,42 @@ leave the argument list intact may also bind &REST to its tail."
     (multiple-value-bind (form options) (funcall function gf method expression environment)
       (%method-entry-form form options))))
 
+(defun %standard-form (expression args next new)
+  `(lambda (,args ,next)
+     (flet ((call-next-method (&rest ,new) (%call-next ,next ,args ,new))
+            (next-method-p () (not (null ,next))))
+       (declare (ignorable #'call-next-method #'next-method-p))
+       ,(method-body-form (second expression) (cddr expression) args))))
+
 (defun standard-method-lambda (gf method expression env)
   "Turn an ordinary lambda into the AMOP (arguments next-methods) calling convention."
   (declare (ignore gf method env))
   (let ((args (gensym "ARGS")) (next (gensym "NEXT")) (new (gensym "NEW")))
-    `(lambda (,args ,next)
-       (flet ((call-next-method (&rest ,new) (%call-next ,next ,args ,new))
+    (when (and *entry-candidate* (eq expression (first *entry-candidate*)))
+      (setf (second *entry-candidate*) (list args next new)))
+    (%standard-form expression args next new)))
+
+(defun %standard-entry-p (form options ll body)
+  ;; Compare with what the direct entry would compile, not the expression
+  ;; handed to the protocol: a method may have replaced its body in place.
+  (and (second *entry-candidate*) (third *entry-candidate*)
+       (equal options '(:contextual-function t))
+       (let ((inner (apply #'%standard-form (list* 'lambda ll body) (second *entry-candidate*))))
+         (equal form (apply #'%contextual-form inner (third *entry-candidate*))))))
+
+(defun %direct-lambda (parameters body)
+  "Bind the user parameters separately so SETQ cannot change the original
+arguments. Make the argument list only on CALL-NEXT-METHOD."
+  (let ((raw (loop :repeat (length parameters) :collect (gensym "ARG")))
+        (next (gensym "NEXT")) (self (gensym "METHOD"))
+        (context (gensym "CONTEXT")) (new (gensym "NEW")))
+    `(lambda (,@raw ,next ,self ,context)
+       (declare (ignorable ,next ,self ,context))
+       (flet ((call-next-method (&rest ,new)
+                (next-method-call ,self ,context ,next (list ,@raw) ,new))
               (next-method-p () (not (null ,next))))
          (declare (ignorable #'call-next-method #'next-method-p))
-         ,(method-body-form (second expression) (cddr expression) args)))))
+         (let ,(mapcar #'list parameters raw) ,@body)))))
 
 #+miser-xc-host
 (define-condition host-program-error (program-error simple-condition) ())
@@ -234,9 +271,16 @@ name SPEC names: a class name, (EQL form), or a class itself."
     (let* ((specialized (pop definition)) (ll (mop:extract-lambda-list specialized))
            (specs (mop:extract-specializer-names specialized)))
       (multiple-value-bind (body doc) (%method-body name specialized definition)
-        (let ((expr `(lambda ,(%permissive-ll ll) ,@body)))
+        ;; MAKE-METHOD-LAMBDA may splice its input. Keep the original lists
+        ;; for the direct-entry check and installation, sharing literal objects.
+        (let* ((expr (list* 'lambda (copy-list (%permissive-ll ll)) (copy-list body)))
+               (*entry-candidate* (and (null qualifiers) (member (length ll) '(1 2))
+                                       (notany (lambda (p) (member p lambda-list-keywords)) ll)
+                                       (list expr nil nil))))
           (multiple-value-bind (lambda-form options)
               (%definition-lambda name expr env)
+            (when (%standard-entry-p lambda-form options ll body)
+              (setq lambda-form (%direct-lambda ll body) options '(:contextual-function :direct)))
             `(install-method ',name ',(nreverse qualifiers) (list ,@(mapcar '%specializer-form specs))
                              ',ll ,lambda-form ,@(and doc (list ':documentation doc))
                              ,@(mapcar (lambda (arg) `',arg) options))))))))
