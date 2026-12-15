@@ -5,8 +5,8 @@
   (:local-nicknames (#:exe #:miser-exe)
                     (#:sys #:miser-sys))
   (:documentation
-   "Tests of the command line of the default world (docs/manual.md section 1),
-run on a world saved with the default toplevel in build/lisp-test-cli/. Each program runs through the system's shell, with
+   "Tests of the command line on a world saved with the default toplevel in
+build/lisp-test-cli/. Each program runs through the system's shell, with
 the environment variable MISER_PRELOAD set, possibly to nothing, so that the
 environment the tests run in does not matter."))
 

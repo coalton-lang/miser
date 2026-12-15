@@ -1,12 +1,12 @@
-/* array.c -- The elements of arrays (docs/vm.md section 2).
+/* array.c -- The elements of arrays.
  *
  * The elements of every array are in a data vector: a simple vector, a
  * string, or a specialized vector of bits, integers, or floats. AREF1 and
  * SET-AREF1 find an element of any vector through its array headers, and
  * the primitives FILL-VECTOR and REPLACE-VECTOR change a range of the
- * elements of a data vector, and BIT-BOOLE combines bit vectors. Characters stored in a string whose UTF-8
- * encodings have other lengths than those they replace move the string's
- * bytes to a string buffer with room to spare (docs/design.md section 4.3).
+ * elements of a data vector, and BIT-BOOLE combines bit vectors. If a
+ * replacement changes the length of a character's UTF-8 encoding, the
+ * string's bytes move to a buffer with room to spare.
  */
 
 #include <stdlib.h>

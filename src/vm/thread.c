@@ -1,6 +1,6 @@
 /* thread.c -- Threads: stopping the world, waiting in the system, the
  * primitives that make, join, interrupt, and park threads, and atomic
- * operations (docs/vm.md section 10).
+ * operations.
  *
  * The world lock guards the list of threads, the heap's shared blocks,
  * and stopping the world. A thread that stops the world sets
@@ -341,7 +341,7 @@ static void *bucket_cond(const value *word)
  * bucket locked, and UNPARK locks it to wake, so that a change made
  * before UNPARK is never missed. The wait is in slices so that an
  * interrupt, even Ctrl-C, ends it, unless a cleanup runs, which no
- * interrupt can stop (docs/vm.md section 5). */
+ * interrupt can stop. */
 static int park(struct thread *th, value *args, value *result)
 {
     value *word, timeout = args[3];

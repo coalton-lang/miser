@@ -1,5 +1,4 @@
-;;;; Load the de facto standard libraries that Lisp programs use, on Miser
-;;;; (docs/design.md section 9).
+;;;; Load a selection of Common Lisp libraries on Miser.
 ;;;;
 ;;;; Run as: make test-libraries
 ;;;; which runs: sbcl --script tools/libraries.lisp

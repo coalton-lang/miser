@@ -1,10 +1,8 @@
 /* port.h -- Portability assumptions of the Miser VM.
  *
- * The VM is strict ISO C11 (docs/design.md section 12.2). The
- * implementation-defined behavior it relies on is checked here, at
- * compile time, so that an unsuitable platform fails to build instead
- * of misbehaving. Little-endianness cannot be checked by a constant
- * expression in ISO C and is checked at startup by os_check_platform.
+ * Check the VM's assumptions at compile time where ISO C11 permits it.
+ * Little-endianness cannot be checked by a constant expression, so
+ * os_check_platform checks it at startup.
  */
 
 #ifndef MISER_PORT_H

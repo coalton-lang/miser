@@ -2,7 +2,7 @@
  *
  * Every call to the operating system goes through this interface.
  * os_posix.c implements it for Linux, macOS, and the BSDs, and
- * os_win32.c implements it for Windows (docs/design.md section 12.1).
+ * os_win32.c implements it for Windows.
  * os_common.c holds the parts that are portable ISO C.
  */
 
@@ -11,9 +11,9 @@
 
 #include "port.h"
 
-/* Whether the system's names are UTF-16, which the OS layer converts to
- * and from WTF-8, rather than bytes (docs/vm.md section 9), and the
- * characters that end a directory, or a drive, in a path. */
+/* Windows names are UTF-16. Convert to and from WTF-8 to preserve lone
+ * surrogates. POSIX names are byte strings. OS_SEPARATORS includes the
+ * drive separator on Windows. */
 #ifdef _WIN32
 #define OS_UTF16 1
 #define OS_SEPARATORS "\\/:"

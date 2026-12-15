@@ -1,5 +1,4 @@
-;;;; Save a stripped program, and check it in the saved world (docs/design.md
-;;;; section 10).
+;;;; Save a stripped program, and check it in the saved world.
 ;;;;
 ;;;; Run as: build/miser tests/stripping.lisp LEVEL FILE [FORMAT]
 ;;;; then:   build/miser-vm FILE x --y, or FILE x --y if FORMAT is executable

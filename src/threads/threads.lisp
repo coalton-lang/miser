@@ -44,7 +44,7 @@ Timeouts are in seconds."))
 ;;;; Words
 
 ;;; Compare-and-swap and PARK address the words of an object from its header,
-;;; so the first slot of a structure is word 2 (docs/vm.md section 2).
+;;; so the first slot of a structure is word 2, after the header and layout.
 ;;; Adding zero reads a counter atomically.
 
 (defun %deadline (timeout)

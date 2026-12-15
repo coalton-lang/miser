@@ -1,4 +1,4 @@
-/* test_value.c -- Flonum encoding (docs/vm.md section 1). */
+/* test_value.c -- Flonum encoding. */
 
 #include "test.h"
 #include "../../src/vm/value.h"
@@ -16,7 +16,7 @@ static uint64_t random_word(void)
     return random_state * UINT64_C(2685821657736338717);
 }
 
-/* Whether the double with bits b must be a flonum (docs/vm.md section 1). */
+/* Whether the double with bits b must be a flonum. */
 static int flonum_expected(uint64_t b)
 {
     unsigned top = (unsigned)(b >> 60) & 7;

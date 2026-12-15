@@ -2,8 +2,7 @@
  *
  * On other platforms this file compiles to a single placeholder
  * declaration, because ISO C forbids an empty translation unit. That
- * lets every platform build the same list of files (docs/design.md
- * section 12.3).
+ * lets every platform build the same list of files.
  */
 
 #ifdef _WIN32
@@ -56,8 +55,7 @@ void os_release(void *p, size_t bytes)
 }
 
 /* Strings cross the boundary in WTF-8, UTF-8 extended to lone
- * surrogates, so that names that are not valid UTF-16 round trip
- * (docs/vm.md section 9). */
+ * surrogates, so that names that are not valid UTF-16 round trip. */
 
 /* Convert the n units at w to WTF-8 at out, which has room for 3n
  * bytes; return the number of bytes. */
@@ -353,7 +351,7 @@ long os_close(long fd)
 
 /* A console is written and read in UTF-16 with WriteConsoleW and
  * ReadConsoleW, so Unicode works in a terminal; anything else is a byte
- * stream (docs/design.md section 12.1). */
+ * stream. */
 
 /* Bytes of an unfinished UTF-8 sequence held back from each console,
  * which threads write in turn. */

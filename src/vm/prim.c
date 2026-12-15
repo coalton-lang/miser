@@ -1,8 +1,7 @@
 /* prim.c -- Primitives called by CALL-PRIM, and access to strings.
  *
- * A primitive may allocate, but it never calls Lisp (docs/vm.md
- * section 7). It reports a problem by returning a trap for the
- * interpreter to raise.
+ * A primitive may allocate. It reports a problem by returning a trap
+ * for the interpreter to raise rather than calling Lisp directly.
  */
 
 #include <stdlib.h>
@@ -66,8 +65,8 @@ uint32_t utf8_decode(const unsigned char *s)
 /* Find character i of a non-ASCII string, walking from whichever is
  * nearest: the string's start, or the thread's last position in the same
  * string, if its layout has not changed since, forward or back; and
- * remember it (docs/design.md section 4.3). An index in the layout word
- * would give another start, but nothing builds one yet. */
+ * remember it. An index in the layout word would give another start,
+ * but nothing builds one yet. */
 size_t string_offset(struct thread *th, value s, size_t i)
 {
     value *p = obj(s), index;
@@ -584,8 +583,7 @@ static int save_image(struct thread *th, unsigned prim, value *args, value *resu
     return PRIM_OK;
 }
 
-/* The function, return pc, and frame of the caller of the frame at fp
- * (docs/vm.md section 3). */
+/* The function, return pc, and frame of the caller of the frame at fp. */
 static value *caller(struct thread *th, value *fp, value *fn, int64_t *pc)
 {
     *fn = fp[MISER_FRAME_CALLER_FUNCTION];

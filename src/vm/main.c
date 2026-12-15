@@ -7,13 +7,12 @@
  * The bare VM loads the world WORLD, a file that holds an image, and calls
  * its initial function. A WORLD that names no file and has no extension
  * stands for WORLD.mir. A program, such as the miser executable, is the VM
- * with an image in its own file (docs/vm.md section 8); it loads that image
- * and leaves every argument to the program. The main thread's control
- * stack is the size that the world records, or 224 MB, unless the bare
+ * with an image in its own file. It loads that image and leaves every
+ * argument to the program. The main thread's control stack is the
+ * size that the world records, or 224 MB, unless the bare
  * VM's option says otherwise. With --relayout, the VM saves WORLD to
- * OUTPUT without running it, with the objects that the session recorded
- * in PROFILE used laid out first (docs/design.md section 11). When the
- * program calls RUN-WORLD, the VM
+ * OUTPUT without running it, placing the objects used by the session
+ * recorded in PROFILE first. When the program calls RUN-WORLD, the VM
  * unloads the world and runs the one it names. Environment variables debug
  * the collector: MISER_GC_STRESS collects at every allocation, and
  * MISER_GC_THRESHOLD=N whenever N bytes have been allocated, both filling

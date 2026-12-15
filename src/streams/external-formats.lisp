@@ -130,8 +130,7 @@ it; or return NIL if CODEC cannot encode CODE."
     (case codec
       ((:utf-8)
        ;; A surrogate code is encoded like any other, as in WTF-8: Miser's
-       ;; strings may hold lone surrogates (docs/design.md section 4.3), and
-       ;; they round-trip through files.
+       ;; strings may hold lone surrogates, and they round-trip through files.
        (cond ((= size 1) (%byte-set buffer index code))
              (t (%byte-set buffer index (logior (case size ((2) #xC0) ((3) #xE0) (otherwise #xF0))
                                                 (ash code (* -6 (- size 1)))))
@@ -176,7 +175,7 @@ CODEC."
                     ;; The range of the second byte excludes overlong encodings
                     ;; and those beyond U+10FFFF. It deliberately admits the
                     ;; surrogates after #xED, which WTF-8 encodes like other
-                    ;; codes, so that lone surrogates round-trip (section 4.3).
+                    ;; codes, so that lone surrogates round-trip.
                     (low (case lead ((#xE0) #xA0) ((#xF0) #x90) (otherwise #x80)))
                     (high (case lead ((#xF4) #x8F) (otherwise #xBF)))
                     (code (logand lead (ash #x7F (- size)))))

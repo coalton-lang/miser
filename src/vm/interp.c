@@ -1,9 +1,8 @@
 /* interp.c -- The bytecode interpreter, threads, and traps.
  *
- * The interpreter is a switch in a loop (docs/design.md section 5.1).
  * A Lisp call never recurses in C: it pushes a frame on the thread's
- * register stack and continues in the loop (section 5.1). A trap calls
- * its handler the same way (docs/vm.md section 6).
+ * register stack and continues in the interpreter loop. A trap calls
+ * its handler the same way.
  */
 
 #include <math.h>
@@ -359,7 +358,7 @@ void print_value(int fd, value v)
     os_write(fd, text, strlen(text));
 }
 
-/* Print a trap that has no handler (docs/vm.md section 6). */
+/* Print a trap that has no handler. */
 static void report_trap(int trap, const value *args)
 {
     unsigned i;
@@ -373,8 +372,8 @@ static void report_trap(int trap, const value *args)
     os_write(2, "\n", 1);
 }
 
-/* Classify a float result that is not a flonum by its operands
- * (docs/design.md section 5.4). Return the trap to raise, or -1. */
+/* Classify a float result that is not a flonum by its operands.
+ * Return the trap to raise, or -1. */
 int float_trap(double result, double x, double y, int division, unsigned mask)
 {
     if (isnan(result)) {
@@ -500,9 +499,9 @@ static unsigned type_code(value v)
                                      : MISER_TYPE_CODE_TOMBSTONE_MARKER;
 }
 
-/* Resolve a callee (docs/vm.md section 3): return the template or
- * closure that a call of f runs, or 0 if f is not callable. *name
- * receives the symbol or function name called through, if any. */
+/* Return the template or closure that a call of f runs, or 0 if f is not
+ * callable. Store the symbol or function name called through, if any,
+ * in *name. */
 static value callable(value f, value *name)
 {
     for (;;) {
@@ -784,8 +783,8 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
 /* Set sp to top, the end of the frame being returned or exited to.
  * The registers that sp rises over were above sp, and so not scanned,
  * while frames that ended inside this one ran, and may refer to objects
- * that a collection freed. They are dead (docs/vm.md section 3), so they
- * become NIL. */
+ * that a collection freed. The register allocator keeps live values
+ * below the callee's frame header, so we can clear these registers. */
 #define RAISE_SP(top)                                                     \
     do {                                                                  \
         value *top_ = (top);                                              \
@@ -863,9 +862,9 @@ static value *layout_slots(value x)
 }
 
 /* Whether v is an instance of the structure named name: whether its
- * layout, or a layout that its layout inherits, has that name (docs/vm.md
- * section 2). If so, set *slots to the number of its slots that its
- * layout allows. Each object read on the way is checked first. */
+ * layout, or a layout that its layout inherits, has that name. If so,
+ * set *slots to the number of slots its layout allows. Each object read
+ * on the way is checked first. */
 static int structure_of(value v, value name, size_t *slots)
 {
     value *l, *e, inherits;
@@ -1858,9 +1857,9 @@ static int run(struct thread *th)
         }
 
     parse_arguments: {
-        /* ENTRY with the descriptor f (docs/vm.md section 3). Key values
-         * are gathered above the frame, so the arguments stay in place,
-         * and below sp, until the parameters are stored. */
+        /* ENTRY with descriptor f. Gather keyword values above the frame
+         * so the arguments stay in place, below sp, until the parameters
+         * are stored. */
         value *desc = obj(f);
         size_t req = (size_t)fixnum_value(desc[1]);
         size_t opt = (size_t)fixnum_value(desc[2]);
@@ -2124,7 +2123,7 @@ static int run(struct thread *th)
          * CONTROL-STACK-EXHAUSTED instead, and the pending work
          * waits for a later safepoint. While a cleanup runs, a safepoint
          * only stops for another thread, and the work waits for the
-         * cleanup depth to be 0 (docs/vm.md section 5). */
+         * cleanup depth to be 0. */
         value *frame;
         value values;
 
@@ -2183,9 +2182,9 @@ static int run(struct thread *th)
 
     trap: {
         /* Call the handler of trapno above sp, returning after the
-         * trapping instruction (docs/vm.md section 6). A handler's frame
-         * that goes into the reserve zone raises CONTROL-STACK-EXHAUSTED
-         * instead, whose handler takes no arguments. */
+         * trapping instruction. If the handler's frame would enter the
+         * reserve zone, raise CONTROL-STACK-EXHAUSTED instead. Its
+         * handler takes no arguments. */
         value vector = vm.roots[MISER_ROOT_TRAP_VECTOR];
         value handler = nil;
         value *frame = th->sp;

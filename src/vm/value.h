@@ -1,8 +1,7 @@
 /* value.h -- Lisp values: tags, immediates, and headers.
  *
- * A value is a 64-bit word (docs/vm.md section 1). Arithmetic on
- * values is done on uint64_t, where wraparound is defined, and bits
- * are reinterpreted with memcpy (docs/design.md section 12.2).
+ * Arithmetic on values uses uint64_t, where wraparound is defined.
+ * Bits are reinterpreted with memcpy.
  */
 
 #ifndef MISER_VALUE_H
@@ -19,8 +18,7 @@ typedef uint64_t value;
 _Static_assert(sizeof(_Atomic value) == sizeof(value) && _Alignof(_Atomic value) == _Alignof(value),
                "Miser requires atomic words to be laid out as words");
 
-/* Words that threads share (docs/vm.md section 10). The program can
- * change a word of an object with COMPARE-AND-SWAP or ATOMIC-ADD while
+/* The program can change a word with COMPARE-AND-SWAP or ATOMIC-ADD while
  * other threads read or write it, so the VM accesses the words of objects
  * that hold values, and their headers, through these, as atomic objects:
  * relaxed, except for the read-modify-write operations, which are
@@ -142,7 +140,7 @@ static inline int word_less(value a, value b)
     return (a ^ SIGN_BIT) < (b ^ SIGN_BIT);
 }
 
-/* Doubles and flonums (docs/design.md section 4.1). */
+/* Doubles and flonums. */
 
 static inline uint64_t double_bits(double d)
 {
@@ -232,7 +230,7 @@ static inline float single_float_value(value v)
     return f;
 }
 
-/* Headers (docs/vm.md section 2). */
+/* Headers. */
 
 #define HEADER_FLAG(flag) ((value)1 << (MISER_HEADER_FLAGS_SHIFT + (flag)))
 

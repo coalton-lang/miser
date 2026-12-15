@@ -1,8 +1,8 @@
 /* alloc.c -- The allocator: chunks, blocks, holes, and large objects.
  *
  * The heap is a set of 32 KB blocks of 128-byte lines, obtained from
- * the system in chunks (docs/design.md section 6.1). A thread
- * allocates by bumping a pointer through a hole, a run of free lines.
+ * the system in chunks. A thread allocates by bumping a pointer
+ * through a hole, a run of free lines.
  * Conses live in cons blocks. An object too big for its hole goes to
  * the medium region, which uses empty blocks, so that holes are not
  * skipped. Objects of LARGE-OBJECT-BYTES and up get their own

@@ -26,7 +26,7 @@ _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 /* Status returned by vm_call when RUN-WORLD asks to replace the world with
  * next_world. */
 #define VM_RUN_WORLD (-3)
-/* Exit status after a trap that has no handler (docs/vm.md section 6). */
+/* Exit status after a trap that has no handler. */
 #define VM_TRAP_EXIT 70
 
 /* Bits of a thread's pending word, polled at safepoints. */
@@ -35,13 +35,12 @@ _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 #define PENDING_STOP 4          /* another thread is stopping the world */
 #define PENDING_CTRL_C 8        /* with PENDING_INTERRUPT: Ctrl-C is a cause */
 
-/* What a thread is doing (docs/vm.md section 10): running Lisp; safe,
- * blocked in the system with its registers saved and touching no Lisp
- * object; stopped at a safepoint while another thread has stopped the
- * world; or exited, waiting to be joined. */
+/* A safe thread is blocked in the system with its registers saved and
+ * touches no Lisp objects. A stopped thread is waiting at a safepoint
+ * for another thread to restart the world. */
 enum { THREAD_RUNNING, THREAD_SAFE, THREAD_STOPPED, THREAD_EXITED };
 
-/* Control stack entries (docs/vm.md section 5): seven tagged words. */
+/* Control stack entries: seven tagged words. */
 enum {
     ENTRY_KIND, ENTRY_FP, ENTRY_FN, ENTRY_PC, ENTRY_BINDINGS, ENTRY_DEPTH, ENTRY_DATUM, ENTRY_WORDS
 };
@@ -69,9 +68,8 @@ struct region {
 
 #define THREAD_HANDLES 1024
 
-/* Per-thread VM state (docs/design.md section 5.1). While the
- * interpreter runs, it keeps acc, fn, fp, and pc in local variables
- * and stores them here before anything that can collect or trap. */
+/* The interpreter keeps acc, fn, fp, and pc in local variables and
+ * stores them here before anything that can collect or trap. */
 struct thread {
     value acc;
     value fn;
@@ -94,20 +92,19 @@ struct thread {
     struct region small, medium, conses;
     atomic_int pending;
     unsigned float_traps;
-    /* The cleanups running (docs/vm.md section 5): while there are any,
-     * safepoints leave an interrupt and finalizers pending. */
+    /* While any unwind-protect cleanup runs, safepoints leave interrupts
+     * and finalizers pending. */
     size_t cleanup_depth;
     int exit_code;
     /* The last characters found in non-ASCII strings, most recent first,
      * as (string, layout, character index, byte offset), where layout is
-     * the string's layout word when it was found; a string of 0 is unused
-     * (docs/design.md section 4.3). */
+     * the string's layout word when it was found; a string of 0 is unused. */
     struct string_position {
         value string, layout;
         size_t character, offset;
     } string_cache[2];
     /* The thread's values of special variables, by thread-local index,
-     * with tls_words of them committed (docs/vm.md section 10). */
+     * with tls_words of them committed. */
     value *tls;
     size_t tls_words;
     struct thread *next;           /* in vm.threads */
@@ -117,7 +114,7 @@ struct thread {
     void *os_thread;               /* to join it, or 0 for the main thread */
 };
 
-/* Heap memory (docs/design.md section 6.1). */
+/* Heap memory. */
 
 enum { BLOCK_OBJECTS, BLOCK_CONSES };
 
@@ -170,7 +167,7 @@ struct heap {
     int verify;
 };
 
-/* The loaded image (docs/vm.md section 8). */
+/* The loaded image. */
 struct image {
     char *base;                   /* where the object segment is mapped */
     int copied;                   /* if it was read into memory instead */
@@ -226,9 +223,8 @@ extern struct vm vm;
 void image_profile_write(const void *p);
 #endif
 
-/* The write barrier: every store of a value into an object goes
- * through it, and it marks the card of a slot in the image
- * (docs/design.md sections 6.1 and 6.2). */
+/* The write barrier marks stores into the image so that the collector
+ * can find pointers into the heap without reading clean image pages. */
 static inline void mark_card(const value *slot)
 {
     uintptr_t offset = (uintptr_t)slot - (uintptr_t)vm.image.base;
@@ -271,9 +267,8 @@ static inline int in_image(const void *p)
     return (uintptr_t)p - (uintptr_t)vm.image.base < vm.image.span;
 }
 
-/* A data vector: a simple vector, string, or specialized vector, which
- * holds the elements of an array (docs/vm.md section 2). The only other
- * widetag in their range is that of string buffers. */
+/* Data vectors hold the elements of arrays. String buffers are the
+ * only other objects with a widetag in this range. */
 static inline int is_data_vector(value v)
 {
     unsigned w = is_headered(v) ? widetag_of(v) : 0;
@@ -293,7 +288,7 @@ static inline void handle_pop(struct thread *th, unsigned n)
     th->nhandles -= n;
 }
 
-/* Templates (docs/vm.md section 2). */
+/* Templates. */
 
 static inline value *template_of(value function)
 {
@@ -318,8 +313,7 @@ static inline size_t template_frame_size(value *template)
     return (size_t)fixnum_value(template[MISER_TEMPLATE_FRAME_SIZE]);
 }
 
-/* Collect when the bytes allocated since the last collection reach
- * half the live data, or this, whichever is more (section 6.1). */
+/* Lower bound on the automatic collection threshold, in bytes. */
 #define GC_MIN_THRESHOLD ((size_t)1024 * 1024)
 
 /* alloc.c */
@@ -399,8 +393,8 @@ int gc_weaken_from_roots(struct thread *th, value initial);
 int gc_is_live(value v);
 /* Whether word i of the object at p, of shape s, is tagged and not weak. */
 int strong_word(const value *p, const struct shape *s, size_t i);
-/* The weak phases of a collection (docs/design.md section 6.3), which
- * saving an image shares, with live judging whether an object lives.
+/* Collection and image saving share the handling of weak references.
+ * The live predicate tells whether an object is reachable.
  * weak_trace makes live with keep the other half of each pair of the
  * weak vector p that survives with only one half live, and returns 1 if
  * keep made anything live. weak_clear clears the entries of the weak
@@ -482,10 +476,9 @@ uint32_t string_char(struct thread *th, value s, size_t i);
 /* Remember that character i of the string s starts at byte offset, as
  * after a store into s. */
 void string_remember(struct thread *th, value s, size_t i, size_t offset);
-/* The layout word of the non-ASCII string s: NIL or a fixnum that only
- * grows, the number of its layout, so that it identifies the offsets of
- * its characters, or an index (docs/design.md section 4.3). A change to
- * the offsets stores string_new_layout's, the next number. */
+/* The layout word of a non-ASCII string identifies the byte offsets of
+ * its characters. It holds NIL, a layout number, or an index. Changing
+ * the offsets invalidates cached positions by storing a new number. */
 value string_layout(value s);
 value string_new_layout(value s);
 
@@ -496,8 +489,7 @@ int element_load(struct thread *th, unsigned w, const unsigned char *b, value *r
 /* Store x as such an element at b; return 0 if it is not one. */
 int element_store(unsigned w, unsigned char *b, value x);
 /* AREF1 and SET-AREF1 on anything but a simple vector: the element at
- * index of the vector v (docs/vm.md section 2). Return PRIM_OK or a
- * trap. */
+ * index of the vector v. Return PRIM_OK or a trap. */
 int vector_ref(struct thread *th, value v, value index, value *result);
 int vector_set(struct thread *th, value v, value index, value x);
 /* The primitives FILL-VECTOR and REPLACE-VECTOR. */
@@ -527,7 +519,7 @@ int byte_range(struct thread *th, value object, value start, value end, int into
 int enter_safe_holding(struct thread *th, value holder);
 void leave_safe_holding(struct thread *th);
 
-/* thread.c (docs/vm.md section 10) */
+/* thread.c */
 int threads_init(void);
 void threads_free(void);
 void world_lock(void);
@@ -561,14 +553,12 @@ void ffi_free(void);
 int sys_prim(struct thread *th, unsigned prim, value *args, value *result);
 
 /* image.c */
-/* The file to load a world from (docs/vm.md section 8), as a new string,
- * or 0 if memory runs out: name, unless no file has it, its last
- * component has no extension, and the name with .mir added names a
- * file. */
+/* Return the world file name as a new string, or 0 if memory runs out.
+ * Try adding .mir only if name has no extension and names no file. */
 char *image_world_name(const char *name);
-/* Whether the program file open on fd holds an image (docs/vm.md
- * section 8): in its container's section, or before a trailer at its
- * end. If so, store the image's offset in the file in *start. */
+/* Whether the program file open on fd holds an image in its container's
+ * section or before a trailer at its end. If so, store the image's offset
+ * in the file in *start. */
 int image_embedded(long fd, uint64_t *start);
 /* Whether the file open on fd holds, at offset start, an image that this
  * VM can load, checking its header and sections and the structure of its
@@ -593,7 +583,7 @@ long image_save(const char *path, value function, unsigned flags,
  * that its session wrote, then those it read. Return 0, or print why
  * not and return -1. */
 int image_read_profile(const char *path);
-/* The relocation counter (docs/vm.md section 8). */
+/* Changes on save and relocation so address-based hash tables can rehash. */
 int64_t relocation_counter(void);
 
 /* sha256.c */

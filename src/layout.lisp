@@ -71,7 +71,7 @@ this file."
     (error "~A holds no ABI fingerprint." *abi-header*)))
 
 (defparameter *constants*
-  `(;; Words and tags (docs/design.md section 4.1).
+  `(;; Words and tags.
     (word-bytes 8 "Bytes in a Lisp word.")
     (fixnum-tag-bits 2 "Low bits of a word that tag a fixnum.")
     (fixnum-tag-mask 3 "Mask selecting the fixnum and flonum tag bits.")
@@ -93,14 +93,14 @@ this file."
     (most-negative-fixnum #.(- (expt 2 61)) "The smallest fixnum.")
     (char-code-limit #x110000 "One more than the largest character code.")
 
-    ;; Flonums (section 4.1).
+    ;; Flonums.
     (flonum-rotation 3 "Left rotation applied to a double's bits to make a flonum.")
     (flonum-positive-zero #x8000000000000002 "The flonum for +0.0d0.")
     (flonum-negative-zero #x8000000000000006 "The flonum for -0.0d0.")
     (flonum-excluded-bits #x3000000000000000
      "Bits, ignoring the sign, of the two doubles that are always boxed so their codes can serve the zeros.")
 
-    ;; Headers (section 4.2).
+    ;; Headers.
     (header-widetag-mask #xFF "Mask selecting the widetag of a header.")
     (header-flags-shift 8 "Shift of the 8 flag bits of a header.")
     (header-info-shift 16 "Shift of the 48-bit info field of a header.")
@@ -116,10 +116,10 @@ this file."
     (weakness-key-and-value 4 "Weakness kind: pairs that need both key and value live.")
     (weakness-key-or-value 5 "Weakness kind: pairs that need either key or value live.")
 
-    ;; Strings (section 4.3).
+    ;; Strings.
     (string-index-stride 32 "Characters between entries of a non-ASCII string's index, which is not built yet.")
 
-    ;; Frames and calls (section 5.2).
+    ;; Frames and calls.
     (frame-header-words 3 "Words of frame header below a frame's first register.")
     (frame-caller-function -3 "Register offset of the caller's function in a frame header.")
     (frame-return-pc -2 "Register offset of the return pc, a fixnum byte offset into the caller's code template.")
@@ -131,26 +131,26 @@ this file."
 parameters in its frame's registers, which a wide register operand numbers below 65536, with
 room left for the others its body needs.")
 
-    ;; Memory (sections 6.1 and 6.2).
+    ;; Memory.
     (block-bytes 32768 "Size and alignment of a heap block.")
     (line-bytes 128 "Size of a line within a heap block.")
     (large-object-bytes 8192 "Size from which an object gets its own allocation.")
     (card-bytes 512 "Bytes of image covered by one card byte.")
     (segment-alignment 65536 "Alignment of the image mapping in the file and in memory.")
 
-    ;; Image files (section 6.2).
+    ;; Image files.
     (image-magic #.(%little-endian-word "MISERIMG")
      "The first word of an image file: the bytes \"MISERIMG\" read as a little-endian word.")
     (image-header-words 64 "Words reserved for the image header at the start of the file.")
 
-    ;; Programs: a VM's executable with an image in it (docs/vm.md section 8).
+    ;; Programs: a VM's executable with an image in it.
     (program-magic #.(%little-endian-word "MISERPRG")
      "The first word of a program's trailer: the bytes \"MISERPRG\" read as a little-endian word.")
     (program-trailer-words 2
      "Words of a program's trailer: PROGRAM-MAGIC, and the distance in bytes from the start of
 the image to the trailer.")
 
-    ;; Opening files (docs/vm.md section 9).
+    ;; Opening files.
     (open-input 1 "OS-OPEN flag: open the file for reading.")
     (open-output 2 "OS-OPEN flag: open the file for writing.")
     (open-create 4 "OS-OPEN flag: create the file if it does not exist.")
@@ -166,18 +166,18 @@ the image to the trailer.")
     (socket-keepalive 3 "OS-SOCKET-OPTION: probe an idle connection (SO_KEEPALIVE).")
     (socket-broadcast 4 "OS-SOCKET-OPTION: allow datagrams to a broadcast address (SO_BROADCAST).")
 
-    ;; Threads (docs/vm.md section 10).
+    ;; Threads.
     (tls-index-shift 32
      "Shift, within a symbol's info field, of its 16-bit thread-local index, 0 if it has none.")
     (tls-index-limit 65536 "One more than the largest thread-local index.")
     (no-binding-marker #x25
      "The word in a thread's slot for a special variable that the thread has not bound.")
 
-    ;; Images (docs/vm.md section 8).
+    ;; Images.
     (image-omit-cold 1 "WRITE-IMAGE flag: write an empty cold section.")
 
-    ;; Foreign types (docs/vm.md section 11). The integer types are in the order of the
-    ;; widetags of the vectors that hold them.
+    ;; Foreign types. The integer types are in the order of the widetags
+    ;; of the vectors that hold them.
     (foreign-type-u8 0 "Foreign type: an unsigned 8-bit integer.")
     (foreign-type-s8 1 "Foreign type: a signed 8-bit integer.")
     (foreign-type-u16 2 "Foreign type: an unsigned 16-bit integer.")
@@ -191,14 +191,14 @@ the image to the trailer.")
     (foreign-type-pointer 10 "Foreign type: an address, a foreign pointer in Lisp.")
     (foreign-type-void 11 "Foreign type: no value, as what a function returns.")
 
-    ;; Float traps (docs/vm.md section 6).
+    ;; Float traps.
     (float-trap-overflow 1 "FLOAT-TRAPS bit: a float result too large traps FLOATING-POINT-OVERFLOW.")
     (float-trap-invalid 2
      "FLOAT-TRAPS bit: a NaN from operands that are not NaNs traps FLOATING-POINT-INVALID-OPERATION.")
     (float-trap-division-by-zero 4 "FLOAT-TRAPS bit: a float division by zero traps DIVISION-BY-ZERO.")
 
-    ;; Structure layouts (docs/vm.md section 2): slots of a layout, numbered
-    ;; as STRUCTURE-REF numbers them, that the structure instructions read.
+    ;; Slots of a layout that the structure instructions read, numbered
+    ;; as STRUCTURE-REF numbers them.
     (layout-name-slot 0 "The slot of a structure's layout that holds the structure's name.")
     (layout-inherits-slot 2
      "The slot of a structure's layout that holds a simple vector of the layouts of the structures it
@@ -386,10 +386,10 @@ byte in order, little-endian.")
     (jump-if-not-eq (reg jump16) "Jump if register is not EQ to acc.")
     (jump-if-unbound (reg jump16) "Jump if register holds the unbound marker.")
 
-    ;; Calls (section 5.2). The function is in a register, or is the global
-    ;; function of a symbol constant. Arguments are in count registers
-    ;; starting at the second operand, in the caller's outgoing area, with
-    ;; three free registers below them for the callee's frame header.
+    ;; Calls. The second operand names the first argument register in the
+    ;; caller's outgoing area. The three registers just below it must be
+    ;; free for the callee's frame header. Everything live across the call
+    ;; must be below that header.
     (call (reg reg count) "Call the function in the first register.")
     (call-global (const reg count) "Call the global function of the symbol constant.")
     (tail-call (reg reg count) "Tail-call the function in the first register.")
@@ -424,7 +424,8 @@ Parameters occupy registers in order: required, optional, rest, keys.")
     (mv-list () "acc := a list of the current values.")
     (values-list () "Make the elements of the list in acc the current values.")
 
-    ;; Dynamic state.
+    ;; Dynamic state. BIND saves and replaces the thread's binding,
+    ;; never the global value in the symbol's value slot.
     (bind (const) "Bind the special symbol constant to acc.")
     (unbind (count) "Undo count special bindings.")
     (catch (reg jump16) "Establish a catch tag from register. A throw lands at the target.")
@@ -502,7 +503,7 @@ register, or of the bytecode of the template in register.")
      "acc := the number of bytes of the u8-vector acc, of the UTF-8 encoding of the string acc, or
 of the bytecode of the template acc.")
 
-    ;; Arrays (docs/vm.md section 2).
+    ;; Arrays.
     (aref1 (reg)
      "acc := element acc of the vector in register: a simple vector, string, specialized
 vector, or array header of rank 1, whose element is found through its data and
@@ -522,8 +523,8 @@ by AREF1. Trap ELEMENT-TYPE-ERROR if acc is not of the vector's element type.")
     (call-prim-w (prim reg16 count) "Wide CALL-PRIM.")
     (protect-w (reg16 jump16) "Wide PROTECT.")
 
-    ;; Structures (docs/vm.md section 2). The symbol constant names a
-    ;; structure, whose instances include those of structures that include it.
+    ;; Structures. An instance of a structure also counts as an instance
+    ;; of every structure it includes.
     (struct-ref (const count)
      "acc := slot count of acc, an instance of the structure named by the symbol constant whose
 layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")

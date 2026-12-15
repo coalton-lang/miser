@@ -5,11 +5,10 @@ rem   build.bat [msvc^|clang-cl] [test^|bench^|release-world^|release^|ansi-test
 rem
 rem build\miser-vm.exe is the bare VM; release-world also builds the release
 rem world, build\miser.mir, and release the miser executable, build\miser.exe,
-rem the bare VM with the release world in it (docs/vm.md section 8).
+rem the bare VM with the release world in it.
 rem
 rem Run from a Visual Studio developer command prompt, or let this
-rem script find vcvars64.bat with vswhere. Nothing here is required:
-rem the VM builds with one compiler command (docs/design.md 12.3).
+rem script find vcvars64.bat with vswhere.
 
 setlocal enabledelayedexpansion
 set TOOL=%1
@@ -39,7 +38,7 @@ if /i "%TOOL%"=="msvc" (
   echo build.bat: unknown toolchain %TOOL%
   exit /b 1
 )
-rem The FFI calls a fixed table of signatures, without libffi (docs/vm.md 11).
+rem The FFI calls a fixed table of signatures, without libffi.
 set FLAGS=!FLAGS! /DMISER_NO_FFI
 rem The version that the build gives Miser: the environment variable
 rem MISER_VERSION, as in set MISER_VERSION=0.1.0, which the world's build

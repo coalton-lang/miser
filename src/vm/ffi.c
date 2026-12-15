@@ -1,4 +1,4 @@
-/* ffi.c -- Foreign libraries, memory, and functions (docs/vm.md section 11).
+/* ffi.c -- Foreign libraries, memory, and functions.
  *
  * A foreign pointer holds an address. Foreign memory holds values of the
  * foreign types, which are read and written as the elements of the

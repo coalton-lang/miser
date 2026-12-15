@@ -1,8 +1,7 @@
 # Makefile -- Convenience targets for POSIX systems (GNU make).
 #
-# Nothing here is required: the VM builds with one compiler command
-# (docs/design.md section 12.3). Override CC, CFLAGS, LDFLAGS, or LIBS
-# on the command line, for example:
+# The VM builds with one compiler command. Override CC, CFLAGS, LDFLAGS,
+# or LIBS on the command line, for example:
 #
 #   make CC=clang
 #   make CC=musl-gcc LDFLAGS=-static      # fully static Linux build
@@ -34,8 +33,7 @@ else
 LIBS    ?= -lm -lpthread
 endif
 
-# The FFI calls a fixed table of signatures, unless FFI=1 links libffi
-# (docs/vm.md section 11).
+# The FFI calls a fixed table of signatures unless FFI=1 links libffi.
 ifeq ($(FFI),1)
 STRICT  += $(shell pkg-config --cflags libffi 2>/dev/null)
 LIBS    += $(shell pkg-config --libs libffi 2>/dev/null || echo -lffi)
@@ -53,7 +51,7 @@ TEST_HDR := $(wildcard tests/vm/*.h) tests/vm/tests.def
 
 # The bare VM, build/miser-vm, which runs the world that its command line
 # names. The miser executable, build/miser, is the bare VM with the release
-# world in it (make release; docs/vm.md section 8).
+# world in it (make release).
 all: build/miser-vm
 
 build:
@@ -77,7 +75,7 @@ build/miser-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
 	$(CC) $(STRICT) $(CFLAGS) -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
 
 # The VM that records which objects of its image a session uses, for the
-# layout of the release world (docs/design.md section 11).
+# layout of the release world.
 build/miser-profile-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
 	$(CC) $(STRICT) $(CFLAGS) -DMISER_PROFILE_IMAGE -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
 
@@ -103,8 +101,8 @@ check-headers: headers
 
 .PHONY: world release-world release bench-lisp test-xc test-lisp test-stripping test-libraries test-host test-loop test-format test-pprint ansi-test self-host
 
-# Build the cold world, build/cold.mir, with the cross-compiler (docs/design.md
-# section 3). The cross-compiled tapes go to build/xc/.
+# Build the cold world, build/cold.mir, with the cross-compiler.
+# The cross-compiled tapes go to build/xc/.
 world:
 	$(SBCL) --script tools/build-world.lisp
 
@@ -114,8 +112,7 @@ LISP_SRC := $(wildcard src/*.lisp src/*/*.lisp)
 # again only if the VM or the Lisp sources changed. Then, on Linux, record
 # which of its objects the REPL uses in the session that measures its memory,
 # with tools/warm-repl.lisp in a pseudo-terminal, and lay those out first, so
-# that an idle REPL has few pages of the world resident (docs/design.md
-# section 11).
+# that an idle REPL has few pages of the world resident.
 release-world: build/miser.mir
 
 build/miser.mir: build/miser-vm build/miser-profile-vm build/version $(LISP_SRC) tools/build-world.lisp tools/warm-repl.lisp tools/measure-rss.sh
@@ -163,18 +160,16 @@ test-lisp: build/miser-vm
 	./build/miser-vm --control-stack-size 16 build/test.mir
 
 # Save a program stripped at level 2 as a world, and at level 3 as an
-# executable, and run what was saved (docs/design.md section 10).
+# executable, and run what was saved.
 test-stripping: build/miser-vm build/miser
 	./build/miser tests/stripping.lisp 2 build/stripped-2.mir
 	./build/miser-vm build/stripped-2.mir x --y
 	./build/miser tests/stripping.lisp 3 build/stripped-3 executable
 	./build/stripped-3 x --y
 
-# Build Miser with itself (docs/design.md section 3.4): stage 1 with the
-# cross-compiler, then stages 2 and 3 each with the stage before. All three
-# must be identical: the cross-compiler and Miser's own compiler build the
-# same world, which rebuilds itself exactly. Each stage's tapes go to a
-# directory named after it.
+# The cross-compiler builds stage 1, which builds stage 2, which builds
+# stage 3. All three worlds must be identical. Each stage's tapes go to
+# a directory named after it.
 self-host: build/miser-vm
 	$(SBCL) --script tools/self-host.lisp build/stage1.mir
 	./build/miser-vm build/stage1.mir tools/self-host.lisp build/stage2.mir
@@ -184,8 +179,8 @@ self-host: build/miser-vm
 
 # Fetch pinned versions of de facto standard libraries, and of what Coalton
 # needs, into build/libraries/, and load them on the VM through ASDF; select
-# systems with SYSTEMS="alexandria cl-ppcre" (docs/design.md section 9); then
-# check UIOP's interface to the system.
+# systems with SYSTEMS="alexandria cl-ppcre". Then check UIOP's interface
+# to the system.
 test-libraries: build/miser
 	$(SBCL) --script tools/libraries.lisp
 	./build/miser tools/libraries.lisp $(SYSTEMS)
@@ -203,7 +198,7 @@ build/rss-probe: tools/rss-probe.c | build
 	$(CC) $(STRICT) $(CFLAGS) -o $@ tools/rss-probe.c $(LDFLAGS) $(LIBS)
 
 # Resident memory of a trivial C program linked like the VM: the C
-# runtime's share of the REPL's memory (docs/design.md section 11).
+# runtime's share of the REPL's memory.
 rss-baseline: build/rss-probe
 	sh tools/measure-rss.sh build/rss-probe
 
