@@ -437,10 +437,22 @@ of those that lost methods or dispatched on EQL specializers."
           (cond ((member '&key ll) '(&key))
                 ((member '&rest ll) (list '&rest (second (member '&rest ll)))))))
 
+(defun %adapt-direct (direct ll)
+  ;; The contextual entry is used for calls through the MOP and for
+  ;; arbitrary method combinations. Preserve the actual current method,
+  ;; even if it is not the first method in CONTEXT.
+  (if (cdr ll)
+      (lambda (args next self context)
+        (funcall direct (car args) (cadr args) next self context))
+      (lambda (args next self context)
+        (funcall direct (car args) next self context))))
+
 (defun install-method-entry (gf class ll specializers entry &optional qualifiers extra)
   "Add ENTRY to GF, using raw method allocation until MAKE-INSTANCE can dispatch."
   (let* ((method nil)
          (contextual (getf extra ':contextual-function))
+         (direct (and (eq contextual ':direct) entry))
+         (entry (if direct (%adapt-direct direct ll) entry))
          (function (if contextual (lambda (args next) (call-method-function entry method args next)) entry))
          (args (list* ':qualifiers qualifiers ':specializers specializers
                       ':lambda-list ll ':function function (copy-list extra))))
@@ -449,7 +461,7 @@ of those that lost methods or dispatched on EQL specializers."
                        (t (apply #'make-instance class args))))
     ;; An initializing method may have replaced or wrapped the public :FUNCTION.
     (when (and contextual (eq (m-code method) function))
-      (setf (m-code method) (cons entry function)))
+      (setf (m-code method) (cons entry (if direct (cons function direct) function))))
     (if *booting* (standard-add gf method) (add-method gf method))
     method))
 
@@ -480,8 +492,9 @@ of those that lost methods or dispatched on EQL specializers."
     gf))
 
 ;;; A generic function's cache cell, shared with its discriminator, holds NIL,
-;;; one entry (keys . effective-method-function), or an open-addressed vector
-;;; of entries. The keys are those of the positions of the profile.
+;;; one entry (keys . target), or an open-addressed vector of entries.
+;;; A target is a function of the argument list or, for fixed discriminators
+;;; only, (direct-entry . context). The keys follow the profile's positions.
 
 (declaim (inline %key))
 (defun %key (arg eqls)
@@ -603,7 +616,16 @@ of those that lost methods or dispatched on EQL specializers."
                    (comb:cached-effective-function form gf options context)
                    (%custom-effective gf form options context))))))))
 
-(defun %miss (gf args)
+(defun %direct-target (gf methods)
+  ;; Only the standard combination of primary methods takes the rest of
+  ;; METHODS as its next methods. Keep that context even after invalidation.
+  (when (and methods (eq (mc-name (g-combination gf)) 'standard)
+             (notany #'m-qualifiers methods))
+    (let ((entry (direct-entry (car methods))))
+      (when entry
+        (list* entry gf methods)))))
+
+(defun %miss (gf args &optional fixed-cell)
   ;; Ground the recursive link, and the exact standard protocol when no
   ;; overrides apply. Only a customized generic pays for meta-dispatch.
   (let* ((recursive (member gf *computing*))
@@ -620,7 +642,10 @@ of those that lost methods or dispatched on EQL specializers."
           ;; A custom class-based protocol can inspect even positions whose methods all specialize on T.
           (when (and (not ground) (< (length (g-profile gf)) (length (g-indices gf))))
             (%invalidate gf t))
-          (%record gf (%keys (g-profile gf) args) fn))
+          (%record gf (%keys (g-profile gf) args)
+                   (or (and ground fixed-cell (eq fixed-cell (g-cache gf))
+                            (%direct-target gf methods))
+                       fn)))
         fn))))
 
 (declaim (inline %arg))
@@ -654,6 +679,31 @@ of those that lost methods or dispatched on EQL specializers."
       (%dispatch gf profile cell args)
       (funcall (or (cdar cell) (%miss gf args)) args)))
 
+(declaim (inline %fixed-hit))
+(defun %fixed-hit (arg cell)
+  ;; A fixnum's built-in wrapper is never obsolete. Do not bypass an EQL
+  ;; specializer, an obsolete instance, or the usual miss protocol.
+  (let ((key (if (typep arg 'fixnum) (fixnum-wrapper) (%key arg nil))))
+    (and key (%single-key-hit key (car cell)))))
+
+(defun %fixed-discriminator (gf min profile cell)
+  "Pass ordinary arguments on a direct hit. The miss and every other
+effective method still use a list."
+  (let ((pos (caar profile)))
+    (if (= min 1)
+        (lambda (x)
+          (let ((hit (if pos (%fixed-hit x cell) (cdar cell))))
+            (if (consp hit)
+                (let ((context (cdr hit)))
+                  (funcall (car hit) x (cddr context) (cadr context) context))
+                (let ((args (list x))) (funcall (or hit (%miss gf args cell)) args)))))
+        (lambda (x y)
+          (let ((hit (if pos (%fixed-hit (if (eql pos 0) x y) cell) (cdar cell))))
+            (if (consp hit)
+                (let ((context (cdr hit)))
+                  (funcall (car hit) x y (cddr context) (cadr context) context))
+                (let ((args (list x y))) (funcall (or hit (%miss gf args cell)) args))))))))
+
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
   (let* ((ll (g-lambda-list gf)) (min (length (g-indices gf)))
@@ -663,8 +713,12 @@ of those that lost methods or dispatched on EQL specializers."
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
-      ;; With one required argument only the first position can contribute a key.
-      (cond ((and (= min 1) (or (null max) (= max 1)))
+      (cond ((and (eql min max) (or (= min 1) (= min 2))
+                  (null (cdr profile)) (null (cdar profile))
+                  (some #'direct-entry (g-methods gf)))
+             (%fixed-discriminator gf min profile cell))
+            ;; With one required argument only the first position can contribute a key.
+            ((and (= min 1) (or (null max) (= max 1)))
              (lambda (&rest args)
                (unless (and args (or (null max) (null (cdr args)))) (count-error args))
                (funcall (or (if profile

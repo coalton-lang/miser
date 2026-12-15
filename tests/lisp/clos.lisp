@@ -623,11 +623,38 @@
   (deftest retained-next-methods
     (defgeneric deferred-next (x))
     (defmethod deferred-next ((x number)) (values 'original x))
-    (defmethod deferred-next ((x integer)) #'call-next-method)
+    (defmethod deferred-next ((x integer)) (setq x 0) #'call-next-method)
+    (deferred-next 2)
     (let ((next (deferred-next 3)))
       (defmethod deferred-next ((x number)) (values 'replacement x))
       (check (equal '(original 3) (multiple-value-list (funcall next))))
       (check (handler-case (progn (funcall next 4) nil) (error () t)))))
+
+  (deftest fixed-method-dispatch
+    (defgeneric fixed-pair (x y))
+    (defmethod fixed-pair (x (y integer)) (values y x))
+    (dotimes (i 3)
+      (check (equal (list i 'arg) (multiple-value-list (fixed-pair 'arg i)))))
+    (let ((override (defmethod mop:compute-effective-method :around
+                        ((gf (eql #'fixed-pair)) combination methods)
+                      (declare (ignore combination methods))
+                      '(quote overridden))))
+      (unwind-protect
+           (dotimes (i 2)
+             (check (eq 'overridden (fixed-pair 'arg i))))
+        (remove-method #'mop:compute-effective-method override)))
+    (check (equal '(3 arg) (multiple-value-list (fixed-pair 'arg 3))))
+    (let ((method (find-method #'fixed-pair nil (list (find-class t) (find-class 'integer)))))
+      (check (equal '(7 arg) (multiple-value-list (funcall (mop:method-function method) '(arg 7) nil)))))
+    (let ((method (defmethod fixed-pair (x (y (eql 8))) (declare (ignore x)) 'eight)))
+      (check (eq 'eight (fixed-pair 'arg 8)))
+      (check (eql 9 (fixed-pair 'arg 9)))
+      (remove-method #'fixed-pair method))
+    (check (eql 8 (fixed-pair 'arg 8)))
+    (defmethod fixed-pair (x (y integer)) (list x y))
+    (check (equal '(arg 8) (fixed-pair 'arg 8)))
+    (check (equal '(arg 9) (fixed-pair 'arg 9)))
+    (check (handler-case (progn (funcall #'fixed-pair 'arg) nil) (program-error () t))))
 
   (deftest generic-argument-count
     (let ((reader #'package-error-package)
@@ -850,6 +877,28 @@
           (check (load tape)))
         (check (equal '(:string "s") (funcall 'file-class-specialized "s")))
         (check (equal '(:other 1) (funcall 'file-class-specialized 1)))))
+
+    (deftest modified-method-lambda
+      (defclass rewriting-method (standard-method) ())
+      (defmethod mop:make-method-lambda :around (gf (method rewriting-method) expression environment)
+        (setf (cddr expression) '((declare (ignore x)) 'rewritten))
+        (call-next-method))
+      (defgeneric rewritten-method (x) (:method-class rewriting-method))
+      (eval '(defmethod rewritten-method (x) x))
+      (check (eq 'rewritten (rewritten-method 1)))
+      (check (eq 'rewritten (rewritten-method 2))))
+
+    (deftest modified-method-parameters
+      (defclass auxiliary-method (standard-method) ())
+      (defmethod mop:make-method-lambda :around (gf (method auxiliary-method) expression environment)
+        (declare (ignore gf environment))
+        (setf (cdr (second expression)) '(&aux scratch (offset 42)))
+        (call-next-method))
+      (defgeneric with-aux (x) (:method-class auxiliary-method))
+      (let ((method (eval '(defmethod with-aux (x) (list x scratch offset)))))
+        (check (equal '(x) (mop:method-lambda-list method)))
+        (check (equal '(1 nil 42) (with-aux 1)))
+        (check (equal '(2 nil 42) (with-aux 2)))))
 
     (deftest method-lambda-initargs
       (defclass annotated-method (standard-method) ((note :initarg annotation :reader annotation-of)))

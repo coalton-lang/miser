@@ -18,7 +18,7 @@
    #:s-readers #:s-writers #:s-documentation
    #:g-name #:g-methods #:g-lambda-list #:g-order #:g-indices #:g-combination #:g-method-class
    #:g-declarations #:g-profile #:g-cache #:g-inline-methods
-   #:m-code #:m-function #:call-method-function #:set-method-function
+   #:m-code #:m-function #:direct-entry #:call-method-function #:set-method-function
    #:m-specializers #:m-qualifiers #:m-gf #:m-lambda-list #:m-slot
    #:e-object #:mc-name #:mc-options #:meta-documentation)
   (:documentation "The fixed prefix of the kernel metaobjects."))
@@ -89,7 +89,15 @@ wrapper remembers may have become wrong.")
 (defun m-function (method)
   "Return the two-argument MOP function of METHOD."
   (let ((code (m-code method)))
-    (if (consp code) (cdr code) code)))
+    (cond ((atom code) code)
+          ((consp (cdr code)) (cadr code))
+          (t (cdr code)))))
+
+(defun direct-entry (method)
+  "M-CODE is a public function, (contextual . public), or
+(contextual public . direct) for a method with an ordinary entry."
+  (let ((code (m-code method)))
+    (and (consp code) (consp (cdr code)) (cddr code))))
 
 (defun call-method-function (entry method args next)
   "Enter a compiled method directly from the MOP, outside a prepared effective method."

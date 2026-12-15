@@ -67,6 +67,8 @@ tail calls recurse in C.
 
 **Dispatch.** A generic function is a funcallable instance. Its
 discriminating function selects and tail-calls an effective method.
+On a cache hit it can pass one or two arguments directly to a standard
+primary method without building an argument list.
 Dispatch, method combination, and cache invalidation are entirely in Lisp.
 
 **Traps.** The [interpreter](../src/vm/interp.c) uses ordinary Lisp calls

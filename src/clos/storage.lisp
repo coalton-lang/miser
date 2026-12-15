@@ -2,8 +2,8 @@
   (:use #:cl #:miser-internal/kernel/widetags)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives) (#:st #:miser-internal/kernel/defstruct)
                     (#:mop #:miser-mop))
-  (:export #:instance-kind #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:note-built-in-wrapper
-           #:forget-built-in-wrappers #:allocate-slots
+  (:export #:instance-kind #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:fixnum-wrapper
+           #:note-built-in-wrapper #:forget-built-in-wrappers #:allocate-slots
            #:storage-class-name #:replace-wrapper #:replace-slots #:callable-function #:copy-callable-function
            #:*constructor-generics* #:*constructor-epoch* #:constructor-bindings-p)
   (:documentation "The CLOS boundary with the VM. No dispatch or class lookup here."))
@@ -26,6 +26,11 @@
 (defvar *built-in-wrappers* (make-array 256 :initial-element nil)
   "The wrappers of the classes of objects without one of their own, by type code,
 with NIL under 0, since its type code is that of symbols.")
+
+(declaim (inline fixnum-wrapper))
+(defun fixnum-wrapper ()
+  "The built-in wrapper for a known fixnum, or NIL before its first miss."
+  (svref *built-in-wrappers* +type-code-fixnum+))
 
 (declaim (inline wrapper-of))
 (defun wrapper-of (object)
