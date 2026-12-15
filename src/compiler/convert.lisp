@@ -439,6 +439,30 @@ does not fail."
 (defvar *inlining* '()
   "The functions whose inline expansions are being converted.")
 
+(define-compiler-macro ldb (&whole form &rest arguments &environment environment)
+  "Extract a field with a constant fixnum mask without constructing a byte
+specifier. Check the position before evaluating INTEGER, as BYTE would."
+  (let ((bytespec (first arguments))
+        (integer (second arguments)))
+    (unless (and (= (length arguments) 2)
+                 (consp bytespec) (eq (first bytespec) 'byte)
+                 (consp (cdr bytespec)) (consp (cddr bytespec)) (null (cdddr bytespec))
+                 (integerp (second bytespec))
+                 (<= 0 (second bytespec) (integer-length most-positive-fixnum))
+                 (not (lookup-function environment 'byte))
+                 (not (eq (inline-status environment 'byte) 'notinline)))
+      (return-from ldb form))
+    (let* ((size (second bytespec))
+           (mask (1- (ash 1 size)))
+           (position (third bytespec)))
+      (cond ((and (integerp position) (>= position 0))
+             `(logand ,mask (ash ,integer ,(- position))))
+            (t (let ((pos (gensym "POSITION")))
+                 `(let ((,pos ,position))
+                    (unless (and (integerp ,pos) (>= ,pos 0))
+                      (byte ,size ,pos))
+                    (logand ,mask (ash ,integer (- 0 ,pos))))))))))
+
 (defun %expand-compiler-macro (form name environment
                                &optional (status (inline-status environment name)))
   "Return the expansion of FORM by the compiler macro of the global function
