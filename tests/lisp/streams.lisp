@@ -234,6 +234,11 @@
              (type-error () t)))))
 
 (deftest sequence-bounds
+  (let* ((storage (copy-seq "-----"))
+         (window (make-array 3 :element-type 'character :displaced-to storage
+                               :displaced-index-offset 1)))
+    (check (= 2 (read-sequence window (make-string-input-stream "λ") :start 1)))
+    (check (string= storage "--λ--")))
   (with-open-file (out *file* :direction :output :if-exists :supersede)
     (dolist (call (list (lambda () (write-sequence "ABC" out :end -1))
                         (lambda () (write-sequence '(#\a) out :start 2))
@@ -292,6 +297,15 @@
   (defmethod miser-gray:stream-unread-char ((stream list-input) character)
     (push character (slot-value stream 'characters))
     nil)
+  ;; A component stream can run user code between the bounds check and store.
+  (defclass shrinking-input (list-input) ((target :initarg :target)))
+  (defmethod miser-gray:stream-read-char :before ((stream shrinking-input))
+    (setf (fill-pointer (slot-value stream 'target)) 0))
+  (let* ((target (make-array 1 :fill-pointer 1 :initial-element nil))
+         (in (make-instance 'shrinking-input :target target :characters (list #\x))))
+    (check (handler-case (progn (read-sequence target (make-concatenated-stream in)) nil)
+             (type-error (condition) (eql 0 (type-error-datum condition)))))
+    (check (null (aref target 0))))
   (defclass callable-input (list-input) ()
     (:metaclass miser-mop:funcallable-standard-class))
   (defclass list-output (miser-gray:fundamental-character-output-stream)
