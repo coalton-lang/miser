@@ -149,6 +149,11 @@ and the templates in it."
          "a closure")
   (check (member ':make-cell (%opcodes (%compile "(lambda (x) (lambda () (setq x 1)))")))
          "an assigned, captured variable needs a cell")
+  (let ((template (%compile "(lambda (i n)
+                              (tagbody top (when (< i n) (setq i (1+ i)) (go top)))
+                              i)")))
+    (check (= 2 (assemble:template-frame-size template))
+           "comparing two live registers needs a temporary: ~S" (%instructions template)))
 
   (check (not (member ':exit-point (%opcodes (%compile "(lambda (x) (block b (when x (return-from b 1)) 2))"))))
          "a block reached only locally needs no exit point")

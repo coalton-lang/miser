@@ -183,7 +183,15 @@ build/lisp-test-compiler/."))
 (deftest evaluation-order
   (check (eql (%pass-assigned-parameter) 1))
   (check (eq (%add-then-throw most-positive-double-float) ':thrown))
-  (check (eq (%add-then-throw 'not-a-number) ':thrown)))
+  (check (eq (%add-then-throw 'not-a-number) ':thrown))
+  (let ((x 2))
+    (check (= 5 (+ x (setq x 3))))
+    (check (not (< x (setq x 1))))
+    (check (< x 2 (setq x 3)))
+    (check (equal '(3 . 9) (cons x (setq x 9)))))
+  (let* ((x 2) (change (lambda () (setq x 10))))
+    (check (equal '(2 . 10) (cons x (funcall change))))
+    (check (= 11 (+ x 1)))))
 
 (declaim (inline %square))
 

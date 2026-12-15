@@ -170,18 +170,26 @@ value, there, in a new cell if VAR needs one."
                (%emit ':lda value)
                (%emit ':cell-set cell))))))
 
-(defun %register-of (node)
+(defun %register-of (node &optional next)
   "Return a virtual register that holds the value of NODE, computing it into a
-new one unless NODE is a variable that is only ever bound in a register."
+new one unless its register stays current until use. NEXT, if given, is the
+only expression evaluated before the instruction reads the register."
   (let ((location (and (ref-node-p node)
                        (not (var-constant-function (ref-node-var node)))
                        (gethash (ref-node-var node) (fstate-locations *fs*)))))
-    (cond ((and location
-                (eq (car location) ':register)
-                (not (var-assigned-p (ref-node-var node))))
+    (cond ((and (eq (car location) ':register)
+                (or (not (var-assigned-p (ref-node-var node)))
+                    (and (not (var-cell-p (ref-node-var node)))
+                         (or (constant-node-p next) (ref-node-p next)))))
            (cdr location))
           (t (%gen node ':value)
              (%acc-register)))))
+
+(defun %binary-operands (arguments)
+  "Leave the second operand in acc and return the register of the first."
+  (let ((first (%register-of (first arguments) (second arguments))))
+    (%gen (second arguments) ':value)
+    first))
 
 ;;;; Nodes
 
@@ -247,9 +255,7 @@ new one unless NODE is a variable that is only ever bound in a register."
          (%gen (first (call-node-args node)) ':value)
          (%emit ':jump-if-not-nil false-label))
         ((%global-call-p node 'eq 2)
-         (let ((first (%register-of (first (call-node-args node)))))
-           (%gen (second (call-node-args node)) ':value)
-           (%emit ':jump-if-not-eq first false-label)))
+         (%emit ':jump-if-not-eq (%binary-operands (call-node-args node)) false-label))
         ((constant-node-p node)
          (unless (constant-node-value node)
            (%emit ':jump false-label)))
@@ -930,10 +936,8 @@ already known to be of the type."
 
 (defun %gen-binary (op)
   (lambda (arguments context)
-    (let ((first (%register-of (first arguments))))
-      (%gen (second arguments) ':value)
-      (%emit op first)
-      (%single-value-done context))))
+    (%emit op (%binary-operands arguments))
+    (%single-value-done context)))
 
 (defun %gen-class (class)
   (lambda (arguments context)
@@ -948,8 +952,10 @@ each number is compared with the next, from the last pair to the first,
 until a pair fails; the pairs before it are then compared only to check the
 types of their numbers, and the result is NIL."
   (lambda (arguments context)
-    (let ((registers (reverse (mapcar '%register-of (butlast arguments)))))
-      (%gen (car (last arguments)) ':value)
+    (let ((registers (cond ((cddr arguments)
+                            (prog1 (reverse (mapcar '%register-of (butlast arguments)))
+                              (%gen (car (last arguments)) ':value)))
+                           (t (list (%binary-operands arguments))))))
       (%emit op (first registers))
       (when (rest registers)
         (let ((end (%label))
@@ -972,11 +978,9 @@ types of their numbers, and the result is NIL."
 
 (defun %gen-not-equal (arguments context)
   "Open-code /= of two numbers."
-  (let ((first (%register-of (first arguments))))
-    (%gen (second arguments) ':value)
-    (%emit ':num-eq first)
-    (%emit ':not)
-    (%single-value-done context)))
+  (%emit ':num-eq (%binary-operands arguments))
+  (%emit ':not)
+  (%single-value-done context))
 
 (defun %gen-sign-test (op)
   "Open-code ZEROP, PLUSP, or MINUSP as the comparison OP of the number with 0."
@@ -1001,9 +1005,8 @@ register."
 negated if NEGATE. Both arguments are evaluated before CHAR-CODE checks that
 they are characters."
   (lambda (arguments context)
-    (let ((first (%register-of (first arguments)))
+    (let ((first (%binary-operands arguments))
           (code (%vreg)))
-      (%gen (second arguments) ':value)
       (%emit ':char-code)
       (%emit ':sta code)
       (%emit ':lda first)
@@ -1062,14 +1065,12 @@ are quiet, so that no one can tell."
                                      (t (- (constant-node-value (second arguments))))))
            (%single-value-done context))
           ((every '%quiet-p (cddr arguments))
-           (let ((first (%register-of (first arguments))))
-             (%gen (second arguments) ':value)
-             (%emit op first)
-             (dolist (argument (cddr arguments))
-               (let ((accumulated (%vreg)))
-                 (%emit ':sta accumulated)
-                 (%gen argument ':value)
-                 (%emit op accumulated))))
+           (%emit op (%binary-operands arguments))
+           (dolist (argument (cddr arguments))
+             (let ((accumulated (%vreg)))
+               (%emit ':sta accumulated)
+               (%gen argument ':value)
+               (%emit op accumulated)))
            (%single-value-done context))
           (t (let ((registers (mapcar '%register-of arguments)))
                (%emit ':lda (second registers))
