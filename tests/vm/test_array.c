@@ -30,6 +30,14 @@ static value ref(value v, int64_t i)
     return vector_ref(&th, v, FIX(i), &x) == PRIM_OK ? x : 0;
 }
 
+static int boxing_miss(value v, size_t i)
+{
+    value result = vm.nil;
+
+    return !immediate_element(widetag_of(v), (const unsigned char *)(obj(v) + 1), i, &result) &&
+           result == vm.nil;
+}
+
 static int set(value v, int64_t i, value x)
 {
     return vector_set(&th, v, FIX(i), x);
@@ -92,6 +100,7 @@ int test_array_elements(void)
     big = make(MISER_WIDETAG_BIGNUM, 2);
     obj(big)[1] = UINT64_MAX;
     CHECK(set(v, 1, big) == PRIM_OK && ((uint64_t *)(obj(v) + 1))[1] == UINT64_MAX);
+    CHECK(boxing_miss(v, 1));
     x = ref(v, 1);
     CHECK(is_type(x, MISER_WIDETAG_BIGNUM) && header_info(obj(x)[0]) == 2 &&
           obj(x)[1] == UINT64_MAX && obj(x)[2] == 0);
@@ -101,12 +110,14 @@ int test_array_elements(void)
     big = make(MISER_WIDETAG_BIGNUM, 1);
     obj(big)[1] = SIGN_BIT;
     CHECK(set(v, 0, big) == PRIM_OK && ((int64_t *)(obj(v) + 1))[0] == INT64_MIN);
+    CHECK(boxing_miss(v, 0));
     x = ref(v, 0);
     CHECK(is_type(x, MISER_WIDETAG_BIGNUM) && obj(x)[1] == SIGN_BIT);
 
     /* Floats are raw IEEE values. */
     v = make(MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 2);
     CHECK(set(v, 1, make_double(&th, 1e300)) == PRIM_OK);
+    CHECK(boxing_miss(v, 1));
     x = ref(v, 1);
     CHECK(is_type(x, MISER_WIDETAG_DOUBLE_FLOAT) && bits_double(obj(x)[MISER_DOUBLE_FLOAT_BITS]) == 1e300);
     x = ref(v, 0);

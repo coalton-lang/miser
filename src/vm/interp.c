@@ -955,6 +955,23 @@ static int can_forward_rest(value *tp, size_t fixed)
     return is_fixnum(rest) && (size_t)fixnum_value(rest) <= fixed;
 }
 
+/* A simple or numeric vector with a valid index. As an unsigned word a
+ * negative fixnum exceeds every vector length. */
+static inline unsigned indexed_widetag(value v, value index)
+{
+    if (is_headered(v) && is_fixnum(index)) {
+        value h = word_load(obj(v));
+        unsigned w = header_widetag(h);
+
+        if ((w == MISER_WIDETAG_SIMPLE_VECTOR ||
+             (w >= MISER_WIDETAG_U8_VECTOR && w <= MISER_WIDETAG_DOUBLE_FLOAT_VECTOR)) &&
+            index < header_info(h) << MISER_FIXNUM_TAG_BITS) {
+            return w;
+        }
+    }
+    return 0;
+}
+
 /* Run the function th->fn, whose frame is at th->fp, until it returns
  * to the base frame or the program exits. */
 static int run(struct thread *th)
@@ -1810,9 +1827,14 @@ static int run(struct thread *th)
         case MISER_OP_AREF1:
             f = fp[pc[0]];
             pc += 1;
-            if (is_type(f, MISER_WIDETAG_SIMPLE_VECTOR) && is_fixnum(acc) &&
-                acc < header_info(obj(f)[0]) << MISER_FIXNUM_TAG_BITS) {
+            op = indexed_widetag(f, acc);
+            if (op == MISER_WIDETAG_SIMPLE_VECTOR) {
                 acc = word_load(&obj(f)[1 + (acc >> MISER_FIXNUM_TAG_BITS)]);
+                continue;
+            }
+            if (op && immediate_element(op, (const unsigned char *)(obj(f) + 1),
+                                        acc >> MISER_FIXNUM_TAG_BITS, &b)) {
+                acc = b;
                 continue;
             }
             SAVE();
@@ -1827,9 +1849,13 @@ static int run(struct thread *th)
             f = fp[pc[0]];
             a = fp[pc[1]];
             pc += 2;
-            if (is_type(f, MISER_WIDETAG_SIMPLE_VECTOR) && is_fixnum(a) &&
-                a < header_info(obj(f)[0]) << MISER_FIXNUM_TAG_BITS) {
+            op = indexed_widetag(f, a);
+            if (op == MISER_WIDETAG_SIMPLE_VECTOR) {
                 store(&obj(f)[1 + (a >> MISER_FIXNUM_TAG_BITS)], acc);
+                continue;
+            }
+            if (op && element_store(op, (unsigned char *)(obj(f) + 1),
+                                    a >> MISER_FIXNUM_TAG_BITS, acc)) {
                 continue;
             }
             SAVE();

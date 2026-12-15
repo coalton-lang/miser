@@ -483,13 +483,80 @@ value string_layout(value s);
 value string_new_layout(value s);
 
 /* array.c */
-/* The element at b of a data vector with widetag w, which holds integers
- * of 8 to 64 bits or floats, in *result; return PRIM_OK or a trap. */
-int element_load(struct thread *th, unsigned w, const unsigned char *b, value *result);
-/* Store x as such an element at b; return 0 if it is not one. */
-int element_store(unsigned w, unsigned char *b, value x);
-/* AREF1 and SET-AREF1 on anything but a simple vector: the element at
- * index of the vector v. Return PRIM_OK or a trap. */
+/* Numeric vectors and unaligned foreign loads share the same little-endian
+ * representation. Use constant-size copies, not casts through typed pointers.
+ * On a miss leave *result untouched: it may be a callback argument on
+ * the register stack when boxing the element triggers a collection. */
+static inline int immediate_element(unsigned w, const unsigned char *data, size_t i, value *result)
+{
+    value v;
+
+    switch (w) {
+#define INTEGER_CASE(tag, type)                                            \
+    case MISER_WIDETAG_##tag##_VECTOR: {                                   \
+        type x;                                                            \
+        memcpy(&x, data + i * sizeof x, sizeof x);                         \
+        v = make_fixnum(x);                                                \
+        break;                                                             \
+    }
+    INTEGER_CASE(U8, uint8_t)
+    INTEGER_CASE(S8, int8_t)
+    INTEGER_CASE(U16, uint16_t)
+    INTEGER_CASE(S16, int16_t)
+    INTEGER_CASE(U32, uint32_t)
+    INTEGER_CASE(S32, int32_t)
+#undef INTEGER_CASE
+    case MISER_WIDETAG_U64_VECTOR: {
+        uint64_t x;
+
+        memcpy(&x, data + i * sizeof x, sizeof x);
+        if (x > MISER_MOST_POSITIVE_FIXNUM) {
+            return 0;
+        }
+        v = make_fixnum((int64_t)x);
+        break;
+    }
+    case MISER_WIDETAG_S64_VECTOR: {
+        int64_t x;
+
+        memcpy(&x, data + i * sizeof x, sizeof x);
+        if (x < MISER_MOST_NEGATIVE_FIXNUM || x > (int64_t)MISER_MOST_POSITIVE_FIXNUM) {
+            return 0;
+        }
+        v = make_fixnum(x);
+        break;
+    }
+    case MISER_WIDETAG_SINGLE_FLOAT_VECTOR: {
+        float x;
+
+        memcpy(&x, data + i * sizeof x, sizeof x);
+        v = make_single_float(x);
+        break;
+    }
+    case MISER_WIDETAG_DOUBLE_FLOAT_VECTOR: {
+        double x;
+
+        memcpy(&x, data + i * sizeof x, sizeof x);
+        v = flonum_encode(x);
+        if (!v) {
+            return 0;
+        }
+        break;
+    }
+    default:
+        return 0;
+    }
+    *result = v;
+    return 1;
+}
+
+/* Numeric element i of b, an 8- to 64-bit integer or float according to
+ * widetag w, in *result; return PRIM_OK or a trap. */
+int element_load(struct thread *th, unsigned w, const unsigned char *b, size_t i, value *result);
+/* Store x at numeric element i of b; return 0 if it does not fit. */
+int element_store(unsigned w, unsigned char *b, size_t i, value x);
+/* General AREF1 and SET-AREF1, including displaced vectors. Return
+ * PRIM_OK or a trap. */
 int vector_ref(struct thread *th, value v, value index, value *result);
 int vector_set(struct thread *th, value v, value index, value x);
 /* The primitives FILL-VECTOR and REPLACE-VECTOR. */

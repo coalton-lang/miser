@@ -705,6 +705,18 @@ int test_foreign(void)
     CHECK(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(2), F(U16)) == FIX(0xDEAD));
     CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(8), F(DOUBLE), make_double(&th, 2.5)));
     CHECK(number(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(8), F(DOUBLE))) == 2.5);
+    /* Unaligned loads of the same bits need two unsigned digits or one signed digit. */
+    CHECK(integer_from_s64(&th, INT64_MIN, &q) == PRIM_OK);
+    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(1), F(S64), q) == q);
+    CHECK(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(5), F(U32)) == FIX(0x80000000));
+    q = P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(1), F(U64));
+    CHECK(is_type(q, MISER_WIDETAG_BIGNUM) && header_info(obj(q)[0]) == 2 &&
+          obj(q)[1] == SIGN_BIT && obj(q)[2] == 0);
+    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(3), F(U64), q) == q);
+    q = P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(3), F(S64));
+    CHECK(is_type(q, MISER_WIDETAG_BIGNUM) && header_info(obj(q)[0]) == 1 && obj(q)[1] == SIGN_BIT);
+    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(1), F(DOUBLE), make_double(&th, 1e300)));
+    CHECK(number(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(1), F(DOUBLE))) == 1e300);
     CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(8), F(POINTER), p) == p);
     q = P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(8), F(POINTER));
     CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
