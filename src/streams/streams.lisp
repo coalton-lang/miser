@@ -602,6 +602,8 @@ after the last element stored."
                                                         (+ end offset)))))
                     (and index (- index offset))))))
           (t (let ((binary (%binary-transfer-p stream sequence t))
+                   ;; Bounds are checked above, but reading can change a fill pointer.
+                   (check-fill (and (vectorp sequence) (array-has-fill-pointer-p sequence)))
                    (tail (and (listp sequence) (nthcdr start sequence))))
                (do ((i start (+ i 1)))
                    ((>= i end) end)
@@ -611,7 +613,8 @@ after the last element stored."
                      (return i))
                    (cond (tail (setf (car tail) element
                                      tail (cdr tail)))
-                         (t (setf (elt sequence i) element))))))))))
+                         (check-fill (setf (elt sequence i) element))
+                         (t (setf (aref sequence i) element))))))))))
 
 (defun write-sequence (sequence stream &key (start 0) end)
   "Write the elements of SEQUENCE from START to END to STREAM, and return
