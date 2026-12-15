@@ -8,9 +8,8 @@
   (:local-nicknames (#:mop #:miser-mop))
   (:documentation
    "Gray streams: classes of streams that programs define with CLOS, as David N.
-Gray proposed to X3J13 in STREAM-DEFINITION-BY-USER, with the generic
-functions and lambda lists that MISER-GRAY exports, and that docs/manual.md
-lists.
+Gray proposed to X3J13 in STREAM-DEFINITION-BY-USER. MISER-GRAY exports
+the stream classes and generic functions.
 
 A Gray stream is an instance of FUNDAMENTAL-STREAM, whose superclasses are
 STANDARD-OBJECT and STREAM. The standard stream functions handle the

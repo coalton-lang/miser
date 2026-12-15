@@ -1,5 +1,4 @@
-/* sys.c -- The primitives for the operating system (docs/vm.md
- * section 9).
+/* sys.c -- The primitives for the operating system.
  *
  * Each wraps functions of os.h: it checks its arguments, converts
  * strings between Lisp and UTF-8, and returns the result, or the

@@ -1,12 +1,12 @@
-/* image.c -- Loading and saving images (docs/vm.md section 8).
+/* image.c -- Loading and saving images.
  *
  * The image is mapped copy-on-write at its preferred base, so its pages
- * are shared between processes and read only when touched
- * (docs/design.md section 6.2). If that address is taken, the image is
- * mapped elsewhere and every pointer into it is relocated. An image that
- * a tool moved to an offset that cannot be mapped is read into memory and
- * relocated. A world is
- * code that the VM trusts: loading checks the header and that the
+ * are shared between processes and read only when touched. If that
+ * address is taken, the image is mapped elsewhere and every pointer
+ * into it is relocated. An image that a tool moved to an offset that
+ * cannot be mapped is read into memory and relocated.
+ *
+ * A world is code that the VM trusts: loading checks the header and that the
  * sections lie within the file, and walks the objects, checking their
  * structure, only when it must relocate them, or before RUN-WORLD or
  * --relayout commits to a world, so that a damaged file is rejected.
@@ -247,8 +247,7 @@ char *image_world_name(const char *name)
     return concatenate(name, strlen(name), "");
 }
 
-/* Finding the image in a program file (docs/vm.md section 8). The VM
- * reads its own file's headers rather than asking the loader, so that
+/* The VM reads its own file's headers rather than asking the loader, so that
  * it reads every format on every platform, as SAVE-EXECUTABLE writes them. */
 
 static uint32_t le16(const unsigned char *p)
@@ -543,7 +542,7 @@ int image_check(long fd, uint64_t start, char *why, size_t bytes)
     return problem == 0;
 }
 
-/* Profiles (docs/design.md section 11). A VM built with
+/* Profiles. A VM built with
  * MISER_PROFILE_IMAGE, when the environment variable MISER_PROFILE_IMAGE
  * names a file, records the objects of the image that the program reads
  * and the words of it that it writes, and writes them to that file when

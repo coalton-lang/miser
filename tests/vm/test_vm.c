@@ -1,8 +1,7 @@
 /* test_vm.c -- The VM's correctness cases, and its benchmark.
  *
  * Code is hand-assembled with the small assembler below. The tests
- * cover the collector and weak objects, the tail calls of
- * docs/design.md section 5.3 and the cases that must not be tail calls,
+ * cover the collector and weak objects, tail and non-tail calls,
  * multiple values, argument parsing, stack exhaustion, and an image
  * round trip. "miser-test bench" runs run_benchmarks instead.
  */
@@ -474,10 +473,10 @@ static void collect(void)
 }
 
 /* Weak pointers, weak elements, and each kind of weak pair with every
- * combination of live and dead key and value (docs/design.md section
- * 6.3), and a value that refers to its own key. Once FINALIZERS-PENDING
- * has a handler, a collection in which a weak pointer's object dies
- * makes the thread trap it at its next safepoint, once. */
+ * combination of live and dead key and value, and a value that refers
+ * to its own key. When a weak pointer's object dies, the collecting
+ * thread takes FINALIZERS-PENDING once at its next safepoint if a
+ * handler is installed. */
 int test_weak(void)
 {
     static const unsigned kinds[4] = {
@@ -605,7 +604,7 @@ int test_weak_chain(void)
 
 #define ITERATIONS 10000000
 
-/* The tail-call loops of docs/design.md section 5.3, run n times. */
+/* Run each loop n times to catch tail calls that grow the stack. */
 static int tail_loops(long n)
 {
     struct assembler a;
@@ -1886,7 +1885,7 @@ int test_foreign_callbacks(void)
     end();
     return 0;
 }
-/* Images (docs/vm.md section 8). */
+/* Images. */
 
 #define IMAGE_FILE "miser-test.mir"
 #define RESAVED_FILE "miser-test-2.mir"
@@ -2001,8 +2000,8 @@ static void put_le(unsigned char *p, uint64_t word, int bytes)
     }
 }
 
-/* Write a program file (docs/vm.md section 8): a stand-in for a VM in the
- * first segment, the image file's bytes, and the trailer.
+/* Write a program file: a stand-in for the VM in the first segment,
+ * the image file's bytes, and the trailer.
  * Format p makes a plain program; w, e, and m the headers that say where
  * the image is in a PE, ELF, or Mach-O file, which then go on with bytes
  * that stand for a signature, so that the trailer is not at the end. */
@@ -2386,7 +2385,7 @@ int test_image(void)
     return failed;
 }
 
-/* Profiles and --relayout (docs/vm.md section 8). */
+/* Profiles and --relayout. */
 
 #define PROFILE_FILE "miser-test.profile"
 #define RELAYOUT_FILE "miser-test-relayout.mir"
@@ -2490,7 +2489,7 @@ int test_relayout(void)
     return failed;
 }
 
-/* The names of worlds that the VM loads (docs/vm.md section 8). */
+/* The names of worlds that the VM loads. */
 
 #define BARE_WORLD "miser-test-world"
 #define WORLD_FILE "miser-test-world.mir"
@@ -2866,8 +2865,7 @@ int test_string_layouts(void)
     end();
     return 0;
 }
-/* The benchmark (docs/design.md section 5.1): how fast the switch
- * dispatch is on a fixnum loop and a recursive fib. */
+/* Benchmark switch dispatch on a fixnum loop and a recursive fib. */
 
 static double now(void)
 {

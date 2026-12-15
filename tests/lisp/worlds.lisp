@@ -185,8 +185,7 @@ exe file on Windows."
 (deftest worlds-and-programs-take-their-arguments
   ;; The bare VM, which runs these tests, loads foo.mir for the name foo, and
   ;; needs a name. A program, the VM with a world in its file, gets every
-  ;; argument, even those that the bare VM would take as its options
-  ;; (docs/vm.md section 8).
+  ;; argument, even those that the bare VM would take as its options.
   (let* ((vm (%primitive 'os-executable-path))
          (named (exe:save-the-world (%file "named") :toplevel '%arguments-toplevel))
          (program (%program-name "program")))

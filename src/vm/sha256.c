@@ -1,5 +1,5 @@
 /* sha256.c -- SHA-256 (FIPS 180-4), for the code signatures that
- * SAVE-EXECUTABLE writes into macOS programs (docs/vm.md section 8). */
+ * SAVE-EXECUTABLE writes into macOS programs. */
 
 #include "miser.h"
 

@@ -566,7 +566,7 @@ int test_os_threads(void)
     return 0;
 }
 
-/* Foreign libraries, memory, and functions (docs/vm.md section 11). */
+/* Foreign libraries, memory, and functions. */
 
 #ifdef _WIN32
 /* Windows programs link the C library statically, without its exports. */

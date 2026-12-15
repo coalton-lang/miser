@@ -1,6 +1,5 @@
 #!/bin/sh
-# check-executables.sh -- Save and check executables (docs/vm.md section 8),
-# as CI does on each platform, without SBCL.
+# check-executables.sh -- Save and check executables without SBCL.
 #
 #   sh tools/check-executables.sh
 #       From build/miser-vm and build/miser.mir, make the miser executable,

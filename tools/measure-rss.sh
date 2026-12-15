@@ -3,8 +3,8 @@
 #
 # Start PROGRAM with standard input held open, wait for it to settle,
 # and print its resident set size in kB. On Linux this is Rss from
-# /proc/PID/smaps_rollup (docs/design.md section 11); elsewhere it is
-# what ps reports. --warmup loads FILE in a Linux pseudo-terminal REPL.
+# /proc/PID/smaps_rollup; elsewhere it is what ps reports.
+# --warmup loads FILE in a Linux pseudo-terminal REPL.
 # MISER_RSS_REPORT names a prefix for the output and /proc snapshots.
 # MISER_PRELOAD is cleared, so that the REPL loads only what it is given.
 

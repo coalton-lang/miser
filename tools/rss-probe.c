@@ -1,8 +1,7 @@
 /* rss-probe.c -- A trivial C program linked like the Miser VM.
  *
  * It uses libm, as the VM does, then blocks reading standard input.
- * Its resident size is the C runtime's share of the REPL's memory
- * (docs/design.md section 11).
+ * Its resident size is the C runtime's share of the REPL's memory.
  */
 
 #include <math.h>

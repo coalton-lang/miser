@@ -1,10 +1,8 @@
 (defpackage #:miser-internal/tools/build-executable
   (:use #:cl)
   (:documentation
-   "Make the miser executable of a world: the VM of an executable with the
-world's image in it (docs/vm.md section 8), which gets every command-line
-argument. The release build makes build/miser so, the way SAVE-EXECUTABLE
-makes an executable, from the release world, unstripped.
+   "Combine a world and a VM into one executable. The release build uses
+this to make build/miser from the unstripped release world.
 
 Run as: build/miser-vm build/miser.mir tools/build-executable.lisp OUTPUT WORLD VM
 

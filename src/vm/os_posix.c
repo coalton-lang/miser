@@ -2,7 +2,7 @@
  *
  * On Windows this file compiles to a single placeholder declaration,
  * because ISO C forbids an empty translation unit. That lets every
- * platform build the same list of files (docs/design.md section 12.3).
+ * platform build the same list of files.
  */
 
 #ifndef _WIN32
@@ -71,7 +71,7 @@ static void *reserve_pages(void *at, size_t bytes, int flags)
 
 #ifdef MADV_NOHUGEPAGE
     /* A transparent huge page would make 2 MB resident for one touched
-     * page (docs/design.md section 6.1). */
+     * page. */
     if (p != MAP_FAILED) {
         madvise(p, bytes, MADV_NOHUGEPAGE);
     }

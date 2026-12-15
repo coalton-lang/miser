@@ -2,12 +2,11 @@
  *
  * A collection marks every object reachable from the roots and the
  * dirty cards of the image, marking each object's bit and the lines it
- * covers, then processes weak objects as ephemerons (docs/design.md
- * section 6.3), and sweeps: lines without marks become holes, empty
- * blocks and pages go back to the system, and unmarked large objects
- * are freed. Mark state lives in the block headers. Image objects are
- * live, except in a full collection, which marks them in a bitmap of its
- * own and traces them like heap objects.
+ * covers. It then processes ephemerons and sweeps. Unmarked lines
+ * become holes, empty blocks and pages go back to the system, and
+ * unmarked large objects are freed. Mark state lives in the block
+ * headers. Only a full collection traces image objects, marking them in
+ * a separate bitmap. Other collections treat all image objects as live.
  */
 
 #include <stdio.h>
@@ -675,7 +674,7 @@ static int clear_weak(void)
 }
 
 /* Whether Lisp has a handler for FINALIZERS-PENDING, which runs the
- * finalizers of dead objects (docs/design.md section 6.3). */
+ * finalizers of dead objects. */
 static int finalizers_handled(void)
 {
     value v = vm.roots[MISER_ROOT_TRAP_VECTOR];
@@ -901,8 +900,7 @@ static void collect(struct thread *th, int trim)
     clear_marks();
     gc.live = 0;
 
-    /* Phase 1: the roots, and the dirty cards of the image unless the
-     * collection traces the image. */
+    /* Mark from the roots and, unless tracing the image, its dirty cards. */
     mark_range(vm.roots, MISER_ROOT_COUNT);
     mark(vm.safepoint);
     mark_range(vm.callbacks, vm.callback_count);
@@ -916,7 +914,8 @@ static void collect(struct thread *th, int trim)
     }
     drain();
 
-    /* Phases 2 to 4 (docs/design.md section 6.3). */
+    /* An ephemeron can keep another weak entry's key alive. Finish
+     * tracing all such chains before clearing any weak references. */
     process_ephemerons();
     died = clear_weak();
     if (gc.image_marks) {

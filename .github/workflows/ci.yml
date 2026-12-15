@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The release world, which every platform runs (docs/design.md section
-  # 12.1), for the jobs that make and test executables without SBCL.
+  # Build the release world once for all platforms. The jobs that make
+  # and test executables then need no SBCL.
   world:
     name: Release world
     runs-on: ubuntu-latest

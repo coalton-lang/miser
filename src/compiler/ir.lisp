@@ -109,7 +109,7 @@ if they are known."))
   ;; variable names; references to the variable become the function's template.
   (constant-function nil)
   ;; The declared type, or NIL, and whether every binding and assignment of the
-  ;; variable checks it (docs/design.md section 7.2).
+  ;; variable checks it.
   (type nil)
   (type-verified-p t)
   ;; NIL, IGNORE, or IGNORABLE, as declared; variables that the compiler makes
@@ -118,7 +118,7 @@ if they are known."))
   ;; True if the variable is read or assigned.
   (referenced-p nil)
   ;; The lambda-node of the local function that the variable names, if it is
-  ;; compiled as code in its parent function (docs/design.md section 5.2).
+  ;; compiled as code in its parent function.
   (local-function nil))
 
 (defun var-cell-p (var)
