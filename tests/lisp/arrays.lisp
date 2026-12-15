@@ -45,6 +45,24 @@
       (check (equal (store-error (lambda () (fill empty 'y))) '(y nil)))
       (check (eq (fill empty 'y :start 1 :end 1) empty)))))
 
+(deftest numeric-vector-limits
+  (dolist (case '(((signed-byte 64) -9223372036854775808 -2305843009213693953
+                  -2305843009213693952 2305843009213693951 2305843009213693952)
+                 ((unsigned-byte 64) 2305843009213693951 2305843009213693952 18446744073709551615)
+                 (double-float -0d0 1d-250 1d250)))
+    (let* ((n (length (cdr case)))
+           (v (make-array n :element-type (car case)))
+           (view (make-array (1- n) :element-type (car case) :displaced-to v :displaced-index-offset 1)))
+      (loop :for x :in (cdr case) :for i :from 0
+            :do (check (eql x (setf (aref v i) x)))
+                (check (eql x (aref v i)))
+                (when (plusp i) (check (eql x (aref view (1- i))))))))
+  (let ((a (make-array 3 :element-type 'double-float :initial-element 2d0))
+        (b (make-array 1 :element-type 'double-float :initial-element 3d0)))
+    (declare (type (simple-array double-float (*)) a b))
+    (check (handler-case (dotimes (i (length a)) (* (aref a i) (aref b i)))
+             (type-error (e) (eql 1 (type-error-datum e)))))))
+
 (deftest strings-of-mixed-characters
   (let ((string (make-array 5 :element-type 'character :initial-element #\a)))
     (check (stringp string))

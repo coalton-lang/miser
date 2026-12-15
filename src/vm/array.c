@@ -65,38 +65,28 @@ static int integer_element(value x, unsigned w, size_t n, uint64_t *bits)
     return 0;
 }
 
-int element_load(struct thread *th, unsigned w, const unsigned char *b, value *result)
+int element_load(struct thread *th, unsigned w, const unsigned char *b, size_t i, value *result)
 {
-    size_t n, j;
-    uint64_t bits = 0;
-    float f;
+    uint64_t bits;
     double d;
 
-    switch (w) {
-    case MISER_WIDETAG_SINGLE_FLOAT_VECTOR:
-        memcpy(&f, b, sizeof f);
-        *result = make_single_float(f);
+    if (immediate_element(w, b, i, result)) {
         return PRIM_OK;
-    case MISER_WIDETAG_DOUBLE_FLOAT_VECTOR:
-        memcpy(&d, b, sizeof d);
+    }
+    if (w == MISER_WIDETAG_DOUBLE_FLOAT_VECTOR) {
+        memcpy(&d, b + i * sizeof d, sizeof d);
         *result = make_double(th, d);
         return *result ? PRIM_OK : prim_heap_error(th, 2 * WORD_BYTES);
-    default:
-        n = element_bytes(w);
-        for (j = 0; j < n; j++) {
-            bits |= (uint64_t)b[j] << 8 * j;
-        }
-        if ((w - MISER_WIDETAG_U8_VECTOR) & 1) {
-            if (n < 8 && bits >> (8 * n - 1)) {
-                bits |= UINT64_MAX << 8 * n;
-            }
-            return integer_from_s64(th, to_signed(bits), result);
-        }
-        return integer_from_u64(th, bits, result);
     }
+    if (w != MISER_WIDETAG_S64_VECTOR && w != MISER_WIDETAG_U64_VECTOR) {
+        vm_fatal("invalid numeric vector widetag");
+    }
+    memcpy(&bits, b + i * sizeof bits, sizeof bits);
+    return w == MISER_WIDETAG_S64_VECTOR ? integer_from_s64(th, to_signed(bits), result)
+                                         : integer_from_u64(th, bits, result);
 }
 
-int element_store(unsigned w, unsigned char *b, value x)
+int element_store(unsigned w, unsigned char *b, size_t i, value x)
 {
     size_t n, j;
     uint64_t bits;
@@ -109,7 +99,7 @@ int element_store(unsigned w, unsigned char *b, value x)
             return 0;
         }
         f = single_float_value(x);
-        memcpy(b, &f, sizeof f);
+        memcpy(b + i * sizeof f, &f, sizeof f);
         return 1;
     case MISER_WIDETAG_DOUBLE_FLOAT_VECTOR:
         if (is_flonum(x)) {
@@ -119,13 +109,14 @@ int element_store(unsigned w, unsigned char *b, value x)
         } else {
             return 0;
         }
-        memcpy(b, &d, sizeof d);
+        memcpy(b + i * sizeof d, &d, sizeof d);
         return 1;
     default:
         n = element_bytes(w);
         if (!integer_element(x, w, n, &bits)) {
             return 0;
         }
+        b += i * n;
         for (j = 0; j < n; j++) {
             b[j] = (unsigned char)(bits >> 8 * j);
         }
@@ -151,7 +142,7 @@ static int data_ref(struct thread *th, value v, size_t i, value *result)
         *result = make_fixnum(b[i / 8] >> i % 8 & 1);
         return PRIM_OK;
     default:
-        return element_load(th, w, b + element_bytes(w) * i, result);
+        return element_load(th, w, b, i, result);
     }
 }
 
@@ -309,7 +300,7 @@ static int data_set(struct thread *th, value v, size_t i, value x)
         b[i / 8] = (unsigned char)((b[i / 8] & ~(1u << i % 8)) | (unsigned)(x >> 2) << i % 8);
         return PRIM_OK;
     default:
-        return element_store(w, b + element_bytes(w) * i, x) ? PRIM_OK : element_error(th, x, v);
+        return element_store(w, b, i, x) ? PRIM_OK : element_error(th, x, v);
     }
 }
 

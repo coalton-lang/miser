@@ -81,7 +81,7 @@ static int load(struct thread *th, unsigned type, const void *b, value *result)
         memcpy(&address, b, sizeof address);
         return foreign_pointer(th, address, result);
     }
-    return element_load(th, vector_widetag(type), b, result);
+    return element_load(th, vector_widetag(type), b, 0, result);
 }
 
 /* Store x as the type at b; return 0 if it is not a value of the type. */
@@ -97,7 +97,7 @@ static int store_value(unsigned type, void *b, value x)
         memcpy(b, &address, sizeof address);
         return 1;
     }
-    return element_store(vector_widetag(type), b, x);
+    return element_store(vector_widetag(type), b, 0, x);
 }
 
 /* The integer or pointer of the type in s, extended to 64 bits. */
