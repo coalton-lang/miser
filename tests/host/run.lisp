@@ -71,6 +71,26 @@ The exit status is 0 if every test passes and 1 otherwise."))
 (defun miser-internal/numbers/representation:coerce-float (x type)
   (coerce x type))
 
+(defpackage #:miser-internal/kernel/strings
+  (:use)
+  (:export #:make-builder #:builder-add-bytes #:builder-string))
+
+;; The sequence library copies whole strings. Use the host's character units
+;; for both the lengths and the ranges, rather than encoding them as UTF-8.
+(defun miser-internal/kernel/primitives:%byte-length (string)
+  (length string))
+
+(defun miser-internal/kernel/strings:make-builder (capacity)
+  (declare (ignore capacity))
+  (make-string-output-stream))
+
+(defun miser-internal/kernel/strings:builder-add-bytes (builder string start end)
+  (write-string string builder :start start :end end)
+  builder)
+
+(defun miser-internal/kernel/strings:builder-string (builder)
+  (get-output-stream-string builder))
+
 
 ;;;; The emulated primitives
 

@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/sequences/basic
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage #:miser-internal/sequences/common)
+  (:import-from #:miser-internal/kernel/strings #:make-builder #:builder-add-bytes #:builder-string)
   (:documentation
    "The basic sequence functions (CLHS 17): LENGTH, ELT, SUBSEQ, COPY-SEQ, FILL,
 REPLACE, REVERSE, NREVERSE, MAKE-SEQUENCE, and CONCATENATE."))
@@ -25,17 +26,17 @@ is the fill pointer."
 (defun %index (sequence index)
   "Return the cons of the list SEQUENCE at INDEX, after checking that INDEX is the
 index of an element of SEQUENCE, an active one if SEQUENCE is a vector."
-  (flet ((index-error (count)
+  (flet ((index-error (index count)
            (error 'type-error :datum index :expected-type `(integer 0 (,count)))))
     (cond ((listp sequence)
            (let ((tail (list-start sequence index nil)))
              (when (atom tail)
-               (index-error index))
+               (index-error index index))
              tail))
           ((vectorp sequence)
            (let ((length (vector-length sequence)))
              (unless (and (integerp index) (< -1 index length))
-               (index-error length))))
+               (index-error index length))))
           (t (sequence-error sequence)))))
 
 (defun elt (sequence index)
@@ -149,8 +150,24 @@ INITIAL-ELEMENT if it is given."
               (t (check-element code initial-element))))
       (check-result result result-type))))
 
+(defun %concatenate-strings (sequences)
+  "Concatenate simple strings by copying their UTF-8 bytes, or return NIL
+if a sequence is not a simple string."
+  (let ((size 0))
+    (dolist (string sequences)
+      (unless (simple-string-p string)
+        (return-from %concatenate-strings nil))
+      (incf size (%byte-length string)))
+    (let ((builder (make-builder size)))
+      (dolist (string sequences (builder-string builder))
+        (builder-add-bytes builder string 0 (%byte-length string))))))
+
 (defun concatenate (result-type &rest sequences)
   "Return a new sequence of type RESULT-TYPE with the elements of SEQUENCES in order."
+  (when (or (eq result-type 'string) (eq result-type 'simple-string))
+    (let ((result (%concatenate-strings sequences)))
+      (when result
+        (return-from concatenate result))))
   (let ((count 0))
     (dolist (sequence sequences)
       (setq count (+ count (length sequence))))
