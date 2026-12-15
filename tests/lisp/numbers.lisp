@@ -159,6 +159,21 @@
   (check (> (+ (ash 1 1024) 1) most-positive-double-float))
   (check (< -1.5 -1.25 -0.0 least-positive-single-float 1.25)))
 
+(deftest single-float-arithmetic
+  (check (eql -0f0 (* -1f0 0f0)))
+  (check (eql 0f0 (- -0f0 -0f0)))
+  (check (eql 1f0 (+ 1f0 (scale-float 1f0 -24))))
+  (check (handler-case (progn (* most-positive-single-float 2f0) nil)
+           (floating-point-overflow (e)
+             (equal (arithmetic-error-operands e) (list most-positive-single-float 2f0)))))
+  (ext:with-float-traps-masked (:overflow :invalid)
+    (let* ((inf (+ most-positive-single-float most-positive-single-float))
+           (nan (- inf inf)))
+      (check (ext:float-infinity-p inf))
+      (check (ext:float-nan-p nan))
+      (check (and (/= nan nan) (not (or (< nan 0f0) (> nan 0f0) (= nan nan)
+                                        (<= nan 0f0) (>= nan 0f0))))))))
+
 (deftest float-rounded-division
   (dolist (prototype '(0f0 0d0))
     (let ((divisor (float (/ 1 10) prototype)))
