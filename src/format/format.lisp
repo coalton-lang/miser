@@ -296,6 +296,8 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
   (+ minpad (* colinc (max 0 (ceiling (- mincol length minpad) colinc)))))
 
 (defun %field (text parameters atsign-p)
+  (unless parameters
+    (return-from %field (%emit text)))
   (let ((padding (%field-padding (length text) (%p parameters 0 0)
                                  (%p parameters 1 1) (%p parameters 2 0)))
         (padchar (%p parameters 3 #\Space)))
@@ -318,6 +320,8 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
         (*print-escape* nil) (*print-readably* nil))
     (cond
       ((not (integerp object)) (%object-text object nil nil))
+      ((not (or (minusp object) atsign-p colon-p))
+       (digits:unsigned-digits object base))
       (t
        (let* ((digits (digits:unsigned-digits (abs object) base))
               (length (length digits))
@@ -332,10 +336,10 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
          (get-output-stream-string stream))))))
 
 (defun %integer (object base parameters colon-p atsign-p)
-  (let* ((text (%integer-text object base colon-p atsign-p
-                              (%p parameters 2 #\,) (%p parameters 3 3)))
-         (padding (max 0 (- (%p parameters 0 0) (length text)))))
-    (%repeat-character (%p parameters 1 #\Space) padding)
+  (let ((text (%integer-text object base colon-p atsign-p
+                             (%p parameters 2 #\,) (%p parameters 3 3))))
+    (when parameters
+      (%repeat-character (%p parameters 1 #\Space) (- (%p parameters 0 0) (length text))))
     (%emit text)))
 
 (defun %small-english (number)
