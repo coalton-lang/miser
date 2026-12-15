@@ -822,7 +822,23 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
         acc = flonum_value(a) OP flonum_value(b) ? t : nil;               \
         continue;                                                         \
     }                                                                     \
+    if (is_single_float(a) && is_single_float(b)) {                       \
+        acc = single_float_value(a) OP single_float_value(b) ? t : nil;   \
+        continue;                                                         \
+    }                                                                     \
     TRAP2(number, a, b)
+
+/* Nonfinite results go through the ordinary arithmetic handler with the
+ * original operands, so float_prim still applies the thread's trap mask. */
+#define SINGLE_ARITHMETIC(OP)                                             \
+    if (is_single_float(a) && is_single_float(b)) {                       \
+        float result = single_float_value(a) OP single_float_value(b);    \
+                                                                          \
+        if (isfinite(result)) {                                           \
+            acc = make_single_float(result);                              \
+            continue;                                                     \
+        }                                                                 \
+    }
 
 /* Whether OBJECT-REF and its kin may use word i of v: v must have a
  * header, and with MISER_GC_VERIFY, i must number one of its words
@@ -1536,6 +1552,7 @@ static int run(struct thread *th)
                 op = MISER_OP_ADD;
                 goto float_result;
             }
+            SINGLE_ARITHMETIC(+)
             TRAP2(MISER_TRAP_GENERIC_ADD, a, b);
         case MISER_OP_SUB:
             a = fp[pc[0]];
@@ -1555,6 +1572,7 @@ static int run(struct thread *th)
                 op = MISER_OP_SUB;
                 goto float_result;
             }
+            SINGLE_ARITHMETIC(-)
             TRAP2(MISER_TRAP_GENERIC_SUB, a, b);
         case MISER_OP_MUL:
             a = fp[pc[0]];
@@ -1571,6 +1589,7 @@ static int run(struct thread *th)
                 op = MISER_OP_MUL;
                 goto float_result;
             }
+            SINGLE_ARITHMETIC(*)
             TRAP2(MISER_TRAP_GENERIC_MUL, a, b);
         case MISER_OP_ADD_FIXNUM:
             a = acc;
