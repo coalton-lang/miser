@@ -48,6 +48,14 @@ separately. CI reports the results without gating the build on them.
 
 - `make bench` times the interpreter's dispatch on a fixnum loop and `fib`.
 - `make bench-lisp` runs `tools/benchmark.lisp` on Miser and SBCL.
+- `build/miser tools/benchmark-allocation.lisp blocks source format` measures
+  selected library workloads. Omit the names for all the small workloads, or
+  pass `self build/bench.mir` for a self-build. Run from the repository root.
+  Each small workload runs once before timing. The CSV reports elapsed and GC
+  microseconds, allocated bytes (as in `get-bytes-consed`), collections, live
+  bytes before and after the workload, final committed heap, and the result.
+  Both live samples follow two full collections. These are not process RSS.
+  For comparisons use the same input files and a fresh process per sample.
 - `sh tools/measure-rss.sh --warmup tools/warm-repl.lisp build/miser`
   measures the REPL's resident memory after a warm-up on Linux. Read the
   executable once first (`cat build/miser >/dev/null`) so its pages are cached.
