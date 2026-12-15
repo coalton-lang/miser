@@ -1162,6 +1162,16 @@ static int run(struct thread *th)
             count = pc[2];
             pc += 3;
             tail = op == MISER_OP_TAIL_CALL_GLOBAL;
+            /* Resolve the current binding, not the one at compile time.
+             * A plain template needs neither indirection nor spreading. */
+            if (!tail && is_type(f, MISER_WIDETAG_SYMBOL)) {
+                callee = word_load(&obj(f)[MISER_SYMBOL_FUNCTION]);
+                if (is_function(callee) && widetag_of(callee) == MISER_WIDETAG_TEMPLATE &&
+                    obj(callee) != undefined) {
+                    ctp = obj(callee);
+                    goto frame;
+                }
+            }
             goto call;
         case MISER_OP_CALL_W:
         case MISER_OP_TAIL_CALL_W:
@@ -1197,16 +1207,19 @@ static int run(struct thread *th)
                 SAVE();
                 return VM_RETURNED;
             }
-            tp = template_of(f);
-            k = template_constants(tp);
-            code = template_code(tp);
+            if (f != fn) {
+                fn = f;
+                tp = template_of(fn);
+                k = template_constants(tp);
+                code = template_code(tp);
+            }
             pc = code + fixnum_value(fp[MISER_FRAME_RETURN_PC]);
             fp = base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
-            fn = f;
             RAISE_SP(fp + template_frame_size(tp));
             continue;
 
-        case MISER_OP_ENTRY_EXACT: {
+        case MISER_OP_ENTRY_EXACT:
+        entry_exact: {
             unsigned want = pc[0];
             size_t size = template_frame_size(tp);
             size_t i;
@@ -2015,6 +2028,7 @@ static int run(struct thread *th)
             }
             count += th->mv_count;
         }
+    frame:
         if (tail) {
             memmove(fp, fp + first, count * sizeof *fp);
             th->sp = fp + count;
@@ -2031,11 +2045,17 @@ static int run(struct thread *th)
         }
         nargs = (unsigned)count;
     enter:
-        fn = callee;
-        tp = ctp;
-        k = template_constants(tp);
-        code = template_code(tp);
+        if (fn != callee) {
+            fn = callee;
+            tp = ctp;
+            k = template_constants(tp);
+            code = template_code(tp);
+        }
         pc = code;
+        if (*pc == MISER_OP_ENTRY_EXACT) {
+            pc++;
+            goto entry_exact;
+        }
         continue;
 
     unwind:
