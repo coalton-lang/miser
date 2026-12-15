@@ -378,6 +378,25 @@ virtual registers and the position of the first instruction after the moves."
       (setf (svref code position) instruction)
       (setq position (+ position 1)))))
 
+(defun %remove-round-trips (instructions starts ends)
+  "Splice out STA R, LDA R when they span R's entire live interval. Use
+virtual registers: a later instruction can reuse the same frame register."
+  (let ((head (cons nil instructions))
+        (position 0))
+    (do ((previous head))
+        ((null (cdr previous)) (cdr head))
+      (let* ((store (second previous))
+             (load (third previous))
+             (r (second store)))
+        (cond ((and (eq (first store) ':sta) (eq (first load) ':lda)
+                    (= r (second load))
+                    (eql (svref starts r) position)
+                    (eql (svref ends r) (1+ position)))
+               (setf (cdr previous) (cdddr previous))
+               (incf position 2))
+              (t (setq previous (cdr previous))
+                 (incf position)))))))
+
 (defun %assign-registers (instructions vreg-count parameter-count &optional relocated)
   "Assign frame registers to INSTRUCTIONS with %ASSIGN, and if an operand then
 needs a scratch register, assign them again with scratch registers. If the
@@ -392,10 +411,11 @@ list of the scratch registers, if any."
         (let ((registers (%assign code vreg-count parameter-count starts ends)))
           (cond ((not (and (> (%frame-size registers parameter-count) *narrow-limit*)
                            (%scratch-needed-p code registers)))
-                 (values instructions registers '()))
+                 (values (%remove-round-trips instructions starts ends) registers '()))
                 (t (multiple-value-bind (registers scratch)
                        (%assign-with-scratch code vreg-count parameter-count starts ends relocated)
-                     (cond (scratch (values instructions registers scratch))
+                     (cond (scratch (values (%remove-round-trips instructions starts ends)
+                                            registers scratch))
                            (t (multiple-value-bind (relocated count after)
                                   (%relocate-parameters instructions vreg-count parameter-count)
                                 (%assign-registers relocated count parameter-count after))))))))))))

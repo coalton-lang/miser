@@ -154,6 +154,10 @@ and the templates in it."
                               i)")))
     (check (= 2 (assemble:template-frame-size template))
            "comparing two live registers needs a temporary: ~S" (%instructions template)))
+  (check (not (member ':sta (%opcodes (%compile "(lambda (x) (let ((y (g))) (+ x y)))"))))
+         "a temporary immediately reloaded for its only use was stored")
+  (check (member ':sta (%opcodes (%compile "(lambda (x) (let ((y (g))) (+ x y) y))")))
+         "a binding still needed after the addition lost its store")
 
   (check (not (member ':exit-point (%opcodes (%compile "(lambda (x) (block b (when x (return-from b 1)) 2))"))))
          "a block reached only locally needs no exit point")
