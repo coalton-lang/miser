@@ -360,6 +360,23 @@
   (check (= (dpb -1 (byte 0 (ash 1 70)) 17) 17))
   (check (ldb-test (byte (ash 1 70) 100) -1)))
 
+(deftest byte-field-evaluation
+  (let ((calls '()))
+    (check (= 255 (ldb (byte 8 (progn (push 'position calls) 3))
+                       (progn (push 'integer calls) -8))))
+    (check (equal calls '(integer position)))
+    (check (handler-case (progn (ldb (byte 8 (progn (push 'bad calls) -1))
+                                     (progn (push 'integer calls) 0))
+                                nil)
+             (type-error (condition)
+               (and (eql -1 (type-error-datum condition))
+                    (equal '(integer 0 *) (type-error-expected-type condition))))))
+    (check (equal calls '(bad integer position))))
+  (check (handler-case (progn (ldb (byte 0 0) 'bad) nil)
+           (type-error (condition) (eq 'bad (type-error-datum condition)))))
+  (check (= 255 (ldb (byte 8 (ash 1 70)) -1)))
+  (check (= 1 (ldb (byte 1 100) (ash 1 100)))))
+
 (deftest elementary-functions
   (dolist (z (list (/ -3 4) (/ 1 4) .25d0 (complex .5d0 .2d0)))
     (check (%near (+ (* (sin z) (sin z)) (* (cos z) (cos z))) 1))

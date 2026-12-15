@@ -341,6 +341,11 @@ it call."
          "an IGNORE declaration applies to every binding of a LET* variable"))
 
 (deftest compiler-macros
+  (let ((template (%compile "(lambda (n) (ldb (byte 8 16) n))")))
+    (check (and (member ':ash (%opcodes template)) (member ':logand (%opcodes template))
+                (null (%calls template "BYTE")) (null (%calls template "LDB")))
+           "a fixed byte field should not need a byte specifier"))
+  (%tail "(lambda (n) (declare (notinline byte)) (ldb (byte 8 16) n))" "LDB")
   (let ((name (%target-symbol "CM-TEST"))
         (calls 0))
     (miser-internal/kernel/primitives:%define-compiler-macro
