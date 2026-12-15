@@ -286,6 +286,31 @@ build/lisp-test-compiler/."))
   (check (%even-p 1000000))
   (check (not (%even-p 999999))))
 
+(defun %entry-target (x)
+  (values (1+ x) x))
+
+(defun %entry-caller (x)
+  (multiple-value-list (%entry-target x)))
+
+(deftest global-call-redefinition
+  (let ((old #'%entry-target))
+    (unwind-protect
+         (progn
+           (check (equal '(5 4) (%entry-caller 4)))
+           (setf (symbol-function '%entry-target) (lambda (x &optional (y 5)) (+ x y)))
+           (check (equal '(9) (%entry-caller 4)))
+           (let ((n 7))
+             (setf (symbol-function '%entry-target) (lambda (x) (values x n)))
+             (incf n)
+             (check (equal '(4 8) (%entry-caller 4))))
+           (setf (symbol-function '%entry-target) (lambda (x y) (+ x y)))
+           (check (handler-case (progn (%entry-caller 1) nil) (program-error () t)))
+           (fmakunbound '%entry-target)
+           (check (handler-case (progn (%entry-caller 1) nil)
+                    (undefined-function (e) (eq '%entry-target (cell-error-name e))))))
+      (setf (symbol-function '%entry-target) old)))
+  (check (equal '(3 2) (%entry-caller 2))))
+
 (defun %fresh-cells (n)
   (labels ((collect (i closures)
              (cond ((zerop i) closures)
