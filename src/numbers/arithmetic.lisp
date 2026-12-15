@@ -160,10 +160,15 @@ the result is in lowest terms without the GCD of its large terms."
              (dolist (x more result)
                (setq result (subtract2 result x)))))))
 
-(defun / (number &rest more)
-  "Return NUMBER's reciprocal, or divide it by MORE in order."
-  (cond ((null more) (divide2 1 number))
-        (t (let ((result (rep:check-number number)))
+(defun / (number &optional (divisor nil supplied-p) &rest more)
+  "Return NUMBER's reciprocal, or divide it by DIVISOR and then MORE in order."
+  (cond ((not supplied-p) (divide2 1 number))
+        ;; Two arguments need no rest list, and like floats need no conversion.
+        ((and (null more)
+              (or (and (prim:%typep number ':double-float) (prim:%typep divisor ':double-float))
+                  (and (prim:%typep number ':single-float) (prim:%typep divisor ':single-float))))
+         (prim:%primitive 'float-divide number divisor))
+        (t (let ((result (divide2 number divisor)))
              (dolist (x more result)
                (setq result (divide2 result x)))))))
 
