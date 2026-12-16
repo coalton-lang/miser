@@ -75,6 +75,28 @@
                (equalp (stream-decoding-error-octets condition) #(255)))))
     (check (char= (read-char in) #\b))))
 
+(deftest buffered-lines
+  (dolist (format '(:utf-8 :latin-1 (:ascii :newline :crlf) :utf-16le))
+    (with-open-file (out *file* :direction ':output :if-exists ':supersede :external-format format)
+      (write-line "first" out)
+      (write-line "" out)
+      (write-line "second" out)
+      (write-string "last" out))
+    (with-open-file (in *file* :external-format format)
+      (check (equal (multiple-value-list (read-line in)) '("first" nil)))
+      (check (equal (multiple-value-list (read-line in)) '("" nil)))
+      (check (equal (multiple-value-list (read-line in)) '("second" nil)))
+      (check (equal (multiple-value-list (read-line in)) '("last" t)))))
+  (with-open-file (out *file* :direction ':output :if-exists ':supersede :external-format ':latin-1)
+    (write-line "a" out)
+    (write-line (%string 98 233) out))
+  (with-open-file (in *file* :external-format ':latin-1)
+    (read-char in)
+    (check (string= "" (read-line in)))
+    (check (= 2 (file-position in)))
+    (check (string= (%string 98 233) (read-line in))))
+  (delete-file *file*))
+
 (deftest external-format-queries
   (with-open-file (out *file* :direction :output :if-exists :supersede
                               :external-format '(:latin1 :replacement #\? :newline :crlf))
