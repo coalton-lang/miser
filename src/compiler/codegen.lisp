@@ -1512,10 +1512,9 @@ special bindings made."
         (%end-debug-tag activation)
         (let ((thunk (%acc-register)))
           (%emit-call ':tail ':call ':tail-call thunk (%area 0 3))))
-      (multiple-value-bind (code frame-size)
-          (regalloc:allocate-registers (reverse (fstate-code *fs*)) (fstate-vregs *fs*)
-                                       parameter-count)
-        (assemble:assemble template code frame-size (subseq (fstate-constants *fs*) 0))))))
+      (assemble:assemble template (nreverse (fstate-code *fs*)) parameter-count
+                         (subseq (fstate-constants *fs*) 0)
+                         :virtual-register-count (fstate-vregs *fs*)))))
 
 (defvar *source-file* nil
   "The name of the source file being compiled, for debug info, or NIL.")
