@@ -177,41 +177,39 @@ including infinities and NaNs; the cross-compiler's host makes finite ones."
 ;;; representation instead (MISER-INTERNAL/COMPILER/TAPE:COMPILER-OBJECT).
 
 #-miser-xc-host
-(defun miser-object (kind &rest parts)
-  "Make Miser's own object of KIND from PARTS, or patch one, as READ-TAPE does."
+(defun miser-object (kind &optional object index value bytecode debug-info)
+  "Make or patch an object for READ-TAPE. Take the operands in registers:
+loading a structure patches every saved slot with a separate call."
   (case kind
     ((:template)
-     (destructuring-bind (name frame-size constants bytecode debug-info) parts
-       (let ((template (prim:%primitive ':make-template name frame-size constants bytecode)))
-         (when debug-info
-           (prim:%object-set template ':template ':debug-info debug-info))
-         template)))
+     (let* ((name object) (frame-size index) (constants value)
+            (template (prim:%primitive ':make-template name frame-size constants bytecode)))
+       (when debug-info
+         (prim:%object-set template ':template ':debug-info debug-info))
+       template))
     ((:cell)
      (let ((cell (prim:%allocate ':value-cell 0)))
-       (prim:%object-set cell ':value-cell ':value (first parts))
+       (prim:%object-set cell ':value-cell ':value object)
        cell))
-    ((:function-cell) (prim:%function-cell (first parts)))
+    ((:function-cell) (prim:%function-cell object))
     ((:unbound-marker) (prim:%unbound-marker))
-    ((:cold-string) (first parts))
+    ((:cold-string) object)
     ((:structure)
-     (destructuring-bind (name size &optional storage) parts
-       (let ((layout (miser-internal/kernel/defstruct:find-layout name t)))
-         (unless (= size (miser-internal/kernel/defstruct:layout-length layout))
-           (error "The saved size of structure ~S does not match its layout." name))
-         (cond (storage ; Genesis already allocated and filled the slots.
-                (prim:%object-set storage ':structure-instance ':layout layout)
-                storage)
-               (t (miser-internal/kernel/objects:allocate-structure name))))))
+     (let* ((name object) (size index) (storage value)
+            (layout (miser-internal/kernel/defstruct:find-layout name t)))
+       (unless (= size (miser-internal/kernel/defstruct:layout-length layout))
+         (error "The saved size of structure ~S does not match its layout." name))
+       (cond (storage ; Genesis already allocated and filled the slots.
+              (prim:%object-set storage ':structure-instance ':layout layout)
+              storage)
+             (t (miser-internal/kernel/objects:allocate-structure name)))))
     ((:patch)
-     (destructuring-bind (container position value) parts
-       (cond ((= (prim:%type-code container) #.(target:widetag ':value-cell))
-              (prim:%object-set container ':value-cell ':value value))
-             ((prim:%typep container ':structure)
-              (miser-internal/kernel/defstruct:structure-set container position value))
-             ((zerop position) (prim:%object-set container ':template ':name value))
-             (t (prim:%object-set-x container
-                                    (+ position #.(target:slot-index ':template ':flags))
-                                    value)))))
+     (cond ((= (prim:%type-code object) #.(target:widetag ':value-cell))
+            (prim:%object-set object ':value-cell ':value value))
+           ((prim:%typep object ':structure)
+            (miser-internal/kernel/defstruct:structure-set object index value))
+           ((zerop index) (prim:%object-set object ':template ':name value))
+           (t (prim:%object-set-x object (+ index #.(target:slot-index ':template ':flags)) value))))
     (otherwise (error "Unknown kind of tape object: ~S" kind))))
 
 ;;;; Reading tapes
@@ -362,9 +360,13 @@ that reading them is reading each tape's file in turn."
                (setf (svref table saved) object)
                (incf saved))
              (pop-n (count)
+               ;; Only the objects are shared, never the stack spine.
                (let ((items '()))
                  (dotimes (i count items)
-                   (push (pop stack) items)))))
+                   (let ((top stack))
+                     (setq stack (cdr top))
+                     (setf (cdr top) items)
+                     (setq items top))))))
       (loop
         (setf position (%tape-header-end bytes position path))
         (loop
