@@ -313,17 +313,14 @@
     (setf (fdefinition (list 'setf symbol)) (lambda (value object) (list value object)))
     (check (miser-internal/ext/stripping::%keep-symbol-p symbol '() t '())))
   (check (null (miser-internal/ext/stripping::%check-options '(:keep-classes t :keep-all-methods t) '())))
-  ;; :KEEP-EVAL keeps or removes the compiler, as :KEEP-COMPILER does.
   (flet ((keeps-compiler-p (level &rest options)
            (miser-internal/ext/stripping:plan-keeps-p
             (miser-internal/ext/stripping:plan-stripping level options '())
             ':compiler)))
-    (check (not (keeps-compiler-p 0 ':keep-eval nil)))
-    (check (not (keeps-compiler-p 1 ':keep-eval nil ':keep-compiler nil)))
-    (check (keeps-compiler-p 3 ':keep-eval t))
     (check (keeps-compiler-p 0))
-    (check (handler-case (progn (keeps-compiler-p 2 ':keep-eval t ':keep-compiler nil) nil)
-             (error () t))))
+    (check (not (keeps-compiler-p 0 ':keep-compiler nil)))
+    (check (not (keeps-compiler-p 3)))
+    (check (keeps-compiler-p 3 ':keep-compiler t)))
   (check (handler-case (progn (miser-internal/ext/stripping:plan-stripping
                                3 '(:keep-functions car) '())
                               nil)

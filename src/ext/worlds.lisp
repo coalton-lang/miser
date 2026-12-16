@@ -155,8 +155,8 @@ nothing refers to but each other, and the methods and pretty-printer entries
 for classes and EQL specializers that nothing else refers to.
 Each feature that DEFINE-EXECUTABLE-FEATURE defines has an option, :KEEP-
 followed by its name, which keeps the feature if true and removes it if false,
-whatever the level: :KEEP-DOCUMENTATION, :KEEP-COMPILER, which KEEP-EVAL also
-sets, :KEEP-DEBUGGER, :KEEP-DEBUG-INFO, and :KEEP-EXE. The world leaves out
+whatever the level: :KEEP-DOCUMENTATION, :KEEP-COMPILER, :KEEP-DEBUGGER,
+:KEEP-DEBUG-INFO, and :KEEP-EXE. The world leaves out
 the cold section, which holds the debug info and docstrings of compiled
 functions, if it loses both. At level 3, KEEP-PACKAGES, KEEP-SYMBOLS,
 KEEP-FUNCTIONS, and KEEP-CLASSES, lists of names or T for all of a kind, keep
