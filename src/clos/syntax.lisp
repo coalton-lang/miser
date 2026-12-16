@@ -274,7 +274,7 @@ name SPEC names: a class name, (EQL form), or a class itself."
         ;; MAKE-METHOD-LAMBDA may splice its input. Keep the original lists
         ;; for the direct-entry check and installation, sharing literal objects.
         (let* ((expr (list* 'lambda (copy-list (%permissive-ll ll)) (copy-list body)))
-               (*entry-candidate* (and (null qualifiers) (member (length ll) '(1 2))
+               (*entry-candidate* (and (null qualifiers) (<= 1 (length ll) 3)
                                        (notany (lambda (p) (member p lambda-list-keywords)) ll)
                                        (list expr nil nil))))
           (multiple-value-bind (lambda-form options)
