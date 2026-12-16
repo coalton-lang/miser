@@ -13,6 +13,46 @@
 
 struct vm vm;
 
+#ifdef MISER_PROFILE_DISPATCH
+/* Count trips through the switch, not instructions reached by direct
+ * branches. Only the thread that initializes the VM writes the counters. */
+static _Thread_local int profiling;
+static unsigned long long dispatches[MISER_OP_COUNT + 1][MISER_OP_COUNT + 1][MISER_OP_COUNT];
+
+static void count_dispatch(unsigned op)
+{
+    static unsigned older = MISER_OP_COUNT, previous = MISER_OP_COUNT;
+
+    if (profiling && op < MISER_OP_COUNT) {
+        dispatches[older][previous][op]++;
+        older = previous;
+        previous = op;
+    }
+}
+
+static void report_dispatches(void)
+{
+    static const char *const names[] = {
+#define X(name, number, operands, size) #name,
+        MISER_OPCODE_LIST(X)
+#undef X
+        "START"
+    };
+    unsigned i, j, k;
+
+    for (i = 0; i <= MISER_OP_COUNT; i++) {
+        for (j = 0; j <= MISER_OP_COUNT; j++) {
+            for (k = 0; k < MISER_OP_COUNT; k++) {
+                if (dispatches[i][j][k]) {
+                    fprintf(stderr, "dispatch,%s,%s,%s,%llu\n", names[i], names[j], names[k],
+                            dispatches[i][j][k]);
+                }
+            }
+        }
+    }
+}
+#endif
+
 static const char *const trap_names[] = {
 #define X(name, string, count) string,
     MISER_TRAP_LIST(X)
@@ -45,6 +85,14 @@ void vm_init(void)
     char *verify = os_getenv("MISER_GC_VERIFY");
     char *verbose = os_getenv("MISER_GC_VERBOSE");
 
+#ifdef MISER_PROFILE_DISPATCH
+    if (!profiling) {
+        if (atexit(report_dispatches)) {
+            vm_fatal("cannot register dispatch report");
+        }
+        profiling = 1;
+    }
+#endif
     os_init();
     memset(&vm, 0, sizeof vm);
     vm.argv = os_arguments(&vm.argc, 0);
@@ -1015,6 +1063,9 @@ static int run(struct thread *th)
     double x = 0, y = 0, d = 0;
 
     for (;;) {
+#ifdef MISER_PROFILE_DISPATCH
+        count_dispatch(*pc);
+#endif
         switch (*pc++) {
         case MISER_OP_NOP:
             continue;
