@@ -139,9 +139,39 @@ commands. Invoke a restart by number or by name, as in `:abort`. You can
 also enter Lisp forms to evaluate. An error in a command opens a nested
 debugger. Use `:abort` to return to the previous level.
 
-To see arguments in a backtrace, compile the function at `debug` 2 or 3.
-See [Compilation and optimization](#compilation-and-optimization).
-For help examining the stack from Lisp, evaluate
+**Changing a local variable.** Compile the function at `debug` 3 to
+inspect and change its lexical variables. Try this at the REPL:
+
+```lisp
+(defun reciprocal (x)
+  (declare (optimize (debug 3)))
+  (when (zerop x) (break "Zero denominator."))
+  (/ 1 x))
+
+(reciprocal 0)
+```
+
+Use `:bt` to find the number of the `reciprocal` frame. If it's frame 1,
+enter `:frame 1`, then `:locals` to see `x`. Enter `:eval (setq x 4)` and
+`:continue`. The call returns `1/4`.
+
+| Command | Action |
+|---|---|
+| `:frame n`, `:up`, `:down` | Select frame *n*, its caller, or its callee. |
+| `:locals`, `:source` | Show the selected frame's variables or source position. |
+| `:eval form` | Evaluate a form with the frame's lexical variables. |
+| `:return form` | Return the form's values from the selected frame. |
+| `:restart-frame` | Retry the call with its original arguments after redefining the function. |
+| `:break-on-return` | Stop just before the frame returns normally. |
+
+**Stepping.** Try `(step (reciprocal 2))`. Choose `:step-into` to enter
+a call, `:step-next` to step over an expression, `:step-out` to resume in
+the caller, or `:continue` to finish without stepping.
+
+Frame control and entry breakpoints need `debug` 2 or 3. To step through
+expressions in a function, compile it at `debug` 3. See
+[Compilation and optimization](#compilation-and-optimization).
+For help setting breakpoints and examining the stack from Lisp, evaluate
 `(describe (find-package "MISER-DEBUG"))`.
 
 ## Common Lisp on Miser

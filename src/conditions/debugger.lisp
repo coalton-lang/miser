@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/conditions/debugger
   (:use #:cl #:miser-internal/kernel/primitives)
-  (:import-from #:miser-internal/conditions/frames #:%function-name #:stack-start)
-  (:import-from #:miser-debug #:call-with-debugging-environment #:compute-backtrace #:print-frame)
+  (:import-from #:miser-internal/conditions/frames #:%function-name #:stack-start #:*in-debugger*)
+  (:import-from #:miser-debug #:call-with-debugging-environment #:compute-backtrace #:print-frame
+                #:*current-condition*)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/conditions/types
                 #:conditionp #:condition-of-type-p #:condition-type-name)
@@ -12,8 +13,9 @@
    "The debugger: INVOKE-DEBUGGER, BREAK, and the standard debugger, which
 reports a condition and its restarts on *DEBUG-IO* and reads commands from it
 until one transfers control. A restart's number, or its name as a keyword,
-invokes it; :BACKTRACE shows the innermost frames of the stack; anything else
-is a form to evaluate, in a nested debugger if it signals an error.
+invokes it; :BACKTRACE shows the innermost frames of the stack; :FRAME
+selects one for :LOCALS, :SOURCE, :EVAL and execution control. Ordinary
+forms use EVAL, in a nested debugger if they signal an error.
 
 INVOKE-DEBUGGER calls *INVOKE-DEBUGGER-HOOK* before *DEBUGGER-HOOK*.
 DISABLE-DEBUGGER sets it to report the condition and a
@@ -38,6 +40,8 @@ this variable bound to NIL, before *DEBUGGER-HOOK*; BREAK does not rebind it.")
 
 (defvar *debug-level* 0
   "The number of debuggers that are running.")
+
+(defvar *frame-number* 0)
 
 (defvar *nesting* 0
   "The number of calls of INVOKE-DEBUGGER that are active.")
@@ -169,16 +173,49 @@ or may not be set up yet."
            (print-frame frame stream)
            (terpri stream)))
 
-(defun %evaluate (text stream)
-  "Evaluate the form that the line TEXT starts, reading the rest of it from
-STREAM if it continues, and print its values."
-  (let ((form (read (make-concatenated-stream
-                     (make-string-input-stream (concatenate 'string text (string #\Newline)))
-                     stream))))
-    (dolist (value (multiple-value-list (eval form)))
+(defun %read-form (text stream)
+  "Read a form beginning on the line TEXT and continuing on STREAM."
+  (read (make-concatenated-stream
+         (make-string-input-stream (concatenate 'string text (string #\Newline))) stream)))
+
+(defun %evaluate (text stream &optional frame)
+  (let ((form (%read-form text stream)))
+    (dolist (value (multiple-value-list (cond (frame (miser-debug:eval-in-frame form frame))
+                                              (t (eval form)))))
       (fresh-line stream)
       (prin1 value stream))
     (fresh-line stream)))
+
+(defun %frame-command (name argument stream)
+  (let* ((index (cond ((string= name "UP") (1+ *frame-number*))
+                      ((string= name "DOWN") (1- *frame-number*))
+                      ((and (string= name "FRAME") (plusp (length argument)))
+                       (parse-integer argument))
+                      (t *frame-number*)))
+         (frame (and (not (minusp index)) (first (compute-backtrace index (1+ index))))))
+    (cond ((null frame) (format stream "~&There is no frame ~D.~%" index))
+          ((string= name "LOCALS")
+           (let ((locals (miser-debug:frame-locals frame))
+                 (*print-circle* t)
+                 (*print-length* (or *print-length* 8))
+                 (*print-level* (or *print-level* 4)))
+             (unless locals
+               (format stream "~&No lexical variables available.~%"))
+             (dolist (local locals)
+               (format stream "~&~S = ~S~%" (getf local ':name) (getf local ':value)))))
+          ((string= name "SOURCE")
+           (multiple-value-bind (file position exact) (miser-debug:frame-source-location frame)
+             (cond (file (format stream "~&~A at ~D (~:[definition~;expression~])~%"
+                                 file position exact))
+                   (t (format stream "~&No source file available.~%")))))
+          ((string= name "EVAL") (%evaluate argument stream frame))
+          ((string= name "RETURN") (miser-debug:return-from-frame frame (%read-form argument stream)))
+          ((string= name "RESTART-FRAME") (miser-debug:restart-frame frame))
+          ((string= name "BREAK-ON-RETURN") (miser-debug:break-on-return frame))
+          (t (setq *frame-number* index)
+             (format stream "~&~4D: " index)
+             (print-frame frame stream)
+             (terpri stream)))))
 
 (defun %command (restarts stream)
   "Read a line of input from STREAM and run it as a debugger command."
@@ -195,7 +232,13 @@ STREAM if it continues, and print its values."
                      ((string= name "HELP")
                       (format stream "~&A restart's number, or its name as in :abort, invokes it. ~
                                       :backtrace [count]~%shows the innermost frames of the stack. ~
-                                      Anything else is a form to evaluate.~%"))
+                                      :frame [number], :up, :down select a frame.~%~
+                                      :locals, :source, :eval form, :return form, :restart-frame, ~
+                                      :break-on-return~%operate on that frame. Other forms use EVAL.~%"))
+                     ((and (member name '("FRAME" "UP" "DOWN" "LOCALS" "SOURCE" "EVAL" "RETURN"
+                                          "RESTART-FRAME" "BREAK-ON-RETURN") :test 'string=)
+                           (or (< end (length text)) (not (%named-restart name restarts))))
+                      (%frame-command name (string-trim '(#\Space #\Tab) (subseq text end)) stream))
                      (t (%invoke (%named-restart name restarts) stream)))))
             (t (%evaluate text stream))))))
 
@@ -206,6 +249,7 @@ commands run with no handlers active, so that an error in one enters a nested
 debugger. If the report cannot be printed, report CONDITION without the
 printer and exit with status 1."
   (let* ((*debug-level* (+ *debug-level* 1))
+         (*frame-number* 0)
          (*handler-clusters* '())
          (*print-readably* nil)
          (level *debug-level*)
@@ -274,7 +318,9 @@ fails, and exit with status 70."
 hook, each with its variable bound to NIL, unless it is NIL. If they return,
 enter the standard debugger, which leaves only by transferring control, or
 if stripping removed it, report CONDITION and exit with status 1."
-  (let* ((*nesting* (+ *nesting* 1))
+  (let* ((*current-condition* condition)
+         (*in-debugger* t)
+         (*nesting* (+ *nesting* 1))
          (*first-condition* (cond ((= *nesting* 1) condition)
                                   (t *first-condition*))))
     (when (> *nesting* +nesting-limit+)

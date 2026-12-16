@@ -50,6 +50,8 @@
    ;; Debug tags emitted by the compiler.
    #:%debug-activation
    #:%debug-site
+   #:%debug-event
+   #:*debug-activations*
    ;; Queries of the global environment, which the compiler makes.
    #:%global-macro
    #:%global-compiler-macro

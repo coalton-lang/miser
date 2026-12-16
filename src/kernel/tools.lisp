@@ -13,7 +13,7 @@
                     (#:mop #:miser-mop))
   (:documentation
    "The programming tools of the environment (chapter 25 of the standard):
-APROPOS, DESCRIBE and INSPECT, TRACE and STEP, TIME and ROOM, DISASSEMBLE,
+APROPOS, DESCRIBE and INSPECT, TRACE, TIME and ROOM, DISASSEMBLE,
 DRIBBLE, and ED, and FUNCTION-LAMBDA-EXPRESSION; and MISER-EXT's
 FUNCTION-LAMBDA-LIST and DEFINITION-SOURCE, which read a function's debug info.
 
@@ -22,8 +22,8 @@ method for every object, and after the compiler, whose disassembler decodes
 the bytecode that DISASSEMBLE prints. TRACE encapsulates a function
 (src/kernel/symbols.lisp), so FDEFINITION still returns the traced definition
 and DEFMETHOD can add methods to a traced generic function. Miser keeps no
-source of functions and has no stepper, inspector, or editor of its own: STEP
-runs its form, INSPECT describes its object, and ED signals an error."))
+source of functions and has no inspector or editor of its own: INSPECT
+describes its object, and ED signals an error."))
 
 (in-package #:miser-internal/kernel/tools)
 
@@ -206,7 +206,7 @@ under it."
            (format stream "  ~S: ~S~%" (slot-description-name slot)
                    (%object-ref-x object (+ (slot-description-index slot) 2)))))))))
 
-;;;; Trace and step
+;;;; Trace
 
 (defvar *traced* '()
   "The traced function names, each with the encapsulation that traces it, most
@@ -281,11 +281,6 @@ names of the others, in the order they were traced."
 (defmacro untrace (&rest names)
   "Stop tracing the functions NAMES, or all of them if there are none."
   `(%untrace ',names))
-
-(defmacro step (form)
-  "Evaluate FORM and return its values. Miser has no stepper, so FORM runs
-without stopping."
-  form)
 
 ;;;; Time and room
 

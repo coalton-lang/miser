@@ -95,7 +95,8 @@ and performance.
   user-defined hash table tests; IEEE float bits,
   infinities, and traps; debugger hooks and backtraces;
   module providers for `require`.
-- `MISER-DEBUG`: [stack inspection](docs/manual.md#debugging).
+- `MISER-DEBUG`: [stack inspection, evaluation in a frame, stepping, and
+  breakpoints](docs/manual.md#debugging).
 - `MISER-THREAD`: threads, mutexes, condition variables, semaphores, timeouts,
   atomics, and interrupt control.
 - `MISER-MOP`: the metaobject protocol.

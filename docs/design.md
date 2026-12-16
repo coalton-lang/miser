@@ -31,7 +31,7 @@ There is no separate interpreter for Lisp forms.
 IR. [Contification](../src/compiler/contify.lisp) precedes closure
 analysis. A group of mutually tail-recursive local functions with a
 common continuation can compile to labels and jumps in the enclosing
-frame. Only references across frames count as captures. A `block` or
+frame. Normally only references across frames count as captures. A `block` or
 `tagbody` needs a runtime exit point only if an exit crosses a frame
 boundary.
 
@@ -46,6 +46,22 @@ frame size, and optional debug information. A template with no free
 variables is directly callable. A closure pairs a template with a flat
 sequence of captured values. Captured variables subject to assignment
 reside in shared cells.
+
+**Debugger instrumentation.** At `debug` 2 and 3, `debug-entry` saves
+the original arguments before ordinary parameter binding. A private catch
+tag identifies the activation and keeps its frame on the stack. At `debug`
+3 the compiler also marks expressions with the source positions recorded
+by the reader. Each such expression runs under a tag holding its position,
+operator and visible lexical bindings. The compiler treats these bindings
+as captured and assignable, so the debugger and closures share cells.
+
+The [frame interface](../src/conditions/frames.lisp) joins the register
+stack's functions and return PCs to the control stack's tags by frame
+number. It never exposes a pointer into either stack. Returning from or
+restarting a frame throws a thunk to its activation; ordinary unwinding
+runs the cleanups before the landing code tail-calls the thunk.
+[Stepping](../src/kernel/stepping.lisp) uses the same tags to distinguish
+recursive invocations and nested expressions.
 
 ## Execution model
 

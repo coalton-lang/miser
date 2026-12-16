@@ -15,6 +15,7 @@
    #:quoted-object
    #:parse-body
    #:add-declarations
+   #:runtime-check-type
    #:macrolet-environment
    #:symbol-macrolet-environment
    #:*compilation-unit*
@@ -351,11 +352,16 @@ only tests that the value is a function."
         ((member (first type) '(and or)) (cons (first type) (mapcar '%checkable-type (rest type))))
         (t type)))
 
+(defun runtime-check-type (type)
+  "Return the type to test on the primary value, both in compiled code
+and when the debugger assigns a lexical variable."
+  (%checkable-type (%primary-type type)))
+
 (defun %check (node type environment &optional binding-p)
   "Return a node for the value of NODE checked to be of TYPE, or NODE if no
 check is needed. BINDING-P says that the check verifies a variable's binding,
 so that it is never omitted."
-  (let* ((type (%checkable-type (%primary-type type)))
+  (let* ((type (runtime-check-type type))
          (class (target:type-specifier-class type)))
     (cond ((eq type t) node)
           (class (make-the-node node type class binding-p))
