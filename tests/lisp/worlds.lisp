@@ -4,7 +4,6 @@
   (:import-from #:miser-internal/pathnames/pathnames #:native-namestring #:parse-native-namestring)
   (:local-nicknames (#:ext #:miser-ext)
                     (#:exe #:miser-exe)
-                    (#:mt #:miser-thread)
                     (#:sys #:miser-sys))
   (:documentation
    "Tests of SAVE-THE-WORLD, which saves worlds in build/lisp-test-worlds/: the
@@ -124,18 +123,24 @@ exit status."
 
 (deftest world-save-error-while-threads-run
   ;; Nothing happens: no hook runs and no file is written.
-  (%call-with-hooks
-   (lambda ()
-     (let* ((semaphore (mt:make-semaphore))
-            (thread (mt:make-thread (lambda () (mt:wait-on-semaphore semaphore)))))
-       (unwind-protect
-            (let ((condition (handler-case (progn (exe:save-the-world (%file "threads")) nil)
-                               (exe:world-save-error (condition) condition))))
-              (check (typep condition 'exe:world-save-error))
-              (check (null *events*))
-              (check (null (probe-file (%file "threads.mir")))))
-         (mt:signal-semaphore semaphore)
-         (mt:join-thread thread))))))
+  (require "miser-thread")
+  (let ((make-semaphore (find-symbol "MAKE-SEMAPHORE" "MISER-THREAD"))
+        (wait-on-semaphore (find-symbol "WAIT-ON-SEMAPHORE" "MISER-THREAD"))
+        (signal-semaphore (find-symbol "SIGNAL-SEMAPHORE" "MISER-THREAD"))
+        (make-thread (find-symbol "MAKE-THREAD" "MISER-THREAD"))
+        (join-thread (find-symbol "JOIN-THREAD" "MISER-THREAD")))
+    (%call-with-hooks
+     (lambda ()
+       (let* ((semaphore (funcall make-semaphore))
+              (thread (funcall make-thread (lambda () (funcall wait-on-semaphore semaphore)))))
+         (unwind-protect
+              (let ((condition (handler-case (progn (exe:save-the-world (%file "threads")) nil)
+                                 (exe:world-save-error (condition) condition))))
+                (check (typep condition 'exe:world-save-error))
+                (check (null *events*))
+                (check (null (probe-file (%file "threads.mir")))))
+           (funcall signal-semaphore semaphore)
+           (funcall join-thread thread)))))))
 
 (deftest world-save-error-when-unwritable
   ;; The init hooks redo what the save hooks undid before the error, and even
@@ -154,14 +159,16 @@ exit status."
 (deftest save-releases-ended-threads
   ;; Saving releases the VM's threads of the threads that ended, which the
   ;; process that goes on can still join.
-  (let ((thread (mt:make-thread (lambda () ':done))))
+  (require "miser-thread")
+  (let* ((ended-sym (find-symbol "*ENDED*" "MISER-INTERNAL/THREADS/THREADS"))
+         (thread (funcall (find-symbol "MAKE-THREAD" "MISER-THREAD") (lambda () ':done))))
     (loop :repeat 10000
-          :until (member thread miser-internal/threads/threads::*ended*)
+          :until (member thread (symbol-value ended-sym))
           :do (sleep 0.001))
-    (check (member thread miser-internal/threads/threads::*ended*))
+    (check (member thread (symbol-value ended-sym)))
     (delete-file (exe:save-the-world (%file "ended")))
-    (check (null miser-internal/threads/threads::*ended*))
-    (check (eq (mt:join-thread thread) ':done))))
+    (check (null (symbol-value ended-sym)))
+    (check (eq (funcall (find-symbol "JOIN-THREAD" "MISER-THREAD") thread) ':done))))
 
 (defun %other-toplevel ()
   "The toplevel of a saved world: exit with status 7."
@@ -306,9 +313,12 @@ word INDEX, such as 1, an image header's ABI fingerprint, replaced by WORD."
 
 (deftest running-a-world-after-threads-end
   ;; A thread that has ended, even if no one joined it, lets a world run.
-  (let ((thread (mt:make-thread (lambda () ':done))))
-    (loop :while (mt:thread-alive-p thread)
-         :do (mt:thread-yield))
+  (require "miser-thread")
+  (let ((thread (funcall (find-symbol "MAKE-THREAD" "MISER-THREAD") (lambda () ':done)))
+        (alive-p (find-symbol "THREAD-ALIVE-P" "MISER-THREAD"))
+        (yield (find-symbol "THREAD-YIELD" "MISER-THREAD")))
+    (loop :while (funcall alive-p thread)
+          :do (funcall yield))
     (check (null (funcall miser-internal/kernel/system:*other-threads-hook*)))
     (check (null (%primitive 'run-world "build/test.mir" #() nil nil)))))
 (deftest stripping-needs-exit

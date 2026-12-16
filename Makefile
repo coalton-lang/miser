@@ -127,11 +127,20 @@ ifeq ($(UNAME_S),Linux)
 endif
 
 # The miser executable: the bare VM with the release world in it, as its
-# default world, written as SAVE-EXECUTABLE writes an executable.
-release: build/miser
+# default world, written as SAVE-EXECUTABLE writes an executable, plus the
+# on-demand modules in build/modules/.
+MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape
+
+release: build/miser $(MODULES)
 
 build/miser: build/miser-vm build/miser.mir tools/build-executable.lisp
 	./build/miser-vm build/miser.mir tools/build-executable.lisp build/miser build/miser.mir build/miser-vm
+
+build/modules/miser-gray.tape: build/miser-vm build/miser.mir src/ext/miser-gray.lisp src/gray/streams.lisp tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-gray.lisp src/gray/streams.lisp
+
+build/modules/miser-thread.tape: build/miser-vm build/miser.mir src/ext/miser-thread.lisp src/threads/threads.lisp tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-thread.lisp src/threads/threads.lisp
 
 # The same original Lisp workloads, with reading and compilation untimed.
 bench-lisp: release

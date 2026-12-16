@@ -2,6 +2,7 @@
   (:use #:cl #:miser-internal/clos/metaobjects)
   (:import-from #:miser-internal/clos/storage #:*constructor-epoch* #:wrapper-of)
   (:import-from #:miser-internal/kernel/hash-tables #:published #:raw-weak-vector-ref)
+  (:import-from #:miser-internal/kernel/locks #:cas-car)
   (:import-from #:miser-internal/types/deftype #:cached-typep)
   (:import-from #:miser-ext #:make-weak-vector #:weak-vector-ref)
   (:import-from #:miser-mop #:classp)
@@ -26,7 +27,7 @@
     ;; then the previous pair. None should keep a class alive during stripping.
     (let ((test (make-weak-vector 5)))
       (setf (weak-vector-ref test 0) class)
-      (miser-thread:compare-and-swap (car cache) old (cons epoch test))
+      (cas-car cache old (cons epoch test))
       test)))
 
 (defun %cache-membership (test wrapper)

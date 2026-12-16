@@ -4,7 +4,7 @@
   (:import-from #:miser-internal/streams/streams #:make-fd-stream #:file-stream-fd)
   (:import-from #:miser-ext #:finalize #:cancel-finalization #:simple-file-error
                 #:stream-encoding-error #:stream-decoding-error)
-  (:import-from #:miser-thread #:make-mutex #:with-mutex #:make-thread #:join-thread)
+  (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
   (:import-from #:miser-sys
                 #:run-program #:process #:processp #:process-pid #:process-status
                 #:process-exit-code #:process-wait #:process-alive-p #:process-kill
@@ -47,7 +47,7 @@ not exist. FILE-ERROR-PATHNAME returns the program's name."))
   "A program that RUN-PROGRAM started."
   pid owner (input-stream nil) (output-stream nil) (error-stream nil) (copiers '())
   (problem nil)
-  (status nil) (signal nil) (lock (make-mutex :name "process")))
+  (status nil) (signal nil) (lock (make-lock)))
 
 (defun processp (object)
   "True if OBJECT is a process."
@@ -71,11 +71,11 @@ only a process that PROCESS-KILL ended was ended by a signal."
 (defvar *processes* '()
   "The processes that RUN-PROGRAM started that have not been seen to exit.")
 
-(defvar *processes-lock* (make-mutex :name "processes")
-  "The mutex that guards *PROCESSES* and the processes' PROBLEMs.")
+(defvar *processes-lock* (make-lock)
+  "The lock that guards *PROCESSES* and the processes' PROBLEMs.")
 
 (defun %forget (process)
-  (with-mutex (*processes-lock*)
+  (with-lock (*processes-lock*)
     (setq *processes* (remove process *processes*))))
 
 (defun %wait (process block)
@@ -98,13 +98,13 @@ with BLOCK, or return NIL."
   "Return the exit status of PROCESS once it has exited, else NIL; with BLOCK,
 wait for it to exit."
   (or (%process-status process)
-      (with-mutex ((%process-lock process) :wait-p block)
+      (with-lock ((%process-lock process) :wait-p block)
         (or (%process-status process) (%wait process block)))))
 
 (defun %reap ()
   "Notice the processes that have exited, so that the system can let them go;
 forget those that another process started, as in a saved world."
-  (dolist (process (with-mutex (*processes-lock*) (copy-list *processes*)))
+  (dolist (process (with-lock (*processes-lock*) (copy-list *processes*)))
     (cond ((eql (%process-owner process) (getpid)) (ignore-errors (%update process nil)))
           (t (%forget process)))))
 
@@ -191,7 +191,8 @@ then closes PIPE, which is one of them. An error writing to the pipe, as
 when the process ends without reading all its input, stops the copying;
 another, such as input that the external format cannot decode, is kept for
 PROCESS-WAIT to signal."
-  (push (make-thread
+  (require "miser-thread")
+  (push (funcall (find-symbol "MAKE-THREAD" "MISER-THREAD")
          (lambda ()
            (let ((problem nil))
              (unwind-protect
@@ -208,7 +209,7 @@ PROCESS-WAIT to signal."
                               (not (typep problem '(or stream-encoding-error
                                                     stream-decoding-error)))
                               (eq (stream-error-stream problem) pipe)))
-               (with-mutex (*processes-lock*)
+               (with-lock (*processes-lock*)
                  (unless (%process-problem process)
                    (setf (%process-problem process) problem))))))
          :name "run-program copier")
@@ -335,7 +336,7 @@ says; WAIT must be false if a stream is :STREAM."
                                               :format-arguments
                                               (list name (%primitive 'os-error-message result)))))
              (let ((process (%make-process (svref result 0) (getpid))))
-               (with-mutex (*processes-lock*)
+               (with-lock (*processes-lock*)
                  (push process *processes*))
                (loop for use in uses
                      for index from 0
@@ -404,12 +405,12 @@ finish, and return its exit code as PROCESS-EXIT-CODE does. If copying to or
 from a stream failed, signal that error."
   (%update process t)
   (loop
-    (let ((thread (with-mutex ((%process-lock process))
+    (let ((thread (with-lock ((%process-lock process))
                     (pop (%process-copiers process)))))
       (unless thread
         (return))
-      (join-thread thread :default nil)))
-  (let ((problem (with-mutex (*processes-lock*)
+      (funcall (find-symbol "JOIN-THREAD" "MISER-THREAD") thread :default nil)))
+  (let ((problem (with-lock (*processes-lock*)
                    (shiftf (%process-problem process) nil))))
     (when problem
       (error problem)))

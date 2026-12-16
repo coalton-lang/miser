@@ -1,8 +1,5 @@
 (defpackage #:miser-thread
   (:use)
-  (:import-from #:miser-sys
-                #:without-interrupts #:with-interrupts #:allow-with-interrupts
-                #:with-local-interrupts)
   (:export
    #:thread
    #:threadp
@@ -47,6 +44,9 @@
    #:signal-semaphore
    #:wait-on-semaphore
    #:try-semaphore
+   #:with-timeout
+   #:timeout
+   #:timeout-seconds
    #:compare-and-swap
    #:atomic-incf
    #:atomic-decf
@@ -55,6 +55,6 @@
    #:allow-with-interrupts
    #:with-local-interrupts)
   (:documentation
-   "Miser's threads: threads, mutexes, condition variables, and semaphores,
-atomic updates of places, and control of interrupts. Special bindings are per
-thread."))
+   "Miser's threads: threads, mutexes, condition variables, semaphores,
+timeouts, atomic updates of places, and control of interrupts. Special
+bindings are per thread."))

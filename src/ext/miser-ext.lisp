@@ -32,9 +32,6 @@
    #:stream-encoding-error-code
    #:stream-decoding-error
    #:stream-decoding-error-octets
-   #:with-timeout
-   #:timeout
-   #:timeout-seconds
    #:lock-package
    #:unlock-package
    #:package-locked-p
