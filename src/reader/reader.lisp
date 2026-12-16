@@ -25,7 +25,8 @@ stream it was read from and the file position there, if it has one."
          (position (ignore-errors (file-position input))))
     (apply 'format stream (simple-condition-format-control condition)
            (simple-condition-format-arguments condition))
-    (format stream "~%  Stream: ~S~@[, file position ~D~]" input position)))
+    (format stream "~%  Stream: ~S" input)
+    (when position (format stream ", file position ~D" position))))
 
 (define-condition simple-reader-error (reader-error simple-condition)
   ()

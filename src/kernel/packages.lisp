@@ -227,9 +227,10 @@ packed. The release world is saved before the system packages are locked."
   ((operation :initarg :operation :reader package-locked-error-operation)
    (name :initarg :name :initform nil :reader package-locked-error-name))
   (:report (lambda (condition stream)
-             (format stream "~A~@[ ~S~] violates the lock on the package ~A."
-                     (package-locked-error-operation condition)
-                     (package-locked-error-name condition)
+             (princ (package-locked-error-operation condition) stream)
+             (let ((name (package-locked-error-name condition)))
+               (when name (format stream " ~S" name)))
+             (format stream " violates the lock on the package ~A."
                      (package-name (package-error-package condition)))))
   (:documentation "Signaled, continuably, when an operation would violate the lock on a
 package: defining a function, a macro, a compiler macro, a symbol macro, a

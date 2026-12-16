@@ -621,9 +621,12 @@ arguments ARGUMENTS. Only CERROR accepts arguments with a condition."
   ((operation :initarg :operation :initform nil :reader arithmetic-error-operation)
    (operands :initarg :operands :initform '() :reader arithmetic-error-operands))
   (:report (lambda (condition stream)
-             (format stream "Arithmetic error ~S signaled~@[ by ~S~]~@[ on ~S~]."
-                     (condition-type-name condition) (arithmetic-error-operation condition)
-                     (arithmetic-error-operands condition)))))
+             (let ((operation (arithmetic-error-operation condition))
+                   (operands (arithmetic-error-operands condition)))
+               (format stream "Arithmetic error ~S signaled" (condition-type-name condition))
+               (when operation (format stream " by ~S" operation))
+               (when operands (format stream " on ~S" operands))
+               (write-char #\. stream)))))
 
 (define-condition division-by-zero (arithmetic-error) ())
 (define-condition floating-point-invalid-operation (arithmetic-error) ())

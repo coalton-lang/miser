@@ -330,9 +330,10 @@ arguments that they have not met yet."
       (when names
         (cerror "Save the world without the compiler anyway."
                 'world-save-error
-                :format-control "The generic function~P ~{~S~^, ~} may need the compiler ~
+                :format-control "The generic function~A ~S may need the compiler ~
                                  to compute effective methods; save with ~S true."
-                :format-arguments (list (length names) names ':keep-compiler))))))
+                :format-arguments (list (if (cdr names) "s" "")
+                                        (if (cdr names) names (car names)) ':keep-compiler))))))
 
 ;;;; Stripping
 
@@ -372,13 +373,19 @@ definitions and that the saved program still refers to, and how many symbols
 each package keeps."
   (with-open-file (stream file :direction ':output :if-exists ':supersede)
     (format stream "Stripping at level ~D~%" level)
-    (format stream "Features kept: ~{~(~A~)~^, ~}~%" kept-features)
-    (format stream "Features removed: ~{~(~A~)~^, ~}~%"
-            (remove-if (lambda (name) (member name kept-features))
-                       (mapcar 'car *executable-features*)))
-    (format stream "Packages deleted: ~D~%Symbols removed: ~D~%" deleted removed)
-    (format stream "Packages dropped: ~:[none~;~:*~{~A~^, ~}~]~%" dropped)
-    (format stream "Dropped definitions still referred to: ~:[none~;~:*~{~A~^, ~}~]~%" referred)
+    (flet ((names (label items)
+             (write-string label stream)
+             (loop :for (item . more) :on items
+                   :do (write-string item stream)
+                       (when more (write-string ", " stream)))
+             (terpri stream)))
+      (names "Features kept: " (mapcar 'string-downcase kept-features))
+      (names "Features removed: "
+             (loop :for (name) :in *executable-features*
+                   :unless (member name kept-features) :collect (string-downcase name)))
+      (format stream "Packages deleted: ~D~%Symbols removed: ~D~%" deleted removed)
+      (names "Packages dropped: " (or dropped '("none")))
+      (names "Dropped definitions still referred to: " (or referred '("none"))))
     (format stream "Symbols kept by package:~%")
     (dolist (entry (%package-counts))
       (format stream "  ~A ~D~%" (car entry) (cdr entry)))))

@@ -87,8 +87,11 @@ undefined at the end of a compilation unit."))
 (define-condition recursive-inlining-warning (style-warning)
   ((names :initarg :names :reader recursive-inlining-warning-names))
   (:report (lambda (condition stream)
-             (format stream "Not inlining ~{~S~^, ~} because of recursive calls."
-                     (recursive-inlining-warning-names condition))))
+             (write-string "Not inlining " stream)
+             (loop :for (name . more) :on (recursive-inlining-warning-names condition)
+                   :do (prin1 name stream)
+                       (when more (write-string ", " stream)))
+             (write-string " because of recursive calls." stream)))
   (:documentation
    "The style warning that inlining the functions named by NAMES would
 encounter a cycle."))
@@ -98,10 +101,12 @@ encounter a cycle."))
    (user :initarg :user :initform nil :reader undefined-function-warning-user)
    (file :initarg :file :initform nil :reader undefined-function-warning-file))
   (:report (lambda (condition stream)
-             (format stream "Undefined function ~S~@[, used by ~S~]~@[ in ~A~]."
-                     (undefined-function-warning-name condition)
-                     (undefined-function-warning-user condition)
-                     (undefined-function-warning-file condition))))
+             (let ((user (undefined-function-warning-user condition))
+                   (file (undefined-function-warning-file condition)))
+               (format stream "Undefined function ~S" (undefined-function-warning-name condition))
+               (when user (format stream ", used by ~S" user))
+               (when file (format stream " in ~A" file))
+               (write-char #\. stream))))
   (:documentation
    "The style warning that code refers to the function NAME, which is undefined
 at the end of the compilation unit, from the function USER and the file FILE

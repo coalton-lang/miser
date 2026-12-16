@@ -116,7 +116,9 @@ NAME, and the native name of the new file; or NIL if it cannot be made."
   (let ((target (%primitive 'os-truename name)))
     (when (stringp target)
       (dotimes (i 100)
-        (let* ((other (format nil "~A.new~:[~;~:*~D~]" target (and (> i 0) i)))
+        (let* ((other (if (zerop i)
+                          (concatenate 'string target ".new")
+                          (format nil "~A.new~D" target i)))
                (fd (%primitive 'os-open other (logior flags +open-create+ +open-exclusive+
                                                       +open-nil-if-exists+))))
           (cond ((null fd))
@@ -381,8 +383,8 @@ DIRECTORY finds directories only by walking down."
     (dolist (component (rest (pathname-directory pattern)))
       (cond ((member component '(:back :up))
              (when (or wild (and absolute (= depth 0)))
-               (%file-error pattern "Can't list ~A: ~S goes back over ~:[the root~;a wild directory~]."
-                            (namestring pattern) component wild))
+               (%file-error pattern "Can't list ~A: ~S goes back over ~A."
+                            (namestring pattern) component (if wild "a wild directory" "the root")))
              (setq depth (- depth 1)))
             (t (when (wild-component-p component)
                  (setq wild t))

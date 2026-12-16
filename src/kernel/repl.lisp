@@ -145,7 +145,10 @@ leave the program. Within another %RUN, just call FUNCTION."
 
 (defun %startup-error (control &rest arguments)
   "Report a mistake on the command line, and exit with status 1."
-  (format *error-output* "~&miser: ~?~%" control arguments)
+  (fresh-line *error-output*)
+  (write-string "miser: " *error-output*)
+  (apply 'format *error-output* control arguments)
+  (terpri *error-output*)
   (exit :code 1))
 
 (defparameter *usage*

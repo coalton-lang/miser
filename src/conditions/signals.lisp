@@ -171,8 +171,10 @@ form's value, as the :INTERACTIVE function of a restart."
 string DESCRIPTION describes unless it is NIL. Return the new value that its
 STORE-VALUE restart receives."
   (restart-case (error 'simple-type-error :datum value :expected-type type
-                                          :format-control "The value of ~S is ~S, which is not ~:[of type ~S~;~:*~A~]."
-                                          :format-arguments (list place value description type))
+                       :format-control (if description
+                                           "The value of ~S is ~S, which is not ~A."
+                                           "The value of ~S is ~S, which is not of type ~S.")
+                       :format-arguments (list place value (or description type)))
     (store-value (new)
       :report (lambda (stream) (format stream "Supply a new value for ~S." place))
       :interactive read-evaluated-form
@@ -190,7 +192,13 @@ interactively."
     (restart-case (error condition)
       (continue (&rest values)
         :report (lambda (stream)
-                  (format stream "Retry the assertion~@[ with new values for ~{~S~^, ~}~]." places))
+                  (write-string "Retry the assertion" stream)
+                  (when places
+                    (write-string " with new values for " stream)
+                    (loop :for (place . more) :on places
+                          :do (prin1 place stream)
+                              (when more (write-string ", " stream))))
+                  (write-char #\. stream))
         :interactive (lambda ()
                        (mapcar (lambda (place) (%read-values (format nil "New value for ~S: " place)))
                                places))
