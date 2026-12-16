@@ -701,13 +701,13 @@ with EQ, or with EQL and KEY is not a number other than a fixnum."
 (declaim (inline %eq-probe))
 (defun %eq-probe (vector index mask key hash)
   "Return the word of VECTOR, the simple vector of pairs of a table for which
-%EQ-KEY-P is true of KEY, that holds KEY, or NIL. INDEX is the table's index,
-of MASK + 1 entries, and HASH is KEY's."
+%EQ-KEY-P is true of KEY, that holds KEY, or NIL and the empty slot for it.
+INDEX is the table's index, of MASK + 1 entries, and HASH is KEY's."
   (let ((slot (%home hash mask)))
     (loop
       (let ((entry (%aref1 index slot)))
         (when (eql entry 0)
-          (return nil))
+          (return (values nil slot)))
         (let ((word (- (* 2 entry) 1)))
           (when (eq (%object-ref-x vector word) key)
             (return word))))
@@ -731,13 +731,15 @@ empty entry that ends the run of entries from HASH."
             (return (values word slot)))))
       (setq slot (logand (+ slot 1) mask)))))
 
-(defun %insert (table key value hash address)
+(defun %insert (table key value hash address slot)
   "Add a pair of KEY, which is not in TABLE, and VALUE, rebuilding TABLE first
 if its vector of pairs is full or not made, and return VALUE. HASH is KEY's
-hash, and ADDRESS is true if it depends on KEY's address."
+hash, and ADDRESS is true if it depends on KEY's address. SLOT is the empty
+slot where the search ended, valid until the index changes."
   (let ((size (%slot table size)))
     (cond ((null (%slot table vector)) (%rebuild table size))
           ((= (%slot table fill) (%limit size))
+           (setq slot nil)
            (%rebuild table (cond ((<= (* 2 (%slot table count)) (%limit size)) size)
                                  (t (* 2 size)))))))
   (let* ((index (%slot table index))
@@ -745,7 +747,7 @@ hash, and ADDRESS is true if it depends on KEY's address."
          (word (+ (%slot table offset) (* 2 fill))))
     (%object-set-x (%slot table vector) word key)
     (%object-set-x (%slot table vector) (+ word 1) value)
-    (%set-aref1 index (%empty-slot index (- (%slot table size) 1) hash) (+ fill 1))
+    (%set-aref1 index (or slot (%empty-slot index (- (%slot table size) 1) hash)) (+ fill 1))
     (%set-slot table fill (+ fill 1))
     (%set-slot table count (+ (%slot table count) 1))
     (when (and address (not (%slot table address-p)))
@@ -779,16 +781,16 @@ hash, and ADDRESS is true if it depends on KEY's address."
   (let ((vector (%prepare table)))
     (cond ((%eq-key-p table key)
            (multiple-value-bind (hash address) (%eq-hash key)
-             (let ((word (and vector (%eq-probe vector (%slot table index)
-                                                (- (%slot table size) 1) key hash))))
+             (multiple-value-bind (word slot)
+                 (and vector (%eq-probe vector (%slot table index) (- (%slot table size) 1) key hash))
                (cond (word (%object-set-x vector (+ word 1) value)
                            value)
-                     (t (%insert table key value hash address))))))
+                     (t (%insert table key value hash address slot))))))
           (t (multiple-value-bind (hash address) (%hash table key)
-               (let ((word (and vector (%find table vector key hash))))
+               (multiple-value-bind (word slot) (and vector (%find table vector key hash))
                  (cond (word (%object-set-x vector (+ word 1) value)
                              value)
-                       (t (%insert table key value hash address)))))))))
+                       (t (%insert table key value hash address slot)))))))))
 
 (defsetf gethash (key table &optional default) (value)
   (declare (ignore default))
