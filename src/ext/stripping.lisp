@@ -255,31 +255,15 @@ option or one of OTHERS."
   (do ((tail options (cdr (cdr tail))))
       ((null tail))
     (unless (or (member (car tail) others)
-                (member (car tail) '(:keep-eval :keep-packages :keep-symbols :keep-functions
+                (member (car tail) '(:keep-packages :keep-symbols :keep-functions
                                      :keep-classes :keep-all-methods :drop-packages :report))
                 (member (car tail) (mapcar '%keep-option *executable-features*)))
       (error "~S is not an option of saving." (car tail)))))
 
-(defun %eval-options (options)
-  "Return OPTIONS with :KEEP-COMPILER set as :KEEP-EVAL says, if it is given:
-EVAL is the compiler's, so keeping or removing one keeps or removes both.
-Signal an error if both are given and disagree."
-  (let ((eval (getf options ':keep-eval '%default))
-        (compiler (getf options ':keep-compiler '%default)))
-    (cond ((eq eval '%default) options)
-          ((eq compiler '%default) (list* ':keep-compiler eval options))
-          ((eq (not eval) (not compiler)) options)
-          (t (error "~S ~S and ~S ~S disagree." ':keep-eval eval ':keep-compiler compiler)))))
-
 (defun plan-stripping (level options others)
-  "Return the plan of stripping at LEVEL, from 0 to 4, with OPTIONS, a property
-list of the stripping options and of the options OTHERS of the caller: the
-:KEEP- option of each feature, :KEEP-EVAL, which sets :KEEP-COMPILER,
-:KEEP-PACKAGES, :KEEP-SYMBOLS, :KEEP-FUNCTIONS, :KEEP-CLASSES,
-:KEEP-ALL-METHODS, :DROP-PACKAGES, and :REPORT. Signal an error if any is not
-an option, if :KEEP-EVAL and :KEEP-COMPILER disagree, if :KEEP-PACKAGES,
-:KEEP-SYMBOLS, :KEEP-FUNCTIONS, or :KEEP-CLASSES is neither a list nor T, or
-if :DROP-PACKAGES is not a list of names, or is given below level 3."
+  "Return the stripping plan for LEVEL (0 to 4) and the property list OPTIONS.
+OTHERS lists the caller's additional keywords. Signal an error for an unknown
+option, an invalid level, or an invalid list of names to keep or drop."
   (%check-options options others)
   (unless (and (integerp level) (<= 0 level 4))
     (error 'type-error :datum level :expected-type '(integer 0 4)))
@@ -295,12 +279,11 @@ if :DROP-PACKAGES is not a list of names, or is given below level 3."
         (error 'type-error :datum name :expected-type '(or string symbol character))))
     (when (and drop (< level 3))
       (error "~S needs level 3 or 4, not ~D." ':drop-packages level)))
-  (let ((options (%eval-options options)))
-    (%make-plan :level level
-                :options options
-                :kept (mapcan (lambda (feature)
-                                (and (%kept-p feature level options) (list (car feature))))
-                              *executable-features*))))
+  (%make-plan :level level
+              :options options
+              :kept (mapcan (lambda (feature)
+                              (and (%kept-p feature level options) (list (car feature))))
+                            *executable-features*)))
 
 (defun plan-keeps-p (plan feature)
   "True if stripping by PLAN keeps FEATURE, a keyword such as :DEBUG-INFO."

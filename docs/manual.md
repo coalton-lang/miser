@@ -247,7 +247,7 @@ regardless of level.
 | Option | Feature |
 |---|---|
 | `:keep-documentation` | Docstrings |
-| `:keep-compiler` or `:keep-eval` | Source loading, `eval`, `compile`, and `compile-file` |
+| `:keep-compiler` | Source loading, `eval`, `compile`, and `compile-file` |
 | `:keep-debugger` | Interactive debugger |
 | `:keep-debug-info` | Debug information, including the VM's symbol table on Linux |
 | `:keep-exe` | Saving worlds and executables |
