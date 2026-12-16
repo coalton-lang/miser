@@ -283,9 +283,7 @@ if SPECIFICATION is not a proper list with at least one element."
 
 ;;;; The variables of the reader, the compiler, and LOAD
 
-(defvar *features*
-  '(:miser :ansi-cl :common-lisp :64-bit :little-endian :ieee-floating-point
-    :package-local-nicknames :unicode)
+(defvar *features* '#.(miser-internal/build-order:target-features)
   "The features of this Lisp, which #+ and #- test. The operating system and
 architecture are added at startup.")
 

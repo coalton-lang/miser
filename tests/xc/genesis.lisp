@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/tests/xc/genesis
   (:use #:cl #:miser-internal/tests/xc/run)
   (:local-nicknames (#:build #:miser-internal/bootstrap/build)
+                    (#:order #:miser-internal/build-order)
                     (#:genesis #:miser-internal/bootstrap/genesis)
                     (#:image #:miser-internal/tests/xc/image)
                     (#:host #:miser-internal/bootstrap/host)
@@ -12,6 +13,27 @@
 (in-package #:miser-internal/tests/xc/genesis)
 
 (require :asdf)
+
+(deftest subset-selection
+  (flet ((rejects (enable disable)
+           (handler-case (progn (order:subset-omissions ':complete :enable enable :disable disable) nil)
+             (simple-error () t))))
+    (check (rejects '(:gray-streams) '()) "Gray streams are a module, not a world feature")
+    (check (rejects '() '(:threads)) "Threads are a module, not a world feature")
+    (check (rejects '(:loop) '(:loop)) "Conflicting requests were accepted")
+    (check (rejects '() '(:anything)) "Unknown feature was accepted"))
+  (let ((micro (order:subset-omissions ':microcl))
+        (same (order:subset-omissions ':complete
+                                     :disable '(:processes :clos :extended-format :loop
+                                                :transcendentals :pretty-printer :development-tools))))
+    (check (equal micro same) "Equivalent subsets did not canonicalize")
+    (let ((order:*omitted-features* micro))
+      (check (not (member ':ansi-cl (order:target-features))) "Subset claims ANSI CL")
+      (let ((abi (order:tape-abi-fingerprint 1)))
+        (check (/= 1 abi) "Subset shares the full tape ABI")
+        (let ((order:*omitted-features*
+                (order:subset-omissions ':microcl :enable '(:extended-format))))
+          (check (/= abi (order:tape-abi-fingerprint 1)) "FORMAT variants share a tape ABI"))))))
 
 (defun %lisp-command (script read-base)
   "Return the command that loads the file SCRIPT in a new process of this host

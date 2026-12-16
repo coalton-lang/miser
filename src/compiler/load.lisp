@@ -37,8 +37,8 @@ or stream form by form with EVAL. Given a name without a type that names no
 file, it loads the newer of the source file, of type lisp, and the tape of
 that name. CONCATENATE-TAPES joins tape files into one, which LOAD loads as
 it would load each of them in turn. Both signal INVALID-TAPE for a tape whose
-header does not name this Miser: its format, its VM's ABI fingerprint, and
-its version.
+header does not name this Miser: its format, its VM and implementation
+subset's ABI fingerprint, and its version.
 
 FUNCTION-DEBUG-INFO reads the debug info record of a function, from its
 template or from the image's cold section, and DECODE-COLD-STRING reads a
@@ -59,9 +59,9 @@ running executable, if there is one, found when the world starts."))
 (defconstant +tape-version+ 3
   "The version of the tape format.")
 
-(defconstant +tape-abi-fingerprint+ #.(miser-internal/layout:abi-fingerprint)
-  "The ABI fingerprint of the VM, which a tape's header carries after the
-format's version.")
+(defconstant +tape-abi-fingerprint+
+  #.(miser-internal/build-order:tape-abi-fingerprint (miser-internal/layout:abi-fingerprint))
+  "The ABI fingerprint of the VM and the selected language features.")
 
 (defglobal *tape-miser-version* #.miser-internal/build-order:*version*
   "The version of Miser, which a tape's header carries last.")
@@ -282,7 +282,7 @@ case it has MAKE-HASH-TABLE's defaults."
                     (simple-condition-format-arguments condition))))
   (:documentation "Signaled by LOAD and CONCATENATE-TAPES for a file that is not a tape that
 this Miser wrote: one that does not start as a tape does, or whose header
-names another format, another VM's ABI, or another version of Miser."))
+names another format, VM or implementation subset ABI, or version of Miser."))
 
 (defun %invalid-tape (path control &rest arguments)
   (error 'invalid-tape :pathname path :format-control control :format-arguments arguments))
@@ -318,7 +318,7 @@ INVALID-TAPE if it is not one."
                              (string= version *tape-miser-version*))
                   (%invalid-tape path "~A was written by Miser ~A with the ABI ~16,'0X, ~
                                        but this is Miser ~A with the ABI ~16,'0X; ~
-                                       compile it again."
+                                       compile it again for this implementation subset."
                                  path version abi *tape-miser-version* +tape-abi-fingerprint+)))
               end)))))))
 

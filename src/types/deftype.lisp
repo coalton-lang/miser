@@ -416,7 +416,9 @@ no part of TYPE has a test of its own."
     (cond (test `(let ((,var ,object)) ,test))
           ;; Leave COMMON-LISP names to the built-in tests. A user name,
           ;; not an expansion, might name a class only when the test runs.
-          ((and (symbolp type) (not (type-expander type))
+          ;; The host expander must make the same choice as the target's.
+          ((and #.(not (member ':clos miser-internal/build-order:*omitted-features*))
+                (symbolp type) (not (type-expander type))
                 (not (eq type (find-symbol (symbol-name type) (find-package '#:common-lisp)))))
            `(cached-typep ,object ',type (load-time-value (list nil))))
           (t nil))))

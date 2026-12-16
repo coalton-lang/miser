@@ -40,8 +40,8 @@ of uninterned symbols survive. An object that refers to another still being
 built gets a placeholder that a :patch operation fills in later.
 
 Integers and lengths are LEB128 varints; strings are UTF-8. A tape starts with
-a header: *TAPE-MAGIC*, the format's version, the ABI fingerprint of the VM,
-and Miser's version, so that only the Miser that wrote it loads it. A template
+a header: *TAPE-MAGIC*, the format's version, the fingerprint of the VM and
+target language features, and Miser's version. A template
 carries its debug info record, which loading keeps.
 
 COMPILER-OBJECT makes what a tape describes as the compiler represents it,
