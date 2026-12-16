@@ -1,0 +1,29 @@
+# Application benchmarks
+
+Run from the repository root on Linux with Python 3.9+, Git and GNU Make:
+
+```sh
+python3 tests/bench/run.py --runs 1 log fft       # two workloads on Miser
+python3 tests/bench/run.py --lisp sbcl --lisp ccl maxima
+python3 tests/bench/run.py --lisp all             # full comparison
+```
+
+The [runner](run.py) builds Miser from `HEAD`, not local edits, using
+SBCL, a C11 compiler and `tar`. It finds `sbcl`, `ccl` (or `lx86cl64`),
+`clisp` and `ecl` on `PATH`. ECL needs its C toolchain. The first run
+fetches [pinned sources](deps) into `build/bench/`.
+
+Each [workload](benchmarks) runs three times in fresh processes.
+`build/bench/results.tsv` reports medians. A failed or unsupported workload
+leaves its measurements blank; the runner continues and exits nonzero.
+See `build/bench/LISP-NAME.log` for details.
+
+- **Time** includes the workload and result checks. Only `idle` measures
+  startup, through the REPL's first response. Setup, execution and the
+  return to idle each have a 300-second limit (`--timeout`).
+- **Memory** covers the Lisp process, including application loading.
+  Peak RSS is the largest of Linux's `VmHWM` and the two `smaps_rollup`
+  readings: before two full collections and one second afterward, at idle.
+- **Compilation** of ASDF and the drivers is untimed. `compile-coalton`
+  starts with an empty cache. `load-coalton` reuses the last build or
+  prepares one if run alone. If the build times out, the load is blocked.
