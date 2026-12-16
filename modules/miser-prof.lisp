@@ -19,7 +19,10 @@
    #:flat #:hotspots #:call-tree #:callers #:callees #:entry #:entry-function #:entry-name
    #:entry-source-location #:entry-self-samples #:entry-estimated-samples
    #:entry-total-samples #:entry-samples #:entry-children #:print-report
-   #:save-profile #:load-profile #:invalid-profile #:write-speedscope)
+   #:save-profile #:load-profile #:invalid-profile #:write-speedscope
+   #:compare #:comparison #:comparison-before #:comparison-after #:comparison-changes
+   #:change #:change-before #:change-after #:change-before-share #:change-after-share
+   #:change-delta #:print-comparison)
   (:documentation
    "Statistical profiling of Lisp programs.
 
@@ -91,14 +94,22 @@ For example, to find the longest delay between a request and a poll:
      *run*)
     longest)
 
-Saving profiles
+Saving and comparing runs
 
   (miser-prof:save-profile *run* \"before.prof\")
   (miser-prof:write-speedscope *run* \"before.speedscope.json\")
 
 LOAD-PROFILE reads a saved profile in any Miser process, even without
 the profiled program. Open the JSON file in Speedscope to explore the
-observed stacks by thread."))
+observed stacks by thread. To compare a new run with the saved one:
+
+  (miser-prof:print-comparison
+   (miser-prof:compare (miser-prof:load-profile \"before.prof\")
+                       (miser-prof:profile () (compile-file \"foo.lisp\"))))
+
+The change in a function's share is in percentage points. Its share
+can grow simply because other functions got faster. Check the elapsed
+and garbage collection times for the two runs as well."))
 
 (in-package #:miser-prof)
 
@@ -684,6 +695,93 @@ defaulting to active stacks."
   "Like CALLERS, for direct callees."
   (apply #'%neighbors profile function -1 filters))
 
+;;;; Comparisons
+
+(defstruct (comparison (:constructor %comparison (before after changes))
+                       (:copier nil) (:print-object %print-comparison))
+  "Two profiles and the changes in their functions' shares of self samples."
+  before after changes)
+
+(defun %print-comparison (comparison stream)
+  (print-unreadable-object (comparison stream :type t)
+    (format stream "~,3F -> ~,3F s, ~D entries"
+            (profile-elapsed (comparison-before comparison))
+            (profile-elapsed (comparison-after comparison))
+            (length (comparison-changes comparison)))))
+
+(defstruct (change (:constructor %change (before after before-share after-share)) (:copier nil))
+  "The entries and sample shares for one function in a comparison."
+  before after before-share after-share)
+
+(setf (documentation 'comparison-before 'function) "Return the first profile passed to COMPARE."
+      (documentation 'comparison-after 'function) "Return the second profile passed to COMPARE."
+      (documentation 'comparison-changes 'function)
+      "Return a vector of changes in descending order of absolute difference in sample share."
+      (documentation 'change-before 'function)
+      "Return the entry in the first profile, or NIL if unmatched on that side."
+      (documentation 'change-after 'function)
+      "Return the entry in the second profile, or NIL if unmatched on that side."
+      (documentation 'change-before-share 'function)
+      "Return the fraction of selected samples in the first run, or NIL for an empty selection."
+      (documentation 'change-after-share 'function)
+      "Return the fraction of selected samples in the second run, or NIL for an empty selection.")
+
+(defun change-delta (change)
+  "Return the difference in sample shares (after minus before), or NIL if
+either selection had no samples."
+  (when (and (change-before-share change) (change-after-share change))
+    (- (change-after-share change) (change-before-share change))))
+
+(defun %match-key (entry same-capture)
+  ;; Don't match anonymous functions or uninterned names by accident.
+  (let ((info (entry-function entry)))
+    (cond (same-capture (function-info-id info))
+          ((and (%info-name info) (%info-package info))
+           (list (%info-name info) (%info-file info))))))
+
+(defun %index (rows same-capture)
+  (let ((table (make-hash-table :test 'equal)))
+    (loop :for row :across rows :for key = (%match-key row same-capture)
+          :when key :do (push row (gethash key table)))
+    table))
+
+(defun %same-capture-p (before after)
+  ;; Re-reading a profile preserves even anonymous IDs. EQUALP alone
+  ;; ignores case in the names and source paths.
+  (or (eq before after)
+      (and (equalp before after)
+           (every (lambda (a b)
+                    (and (equal (%info-name a) (%info-name b))
+                         (equal (%info-file a) (%info-file b))))
+                  (profile-infos before) (profile-infos after)))))
+
+(defun compare (before after &rest options)
+  "Compare self sample shares with FLAT's options. Match unique names in
+the same source file, not profile-local IDs. Leave ambiguous definitions
+and anonymous functions separate. Changes are ordered by absolute delta."
+  (multiple-value-bind (old n) (apply #'flat before options)
+    (multiple-value-bind (new m) (apply #'flat after options)
+      (let* ((same (%same-capture-p before after))
+             (left (%index old same))
+             (right (%index new same))
+             (used (make-hash-table :test 'eq))
+             (changes '()))
+        (flet ((add (a b)
+                 (push (%change a b (when (plusp n) (/ (if a (entry-samples a) 0) n))
+                                    (when (plusp m) (/ (if b (entry-samples b) 0) m)))
+                       changes)))
+          (loop :for row :across old :for key = (%match-key row same)
+                :for candidates = (gethash key right)
+                :for match = (and (null (cdr (gethash key left))) (null (cdr candidates))
+                                  (first candidates)) :do
+            (when match (setf (gethash match used) t))
+            (add row match))
+          (loop :for row :across new :unless (gethash row used) :do (add nil row)))
+        (%comparison before after
+                     (coerce (stable-sort (nreverse changes) #'>
+                                          :key (lambda (row) (abs (or (change-delta row) 0))))
+                             'vector))))))
+
 ;;;; Text reports
 
 (defun print-report (profile &key (stream *standard-output*) (limit 15) (type ':flat)
@@ -721,6 +819,28 @@ defaulting to active stacks."
                               indent (%label (entry-function row)))
                       (walk (entry-children row) (+ indent 2)))))
            (walk rows 0))))))
+  (values))
+
+(defun print-comparison (comparison &key (stream *standard-output*) (limit 15))
+  "Print elapsed and GC times and changes in self share in percentage points."
+  (check-type limit (or null (integer 0)))
+  (let ((before (comparison-before comparison))
+        (after (comparison-after comparison))
+        (rows (comparison-changes comparison)))
+    (format stream "~&Elapsed: ~,3F -> ~,3F s; GC: ~,3F -> ~,3F s~%"
+            (profile-elapsed before) (profile-elapsed after)
+            (profile-gc-time before) (profile-gc-time after))
+    (format stream " Before %   After %  Delta (pp)  Function~%")
+    (flet ((percent (value)
+             (if value (format nil "~,2F" (* 100 value)) "n/a")))
+      (loop :for row :across rows :repeat (or limit (length rows)) :do
+        (format stream "~9@A  ~8@A  ~10@A  ~A~A~%"
+                (percent (change-before-share row)) (percent (change-after-share row))
+                (percent (change-delta row))
+                (%label (entry-function (or (change-before row) (change-after row))))
+                (cond ((null (change-before row)) " (new)")
+                      ((null (change-after row)) " (gone)")
+                      (t ""))))))
   (values))
 
 ;;;; Native files

@@ -119,12 +119,28 @@
     (assert (eq car-info (miser-prof:frame-function
                           (aref (miser-prof:sample-frames (first (samples p))) 0))))
     (assert (equal "COMMON-LISP:CAR" (miser-prof:function-info-name car-info))))
+  (let* ((q (fixture (vector 1 nil 1 nil 0 #'cdr 25)
+                     (vector 1 nil 1 nil 0 #'car 10)))
+         (comparison (miser-prof:compare p q :attribution ':observed))
+         (change (find "COMMON-LISP:CAR" (miser-prof:comparison-changes comparison)
+                       :key (lambda (c) (miser-prof:entry-name (miser-prof:change-before c)))
+                       :test #'equal)))
+    (assert (= 1/3 (miser-prof:change-before-share change)))
+    (assert (= 1/2 (miser-prof:change-after-share change)))
+    (assert (= 1/6 (miser-prof:change-delta change)))
+    (miser-prof:print-comparison comparison :stream (make-broadcast-stream)))
+  (let ((empty (miser-prof:profile-function #'values :interval 60)))
+    (assert (zerop (miser-prof:profile-sample-count empty)))
+    (assert (every #'null (map 'vector #'miser-prof:change-delta
+                               (miser-prof:comparison-changes (miser-prof:compare empty p))))))
   (let ((file "build/test-profiler.prof")
         (json "build/test-profiler.speedscope.json"))
     (unwind-protect
          (let ((copy (miser-prof:load-profile (miser-prof:save-profile p file))))
            (assert (equalp (samples p) (samples copy)))
            (assert (equalp estimated (miser-prof:flat copy)))
+           (assert (every #'zerop (map 'vector #'miser-prof:change-delta
+                                       (miser-prof:comparison-changes (miser-prof:compare p copy)))))
            (miser-prof:write-speedscope copy json :state ':all)
            (miser-prof:print-report copy :stream (make-broadcast-stream))
            (miser-prof:print-report copy :type ':graph :stream (make-broadcast-stream))
