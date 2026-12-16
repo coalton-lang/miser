@@ -546,7 +546,7 @@
 </g>
 <g transform="translate(1047 777)">
 <rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
-<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Load Coalton to idle REPL</text>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Load precompiled Coalton</text>
 <rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
 <text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
 <text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
@@ -596,7 +596,7 @@
 </g>
 <g transform="translate(1557 777)">
 <rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
-<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Compile Coalton to idle REPL</text>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Build Coalton from source</text>
 <rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
 <text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
 <text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
