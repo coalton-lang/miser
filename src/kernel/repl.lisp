@@ -288,7 +288,7 @@ returns, or when EXIT is called."
 (defconstant +image-omit-cold+ #.(miser-internal/layout:constant-value 'miser-internal/layout::image-omit-cold)
   "The IMAGE- flag that leaves the cold section out of an image.")
 
-(defun %save-image (name entry flags control-stack-size)
+(defun %save-image (name entry markers control-stack-size)
   "Write the image without the arguments, directory or features of this process.
 The image writer saves global symbol values, not dynamic bindings. REINITIALIZE
 sets these values in the new process."
@@ -297,14 +297,19 @@ sets these values in the new process."
     (let* ((symbols '(*command-line* *program-arguments* *default-pathname-defaults* *features*
                       *platform-features*))
            (saved (mapcar #'global symbols))
-           (platform (global '*platform-features*)))
+           (platform (global '*platform-features*))
+           (features (remove-if (lambda (feature) (member feature platform)) (global '*features*)))
+           (flags (if (member ':miser-no-debug-info markers) +image-omit-cold+ 0)))
+      (dolist (marker markers)
+        (pushnew marker features))
+      (when (member ':miser-no-compiler features)
+        (setq features (remove ':ansi-cl features)))
       (unwind-protect
            (progn
              (put '*command-line* nil)
              (put '*program-arguments* nil)
              (put '*default-pathname-defaults* (parse-native-namestring ""))
-             (put '*features* (remove-if (lambda (feature) (member feature platform))
-                                         (global '*features*)))
+             (put '*features* features)
              (put '*platform-features* nil)
              (call-with-packed-package-tables
               (lambda () (%primitive 'write-image name entry flags control-stack-size))))
@@ -315,17 +320,15 @@ sets these values in the new process."
 calls TOPLEVEL, a function designator, and exits when it returns."
   (lambda () (%run toplevel)))
 
-(defun write-world-image (name toplevel debug-info &optional control-stack-size)
+(defun write-world-image (name toplevel markers &optional control-stack-size)
   "Write an image to the file whose native namestring is NAME, whose program
 sets up the process and calls TOPLEVEL, a function designator, and exits when
 it returns, with a control stack of CONTROL-STACK-SIZE megabytes, or the VM's
-default if it is NIL. Without DEBUG-INFO, leave out the cold section. Return
+default if it is NIL. MARKERS names stripped facilities to record in
+*FEATURES*; :MISER-NO-DEBUG-INFO also omits the cold section. Return
 NIL, or a string that says why the image could not be written. Saving changes
 nothing in the heap, so the program can go on."
   (let ((code (call-saving
                (lambda ()
-                 (%save-image name (program-entry toplevel)
-                              (cond (debug-info 0)
-                                    (t +image-omit-cold+))
-                              (or control-stack-size 0))))))
+                 (%save-image name (program-entry toplevel) markers (or control-stack-size 0))))))
     (and (not (eql code 0)) (%primitive 'os-error-message code))))
