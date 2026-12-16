@@ -212,6 +212,15 @@ build/lisp-test-compiler/."))
     (check (equal '(2 . 10) (cons x (funcall change))))
     (check (= 11 (+ x 1)))))
 
+(deftest lexical-copies
+  (let* ((x 1) (y x) (z y) (read-z (lambda () z)))
+    (setq x 2 y 3)
+    (check (equal (list x y (funcall read-z)) '(2 3 1))))
+  (let ((i 0))
+    (let ((unused (incf i)))
+      (declare (ignore unused))
+      (check (= i 1)))))
+
 (declaim (inline %square))
 
 (defun %square (x)

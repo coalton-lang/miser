@@ -316,12 +316,21 @@ have a unique immediate representation; other numbers can be boxed."
                            ((var-special-p var)
                             (%gen value ':value)
                             (push (cons var (%acc-register)) specials))
-                           ;; An unused inlined &REST needs the effects of its
-                           ;; arguments, but not the list or a register for it.
-                           ((and (not (var-referenced-p var)) (null (var-type var))
-                                 (call-node-p value) (eq (call-node-function value) 'list))
-                            (dolist (argument (call-node-args value))
-                              (%gen argument ':effect)))
+                           ((and (not (var-referenced-p var)) (null (var-type var)))
+                            ;; An unused inlined &REST needs only the effects
+                            ;; of the arguments, not the list itself.
+                            (cond ((and (call-node-p value) (eq (call-node-function value) 'list))
+                                   (dolist (argument (call-node-args value))
+                                     (%gen argument ':effect)))
+                                  (t (%gen value ':effect))))
+                           ;; SETF and type checks often give a value another
+                           ;; name. Share its location if neither name can change.
+                           ((and (ref-node-p value)
+                                 (not (var-assigned-p var))
+                                 (not (var-assigned-p (ref-node-var value)))
+                                 (not (var-constant-function (ref-node-var value))))
+                            (setf (gethash var (fstate-locations *fs*))
+                                  (%location (ref-node-var value))))
                            (t (%gen value ':value)
                               (%bind-lexical var))))
                    (let-node-vars node) (let-node-values node))

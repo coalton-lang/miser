@@ -202,7 +202,7 @@ and the templates in it."
            (check (equal (%opcodes (%compile "(lambda (p v)
                                                 (list (point-x p) (setf (point-x p) v)
                                                       (point-p p)))"))
-                         '(:entry-exact :lda :struct-ref :stld :stld :struct-set :stld
+                         '(:entry-exact :lda :struct-ref :stld :struct-set :stld
                            :struct-typep :sta :lda-nil :cons :cons :cons :return))
                   "Structure accessors, writers, and predicates are not open-coded")
            (check (not (member ':struct-ref
