@@ -1,0 +1,1 @@
+https://github.com/scikit-image/scikit-image.git 79cb22aef09dc8c03cb60f1f9d74e11a71abc17f

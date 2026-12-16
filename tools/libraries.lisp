@@ -1,66 +1,40 @@
-;;;; Load a selection of Common Lisp libraries on Miser.
-;;;;
-;;;; Run as: make test-libraries
-;;;; which runs: sbcl --script tools/libraries.lisp
-;;;;   to fetch the pinned libraries of *REPOSITORIES* into build/libraries/,
-;;;;   fetch the pinned ASDF release and port a copy of it to Miser, and copy
-;;;;   each library that has a port, tools/patches/NAME.patch, to
-;;;;   build/libraries/miser-NAME/ at its pinned commit with the port applied;
-;;;;   the checkouts stay as upstream has them, and each port records the
-;;;;   patch it was made from; with the argument asdf, it only fetches, ports,
-;;;;   and records ASDF,
-;;;; and then:   build/miser tools/libraries.lisp [SYSTEM...]
-;;;;   to load the systems of *SYSTEMS*, or the SYSTEMs given, through ASDF,
-;;;;   which finds each library in its patched copy, or in its checkout if it
-;;;;   needs no port, and report whether each loaded or its first error. It
-;;;;   exits with status 1 if any failed, or if a port is missing or was made
-;;;;   from another version of its patch. This is how Coalton is loaded. The
-;;;;   libraries are fetched, never committed, and all have permissive licences.
 (defpackage #:miser-internal/tools/libraries
   (:use #:cl)
-  (:documentation "Fetch pinned libraries and load them on Miser through ASDF."))
+  (:documentation
+   "Load Common Lisp libraries on Miser. Run make test-libraries, or:
+
+  sbcl --script tools/libraries.lisp
+  build/miser tools/libraries.lisp [SYSTEM...]
+
+SBCL fetches pinned sources into build/libraries/ and applies the ports in
+tests/bench/deps/ to separate copies. Pass asdf to prepare only ASDF.
+Miser checks the ports against their patches and loads the named systems,
+or all of *SYSTEMS*, through ASDF. A stale port or failed load exits with
+status 1."))
 
 (in-package #:miser-internal/tools/libraries)
 
 (defparameter *repositories*
-  '(("alexandria" "https://gitlab.common-lisp.net/alexandria/alexandria.git"
-     "f283e25efbe9f4323419a138b22ad2fc027f6641" "public domain")
-    ("split-sequence" "https://github.com/sharplispers/split-sequence.git"
-     "89a10b4d697f03eb32ade3c373c4fd69800a841a" "MIT")
-    ("trivial-features" "https://github.com/trivial-features/trivial-features.git"
-     "828246a1c1efdcad94c1ba2f2a210bb9cb4cde3e" "MIT")
-    ("trivial-gray-streams" "https://github.com/trivial-gray-streams/trivial-gray-streams.git"
-     "257d73ec36958beb7d49eba5567d5409827197b7" "MIT")
-    ("babel" "https://github.com/cl-babel/babel.git"
-     "4eaf3f228be4f6860ccc0b0fbb4c1781a1ee6597" "MIT")
-    ("cl-ppcre" "https://github.com/edicl/cl-ppcre.git"
-     "a2ea581c23fdc184168423adbd4b4c1f48d42743" "BSD")
-    ("closer-mop" "https://codeberg.org/pcostanza/closer-mop.git"
-     "497c94b0a269a94cf1251f3cd3e9b3b51859e170" "MIT")
-    ("acclimation" "https://github.com/robert-strandh/Acclimation.git"
-     "9339b92e16e6a6784488f8bac82c189ae4bab4aa" "BSD")
-    ("concrete-syntax-tree" "https://github.com/s-expressionists/Concrete-Syntax-Tree.git"
-     "f79dab6b6d14000259449c169b501cc6398b3f54" "BSD")
-    ("eclector" "https://github.com/s-expressionists/Eclector.git"
-     "1088a7998f0d205da12ff48de7238b1008a31792" "BSD")
-    ("trivial-indent" "https://codeberg.org/shinmera/trivial-indent.git"
-     "b181b48c7e311f6c5e84421909d5abce2db5b618" "zlib")
-    ("documentation-utils" "https://codeberg.org/shinmera/documentation-utils.git"
-     "cd5b506c7aa555dea0cc0785f36256348c9e839d" "zlib")
-    ("float-features" "https://codeberg.org/shinmera/float-features.git"
-     "ee189527ac587756c231ed3ddb1cb0a7238dc2eb" "zlib")
-    ("mgl-pax" "https://github.com/melisgl/mgl-pax.git"
-     "e92fff5f9fdce2bcedc5303b27eddc6188616ac6" "MIT")
-    ("named-readtables" "https://github.com/melisgl/named-readtables.git"
-     "d1978a418fa851471b9948eb486404c849d40b5d" "BSD")
-    ("trivial-garbage" "https://github.com/trivial-garbage/trivial-garbage.git"
-     "f0663f7b0c900ed78ac19f6db306e7c6cac999fd" "public domain")
-    ("computable-reals" "https://github.com/stylewarning/computable-reals.git"
-     "607a5d5b95387c06f92a661aa5562a7be0f5cad8" "BSD")
-    ("coalton" "https://github.com/coalton-lang/coalton.git"
-     "50f2c592b4625e5d59f111ca6490eeed6b7d7517" "MIT"))
-  "The libraries to fetch into build/libraries/, as (directory url commit
-licence) lists.")
+  '(("alexandria" "public domain")
+    ("split-sequence" "MIT")
+    ("trivial-features" "MIT")
+    ("trivial-gray-streams" "MIT")
+    ("babel" "MIT")
+    ("cl-ppcre" "BSD")
+    ("closer-mop" "MIT")
+    ("acclimation" "BSD")
+    ("concrete-syntax-tree" "BSD")
+    ("eclector" "BSD")
+    ("trivial-indent" "zlib")
+    ("documentation-utils" "zlib")
+    ("float-features" "zlib")
+    ("mgl-pax" "MIT")
+    ("named-readtables" "BSD")
+    ("trivial-garbage" "public domain")
+    ("computable-reals" "BSD")
+    ("coalton" "MIT"))
+  "The libraries to fetch into build/libraries/, as (directory licence) lists.
+The source URLs and commits are shared with the benchmark suite.")
 
 (defparameter *systems*
   '("alexandria" "split-sequence" "trivial-features" "trivial-gray-streams" "babel"
@@ -126,10 +100,13 @@ the current directory if that is not known.")
   "Call the function NAME of ASDF, which is loaded after this file is read."
   (apply (find-symbol name "ASDF") arguments))
 
+(defun %patch-pathname (name)
+  "Return the pathname of the Miser port shared with the benchmark suite."
+  (merge-pathnames (format nil "tests/bench/deps/~A/miser.patch" name) *root*))
+
 (defun %patch (name)
-  "Return the patch in tools/patches/ that ports the library NAME to Miser, or
-NIL if it needs none."
-  (probe-file (merge-pathnames (format nil "tools/patches/~A.patch" name) *root*)))
+  "Return the patch that ports NAME to Miser, or NIL if it needs none."
+  (probe-file (%patch-pathname name)))
 
 (defun %copy-directory (name)
   "Return the directory of the patched copy of the library NAME."
@@ -144,7 +121,7 @@ it has a patch, or else its checkout, which stays as upstream has it."
 (defun %ports ()
   "Return the ports that the SBCL step makes, as (PATCH . RECORD): each patch,
 of ASDF or of a library, and the copy of it that the port records."
-  (cons (cons (merge-pathnames "tools/asdf-3.3.7.patch" *root*)
+  (cons (cons (%patch-pathname "asdf")
               (merge-pathnames "miser-asdf/port.patch" (%libraries)))
         (loop for (name) in *repositories*
               for patch = (%patch name)
@@ -233,13 +210,24 @@ return the exit status."
 (defun %git (&rest arguments)
   (%run "git" arguments))
 
+(defun %pin (name &optional (file "source.txt"))
+  "Read the source and Git object ID on the first line of a dependency pin."
+  (let ((path (merge-pathnames (format nil "tests/bench/deps/~A/~A" name file) *root*)))
+    (with-open-file (stream path)
+      (let* ((line (read-line stream))
+             (space (position #\Space line))
+             (hash (and space (subseq line (1+ space)))))
+        (unless (and space (plusp space) (= 40 (length hash))
+                     (every (lambda (c) (digit-char-p c 16)) hash))
+          (error "Invalid dependency pin in ~A." path))
+        (list (subseq line 0 space) hash)))))
+
 (defun %fetch (&optional (repositories *repositories*))
   "Clone each library of REPOSITORIES into build/libraries/ unless it is
 there, and check out its pinned commit."
   (ensure-directories-exist (%libraries))
-  (dolist (repository repositories)
-    (destructuring-bind (name url commit licence) repository
-      (declare (ignore licence))
+  (loop for (name) in repositories do
+    (destructuring-bind (url commit) (%pin name)
       (let ((directory (namestring (%library-directory name))))
         (unless (probe-file directory)
           (format t "~&; Fetching ~A~%" name)
@@ -251,7 +239,8 @@ there, and check out its pinned commit."
 
 (defun %prepare-asdf ()
   "Fetch the Expat-licensed ASDF 3.3.7 release and port a verified copy."
-  (let* ((file "asdf-3.3.7.lisp")
+  (let* ((pin (%pin "asdf" "release.txt"))
+         (file (first pin))
          (release (merge-pathnames file (%libraries)))
          (url (concatenate 'string "https://asdf.common-lisp.dev/archives/" file))
          (cached (probe-file release))
@@ -265,14 +254,14 @@ there, and check out its pinned commit."
            (hash (with-output-to-string (stream)
                    (unless (%run "git" (list "hash-object" "--no-filters" (namestring source)) stream)
                      (error "Cannot hash ~A." source)))))
-      (unless (string= "0230a8326175d58b8732472cec1cdf76cd054c7c"
+      (unless (string= (second pin)
                        (string-right-trim '(#\Return #\Newline) hash))
         (error "~A does not match the pinned ASDF 3.3.7 release." source)))
     (unless cached (rename-file copy release))
     (require "asdf")
     (funcall (find-symbol "COPY-FILE" "UIOP") release copy)
     (unless (%git "-C" (namestring *root*) "apply" "--directory=build/libraries/miser-asdf"
-                  (namestring (merge-pathnames "tools/asdf-3.3.7.patch" *root*)))
+                  (namestring (%patch-pathname "asdf")))
       (error "Cannot apply the Miser port to ~A." copy))))
 
 (defun %prepared-p (copy commit patch)
@@ -287,23 +276,23 @@ the copy to discard them."
        (%run "git" (list "-C" copy "apply" "--reverse" "--check" (namestring patch)) nil nil)))
 
 (defun %prepare-copies ()
-  "Bring the copy of each library that has a patch in tools/patches/ to its
+  "Bring the copy of each library that has a Miser patch to its
 pinned commit, as upstream has it, and apply the patch to it, unless that is
 how the copy already is."
-  (dolist (repository *repositories*)
-    (destructuring-bind (name url commit licence) repository
-      (declare (ignore url licence))
-      (let ((patch (%patch name))
-            (copy (namestring (%copy-directory name))))
-        (when (and patch (not (%prepared-p copy commit patch)))
-          (unless (and (or (probe-file copy)
-                           (%git "clone" "--quiet" "--no-checkout"
-                                 (namestring (%library-directory name)) copy))
-                       (%git "-C" copy "fetch" "--quiet" "origin")
-                       (%git "-C" copy "checkout" "--quiet" "--force" commit)
-                       (%git "-C" copy "clean" "--quiet" "-fdx")
-                       (%git "-C" copy "apply" (namestring patch)))
-            (error "Cannot apply ~A to a copy of ~A." patch name)))))))
+  (loop for (name) in *repositories*
+        for patch = (%patch name)
+        when patch do
+          (let ((commit (second (%pin name)))
+                (copy (namestring (%copy-directory name))))
+            (unless (%prepared-p copy commit patch)
+              (unless (and (or (probe-file copy)
+                               (%git "clone" "--quiet" "--no-checkout"
+                                     (namestring (%library-directory name)) copy))
+                           (%git "-C" copy "fetch" "--quiet" "origin")
+                           (%git "-C" copy "checkout" "--quiet" "--force" commit)
+                           (%git "-C" copy "clean" "--quiet" "-fdx")
+                           (%git "-C" copy "apply" (namestring patch)))
+                (error "Cannot apply ~A to a copy of ~A." patch name))))))
 
 (defun %record-ports (ports)
   "Record next to each port of PORTS, which are as %PORTS returns them, the

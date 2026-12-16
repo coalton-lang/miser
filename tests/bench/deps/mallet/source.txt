@@ -1,0 +1,2 @@
+https://github.com/fukamachi/mallet.git bd0c6d054c6508c445d3b27d966f39f502a27ab9
+alexandria cl-interpol cl-ppcre eclector trivial-glob

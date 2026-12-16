@@ -1,0 +1,2 @@
+https://github.com/edicl/cl-interpol.git d4f49d45257be1512db238a5c740e69a5964e93b
+cl-unicode named-readtables

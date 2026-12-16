@@ -1,0 +1,1 @@
+https://github.com/cmusphinx/pocketsphinx.git 1f146934e0735ca1e65143f959f670c67c5ac303

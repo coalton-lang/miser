@@ -1,0 +1,16 @@
+Screamer's code walker rejects the MACROLET in CLISP's and Miser's LOOP expansions.
+Use plain CL:DEFUN for the example's three deterministic LOOP helpers.
+--- a/doc/examples/sudoku.lisp
++++ b/doc/examples/sudoku.lisp
+@@ -18,2 +18,2 @@
+-(defun var-integer-list (count min max)
++(cl:defun var-integer-list (count min max)
+   (loop for i below count
+@@ -34,2 +34,2 @@
+-(defun chunk (size list)
++(cl:defun chunk (size list)
+   (declare (type (integer 0 *) size))
+@@ -121,2 +121,2 @@
+-(defun run ()
++(cl:defun run ()
+   (loop repeat 1

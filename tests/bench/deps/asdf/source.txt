@@ -1,0 +1,1 @@
+https://gitlab.common-lisp.net/asdf/asdf.git 91dacfd325022892be7e7dd9499bf1ccfa69cd25
