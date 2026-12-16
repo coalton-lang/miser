@@ -125,6 +125,11 @@ build.bat clang-cl release   &rem or msvc
 build\miser.exe
 ```
 
+Windows builds default to `static`. For the system UCRT, use
+`build.bat msvc ucrt release` or `build.bat clang-cl ucrt release`.
+Both choices write the same output paths. Executables saved by Miser
+inherit the running VM's linkage; `.mir` files work with either VM.
+
 `build/miser` is the only file required. To use the [optional modules](docs/manual.md#extensions),
 keep the `build/modules` directory next to it. The build also produces the
 bare VM, `build/miser-vm`, for running a world directly:

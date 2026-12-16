@@ -64,7 +64,7 @@ case "${1-}" in
         case "$2" in
             Linux) host=linux-x86-64 ;;
             macOS) host=macos-arm64 ;;
-            Windows) host=windows-x86-64 ;;
+            Windows) host=windows-x64-static ;;
             *) echo "check-executables: unknown host $2" >&2; exit 1 ;;
         esac
         mkdir -p build/saved
