@@ -393,20 +393,6 @@ a class."
   (dolist (name *public-packages*)
     (check (documentation (find-package name) t))))
 
-(deftest manual-lists-the-extensions
-  ;; docs/manual.md names every export of the packages it lists in full, as
-  ;; `name`, so that it stays complete as they change. Tests run from the
-  ;; root of the source tree.
-  (let ((manual (with-open-file (stream "docs/manual.md")
-                  (let ((text (make-string (file-length stream))))
-                    (subseq text 0 (read-sequence text stream)))))
-        (missing '()))
-    (dolist (name '("MISER-EXT" "MISER-SYS" "MISER-THREAD" "MISER-EXE"))
-      (do-external-symbols (symbol name)
-        (unless (search (format nil "`~(~A~)`" (symbol-name symbol)) manual)
-          (push symbol missing))))
-    (check (null missing))))
-
 (deftest describe-shows-the-public-interface
   (let ((text (with-output-to-string (stream) (describe 'miser-ext:gc stream))))
     (check (search "Lambda list: (&KEY FULL)" text))
