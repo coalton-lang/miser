@@ -18,6 +18,7 @@
   (:export
    #:map-symbols
    #:lock-system-packages
+   #:call-with-packed-package-tables
    #:weaken-package-tables
    #:weak-package-holders
    #:restore-package-tables)
@@ -26,11 +27,10 @@
 
 A package is a structure whose slots are those that genesis fills in
 (src/bootstrap/genesis.lisp), in the same order; the packages that genesis
-makes get the layout of PACKAGE when this file is loaded. A symbol table is a
-simple vector: element 0 is the number of symbols, and then come pairs of a
-symbol's name hash and the symbol, or NIL and NIL for an empty pair, probed
-linearly from the hash modulo the number of pairs, a power of two. The list
-of all packages is element 0 of the VM root LISP-ROOTS."))
+makes get the layout of PACKAGE when this file is loaded. The two symbol tables
+of each package use linear probing. In a saved world, Miser's implementation
+packages have packed tables that expand on the first change. The list of all
+packages is element 0 of the VM root LISP-ROOTS."))
 
 (in-package #:miser-internal/kernel/packages)
 
@@ -70,12 +70,21 @@ DOCUMENTATION."
 
 ;;;; Symbol tables
 
-;;; A symbol table is a simple vector: the number of its slots in use, then the
+;;; A mutable table is an odd-length vector: the number of slots in use, then the
 ;;; hash and the symbol of each slot, open-addressed with linear probing from
 ;;; the hash of the symbol's name, which its header holds. An empty slot's hash
 ;;; is NIL. A removed symbol leaves its slot in use, with the hash T, so that no
 ;;; symbol moves under a thread that reads the table; a symbol added later may
 ;;; take the slot, and the table is rebuilt without such slots when it grows.
+;;;
+;;; A packed table is an even-length vector of symbols, with 0 for an empty
+;;; slot (both NIL and T can be present). It uses the hash in the symbol's
+;;; header, and needs neither a count nor tombstones.
+
+(declaim (inline %packed-table-p %table-capacity %symbol-hash %packed-slot))
+
+(defun %packed-table-p (table)
+  (zerop (logand (%header-info table) 1)))
 
 (defun %make-table (capacity)
   (let ((table (%allocate-vector ':simple-vector (+ 1 (* 2 capacity)))))
@@ -89,8 +98,21 @@ DOCUMENTATION."
   "Return the hash of the name of SYMBOL, which its header holds."
   (logand (%header-info symbol) #xFFFFFFFF))
 
+(defun %packed-slot (table name hash)
+  "Return the slot of NAME in the packed TABLE, or the first empty slot."
+  (let ((size (%header-info table)))
+    (do ((i (rem hash size) (rem (1+ i) size)))
+        (nil)
+      (let ((symbol (svref table i)))
+        (cond ((eql symbol 0) (return i))
+              ((and (eql hash (%symbol-hash symbol)) (string= name (symbol-name symbol)))
+               (return i)))))))
+
 (defun %table-find (table name hash)
   "Return the symbol named NAME in TABLE, and true if it is there."
+  (when (%packed-table-p table)
+    (let ((symbol (svref table (%packed-slot table name hash))))
+      (return-from %table-find (if (eql symbol 0) (values nil nil) (values symbol t)))))
   (let* ((mask (- (%table-capacity table) 1))
          (index (logand hash mask)))
     (loop
@@ -118,22 +140,37 @@ TABLE from its hash, and return TABLE, which must have room."
       (setq index (logand (+ index 1) mask)))))
 
 (defun %map-table (function table)
-  (dotimes (i (%table-capacity table))
-    (let ((hash (svref table (+ 1 (* 2 i)))))
-      (when (and hash (not (eq hash t)))
-        (funcall function (svref table (+ 2 (* 2 i))))))))
+  (cond ((%packed-table-p table)
+         (dotimes (i (%header-info table))
+           (let ((symbol (svref table i)))
+             (unless (eql symbol 0)
+               (funcall function symbol)))))
+        (t
+         (dotimes (i (%table-capacity table))
+           (let ((hash (svref table (+ 1 (* 2 i)))))
+             (when (and hash (not (eq hash t)))
+               (funcall function (svref table (+ 2 (* 2 i))))))))))
+
+(defun %copy-table (table)
+  "Return a mutable copy of TABLE with room for one more symbol."
+  (let ((symbols '()))
+    (%map-table (lambda (symbol) (push symbol symbols)) table)
+    (%table-of symbols)))
 
 (defun %table-add (table symbol)
   "Return TABLE, or a copy of it rebuilt with room, with SYMBOL added."
-  (let ((table (cond ((> (* 2 (+ (svref table 0) 1)) (%table-capacity table))
-                      (let ((symbols '()))
-                        (%map-table (lambda (symbol) (push symbol symbols)) table)
-                        (%table-of symbols)))
-                     (t table))))
-    (%table-insert table symbol)))
+  (when (or (%packed-table-p table)
+            (> (* 2 (+ (svref table 0) 1)) (%table-capacity table)))
+    (setq table (%copy-table table)))
+  (%table-insert table symbol))
 
 (defun %table-remove (table symbol)
-  "Remove SYMBOL from TABLE if it is there, and return TABLE."
+  "Return TABLE without SYMBOL, copying a packed table only if SYMBOL is there."
+  (when (%packed-table-p table)
+    (let ((slot (%packed-slot table (symbol-name symbol) (%symbol-hash symbol))))
+      (unless (eq symbol (svref table slot))
+        (return-from %table-remove table)))
+    (setq table (%copy-table table)))
   (let* ((mask (- (%table-capacity table) 1))
          (index (logand (%symbol-hash symbol) mask)))
     (loop
@@ -144,6 +181,45 @@ TABLE from its hash, and return TABLE, which must have room."
                (%set-svref table (+ 2 (* 2 index)) nil)
                (return table))))
       (setq index (logand (+ index 1) mask)))))
+
+;;;; Packing
+
+(defun %implementation-name-p (name)
+  (and (>= (%header-info name) 15) (string= name "MISER-INTERNAL/" :end1 15)))
+
+(defun %pack-table (table)
+  "Pack TABLE half full, with no need to round up to a power of two."
+  (when (%packed-table-p table)
+    (return-from %pack-table table))
+  (let ((count 0))
+    ;; The mutable table's count includes deleted entries.
+    (%map-table (lambda (symbol) (declare (ignore symbol)) (incf count)) table)
+    (let ((packed (make-array (max 2 (* 2 count)) :initial-element 0)))
+      (%map-table (lambda (symbol)
+                    (let ((slot (%packed-slot packed (symbol-name symbol) (%symbol-hash symbol))))
+                      (%set-svref packed slot symbol)))
+                  table)
+      packed)))
+
+(defun call-with-packed-package-tables (function)
+  "Call the image writer FUNCTION with the implementation packages' tables
+packed. The release world is saved before the system packages are locked."
+  (let ((saved '()))
+    (unwind-protect
+         (progn
+           (dolist (package (%all-packages))
+             (when (%implementation-name-p (%package-name package))
+               (let ((internal (%package-internal-symbols package))
+                     (external (%package-external-symbols package)))
+                 (unless (and (%packed-table-p internal) (%packed-table-p external))
+                   (push (list package internal external) saved)
+                   (setf (%package-internal-symbols package) (%pack-table internal)
+                         (%package-external-symbols package) (%pack-table external))))))
+           (funcall function))
+      (dolist (entry saved)
+        (destructuring-bind (package internal external) entry
+          (setf (%package-internal-symbols package) internal
+                (%package-external-symbols package) external))))))
 
 ;;;; Locks
 
@@ -223,7 +299,7 @@ afterwards, such as a program's, stay unlocked."
     (dolist (package (%all-packages))
       (let ((name (%package-name package)))
         (when (or (string= name "COMMON-LISP")
-                  (and (>= (%header-info name) 15) (string= name "MISER-INTERNAL/" :end1 15))
+                  (%implementation-name-p name)
                   (member name '("MISER-EXT" "MISER-DEBUG" "MISER-SYS" "MISER-MOP" "MISER-EXE")
                           :test 'string=))
           (lock-package package)))))

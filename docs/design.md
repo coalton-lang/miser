@@ -169,6 +169,13 @@ original addresses. [Stripping](../src/ext/stripping.lisp) removes
 subsystems or weakens references before tracing. Weak package tables
 allow an otherwise unreachable function and its name to disappear together.
 
+When saving, the [package system](../src/kernel/packages.lisp) packs the
+internal and external symbol tables of each `MISER-INTERNAL/` package.
+Each slot holds just a symbol or an empty marker; the symbol's header
+already holds its name hash. Lookups use these tables directly in the
+mapped image. Adding or removing a symbol expands only the affected table
+into its mutable representation.
+
 `save-executable` embeds the new world in a copy of the running VM.
 The [executable writer](../src/ext/executables.lisp) replaces any
 existing image rather than appending a second one. No linker is needed.

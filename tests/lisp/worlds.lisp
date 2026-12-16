@@ -4,6 +4,7 @@
   (:import-from #:miser-internal/pathnames/pathnames #:native-namestring #:parse-native-namestring)
   (:local-nicknames (#:ext #:miser-ext)
                     (#:exe #:miser-exe)
+                    (#:pkg #:miser-internal/kernel/packages)
                     (#:sys #:miser-sys))
   (:documentation
    "Tests of SAVE-THE-WORLD, which saves worlds in build/lisp-test-worlds/: the
@@ -101,6 +102,45 @@ exit status."
        (check (equal world (truename (%file "hooks.mir"))))
        (check (eql (%run-world world) 0))
        (delete-file world)))))
+
+(defun %check-packed-tables (package a b)
+  (let ((internal (pkg::%package-internal-symbols package))
+        (external (pkg::%package-external-symbols package))
+        (seen '()))
+    (assert (and (pkg::%packed-table-p internal) (pkg::%packed-table-p external)))
+    (assert (not (pkg::%packed-table-p (pkg::%package-external-symbols (find-package '#:cl)))))
+    (assert (eq a (intern "costarring" package)))
+    (assert (eq b (find-symbol "liquid" package)))
+    (assert (equal (multiple-value-list (find-symbol "NIL" package)) '(nil :external)))
+    (do-symbols (symbol package) (push symbol seen))
+    (assert (and (= (length seen) 4) (subsetp (list a b nil t) seen)))
+    (assert (eq internal (pkg::%package-internal-symbols package)))
+    (ext:without-package-locks
+      (assert (unintern a package))
+      (assert (not (pkg::%packed-table-p (pkg::%package-internal-symbols package))))
+      (assert (eq external (pkg::%package-external-symbols package)))
+      (assert (eq b (find-symbol "liquid" package)))
+      (export b package)
+      (assert (eq (nth-value 1 (find-symbol "liquid" package)) ':external))
+      (assert (eq t (find-symbol "T" package))))))
+
+(deftest saved-package-tables
+  ;; The two names have the same 32-bit FNV-1a hash.
+  (let* ((package (make-package "MISER-INTERNAL/TESTS/PACKED" :use '()))
+         (a (intern "costarring" package))
+         (b (intern "liquid" package)))
+    (unwind-protect
+         (progn
+           (import '(nil t) package)
+           (export '(nil t) package)
+           (unintern (intern "GONE" package) package)
+           (let* ((original (pkg::%package-internal-symbols package))
+                  (world (exe:save-the-world
+                          (%file "packed") :toplevel (lambda () (%check-packed-tables package a b)))))
+             (check (eq original (pkg::%package-internal-symbols package)))
+             (check (eql (%run-world world) 0))
+             (delete-file world)))
+      (delete-package package))))
 
 (deftest save-without-hooks
   ;; Without RUN-HOOKS, no hook runs while saving, but the world still runs its

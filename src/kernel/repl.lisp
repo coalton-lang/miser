@@ -3,7 +3,8 @@
   (:import-from #:miser-internal/streams/streams #:flush-standard-streams)
   (:import-from #:miser-internal/pathnames/pathnames #:parse-native-namestring)
   (:import-from #:miser-internal/kernel/hash-tables #:run-pending-finalizers #:call-saving)
-  (:import-from #:miser-internal/kernel/packages #:lock-system-packages)
+  (:import-from #:miser-internal/kernel/packages
+                #:lock-system-packages #:call-with-packed-package-tables)
   (:import-from #:miser-internal/kernel/system
                 #:reinitialize #:with-exit-catch #:*other-threads-hook* #:*platform-features*
                 #:*program-arguments*)
@@ -305,7 +306,8 @@ sets these values in the new process."
              (put '*features* (remove-if (lambda (feature) (member feature platform))
                                          (global '*features*)))
              (put '*platform-features* nil)
-             (%primitive 'write-image name entry flags control-stack-size))
+             (call-with-packed-package-tables
+              (lambda () (%primitive 'write-image name entry flags control-stack-size))))
         (mapc #'put symbols saved)))))
 
 (defun program-entry (toplevel)
