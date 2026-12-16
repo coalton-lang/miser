@@ -15,14 +15,17 @@
    #:sample-truncated-p #:sample-saved-function #:sample-delay-us #:sample-frames
    #:frame #:frame-function #:frame-offset
    #:function-info #:function-info-id #:function-info-name #:function-info-package
-   #:function-info-source-location)
+   #:function-info-source-location
+   #:flat #:hotspots #:call-tree #:callers #:callees #:entry #:entry-function #:entry-name
+   #:entry-source-location #:entry-self-samples #:entry-estimated-samples
+   #:entry-total-samples #:entry-samples #:entry-children #:print-report)
   (:documentation
    "Statistical profiling of Lisp programs.
 
 Recording a run
 
   (defparameter *run* (miser-prof:profile () (compile-file \"foo.lisp\")))
-  (miser-prof:profile-sample-count *run*)
+  (miser-prof:print-report *run*)
 
 For a short operation, repeat it inside PROFILE to collect more samples.
 The sampler periodically stops the other threads. Each snapshot contributes
@@ -37,7 +40,36 @@ STOP returns the profile. Use a fresh recording for each run. Overlapping
 recordings also sample each other's sampler threads. Stop all recordings
 before saving a world.
 
-Visiting samples
+Reading a report
+
+Percentages are shares of the selected thread samples. By default the
+report covers active threads. Use :STATE ':SYSTEM to see waits, system
+calls and foreign calls, or :STATE ':ALL for both. A foreign call can
+consume CPU time even though its thread counts as being in the system.
+
+Stop self counts samples in which a function was the innermost frame.
+On stack counts samples in which it appeared anywhere on the stack,
+once per sample even for recursion. To see the paths through the callers:
+
+  (miser-prof:print-report *run* :type ':graph :limit 30)
+
+A thread normally stops at a function entry or backward jump. An expensive
+primitive can finish and its caller return before the thread stops. In
+that case the enclosing loop or the next function called can get the
+credit. Est. self uses the function the thread last saved at the time of
+the request if it took at least 20 microseconds to reach a poll. This
+often identifies the caller of a long primitive. The saved function can
+be stale, especially if the thread was descheduled in a tight Lisp loop.
+
+Compare the two rankings with :ATTRIBUTION ':OBSERVED and ':ESTIMATED.
+The call tree always uses observed frames. Tail calls replace frames and
+the depth limit cuts off outer callers.
+
+Querying a profile
+
+  (miser-prof:hotspots *run* :limit 5)
+  (miser-prof:callees *run* 'compile-file)
+  (miser-prof:flat *run* :state ':system)
 
 Use :THREAD with an ID from PROFILE-THREADS to restrict a query to one
 thread. :START and :END select a time range in seconds from the start of
@@ -473,6 +505,206 @@ is a fresh vector, innermost first. Return the number of matching samples."
                             (aref data (+ i 6)) (%frames profile (aref data (+ i 4)))))
           (incf n))))
     n))
+
+;;;; Analysis
+
+(defstruct (entry (:constructor %entry (function)) (:copier nil) (:print-object %print-entry))
+  "A row in a query result. Counts are of samples, never invocations."
+  function
+  (self-samples 0)
+  (estimated-samples 0)
+  (total-samples 0)
+  (samples 0)
+  (children #()))
+
+(setf (documentation 'entry-function 'function)
+      "Return the FUNCTION-INFO this entry describes."
+      (documentation 'entry-self-samples 'function)
+      "Count samples in which this entry was the innermost observed frame."
+      (documentation 'entry-estimated-samples 'function)
+      "Return the estimated self count for a flat entry, or zero for other queries."
+      (documentation 'entry-total-samples 'function)
+      "Count observed stacks containing this function, calling path or edge."
+      (documentation 'entry-samples 'function)
+      "Return the ranking count: selected self count for FLAT and HOTSPOTS,
+inclusive count for CALL-TREE, or edge count for CALLERS and CALLEES."
+      (documentation 'entry-children 'function)
+      "Return a vector of direct callees in a call tree, empty for other queries.")
+
+(defun entry-name (entry)
+  "Return the qualified function name, or NIL."
+  (function-info-name (entry-function entry)))
+
+(defun entry-source-location (entry)
+  "Return the source file and file position of the definition, if known."
+  (function-info-source-location (entry-function entry)))
+
+(defun %label (info)
+  (or (function-info-name info) (format nil "(lambda #~D)" (function-info-id info))))
+
+(defun %print-entry (entry stream)
+  (print-unreadable-object (entry stream :type t)
+    (format stream "~A ~D sample~:P" (%label (entry-function entry)) (entry-samples entry))))
+
+(defun %row (table info)
+  (or (gethash info table)
+      (setf (gethash info table) (%entry info))))
+
+(defun %rank (entries)
+  (sort (coerce entries 'vector)
+        (lambda (a b)
+          (cond ((/= (entry-samples a) (entry-samples b))
+                 (> (entry-samples a) (entry-samples b)))
+                ((/= (entry-total-samples a) (entry-total-samples b))
+                 (> (entry-total-samples a) (entry-total-samples b)))
+                (t (< (function-info-id (entry-function a))
+                      (function-info-id (entry-function b))))))))
+
+(defun %estimated-leaf (sample threshold-us)
+  ;; A loop polls frequently but can go a long time without saving. A
+  ;; primitive saves on entry but may take a long time to reach a poll.
+  (or (and (eq (sample-state sample) ':active)
+           (>= (sample-delay-us sample) threshold-us)
+           (sample-saved-function sample))
+      (frame-function (aref (sample-frames sample) 0))))
+
+(defun flat (profile &key (state ':active) thread (start 0) end
+                        (attribution ':estimated) (threshold-us 20))
+  "Return entries ranked by :ESTIMATED or :OBSERVED self samples, and the
+number of selected samples. Count recursive frames once per stack in the
+observed total. THRESHOLD-US selects the minimum delay to favor a saved
+function. The collection itself is never changed."
+  (check-type attribution (member :estimated :observed))
+  (check-type threshold-us (integer 0))
+  (let ((table (make-hash-table :test 'eq))
+        (seen (make-hash-table :test 'eq))
+        (index 0))
+    (flet ((visit (sample)
+             (incf index)
+             (let ((frames (sample-frames sample)))
+               (incf (entry-self-samples (%row table (frame-function (aref frames 0)))))
+               (incf (entry-estimated-samples (%row table (%estimated-leaf sample threshold-us))))
+               (loop :for frame :across frames :for info = (frame-function frame) :do
+                 (unless (eql index (gethash info seen))
+                   (setf (gethash info seen) index)
+                   (incf (entry-total-samples (%row table info))))))))
+      (let ((count (map-samples #'visit profile :state state :thread thread :start start :end end)))
+        (values (%rank (loop :for row :being :the :hash-values :of table
+                             :do (setf (entry-samples row)
+                                       (ecase attribution
+                                         (:estimated (entry-estimated-samples row))
+                                         (:observed (entry-self-samples row))))
+                             :collect row))
+                count)))))
+
+(defun hotspots (profile &rest options &key (limit 10) &allow-other-keys)
+  "Return at most LIMIT rows with positive self counts, with FLAT's options."
+  (check-type limit (integer 0))
+  (let ((args (copy-list options)))
+    (remf args :limit)
+    (let ((rows (apply #'flat profile args)))
+      (subseq rows 0 (min limit (or (position 0 rows :key #'entry-samples) (length rows)))))))
+
+(defun call-tree (profile &key (state ':active) thread (start 0) end)
+  "Return a vector of observed outermost entries and the sample count.
+Each entry's children are ranked by inclusive samples. No callers are inferred."
+  (let ((roots '()))
+    (labels ((visit (sample)
+               (let ((parent nil))
+                 (loop :for frame :across (reverse (sample-frames sample))
+                       :for info = (frame-function frame)
+                       :for siblings = (if parent (entry-children parent) roots)
+                       :for row = (find info siblings :key #'entry-function) :do
+                   (unless row
+                     (setq row (%entry info))
+                     (setf (entry-children row) '())
+                     (cond (parent (push row (entry-children parent)))
+                           (t (push row roots))))
+                   (incf (entry-total-samples row))
+                   (setq parent row))
+                 (incf (entry-self-samples parent))))
+             (finish (rows)
+               (dolist (row rows)
+                 (setf (entry-samples row) (entry-total-samples row)
+                       (entry-children row) (finish (entry-children row))))
+               (%rank rows)))
+      (let ((count (map-samples #'visit profile :state state :thread thread :start start :end end)))
+        (values (finish roots) count)))))
+
+(defun %neighbors (profile function step &key (state ':active) thread (start 0) end)
+  (let ((table (make-hash-table :test 'eq))
+        (seen (make-hash-table :test 'eq))
+        (index 0)
+        (name (etypecase function
+                (function-info nil)
+                (string function)
+                ((or symbol cons) (%name function)))))
+    (flet ((visit (sample)
+             (incf index)
+             (let ((frames (sample-frames sample)))
+               (loop :for i :from 0 :below (length frames)
+                     :for j = (+ i step)
+                     :for info = (frame-function (aref frames i)) :do
+                 (when (and (<= 0 j) (< j (length frames))
+                            (or (eq function info) (and name (equal name (%info-name info)))))
+                   (let* ((other (frame-function (aref frames j)))
+                          (row (%row table other)))
+                     (unless (eql index (gethash other seen))
+                       (setf (gethash other seen) index)
+                       (incf (entry-samples row))
+                       (incf (entry-total-samples row))
+                       (when (zerop j) (incf (entry-self-samples row))))))))))
+      (map-samples #'visit profile :state state :thread thread :start start :end end))
+    (%rank (loop :for row :being :the :hash-values :of table :collect row))))
+
+(defun callers (profile function &rest filters)
+  "Rank direct callers by stacks containing the edge. FUNCTION is a
+FUNCTION-INFO, Lisp name or qualified name string. Filters are as for MAP-SAMPLES,
+defaulting to active stacks."
+  (apply #'%neighbors profile function 1 filters))
+
+(defun callees (profile function &rest filters)
+  "Like CALLERS, for direct callees."
+  (apply #'%neighbors profile function -1 filters))
+
+;;;; Text reports
+
+(defun print-report (profile &key (stream *standard-output*) (limit 15) (type ':flat)
+                               (state ':active) thread (start 0) end
+                               (attribution ':estimated) (threshold-us 20))
+  "Print up to LIMIT rows of a :FLAT or observed :GRAPH report. NIL means all rows."
+  (check-type limit (or null (integer 0)))
+  (multiple-value-bind (rows count)
+      (ecase type
+        (:flat (flat profile :attribution attribution :threshold-us threshold-us
+                             :state state :thread thread :start start :end end))
+        (:graph (call-tree profile :state state :thread thread :start start :end end)))
+    (format stream "~&~,3F s (~,3F s GC), ~D sample~:P (~A)~:[~; (full)~]~%"
+            (profile-elapsed profile) (profile-gc-time profile) count state (profile-full-p profile))
+    (format stream "~D late, ~D dropped snapshots; ~D truncated stacks.~%"
+            (profile-late profile) (profile-dropped profile) (profile-truncated profile))
+    (let ((scale (/ 100d0 (max 1 count)))
+          (shown 0))
+      (ecase type
+        (:flat
+         (format stream "Est. self   Samples  Stop self  On stack  Function (ranked by ~A self)~%"
+                 attribution)
+         (loop :for row :across rows :repeat (or limit (length rows)) :do
+           (format stream "~8,2F%  ~8D  ~8,2F%  ~7,2F%  ~A~%"
+                   (* scale (entry-estimated-samples row)) (entry-samples row)
+                   (* scale (entry-self-samples row)) (* scale (entry-total-samples row))
+                   (%label (entry-function row)))))
+        (:graph
+         (format stream "   Self    Total  Function~%")
+         (labels ((walk (children indent)
+                    (loop :for row :across children :until (and limit (>= shown limit)) :do
+                      (incf shown)
+                      (format stream "~6,2F%  ~6,2F%  ~V@T~A~%"
+                              (* scale (entry-self-samples row)) (* scale (entry-total-samples row))
+                              indent (%label (entry-function row)))
+                      (walk (entry-children row) (+ indent 2)))))
+           (walk rows 0))))))
+  (values))
 
 (miser-ext:lock-package "MISER-PROF")
 (provide "miser-prof")

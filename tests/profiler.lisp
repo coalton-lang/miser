@@ -64,3 +64,58 @@
     (assert (not (eq inner (miser-prof:result outer))))
     (assert (plusp (miser-prof:profile-sample-count inner)))
     (assert (plusp (miser-prof:profile-sample-count (miser-prof:result outer))))))
+
+;; Use real templates but deterministic VM records for exact counts. Each
+;; buffer is one snapshot. An ID is local to a capture, not a function name.
+(defun fixture (&rest buffers)
+  (let ((collector (miser-prof::make-collector)))
+    (loop :for buffer :in buffers :for time :from 1 :do
+      (miser-prof::%record collector buffer (length buffer) (* 100000 time) 100))
+    (miser-prof::%finish collector (miser-prof:make-recording :max-depth 3 :max-samples 100)
+                         1000000 10)))
+
+(defun samples (p)
+  (let ((result '()))
+    (miser-prof:map-samples (lambda (s) (push s result)) p)
+    (nreverse result)))
+
+(defun row (name rows)
+  (find name rows :key #'miser-prof:entry-name :test #'equal))
+
+(let* ((p (fixture (vector 1 nil -3 #'car 100 #'car 10 #'cdr 20 #'car 30
+                           2 t 1 nil 0 #'sleep 40)
+                   (vector 1 nil 1 #'cons 1000 #'cdr 25)
+                   (vector 1 nil 1 #'cons 0 #'cdr 25)))
+       (observed (miser-prof:flat p :attribution ':observed))
+       (estimated (miser-prof:flat p))
+       (tree (miser-prof:call-tree p))
+       (calls (miser-prof:callers p 'car))
+       (car-info (miser-prof:entry-function (row "COMMON-LISP:CAR" observed))))
+  (assert (equalp #(1 2) (miser-prof:profile-threads p)))
+  (assert (= 3 (miser-prof:profile-snapshots p)))
+  (assert (= 4 (miser-prof:profile-sample-count p)))
+  (assert (= 1 (miser-prof:map-samples #'identity p :start 1/5 :end 3/10)))
+  (assert (= 2 (miser-prof:map-samples #'identity p :end 1/5)))
+  (assert (= 1 (miser-prof:map-samples #'identity p :state ':system :thread 2)))
+  (assert (zerop (length (miser-prof:flat p :thread 2))))
+  (assert (equal "COMMON-LISP" (miser-prof:function-info-package car-info)))
+  (assert (= 1 (miser-prof:entry-total-samples (row "COMMON-LISP:CAR" observed))))
+  (assert (= 2 (miser-prof:entry-samples (aref observed 0))))
+  (assert (= 1 (miser-prof:entry-samples (row "COMMON-LISP:CDR" estimated))))
+  (assert (= 1 (miser-prof:entry-estimated-samples (row "COMMON-LISP:CONS" estimated))))
+  (assert (zerop (miser-prof:entry-total-samples (row "COMMON-LISP:CONS" estimated))))
+  (assert (= 2 (miser-prof:entry-samples
+                (aref (miser-prof:hotspots p :limit 1 :threshold-us 2000) 0))))
+  (assert (= 3 (reduce #'+ estimated :key #'miser-prof:entry-samples)))
+  (assert (= 2 (length tree)))
+  (assert (not (row "COMMON-LISP:CONS" tree)))
+  (assert (= 1 (length calls) (miser-prof:entry-samples (aref calls 0))))
+  (assert (equalp calls (miser-prof:callees p car-info)))
+  (assert (equal "COMMON-LISP:CDR" (miser-prof:entry-name (aref calls 0))))
+  (let* ((frames (miser-prof:sample-frames (first (samples p))))
+         (name (miser-prof:function-info-name car-info)))
+    (assert (equalp #(10 20 30) (map 'vector #'miser-prof:frame-offset frames)))
+    (setf (aref frames 0) nil (char name 0) #\x)
+    (assert (eq car-info (miser-prof:frame-function
+                          (aref (miser-prof:sample-frames (first (samples p))) 0))))
+    (assert (equal "COMMON-LISP:CAR" (miser-prof:function-info-name car-info)))))
