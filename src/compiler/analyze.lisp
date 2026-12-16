@@ -9,8 +9,8 @@ ANALYZE first chooses the local functions that are compiled as code in their
 parent function, whose code then runs in the parent's frame. It marks
 captured and assigned variables, where a variable is captured if code that
 runs in another frame refers to it, computes the free variables of every
-function that has a frame of its own, makes each local function without free
-variables a constant template, and finds the blocks and tagbodies that an
+function that has a frame of its own, finds bindings to literals and local
+functions that are constant, and finds the blocks and tagbodies that an
 exit reaches from another frame; only those need an exit point. Tail
 positions are decided during code generation."))
 
@@ -25,9 +25,6 @@ positions are decided during code generation."))
 (defvar *candidates* '()
   "Local functions that may become constants, as (var . lambda-node).")
 
-(defvar *assigned* '()
-  "The variables that SETQ assigns.")
-
 (defvar *bound* '()
   "The variables bound by the code walked, latest first.")
 
@@ -35,7 +32,7 @@ positions are decided during code generation."))
   "Note a reference to VAR from the current function. USE-P false means that
 the reference is not a use of the variable by the program."
   (when use-p
-    (setf (var-referenced-p var) t))
+    (incf (var-uses var)))
   (let ((frame (lambda-frame (var-lambda var))))
     (unless (eq (lambda-frame *current*) frame)
       (setf (var-captured-p var) t)
@@ -58,8 +55,7 @@ variable TOKEN, comes from code in another frame, which then refers to TOKEN."
   (dolist (var (cddr (node-debug-site node)))
     (%note-reference var nil)
     (setf (var-captured-p var) t
-          (var-assigned-p var) t)
-    (pushnew var *assigned*))
+          (var-assigned-p var) t))
   (typecase node
     (ref-node (%note-reference (ref-node-var node)))
     (constant-node nil)
@@ -73,7 +69,6 @@ variable TOKEN, comes from code in another frame, which then refers to TOKEN."
            (t (map-children '%walk node))))
     (set-node
      (setf (var-assigned-p (set-node-var node)) t)
-     (push (set-node-var node) *assigned*)
      (%note-reference (set-node-var node))
      (%walk (set-node-value node)))
     (lambda-node
@@ -83,14 +78,22 @@ variable TOKEN, comes from code in another frame, which then refers to TOKEN."
        (map-children '%walk node)))
     (let-node
      (setf *bound* (append (reverse (let-node-vars node)) *bound*))
+     ;; See every SETQ, including those in nested functions, before choosing
+     ;; constants. The assignments that initialize LABELS do not count.
+     (map-children '%walk node)
      (mapc (lambda (var value)
+             (unless (or (var-special-p var) (var-assigned-p var))
+               (cond ((and (lambda-node-p value) (not (lambda-node-group value)))
+                      (push (cons var value) *candidates*))
+                     ;; Repeated operands can share a register instead.
+                     ((and (constant-node-p value) (not (node-debug-site value))
+                           (= 1 (var-uses var))
+                           (let ((literal (constant-node-value value)))
+                             (or (symbolp literal) (integerp literal) (characterp literal))))
+                      (setf (var-constant var) value))))
              (when (let-node-recursive-p node)
-               (setf (var-assigned-p var) t))
-             (when (and (lambda-node-p value) (not (var-special-p var))
-                        (not (lambda-node-group value)))
-               (push (cons var value) *candidates*)))
-           (let-node-vars node) (let-node-values node))
-     (map-children '%walk node))
+               (setf (var-assigned-p var) t)))
+           (let-node-vars node) (let-node-values node)))
     (mv-bind-node
      (setf *bound* (append (reverse (mv-bind-node-vars node)) *bound*))
      (map-children '%walk node))
@@ -110,12 +113,12 @@ variable TOKEN, comes from code in another frame, which then refers to TOKEN."
     (t (map-children '%walk node))))
 
 (defun %free-outside-p (var candidates)
-  "True if VAR is not one of the CANDIDATES."
-  (not (assoc var candidates)))
+  "True if VAR is neither constant nor one of the CANDIDATES."
+  (not (or (var-constant var) (assoc var candidates))))
 
 (defun %settle-constant-functions (candidates)
-  "Make the local functions among CANDIDATES whose free variables are all
-constant functions themselves into constant functions."
+  "Make the CANDIDATES whose free variables are all constant into constant
+functions, then remove constant bindings from every closure."
   (loop
     (let ((removed nil))
       (dolist (entry candidates)
@@ -126,10 +129,10 @@ constant functions themselves into constant functions."
       (unless removed
         (return))))
   (dolist (entry candidates)
-    (setf (var-constant-function (car entry)) (cdr entry)))
+    (setf (var-constant (car entry)) (cdr entry)))
   (dolist (node *lambdas*)
     (setf (lambda-node-free-vars node)
-          (remove-if 'var-constant-function (lambda-node-free-vars node)))))
+          (remove-if 'var-constant (lambda-node-free-vars node)))))
 
 (defun %check-ignore (var)
   "Warn if VAR, a variable bound by the code, is used but declared ignored, or is
@@ -137,10 +140,10 @@ not used and not declared ignored or ignorable. Special variables and
 uninterned variables, which macros make, are exempt."
   (let ((name (var-name var)))
     (cond ((or (var-special-p var) (not (symbolp name)) (null (symbol-package name))) nil)
-          ((and (eq (var-ignore var) 'ignore) (var-referenced-p var))
+          ((and (eq (var-ignore var) 'ignore) (plusp (var-uses var)))
            (warn 'simple-style-warning :format-control "The variable ~S is used but declared ignored."
                                        :format-arguments (list name)))
-          ((and (null (var-ignore var)) (not (var-referenced-p var)))
+          ((and (null (var-ignore var)) (zerop (var-uses var)))
            (warn 'simple-style-warning :format-control "The variable ~S is defined but never used."
                                        :format-arguments (list name))))))
 
@@ -149,10 +152,8 @@ uninterned variables, which macros make, are exempt."
   (contify:contify lambda-node)
   (let ((*lambdas* '())
         (*candidates* '())
-        (*assigned* '())
         (*bound* '()))
     (%walk lambda-node)
-    (%settle-constant-functions
-     (remove-if (lambda (entry) (member (car entry) *assigned*)) *candidates*))
+    (%settle-constant-functions *candidates*)
     (mapc '%check-ignore (reverse *bound*))
     lambda-node))

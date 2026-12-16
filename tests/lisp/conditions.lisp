@@ -216,6 +216,10 @@
   (check (eq 'no-such-function
              (cell-error-name (nth-value 1 (ignore-errors (funcall 'no-such-function))))))
   (check (eq '*unbound* (cell-error-name (nth-value 1 (ignore-errors *unbound*)))))
+  (check (handler-case (let ((unused *unbound*))
+                         (declare (ignore unused))
+                         nil)
+           (unbound-variable (condition) (eq '*unbound* (cell-error-name condition)))))
   (check (= 42 (handler-bind ((unbound-variable (lambda (c) (use-value 42 c)))) *unbound*)))
   (check (= 41 (handler-bind ((unbound-variable (lambda (c) (use-value 41 c))))
                  (symbol-value '*unbound*))))

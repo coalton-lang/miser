@@ -2,8 +2,8 @@
   (:use #:cl)
   (:export
    #:var #:make-var #:var-p #:var-name #:var-special-p #:var-lambda #:var-captured-p
-   #:var-assigned-p #:var-constant-function #:var-cell-p #:var-type #:var-type-verified-p
-   #:var-ignore #:var-referenced-p #:var-local-function
+   #:var-assigned-p #:var-constant #:var-cell-p #:var-type #:var-type-verified-p
+   #:var-ignore #:var-uses #:var-local-function
    #:node #:node-p #:node-debug-site
    #:constant-node #:make-constant-node #:constant-node-p #:constant-node-value
    #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var
@@ -115,9 +115,9 @@ if they are known."))
   (captured-p nil)
   ;; True if the variable is assigned after it is bound.
   (assigned-p nil)
-  ;; The lambda-node of a local function without free variables that the
-  ;; variable names; references to the variable become the function's template.
-  (constant-function nil)
+  ;; A constant-node or a lambda-node without free variables that can take
+  ;; the place of references to the variable.
+  (constant nil)
   ;; The declared type, or NIL, and whether every binding and assignment of the
   ;; variable checks it.
   (type nil)
@@ -125,8 +125,8 @@ if they are known."))
   ;; NIL, IGNORE, or IGNORABLE, as declared; variables that the compiler makes
   ;; are IGNORABLE.
   (ignore 'ignorable)
-  ;; True if the variable is read or assigned.
-  (referenced-p nil)
+  ;; The number of reads and assignments, not counting binding checks.
+  (uses 0)
   ;; The lambda-node of the local function that the variable names, if it is
   ;; compiled as code in its parent function.
   (local-function nil))

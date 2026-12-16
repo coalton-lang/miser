@@ -358,12 +358,11 @@ source tree, as in src/kernel/tools.lisp."
           (t (values nil nil)))))
 
 (defun function-lambda-expression (function)
-  "Return NIL, since Miser keeps no lambda expression of FUNCTION; whether it
-might be a closure; and its name, or NIL."
+  "Return NIL for the unavailable lambda expression, T because Miser does not
+record the original lexical environment, and the function's name or NIL."
   (check-type function function)
-  (values nil
-          (/= (%type-code function) +widetag-template+)
-          (%function-name function)))
+  ;; Even a bare template may have closed over a binding that was folded away.
+  (values nil t (%function-name function)))
 
 (defun %constant (template index)
   "Return constant INDEX of TEMPLATE; the constants follow its header and its
