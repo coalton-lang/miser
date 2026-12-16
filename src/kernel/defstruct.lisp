@@ -46,8 +46,9 @@ The accessors, predicate, and copier of a structure are closures made when
 the DEFSTRUCT form is loaded, and its constructors are compiled functions.
 The structure's description, a property list, is recorded on its name at
 compile time as well as load time, so that :INCLUDE works in later forms of
-the same file. At compile time only, the property STRUCTURE-FUNCTION of the
-name of each accessor of a structure without :TYPE is set to (structure
+the same file. After loading a structure with a layout, only the fields for
+:INCLUDE and #S are retained. At compile time only, the property
+STRUCTURE-FUNCTION of each accessor of a structure without :TYPE is set to (structure
 index writable-p), and that of its predicate to (structure), so that the
 compiler can open-code later calls of them as STRUCT-REF, STRUCT-SET, and
 STRUCT-TYPEP instructions, as the standard allows; images that merely load the
@@ -323,11 +324,15 @@ the DEFSTRUCT form is loaded: record it, make or update its layout unless it
 has a :TYPE, and install its accessors, predicate, and copier. Return its name."
   (let* ((name (getf description ':name))
          (type (getf description ':type))
+         (include (getf description ':include))
          (slots (getf description ':slots))
          (predicate (getf description ':predicate))
          (copier (getf description ':copier))
-         (layout (and (not type) (%ensure-layout name (getf description ':include) slots))))
-    (setf (get name 'structure-description) description)
+         (layout (and (not type) (%ensure-layout name include slots))))
+    (setf (get name 'structure-description)
+          (if type
+              description
+              (list ':include include ':slots slots ':constructor (getf description ':constructor))))
     (when layout
       (let ((parent (%layout-slot layout 1)))
         ;; A structure that names neither printer inherits its parent's.
@@ -339,7 +344,7 @@ has a :TYPE, and install its accessors, predicate, and copier. Return its name."
     (dolist (slot slots)
       (let ((accessor (slot-description-accessor slot))
             (index (slot-description-index slot)))
-        (when (and accessor (not (%inherited-accessor-p (getf description ':include) slot)))
+        (when (and accessor (not (%inherited-accessor-p include slot)))
           (%defun accessor (cond (layout (%reader layout index))
                                  (t (%typed-reader type index))))
           (unless (slot-description-read-only slot)

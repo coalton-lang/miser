@@ -79,7 +79,9 @@ The disassembler shows the explicit registers at the actual byte offsets.
 **Compiler data.** The [target tables](../src/compiler/target.lisp)
 index the same opcode entries by name and number. Instructions with the
 same operand kinds share a size and operand list; each kind has one set
-of byte widths and bounds.
+of byte widths and bounds. The compiler's IR is made of structures.
+After installing a structure with a layout, `defstruct` keeps only the
+parent, slots and keyword constructor needed by `:include` and `#S`.
 
 **Functions.** A code template contains bytecode, a constant pool, a
 frame size, and optional debug information. A template with no free
