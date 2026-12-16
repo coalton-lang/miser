@@ -189,6 +189,26 @@ build/lisp-test-compiler/."))
     (check (eq seen 'changed))
     (check (eq *a* 'outer))))
 
+(deftest conditional-values
+  (let ((seen 0))
+    (flet ((choose (x y)
+             (when (and (eql x 'a) (eq (progn (incf seen) y) 'b))
+               (values x y))))
+      (check (equal (multiple-value-list (choose 'c 'b)) '(nil)))
+      (check (equal (multiple-value-list (choose 'a 'c)) '(nil)))
+      (check (equal (multiple-value-list (choose 'a 'b)) '(a b)))
+      (check (= seen 2))))
+  (check (equal (multiple-value-list (and (values nil 2) 'never)) '(nil)))
+  (check (equal (multiple-value-list (or (values 1 2) 'never)) '(1)))
+  (check (equal (multiple-value-list (or (values) (values 3 4))) '(3 4)))
+  (check (null (when (and (identity t) (not (identity 'non-nil))) 'never)))
+  (check (null (if (not (list 1)) 'never nil)))
+  (check (null (if (eq 'a 'b) 'never nil)))
+  (check (eq (let ((x 'a)) (if (atom x) x 'never)) 'a))
+  (let* ((x 1) (y x) (z y))
+    (setq x 2 z 3)
+    (check (equal (list x y z) '(2 1 3)))))
+
 (deftest inline-functions-defined-by-eval
   ;; A function declared inline and defined by EVAL, as at the REPL or by
   ;; LOAD of a source file, is inlined where it is later called: the caller
