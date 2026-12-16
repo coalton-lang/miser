@@ -240,6 +240,21 @@ and the templates in it."
     (check (= 1 (assemble:template-frame-size template))
            "Repeated operands did not share a register: ~S" (%instructions template))))
 
+(deftest integer-offsets
+  (flet ((code (source) (%instructions (%compile source))))
+    (check (equal (code "(lambda () ((lambda (index) (+ index 2)) 9))")
+                  (code "(lambda () 11)"))
+           "An inlined constant index still needs an addition")
+    (check (equal (code "(lambda () (let ((x 7) (y 9)) (- x y)))")
+                  (code "(lambda () -2)"))
+           "A difference of two known small integers was not folded")
+    (check (equal (code "(lambda (x) (let ((n 2)) (+ n x)))")
+                  (code "(lambda (x) (+ x 2))"))
+           "An offset on the left needs an extra register"))
+  (check (member ':lda-function
+                 (%opcodes (%compile "(lambda () (declare (notinline +)) (let ((x 9)) (+ x 2)))")))
+         "NOTINLINE did not preserve the call to +"))
+
 (deftest generated-code
   (dolist (op '(:logand :logior :logxor))
     (let ((ops (%opcodes (%compile (format nil "(lambda (x y z) (~A x y z))" op)))))
@@ -293,6 +308,9 @@ and the templates in it."
                 '(:entry-exact :ld-less-eq :jump-if-nil :ld-less-eq :jump
                   :ld-less-eq :lda-nil :return))
          "<= of three numbers is not open-coded, or a failed pair skips checking A")
+  (dolist (form '("(lambda (x) (<= 0 x 15))" "(lambda (x) (let ((low 0)) (<= low x 15)))"))
+    (check (not (member ':lda-nil (%opcodes (%compile form))))
+           "a failed pair in ~A compares the real constant 0 again to check its type" form))
   (check (equal (%opcodes (%compile "(lambda (x) (plusp x))"))
                 '(:entry-exact :lda-fixnum :greater :return))
          "PLUSP is not open-coded")
