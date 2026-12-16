@@ -165,6 +165,42 @@ the image to the trailer.")
     (socket-nodelay 2 "OS-SOCKET-OPTION: send small writes at once (TCP_NODELAY).")
     (socket-keepalive 3 "OS-SOCKET-OPTION: probe an idle connection (SO_KEEPALIVE).")
     (socket-broadcast 4 "OS-SOCKET-OPTION: allow datagrams to a broadcast address (SO_BROADCAST).")
+    (socket-ipv6-only 5 "OS-SOCKET-OPTION: restrict an IPv6 socket to IPv6 only (IPV6_V6ONLY).")
+    (socket-receive-timeout 6 "OS-SOCKET-OPTION: receive timeout in microseconds, or 0 for none (SO_RCVTIMEO).")
+    (socket-send-timeout 7 "OS-SOCKET-OPTION: send timeout in microseconds, or 0 for none (SO_SNDTIMEO).")
+    (socket-receive-buffer 8 "OS-SOCKET-OPTION: receive buffer size in bytes (SO_RCVBUF).")
+    (socket-send-buffer 9 "OS-SOCKET-OPTION: send buffer size in bytes (SO_SNDBUF).")
+    (socket-exclusive-address 10 "OS-SOCKET-OPTION: forbid other processes from sharing the bound address (SO_EXCLUSIVEADDRUSE on Windows).")
+
+    ;; Socket and name-resolution error kinds returned by OS-SOCKET-ERROR-KIND.
+    (socket-error-other 0 "OS-SOCKET-ERROR-KIND: an unclassified error.")
+    (socket-error-interrupted 1 "OS-SOCKET-ERROR-KIND: call interrupted (EINTR / WSAEINTR).")
+    (socket-error-bad-file-descriptor 2 "OS-SOCKET-ERROR-KIND: bad descriptor or not a socket (EBADF / WSAENOTSOCK).")
+    (socket-error-operation-not-permitted 3 "OS-SOCKET-ERROR-KIND: permission denied (EPERM / EACCES / WSAEACCES).")
+    (socket-error-invalid-argument 4 "OS-SOCKET-ERROR-KIND: invalid argument (EINVAL / WSAEINVAL).")
+    (socket-error-out-of-memory 5 "OS-SOCKET-ERROR-KIND: out of memory (ENOMEM).")
+    (socket-error-no-buffers 6 "OS-SOCKET-ERROR-KIND: no buffer space available (ENOBUFS / WSAENOBUFS).")
+    (socket-error-protocol-not-supported 7 "OS-SOCKET-ERROR-KIND: protocol or option not supported.")
+    (socket-error-socket-type-not-supported 8 "OS-SOCKET-ERROR-KIND: socket type or address family not supported.")
+    (socket-error-operation-not-supported 9 "OS-SOCKET-ERROR-KIND: operation not supported (EOPNOTSUPP / WSAEOPNOTSUPP).")
+    (socket-error-address-in-use 10 "OS-SOCKET-ERROR-KIND: address already in use (EADDRINUSE / WSAEADDRINUSE).")
+    (socket-error-address-not-available 11 "OS-SOCKET-ERROR-KIND: address not available (EADDRNOTAVAIL / WSAEADDRNOTAVAIL).")
+    (socket-error-network-down 12 "OS-SOCKET-ERROR-KIND: network is down (ENETDOWN / WSAENETDOWN).")
+    (socket-error-network-unreachable 13 "OS-SOCKET-ERROR-KIND: network unreachable (ENETUNREACH / WSAENETUNREACH).")
+    (socket-error-network-reset 14 "OS-SOCKET-ERROR-KIND: connection dropped on network reset (ENETRESET / WSAENETRESET).")
+    (socket-error-connection-aborted 15 "OS-SOCKET-ERROR-KIND: connection aborted or broken pipe (ECONNABORTED / EPIPE / WSAECONNABORTED).")
+    (socket-error-connection-reset 16 "OS-SOCKET-ERROR-KIND: connection reset by peer (ECONNRESET / WSAECONNRESET).")
+    (socket-error-already-shutdown 17 "OS-SOCKET-ERROR-KIND: cannot send after shutdown (ESHUTDOWN / WSAESHUTDOWN).")
+    (socket-error-timeout 18 "OS-SOCKET-ERROR-KIND: operation timed out (ETIMEDOUT / WSAETIMEDOUT).")
+    (socket-error-would-block 19 "OS-SOCKET-ERROR-KIND: operation would block or timed out (EAGAIN / EWOULDBLOCK / WSAEWOULDBLOCK).")
+    (socket-error-connection-refused 20 "OS-SOCKET-ERROR-KIND: connection refused (ECONNREFUSED / WSAECONNREFUSED).")
+    (socket-error-host-down 21 "OS-SOCKET-ERROR-KIND: host is down (EHOSTDOWN / WSAEHOSTDOWN).")
+    (socket-error-host-unreachable 22 "OS-SOCKET-ERROR-KIND: no route to host (EHOSTUNREACH / WSAEHOSTUNREACH).")
+    (socket-error-not-connected 23 "OS-SOCKET-ERROR-KIND: socket is not connected (ENOTCONN / WSAENOTCONN).")
+    (socket-error-in-progress 24 "OS-SOCKET-ERROR-KIND: operation already in progress (EINPROGRESS / WSAEINPROGRESS).")
+    (socket-error-host-not-found 25 "OS-SOCKET-ERROR-KIND: host not found or no address records (EAI_NONAME / WSAHOST_NOT_FOUND).")
+    (socket-error-try-again 26 "OS-SOCKET-ERROR-KIND: temporary DNS failure (EAI_AGAIN / WSATRY_AGAIN).")
+    (socket-error-no-recovery 27 "OS-SOCKET-ERROR-KIND: non-recoverable DNS failure (EAI_FAIL / WSANO_RECOVERY).")
 
     ;; Threads.
     (tls-index-shift 32
@@ -815,19 +851,20 @@ interrupt came first.")
      "Return #(address port) of socket FD, or with PEER true, of the socket connected to it.")
     (os-send-to (fd object start end address port)
      "Send bytes START to END of a string or u8-vector from socket FD as a datagram to ADDRESS and
-PORT, and return the number sent.")
+PORT, or on a connected socket if ADDRESS and PORT are both NIL, and return the number sent.")
     (os-receive-from (fd object start end)
      "Receive a datagram on socket FD into bytes START to END of a u8-vector. Return #(count
 address port) with the sender's address, or NIL if an interrupt came first.")
     (os-lookup (host)
-     "Return a simple vector of the addresses of the host named by the string HOST, or NIL if there
-is no such host.")
+     "Return a simple vector of the addresses of the host named by the string HOST, NIL if there
+are none, or a negative error code.")
     (os-poll (fds timeout)
      "Wait until a descriptor in the simple vector FDS can be read without blocking, or for TIMEOUT
 microseconds unless it is NIL. Return a simple vector of T for each one that can and NIL for the
 others, or NIL if an interrupt came first. On Windows, the descriptors must be sockets.")
-    (os-socket-option (fd option on)
-     "Turn the SOCKET- OPTION of socket FD on if ON is true, else off, and return 0.")
+    (os-socket-option (fd option value)
+     "Set the SOCKET- OPTION of socket FD to VALUE (boolean for flag options, nonnegative fixnum
+or NIL for timeout/buffer options), and return 0.")
     (os-shutdown (fd direction)
      "Stop receiving (DIRECTION 0), sending (1), or both (2) on socket FD, and return 0.")
     (os-local-time-zone (universal-time)
@@ -967,7 +1004,21 @@ FOREIGN-TYPE- fixnum or a non-empty simple vector of field descriptors for a C s
 FIXED-COUNT fixnum for variadic calls or NIL, simple vector ARGUMENTS (Lisp values for scalars,
 non-null foreign pointers for structs), and RESULT-BUFFER (a non-null foreign pointer if the return
 type is a struct, or NIL otherwise). Return the result, NIL for VOID, or RESULT-BUFFER for a struct
-return. Requires libffi."))
+return. Requires libffi.")
+    (os-connect-timeout (fd address port timeout)
+     "Connect socket FD to ADDRESS and PORT, waiting at most TIMEOUT microseconds unless it is NIL,
+and return 0, NIL if interrupted, or a negative error code. When ADDRESS is NIL, resume waiting on
+an already-initiated connect on FD.")
+    (os-get-socket-option (fd option)
+     "Return the value of the SOCKET- OPTION of socket FD (0 or 1 for flag options, microseconds
+for timeouts, bytes for buffer sizes), or a negative error code.")
+    (os-reverse-lookup (address)
+     "Return the host name for the 4- or 16-byte u8-vector ADDRESS, or a negative error code.")
+    (os-socket-error-kind (code)
+     "Return the SOCKET-ERROR- kind of the negative OS error CODE.")
+    (os-accept-nonblocking (fd)
+     "Accept the next connection on listening socket FD without blocking, returning its descriptor,
+NIL if interrupted, or a negative error code (such as EAGAIN/WSAEWOULDBLOCK if none is waiting)."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

@@ -32,18 +32,22 @@ static socklen_t to_sockaddr(const struct os_address *a, union address *u)
     return (socklen_t)sizeof u->in;
 }
 
-static void from_sockaddr(const union address *u, struct os_address *a)
+static int from_sockaddr(const union address *u, struct os_address *a)
 {
     memset(a, 0, sizeof *a);
     if (u->sa.sa_family == AF_INET6) {
         memcpy(a->bytes, &u->in6.sin6_addr, 16);
         a->length = 16;
         a->port = ntohs(u->in6.sin6_port);
-    } else if (u->sa.sa_family == AF_INET) {
+        return 0;
+    }
+    if (u->sa.sa_family == AF_INET) {
         memcpy(a->bytes, &u->in.sin_addr, 4);
         a->length = 4;
         a->port = ntohs(u->in.sin_port);
+        return 0;
     }
+    return -1;
 }
 
 static int collect_addresses(const os_addrinfo *found, struct os_address **list, size_t *count)
@@ -63,7 +67,12 @@ static int collect_addresses(const os_addrinfo *found, struct os_address **list,
 
         if ((p->ai_family == AF_INET || p->ai_family == AF_INET6) && p->ai_addrlen <= sizeof u) {
             memcpy(&u, p->ai_addr, p->ai_addrlen);
-            from_sockaddr(&u, &(*list)[(*count)++]);
+            if (u.sa.sa_family == AF_INET6 && u.in6.sin6_scope_id != 0) {
+                continue;
+            }
+            if (from_sockaddr(&u, &(*list)[*count]) == 0) {
+                (*count)++;
+            }
         }
     }
     return 0;
