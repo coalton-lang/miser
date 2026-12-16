@@ -100,72 +100,56 @@ themselves if NUMBERS is NIL."
       ((:return :return-mv :throw :exit-to) '())
       (otherwise next))))
 
-(defun %number-globals (code uses defs starts ends)
-  "Number the registers that need liveness analysis, returning the maps from
-register to bit and back, or two NILs for the identity maps. Fill in STARTS
-and ENDS directly for the rest.
+(defun %local-intervals (code uses defs starts ends)
+  "Record each register's first definition and last occurrence. Return a
+vector marking the registers for which these do not suffice.
 
 If a register is written before any use and no label intervenes between its
 first and last occurrences, no jump can enter that interval. Its live range
 therefore spans just those occurrences. This keeps a long run of independent
 temporaries from making every mask a bignum."
-  (let ((count (length starts)))
-    ;; No need to compact masks that already fit in a fixnum.
-    (when (<= count (integer-length most-positive-fixnum))
-      (return-from %number-globals (values nil nil)))
-    (let ((numbers (make-array count :initial-element nil))
-          (globals '())
-          (next 0)
-          (boundary 0))
-      (dotimes (i (length code))
-        (when (eq (first (svref code i)) ':label)
-          (setq boundary i))
-        (dolist (r (svref uses i))
-          (when (or (null (svref starts r)) (< (svref starts r) boundary))
-            (setf (svref numbers r) t))
-          (setf (svref ends r) i))
-        (dolist (r (svref defs i))
-          (unless (svref starts r)
-            (setf (svref starts r) i))
-          (when (< (svref starts r) boundary)
-            (setf (svref numbers r) t))
-          (setf (svref ends r) i)))
-      (dotimes (r count)
-        (when (svref numbers r)
-          (setf (svref numbers r) next
-                (svref starts r) nil
-                (svref ends r) nil)
-          (push r globals)
-          (incf next)))
-      (values numbers (coerce (nreverse globals) 'simple-vector)))))
+  (let ((global-p (make-array (length starts) :initial-element nil))
+        (boundary 0))
+    (dotimes (i (length code) global-p)
+      (when (eq (first (svref code i)) ':label)
+        (setq boundary i))
+      (dolist (r (svref uses i))
+        (when (or (null (svref starts r)) (< (svref starts r) boundary))
+          (setf (svref global-p r) t))
+        (setf (svref ends r) i))
+      (dolist (r (svref defs i))
+        (unless (svref starts r)
+          (setf (svref starts r) i))
+        (when (< (svref starts r) boundary)
+          (setf (svref global-p r) t))
+        (setf (svref ends r) i)))))
 
-(defun %liveness (code starts ends)
-  "Return vectors of the masks of virtual registers live into each instruction
-of CODE and of those each instruction defines, and the registers by bit.
-Fill in STARTS and ENDS for the registers omitted from the masks."
-  (let* ((count (length code))
-         (labels (%label-positions code))
-         (uses (make-array count))
-         (defs (make-array count))
-         (successors (make-array count))
-         (live-in (make-array count :initial-element 0))
-         (backward-p nil)
-         (globals nil))
-    (dotimes (position count)
-      (let ((instruction (svref code position)))
-        (multiple-value-bind (used defined) (%roles instruction)
-          (let ((next (%successors instruction position labels count)))
-            (dolist (successor next)
-              (when (<= successor position)
-                (setq backward-p t)))
-            (setf (svref uses position) used
-                  (svref defs position) defined
-                  (svref successors position) next)))))
-    (multiple-value-bind (numbers registers) (%number-globals code uses defs starts ends)
-      (setq globals registers)
-      (dotimes (i count)
-        (setf (svref uses i) (%mask (svref uses i) numbers)
-              (svref defs i) (%mask (svref defs i) numbers))))
+(defun %register-masks (code uses defs starts ends)
+  "Replace the register lists in USES and DEFS by masks. Return the register
+for each bit, or NIL for the identity mapping. When masks would be bignums,
+compute local intervals directly and give bits only to global registers."
+  (let ((numbers nil)
+        (globals '()))
+    (when (> (length starts) (integer-length most-positive-fixnum))
+      ;; Reuse the classification vector for the register-to-bit map.
+      (setq numbers (%local-intervals code uses defs starts ends))
+      (let ((next 0))
+        (dotimes (r (length numbers))
+          (when (svref numbers r)
+            (setf (svref numbers r) next
+                  (svref starts r) nil
+                  (svref ends r) nil)
+            (push r globals)
+            (incf next)))))
+    (dotimes (i (length code))
+      (setf (svref uses i) (%mask (svref uses i) numbers)
+            (svref defs i) (%mask (svref defs i) numbers)))
+    (and numbers (coerce (nreverse globals) 'simple-vector))))
+
+(defun %liveness (uses defs successors backward-p)
+  "Return the mask of registers live on entry to each instruction."
+  (let* ((count (length uses))
+         (live-in (make-array count :initial-element 0)))
     ;; A pass from the end settles code without backward jumps at once, since
     ;; every successor of an instruction comes after it. Loops take passes
     ;; until nothing changes.
@@ -181,7 +165,7 @@ Fill in STARTS and ENDS for the registers omitted from the masks."
             (unless (= in (svref live-in position))
               (setf (svref live-in position) in
                     changed backward-p))))))
-    (values live-in defs globals)))
+    live-in))
 
 (defun %set-bits (table mask value registers)
   "Store VALUE in TABLE, a simple vector, at the register of each set bit of
@@ -195,28 +179,42 @@ the number itself."
             value)
       (setq rest (logxor rest (ash 1 bit))))))
 
+(defun %interval-boundaries (table live-in defs globals start limit step)
+  "Record the first occurrence of each live or written register in TABLE.
+Scan forward for interval starts and backward for ends."
+  (let ((seen 0))
+    (do ((i start (+ i step)))
+        ((= i limit))
+      (let ((new (logandc2 (logior (svref live-in i) (svref defs i)) seen)))
+        (unless (zerop new)
+          (%set-bits table new i globals)
+          (setq seen (logior seen new)))))))
+
 (defun %intervals (code vreg-count parameter-count)
   "Return vectors of the first and last positions at which each virtual register
-is live or written. %LIVENESS fills in local intervals directly. Visit each
-remaining bit only where it is first seen, scanning forward for its start
-and backward for its end."
-  (let ((starts (make-array vreg-count :initial-element nil))
-        (ends (make-array vreg-count :initial-element nil))
-        (count (length code))
-        (seen 0))
-    (multiple-value-bind (live-in defs globals) (%liveness code starts ends)
-      (do ((position (1- count) (1- position)))
-          ((minusp position))
-        (let ((new (logandc2 (logior (svref live-in position) (svref defs position)) seen)))
-          (unless (zerop new)
-            (%set-bits ends new position globals)
-            (setq seen (logior seen new)))))
-      (setq seen 0)
-      (dotimes (position count)
-        (let ((new (logandc2 (logior (svref live-in position) (svref defs position)) seen)))
-          (unless (zerop new)
-            (%set-bits starts new position globals)
-            (setq seen (logior seen new))))))
+is live or written."
+  (let* ((count (length code))
+         (labels (%label-positions code))
+         (uses (make-array count))
+         (defs (make-array count))
+         (successors (make-array count))
+         (backward-p nil)
+         (starts (make-array vreg-count :initial-element nil))
+         (ends (make-array vreg-count :initial-element nil)))
+    (dotimes (i count)
+      (let* ((instruction (svref code i))
+             (next (%successors instruction i labels count)))
+        (dolist (successor next)
+          (when (<= successor i)
+            (setq backward-p t)))
+        (multiple-value-bind (used defined) (%roles instruction)
+          (setf (svref uses i) used
+                (svref defs i) defined
+                (svref successors i) next))))
+    (let* ((globals (%register-masks code uses defs starts ends))
+           (live-in (%liveness uses defs successors backward-p)))
+      (%interval-boundaries starts live-in defs globals 0 count 1)
+      (%interval-boundaries ends live-in defs globals (1- count) -1 -1))
     (dotimes (vreg parameter-count)
       (setf (svref starts vreg) 0
             (svref ends vreg) (or (svref ends vreg) 0)))
