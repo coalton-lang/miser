@@ -93,6 +93,11 @@ signals, or NIL if it signals none."
 
 (deftest mapping
   (check (every 'oddp '(1 3 5)))
+  (check (equal (multiple-value-list (some (lambda (x) (values x 42)) '(nil hit later)))
+                '(hit)))
+  (check (eq (some 'identity '(x . bad)) 'x))
+  (check (handler-case (progn (every 'identity '(x . bad)) nil)
+           (type-error (condition) (eq 'bad (type-error-datum condition)))))
   (check (some 'evenp #(1 2 3)))
   (check (notany 'evenp '(1 3)))
   (check (notevery 'oddp '(1 2)))
