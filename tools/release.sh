@@ -198,6 +198,13 @@ package() {
         cat build/package/thread.log >&2
         die "cannot compile MISER-THREAD"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-ffi.tape" \
+           src/ext/miser-ffi.lisp src/ext/ffi.lisp \
+           > build/package/ffi.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-ffi.tape" ]; then
+        cat build/package/ffi.log >&2
+        die "cannot compile MISER-FFI"
+    fi
     case "$platform" in
         linux-*-musl) libc=musl ;;
         linux-*) libc=glibc ;;
@@ -224,7 +231,7 @@ check() {
     rm -rf build/check
     mkdir -p build/check
     miser=build/check/miser
-    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape modules/miser-gray.tape modules/miser-thread.tape toolkit/cl.mir toolkit/miser-vm$exe "
+    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape modules/miser-ffi.tape modules/miser-gray.tape modules/miser-thread.tape toolkit/cl.mir toolkit/miser-vm$exe "
     entries=$(zip_entries "$zip")
     case "$entries" in
         *\\*) die "$zip separates names with backslashes: $entries" ;;
@@ -283,6 +290,12 @@ EOF
     got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-thread")' \
               -e '(princ (miser-thread:join-thread (miser-thread:make-thread (lambda () 42))))')
     expect "$got" 42
+    got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-ffi")' \
+              -e '(princ (miser-ffi:foreign-type-size :int32))')
+    expect "$got" 4
+    got=$(cd "$miser" && output ./toolkit/miser-vm$exe toolkit/cl.mir \
+              -e '(load "modules/miser-ffi.tape")' -e '(princ (miser-ffi:foreign-type-size :int32))')
+    expect "$got" 4
 
     # The executable saves a program, which runs.
     (cd build/check && output ./miser/miser$exe -e '(defun main () (write-line "Hello, world!"))' \

@@ -85,5 +85,6 @@ if /i "%2"=="release" (
   build\miser-vm.exe build\miser.mir tools\build-executable.lisp build\miser.exe build\miser.mir build\miser-vm.exe || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-gray.tape src\ext\miser-gray.lisp src\gray\streams.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-thread.tape src\ext\miser-thread.lisp src\threads\threads.lisp || exit /b 1
+  build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-ffi.tape src\ext\miser-ffi.lisp src\ext\ffi.lisp || exit /b 1
 )
 exit /b 0

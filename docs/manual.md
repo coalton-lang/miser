@@ -299,10 +299,10 @@ for deviations from the standard and known issues.
 |---|---|---|
 | `"miser-thread"` | `MISER-THREAD` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
 | `"miser-gray"` | `MISER-GRAY` | User-defined streams |
+| `"miser-ffi"` | `MISER-FFI` | Foreign pointers, raw memory, vector pinning, shared libraries, foreign calls, and callbacks |
 
 These packages and `COMMON-LISP` are locked. The VM has primitives for
-foreign calls and sockets, but Miser doesn't yet provide Lisp interfaces
-to them.
+sockets, but Miser doesn't yet provide a Lisp interface to them.
 
 ### Files
 
@@ -348,6 +348,52 @@ and division by zero traps enabled. Rounding is to nearest, ties to even.
   `miser-ext:with-locked-hash-table` across several operations.
 - `:weakness` selects weak keys, values, or both. With `:key-and-value`
   both must stay live to retain the entry. With `:key-or-value` either suffices.
+
+### Foreign function interface
+
+`MISER-FFI` provides low-level foreign primitives for calling C libraries
+directly or building higher-level interfaces such as CFFI.
+
+- **Types.** All supported foreign type designators resolve at runtime for
+  the running VM:
+  - Fixed-width: `:uint8`, `:int8`, `:uint16`, `:int16`, `:uint32`, `:int32`,
+    `:uint64`, `:int64`, `:float`, `:double`, `:pointer`, and `:void` (return
+    type only).
+  - Standard C: `:char`, `:signed-char`, `:unsigned-char`, `:short`,
+    `:unsigned-short`, `:int`, `:unsigned-int`, `:long`, `:unsigned-long`,
+    `:long-long`, `:unsigned-long-long`, `:size-t`, `:ssize-t`, `:intptr-t`,
+    `:uintptr-t`, `:ptrdiff-t`, and `:wchar-t`.
+  - Aggregates: `(:struct field...)` and `(:array element count)` (for
+    fixed-size arrays inside a struct).
+
+  Use `miser-ffi:foreign-type-size` and `miser-ffi:foreign-type-alignment`
+  rather than hardcoding platform sizes in portable worlds.
+- **Libraries and calls.** `miser-ffi:open-foreign-library` opens a shared
+  library (or `nil` for the current process), `miser-ffi:foreign-symbol-pointer`
+  resolves a symbol, and `miser-ffi:make-foreign-signature` prepares a
+  signature for `miser-ffi:foreign-call`, `miser-ffi:foreign-call-into`
+  (struct return), or `miser-ffi:foreign-call-var`.
+  `miser-ffi:foreign-last-error` reads or sets the per-thread `errno`
+  (POSIX) or `GetLastError` (Windows) captured across calls.
+- **Memory and pinning.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
+  and `(setf) miser-ffi:foreign-ref` manage raw memory. On Windows (`/MT`),
+  `foreign-free` must only be passed pointers returned by `foreign-alloc`.
+  `miser-ffi:with-vector-data-pointer` pins a specialized vector or string
+  and keeps it live across its body.
+- **Callbacks, structs by value, and `libffi`.** Dynamic builds link
+  `libffi` by default (`:miser-ffi-full` in `*features*`), supporting
+  arbitrary signatures up to 32 arguments, `single-float`, variadic calls,
+  passing and returning C structs by value, and
+  `miser-ffi:make-foreign-callback`. Callbacks live for the process
+  lifetime, must be entered on a thread currently inside `foreign-call`,
+  and cannot unwind across C frames. Builds without `:miser-ffi-full` use
+  a fixed signature table without `float`, varargs, structs by value, or
+  callbacks; static musl builds cannot load shared libraries (no
+  `:miser-ffi-libraries`).
+- **Saved worlds.** Saving a world zeroes every `miser-ffi:foreign-pointer`
+  address in the image and marks saved `miser-ffi:foreign-library` handles
+  closed when the world restarts. Reopen libraries from
+  `miser-sys:*init-hooks*`.
 
 ### Compilation and performance
 
@@ -413,6 +459,7 @@ and `(lisp-implementation-version)` report the build version:
 | Linux | `:unix`, `:linux` |
 | macOS | `:unix`, `:bsd`, `:darwin` |
 | BSD | `:unix`, `:bsd`, and one of `:freebsd`, `:netbsd`, `:openbsd` |
+| FFI | `:miser-ffi-libraries` (dynamic library loading), `:miser-ffi-full` (arbitrary signatures, `float`, varargs, structs by value, callbacks) |
 
 ### API compatibility
 

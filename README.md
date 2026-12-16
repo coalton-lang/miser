@@ -99,6 +99,7 @@ and performance.
   atomics, and interrupt control.
 - `MISER-MOP`: the metaobject protocol.
 - `MISER-GRAY`: Gray streams.
+- `MISER-FFI`: foreign pointers, memory, shared libraries, calls, structs by value, and callbacks.
 - `MISER-SYS`: the command line and program arguments, environment variables,
   the current directory and native file names, running programs, exiting,
   startup and exit hooks, and interrupts.
