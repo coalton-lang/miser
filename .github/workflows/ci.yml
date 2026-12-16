@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install SBCL
-        run: sudo apt-get update && sudo apt-get install -y sbcl
+      - name: Install SBCL and libffi
+        run: sudo apt-get update && sudo apt-get install -y sbcl libffi-dev
       - name: Build the release world
         run: make release-world
       - uses: actions/upload-artifact@v4
@@ -29,7 +29,7 @@ jobs:
           retention-days: 3
 
   posix:
-    name: ${{ matrix.os }} ${{ matrix.cc }}${{ matrix.static && ' static' || '' }}${{ matrix.ffi && ' libffi' || '' }}
+    name: ${{ matrix.os }} ${{ matrix.cc }}${{ matrix.static && ' static' || '' }}${{ matrix.no_ffi && ' no-ffi' || '' }}
     needs: world
     runs-on: ${{ matrix.os }}
     strategy:
@@ -37,7 +37,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, cc: gcc, vm: linux-x86-64 }
-          - { os: ubuntu-latest, cc: gcc, ffi: true }
+          - { os: ubuntu-latest, cc: gcc, no_ffi: true }
           - { os: ubuntu-latest, cc: clang }
           - { os: ubuntu-latest, cc: musl-gcc, static: true }
           - { os: ubuntu-24.04-arm, cc: gcc, vm: linux-arm64 }
@@ -48,12 +48,12 @@ jobs:
         if: matrix.cc == 'musl-gcc'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Install libffi
-        if: matrix.ffi
+        if: runner.os == 'Linux' && !matrix.static && !matrix.no_ffi
         run: sudo apt-get update && sudo apt-get install -y libffi-dev
       - name: Build and test
-        run: make test CC=${{ matrix.cc }} ${{ matrix.static && 'LDFLAGS=-static' || '' }} ${{ matrix.ffi && 'FFI=1' || '' }}
+        run: make test CC=${{ matrix.cc }} ${{ matrix.static && 'LDFLAGS=-static' || '' }} ${{ matrix.no_ffi && 'FFI=0' || '' }}
       - name: C runtime baseline
-        run: make rss-baseline CC=${{ matrix.cc }} ${{ matrix.static && 'LDFLAGS=-static' || '' }} ${{ matrix.ffi && 'FFI=1' || '' }}
+        run: make rss-baseline CC=${{ matrix.cc }} ${{ matrix.static && 'LDFLAGS=-static' || '' }} ${{ matrix.no_ffi && 'FFI=0' || '' }}
       - uses: actions/download-artifact@v4
         with:
           name: world
@@ -101,13 +101,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, tool: msvc, vm: windows-x86-64 }
-          - { os: windows-latest, tool: clang-cl }
-          - { os: windows-11-arm, tool: msvc, vm: windows-arm64 }
+          - { os: windows-latest, tool: msvc, triplet: x64-windows-static, vm: windows-x86-64 }
+          - { os: windows-latest, tool: clang-cl, triplet: x64-windows-static }
+          - { os: windows-11-arm, tool: msvc, triplet: arm64-windows-static, vm: windows-arm64 }
     steps:
       - uses: actions/checkout@v4
+      - name: Install static libffi
+        shell: cmd
+        run: '"%VCPKG_INSTALLATION_ROOT%\vcpkg.exe" install libffi:${{ matrix.triplet }}'
       - name: Build and test
         shell: cmd
+        env:
+          FFI: '1'
         run: build.bat ${{ matrix.tool }} test
       - uses: actions/download-artifact@v4
         with:
@@ -197,8 +202,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install SBCL
-        run: sudo apt-get update && sudo apt-get install -y sbcl
+      - name: Install SBCL and libffi
+        run: sudo apt-get update && sudo apt-get install -y sbcl libffi-dev
       - name: Generated headers are up to date
         run: make check-headers
       - name: Cross-compiler tests

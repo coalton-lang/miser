@@ -14,6 +14,12 @@ setlocal enabledelayedexpansion
 set TOOL=%1
 if "%TOOL%"=="" set TOOL=msvc
 
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
+  set ARCH=arm64
+) else (
+  set ARCH=x64
+)
+
 where cl >nul 2>nul
 if errorlevel 1 (
   for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VSDIR=%%i
@@ -21,7 +27,7 @@ if errorlevel 1 (
     echo build.bat: cannot find Visual Studio
     exit /b 1
   )
-  if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
+  if /i "!ARCH!"=="arm64" (
     call "!VSDIR!\VC\Auxiliary\Build\vcvarsarm64.bat" >nul
   ) else (
     call "!VSDIR!\VC\Auxiliary\Build\vcvars64.bat" >nul
@@ -38,15 +44,52 @@ if /i "%TOOL%"=="msvc" (
   echo build.bat: unknown toolchain %TOOL%
   exit /b 1
 )
-rem The FFI calls a fixed table of signatures, without libffi.
-set FLAGS=!FLAGS! /DMISER_NO_FFI
+set LIBS=ws2_32.lib shell32.lib
+rem Link static libffi when available (or required via FFI=1); pass FFI=0 to use
+rem the built-in fixed signature table without libffi.
+set FFI_ROOT=
+set FFI_LIB=
+if not "%FFI%"=="0" (
+  if defined LIBFFI_DIR (
+    if exist "%LIBFFI_DIR%\include\ffi.h" set "FFI_ROOT=%LIBFFI_DIR%"
+  )
+  if not defined FFI_ROOT if defined VCPKG_INSTALLATION_ROOT (
+    if exist "%VCPKG_INSTALLATION_ROOT%\installed\!ARCH!-windows-static\include\ffi.h" (
+      set "FFI_ROOT=%VCPKG_INSTALLATION_ROOT%\installed\!ARCH!-windows-static"
+    )
+  )
+  if not defined FFI_ROOT (
+    if exist "build\libffi\include\ffi.h" set "FFI_ROOT=build\libffi"
+  )
+  if defined FFI_ROOT (
+    if exist "!FFI_ROOT!\lib\libffi.lib" (
+      set "FFI_LIB=!FFI_ROOT!\lib\libffi.lib"
+    ) else if exist "!FFI_ROOT!\lib\ffi.lib" (
+      set "FFI_LIB=!FFI_ROOT!\lib\ffi.lib"
+    )
+  )
+)
+if defined FFI_LIB (
+  set FLAGS=!FLAGS! /DFFI_STATIC_BUILD
+  if /i "%TOOL%"=="msvc" (
+    set FLAGS=!FLAGS! /external:I"!FFI_ROOT!\include" /external:W0
+  ) else (
+    set FLAGS=!FLAGS! /imsvc"!FFI_ROOT!\include"
+  )
+  set LIBS=!LIBS! "!FFI_LIB!"
+) else if "%FFI%"=="1" (
+  echo build.bat: FFI=1 requested, but static libffi was not found ^(set LIBFFI_DIR or run vcpkg install libffi:!ARCH!-windows-static^)
+  exit /b 1
+) else (
+  set FLAGS=!FLAGS! /DMISER_NO_FFI
+)
 rem The version that the build gives Miser: the environment variable
 rem MISER_VERSION, as in set MISER_VERSION=0.1.0, which the world's build
 rem reads too, or else dev, a development build.
 if defined MISER_VERSION set FLAGS=!FLAGS! /DMISER_VERSION=\"!MISER_VERSION!\"
-set LIBS=ws2_32.lib shell32.lib
 rem A saved executable embeds this VM; do not stamp it with the link time.
-set LINKFLAGS=/link /Brepro
+rem Reserve an 8 MB C stack to match POSIX defaults for deep FFI callbacks.
+set LINKFLAGS=/link /Brepro /STACK:8388608
 
 if not exist build mkdir build
 
