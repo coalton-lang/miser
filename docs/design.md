@@ -39,6 +39,7 @@ boundary.
 single value, multiple values, and tail position. It emits instructions
 on virtual registers. A linear-scan allocator assigns frame slots, and
 the assembler selects narrow or wide encodings according to operand size.
+It combines common pairs of narrow instructions within a basic block.
 
 **Functions.** A code template contains bytecode, a constant pool, a
 frame size, and optional debug information. A template with no free
