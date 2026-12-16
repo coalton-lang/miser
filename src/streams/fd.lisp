@@ -14,6 +14,7 @@
    #:fd-external-format
    #:fd-interactive-p
    #:fd-read-char
+   #:fd-buffered-line
    #:fd-unread-char
    #:fd-read-byte
    #:fd-read-bytes
@@ -320,6 +321,25 @@ STREAM, or signal a STREAM-DECODING-ERROR."
           ((= (length replacement) 0) (fd-read-char stream))
           (t (setf (%file-pending stream) (cdr (coerce replacement 'list)))
              (char replacement 0)))))
+
+(defun fd-buffered-line (stream)
+  "Read a complete ASCII line already in STREAM's input buffer, or return NIL
+without consuming input if the character decoder is needed."
+  (unless (and (eq (%file-mode stream) ':read)
+               (null (%file-pending stream))
+               (member (%file-codec stream) '(:utf-8 :ascii :latin-1)))
+    (return-from fd-buffered-line nil))
+  (let ((buffer (%file-buffer stream))
+        (start (%file-start stream))
+        (end (%file-fill stream)))
+    (do ((i start (1+ i)))
+        ((= i end) nil)
+      (let ((byte (%byte-ref buffer i)))
+        (cond ((= byte 10)
+               (setf (%file-start stream) (1+ i)
+                     (%file-last stream) 1)
+               (return (%primitive 'string-from-bytes buffer start i)))
+              ((or (>= byte #x80) (= byte 13)) (return nil)))))))
 
 (defun fd-read-char (stream)
   "Return the next character of the file STREAM, or NIL at end of file."

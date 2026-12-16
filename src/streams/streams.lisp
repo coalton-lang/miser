@@ -353,6 +353,10 @@ skip whitespace first; if it is a character, skip up to that character."
 
 (defun %read-line (stream eof-error-p eof-value)
   "Read a line of the stream structure STREAM, as READ-LINE does."
+  (when (file-stream-p stream)
+    (let ((line (fd-buffered-line stream)))
+      (when line
+        (return-from %read-line (values line nil)))))
   (let ((builder (make-builder))
         (any nil))
     (loop
