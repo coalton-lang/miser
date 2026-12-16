@@ -143,6 +143,74 @@
 #define MISER_SOCKET_KEEPALIVE 3
 /* OS-SOCKET-OPTION: allow datagrams to a broadcast address (SO_BROADCAST). */
 #define MISER_SOCKET_BROADCAST 4
+/* OS-SOCKET-OPTION: restrict an IPv6 socket to IPv6 only (IPV6_V6ONLY). */
+#define MISER_SOCKET_IPV6_ONLY 5
+/* OS-SOCKET-OPTION: receive timeout in microseconds, or 0 for none (SO_RCVTIMEO). */
+#define MISER_SOCKET_RECEIVE_TIMEOUT 6
+/* OS-SOCKET-OPTION: send timeout in microseconds, or 0 for none (SO_SNDTIMEO). */
+#define MISER_SOCKET_SEND_TIMEOUT 7
+/* OS-SOCKET-OPTION: receive buffer size in bytes (SO_RCVBUF). */
+#define MISER_SOCKET_RECEIVE_BUFFER 8
+/* OS-SOCKET-OPTION: send buffer size in bytes (SO_SNDBUF). */
+#define MISER_SOCKET_SEND_BUFFER 9
+/* OS-SOCKET-OPTION: forbid other processes from sharing the bound address (SO_EXCLUSIVEADDRUSE on Windows). */
+#define MISER_SOCKET_EXCLUSIVE_ADDRESS 10
+/* OS-SOCKET-ERROR-KIND: an unclassified error. */
+#define MISER_SOCKET_ERROR_OTHER 0
+/* OS-SOCKET-ERROR-KIND: call interrupted (EINTR / WSAEINTR). */
+#define MISER_SOCKET_ERROR_INTERRUPTED 1
+/* OS-SOCKET-ERROR-KIND: bad descriptor or not a socket (EBADF / WSAENOTSOCK). */
+#define MISER_SOCKET_ERROR_BAD_FILE_DESCRIPTOR 2
+/* OS-SOCKET-ERROR-KIND: permission denied (EPERM / EACCES / WSAEACCES). */
+#define MISER_SOCKET_ERROR_OPERATION_NOT_PERMITTED 3
+/* OS-SOCKET-ERROR-KIND: invalid argument (EINVAL / WSAEINVAL). */
+#define MISER_SOCKET_ERROR_INVALID_ARGUMENT 4
+/* OS-SOCKET-ERROR-KIND: out of memory (ENOMEM). */
+#define MISER_SOCKET_ERROR_OUT_OF_MEMORY 5
+/* OS-SOCKET-ERROR-KIND: no buffer space available (ENOBUFS / WSAENOBUFS). */
+#define MISER_SOCKET_ERROR_NO_BUFFERS 6
+/* OS-SOCKET-ERROR-KIND: protocol or option not supported. */
+#define MISER_SOCKET_ERROR_PROTOCOL_NOT_SUPPORTED 7
+/* OS-SOCKET-ERROR-KIND: socket type or address family not supported. */
+#define MISER_SOCKET_ERROR_SOCKET_TYPE_NOT_SUPPORTED 8
+/* OS-SOCKET-ERROR-KIND: operation not supported (EOPNOTSUPP / WSAEOPNOTSUPP). */
+#define MISER_SOCKET_ERROR_OPERATION_NOT_SUPPORTED 9
+/* OS-SOCKET-ERROR-KIND: address already in use (EADDRINUSE / WSAEADDRINUSE). */
+#define MISER_SOCKET_ERROR_ADDRESS_IN_USE 10
+/* OS-SOCKET-ERROR-KIND: address not available (EADDRNOTAVAIL / WSAEADDRNOTAVAIL). */
+#define MISER_SOCKET_ERROR_ADDRESS_NOT_AVAILABLE 11
+/* OS-SOCKET-ERROR-KIND: network is down (ENETDOWN / WSAENETDOWN). */
+#define MISER_SOCKET_ERROR_NETWORK_DOWN 12
+/* OS-SOCKET-ERROR-KIND: network unreachable (ENETUNREACH / WSAENETUNREACH). */
+#define MISER_SOCKET_ERROR_NETWORK_UNREACHABLE 13
+/* OS-SOCKET-ERROR-KIND: connection dropped on network reset (ENETRESET / WSAENETRESET). */
+#define MISER_SOCKET_ERROR_NETWORK_RESET 14
+/* OS-SOCKET-ERROR-KIND: connection aborted or broken pipe (ECONNABORTED / EPIPE / WSAECONNABORTED). */
+#define MISER_SOCKET_ERROR_CONNECTION_ABORTED 15
+/* OS-SOCKET-ERROR-KIND: connection reset by peer (ECONNRESET / WSAECONNRESET). */
+#define MISER_SOCKET_ERROR_CONNECTION_RESET 16
+/* OS-SOCKET-ERROR-KIND: cannot send after shutdown (ESHUTDOWN / WSAESHUTDOWN). */
+#define MISER_SOCKET_ERROR_ALREADY_SHUTDOWN 17
+/* OS-SOCKET-ERROR-KIND: operation timed out (ETIMEDOUT / WSAETIMEDOUT). */
+#define MISER_SOCKET_ERROR_TIMEOUT 18
+/* OS-SOCKET-ERROR-KIND: operation would block or timed out (EAGAIN / EWOULDBLOCK / WSAEWOULDBLOCK). */
+#define MISER_SOCKET_ERROR_WOULD_BLOCK 19
+/* OS-SOCKET-ERROR-KIND: connection refused (ECONNREFUSED / WSAECONNREFUSED). */
+#define MISER_SOCKET_ERROR_CONNECTION_REFUSED 20
+/* OS-SOCKET-ERROR-KIND: host is down (EHOSTDOWN / WSAEHOSTDOWN). */
+#define MISER_SOCKET_ERROR_HOST_DOWN 21
+/* OS-SOCKET-ERROR-KIND: no route to host (EHOSTUNREACH / WSAEHOSTUNREACH). */
+#define MISER_SOCKET_ERROR_HOST_UNREACHABLE 22
+/* OS-SOCKET-ERROR-KIND: socket is not connected (ENOTCONN / WSAENOTCONN). */
+#define MISER_SOCKET_ERROR_NOT_CONNECTED 23
+/* OS-SOCKET-ERROR-KIND: operation already in progress (EINPROGRESS / WSAEINPROGRESS). */
+#define MISER_SOCKET_ERROR_IN_PROGRESS 24
+/* OS-SOCKET-ERROR-KIND: host not found or no address records (EAI_NONAME / WSAHOST_NOT_FOUND). */
+#define MISER_SOCKET_ERROR_HOST_NOT_FOUND 25
+/* OS-SOCKET-ERROR-KIND: temporary DNS failure (EAI_AGAIN / WSATRY_AGAIN). */
+#define MISER_SOCKET_ERROR_TRY_AGAIN 26
+/* OS-SOCKET-ERROR-KIND: non-recoverable DNS failure (EAI_FAIL / WSANO_RECOVERY). */
+#define MISER_SOCKET_ERROR_NO_RECOVERY 27
 /* Shift, within a symbol's info field, of its 16-bit thread-local index, 0 if it has none. */
 #define MISER_TLS_INDEX_SHIFT 32
 /* One more than the largest thread-local index. */
@@ -894,15 +962,15 @@
 #define MISER_PRIM_OS_ACCEPT 93
 /* Return #(address port) of socket FD, or with PEER true, of the socket connected to it. */
 #define MISER_PRIM_OS_SOCKET_ADDRESS 94
-/* Send bytes START to END of a string or u8-vector from socket FD as a datagram to ADDRESS and PORT, and return the number sent. */
+/* Send bytes START to END of a string or u8-vector from socket FD as a datagram to ADDRESS and PORT, or on a connected socket if ADDRESS and PORT are both NIL, and return the number sent. */
 #define MISER_PRIM_OS_SEND_TO 95
 /* Receive a datagram on socket FD into bytes START to END of a u8-vector. Return #(count address port) with the sender's address, or NIL if an interrupt came first. */
 #define MISER_PRIM_OS_RECEIVE_FROM 96
-/* Return a simple vector of the addresses of the host named by the string HOST, or NIL if there is no such host. */
+/* Return a simple vector of the addresses of the host named by the string HOST, NIL if there are none, or a negative error code. */
 #define MISER_PRIM_OS_LOOKUP 97
 /* Wait until a descriptor in the simple vector FDS can be read without blocking, or for TIMEOUT microseconds unless it is NIL. Return a simple vector of T for each one that can and NIL for the others, or NIL if an interrupt came first. On Windows, the descriptors must be sockets. */
 #define MISER_PRIM_OS_POLL 98
-/* Turn the SOCKET- OPTION of socket FD on if ON is true, else off, and return 0. */
+/* Set the SOCKET- OPTION of socket FD to VALUE (boolean for flag options, nonnegative fixnum or NIL for timeout/buffer options), and return 0. */
 #define MISER_PRIM_OS_SOCKET_OPTION 99
 /* Stop receiving (DIRECTION 0), sending (1), or both (2) on socket FD, and return 0. */
 #define MISER_PRIM_OS_SHUTDOWN 100
@@ -1000,7 +1068,17 @@
 #define MISER_PRIM_FOREIGN_LAST_ERROR 146
 /* Call the foreign FUNCTION using a SIGNATURE simple vector of foreign type descriptors (each a FOREIGN-TYPE- fixnum or a non-empty simple vector of field descriptors for a C struct), optional FIXED-COUNT fixnum for variadic calls or NIL, simple vector ARGUMENTS (Lisp values for scalars, non-null foreign pointers for structs), and RESULT-BUFFER (a non-null foreign pointer if the return type is a struct, or NIL otherwise). Return the result, NIL for VOID, or RESULT-BUFFER for a struct return. Requires libffi. */
 #define MISER_PRIM_FOREIGN_CALL_STRUCT 147
-#define MISER_PRIM_COUNT 148
+/* Connect socket FD to ADDRESS and PORT, waiting at most TIMEOUT microseconds unless it is NIL, and return 0, NIL if interrupted, or a negative error code. When ADDRESS is NIL, resume waiting on an already-initiated connect on FD. */
+#define MISER_PRIM_OS_CONNECT_TIMEOUT 148
+/* Return the value of the SOCKET- OPTION of socket FD (0 or 1 for flag options, microseconds for timeouts, bytes for buffer sizes), or a negative error code. */
+#define MISER_PRIM_OS_GET_SOCKET_OPTION 149
+/* Return the host name for the 4- or 16-byte u8-vector ADDRESS, or a negative error code. */
+#define MISER_PRIM_OS_REVERSE_LOOKUP 150
+/* Return the SOCKET-ERROR- kind of the negative OS error CODE. */
+#define MISER_PRIM_OS_SOCKET_ERROR_KIND 151
+/* Accept the next connection on listening socket FD without blocking, returning its descriptor, NIL if interrupted, or a negative error code (such as EAGAIN/WSAEWOULDBLOCK if none is waiting). */
+#define MISER_PRIM_OS_ACCEPT_NONBLOCKING 152
+#define MISER_PRIM_COUNT 153
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1149,6 +1227,11 @@
 #define MISER_PRIM_FOREIGN_CALL_VAR_ARGS 4
 #define MISER_PRIM_FOREIGN_LAST_ERROR_ARGS 1
 #define MISER_PRIM_FOREIGN_CALL_STRUCT_ARGS 5
+#define MISER_PRIM_OS_CONNECT_TIMEOUT_ARGS 4
+#define MISER_PRIM_OS_GET_SOCKET_OPTION_ARGS 2
+#define MISER_PRIM_OS_REVERSE_LOOKUP_ARGS 1
+#define MISER_PRIM_OS_SOCKET_ERROR_KIND_ARGS 1
+#define MISER_PRIM_OS_ACCEPT_NONBLOCKING_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1299,7 +1382,12 @@
     X(FFI_INFO, "ffi-info", 0) \
     X(FOREIGN_CALL_VAR, "foreign-call-var", 4) \
     X(FOREIGN_LAST_ERROR, "foreign-last-error", 1) \
-    X(FOREIGN_CALL_STRUCT, "foreign-call-struct", 5)
+    X(FOREIGN_CALL_STRUCT, "foreign-call-struct", 5) \
+    X(OS_CONNECT_TIMEOUT, "os-connect-timeout", 4) \
+    X(OS_GET_SOCKET_OPTION, "os-get-socket-option", 2) \
+    X(OS_REVERSE_LOOKUP, "os-reverse-lookup", 1) \
+    X(OS_SOCKET_ERROR_KIND, "os-socket-error-kind", 1) \
+    X(OS_ACCEPT_NONBLOCKING, "os-accept-nonblocking", 1)
 
 /* Image roots. */
 /* The symbol NIL. */

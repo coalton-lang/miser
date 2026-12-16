@@ -182,22 +182,32 @@ long os_socket(int ipv6, int datagram);
 long os_bind(long fd, const struct os_address *a);
 long os_listen(long fd, int backlog);
 long os_connect(long fd, const struct os_address *a);
+/* Connect fd to a, waiting at most microseconds unless negative; when a is
+ * 0, resume waiting for an already-initiated connect to finish. */
+long os_connect_timeout(long fd, const struct os_address *a, int64_t microseconds);
 long os_accept(long fd);
+long os_accept_nonblocking(long fd);
 /* The address of the socket, or of its peer. */
 long os_socket_address(long fd, int peer, struct os_address *a);
+/* Send a datagram to to, or on a connected socket if to is 0. */
 long os_send_to(long fd, const void *buf, size_t bytes, const struct os_address *to);
 long os_receive_from(long fd, void *buf, size_t bytes, struct os_address *from);
-/* Set *list to a new array of the *count addresses of the host, none
- * if there is no such host; the caller frees it. */
+/* Set *list to a new array of the *count addresses of the host, or
+ * return a negative error code; the caller frees *list. */
 long os_lookup(const char *host, struct os_address **list, size_t *count);
+/* Set *name to a new host name for address a; the caller frees it. */
+long os_reverse_lookup(const struct os_address *a, char **name);
 /* Wait until one of the n descriptors can be read without blocking, or
  * for the microseconds unless they are negative, and set ready[i] for
  * each that can; return how many can. */
 long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *ready);
-/* Set a SOCKET- option of layout.lisp. */
-long os_socket_option(long fd, int option, int on);
+/* Set or get a SOCKET- option of layout.lisp. */
+long os_socket_option(long fd, int option, int64_t value);
+long os_get_socket_option(long fd, int option, int64_t *value);
 /* Stop receiving (how 0), sending (1), or both (2). */
 long os_shutdown(long fd, int how);
+/* Classify a negative OS error code into a MISER_SOCKET_ERROR_* kind. */
+int os_socket_error_kind(long code);
 
 /* Threads, and the mutexes and condition variables that coordinate
  * them, as handles the functions that make them allocate. */

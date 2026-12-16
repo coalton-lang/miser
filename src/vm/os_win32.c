@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <limits.h>
@@ -164,9 +165,83 @@ int os_error_kind(long code)
     case ERROR_ALREADY_EXISTS:
         return OS_ERROR_EXISTS;
     case ERROR_OPERATION_ABORTED:
+    case WSAEINTR:
         return OS_ERROR_INTERRUPTED;
     default:
         return OS_ERROR_OTHER;
+    }
+}
+
+int os_socket_error_kind(long code)
+{
+    switch ((DWORD)-code) {
+    case WSAEINTR:
+    case ERROR_OPERATION_ABORTED:
+        return MISER_SOCKET_ERROR_INTERRUPTED;
+    case WSAEBADF:
+    case WSAENOTSOCK:
+    case ERROR_INVALID_HANDLE:
+        return MISER_SOCKET_ERROR_BAD_FILE_DESCRIPTOR;
+    case WSAEACCES:
+    case ERROR_ACCESS_DENIED:
+        return MISER_SOCKET_ERROR_OPERATION_NOT_PERMITTED;
+    case WSAEINVAL:
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_INVALID_NAME:
+        return MISER_SOCKET_ERROR_INVALID_ARGUMENT;
+    case WSA_NOT_ENOUGH_MEMORY:
+        return MISER_SOCKET_ERROR_OUT_OF_MEMORY;
+    case WSAENOBUFS:
+        return MISER_SOCKET_ERROR_NO_BUFFERS;
+    case WSAEPROTONOSUPPORT:
+    case WSAEPROTOTYPE:
+    case WSAENOPROTOOPT:
+        return MISER_SOCKET_ERROR_PROTOCOL_NOT_SUPPORTED;
+    case WSAESOCKTNOSUPPORT:
+    case WSAEAFNOSUPPORT:
+        return MISER_SOCKET_ERROR_SOCKET_TYPE_NOT_SUPPORTED;
+    case WSAEOPNOTSUPP:
+        return MISER_SOCKET_ERROR_OPERATION_NOT_SUPPORTED;
+    case WSAEADDRINUSE:
+        return MISER_SOCKET_ERROR_ADDRESS_IN_USE;
+    case WSAEADDRNOTAVAIL:
+        return MISER_SOCKET_ERROR_ADDRESS_NOT_AVAILABLE;
+    case WSAENETDOWN:
+        return MISER_SOCKET_ERROR_NETWORK_DOWN;
+    case WSAENETUNREACH:
+        return MISER_SOCKET_ERROR_NETWORK_UNREACHABLE;
+    case WSAENETRESET:
+        return MISER_SOCKET_ERROR_NETWORK_RESET;
+    case WSAECONNABORTED:
+        return MISER_SOCKET_ERROR_CONNECTION_ABORTED;
+    case WSAECONNRESET:
+        return MISER_SOCKET_ERROR_CONNECTION_RESET;
+    case WSAESHUTDOWN:
+        return MISER_SOCKET_ERROR_ALREADY_SHUTDOWN;
+    case WSAETIMEDOUT:
+        return MISER_SOCKET_ERROR_TIMEOUT;
+    case WSAEWOULDBLOCK:
+        return MISER_SOCKET_ERROR_WOULD_BLOCK;
+    case WSAECONNREFUSED:
+        return MISER_SOCKET_ERROR_CONNECTION_REFUSED;
+    case WSAEHOSTDOWN:
+        return MISER_SOCKET_ERROR_HOST_DOWN;
+    case WSAEHOSTUNREACH:
+        return MISER_SOCKET_ERROR_HOST_UNREACHABLE;
+    case WSAENOTCONN:
+        return MISER_SOCKET_ERROR_NOT_CONNECTED;
+    case WSAEINPROGRESS:
+    case WSAEALREADY:
+        return MISER_SOCKET_ERROR_IN_PROGRESS;
+    case WSAHOST_NOT_FOUND:
+    case WSANO_DATA:
+        return MISER_SOCKET_ERROR_HOST_NOT_FOUND;
+    case WSATRY_AGAIN:
+        return MISER_SOCKET_ERROR_TRY_AGAIN;
+    case WSANO_RECOVERY:
+        return MISER_SOCKET_ERROR_NO_RECOVERY;
+    default:
+        return MISER_SOCKET_ERROR_OTHER;
     }
 }
 
@@ -201,7 +276,9 @@ void os_error_message(long code, char *buf, size_t size)
 }
 
 /* Descriptors. 0, 1, and 2 are the standard handles, and the others
- * index this table of the files, pipes, and sockets that the VM made. */
+ * index this table of the files, pipes, and sockets that the VM made.
+ * socket is 0 for non-sockets, 1 for stream sockets, and 2 for datagram
+ * sockets. */
 
 static struct file {
     HANDLE handle;
@@ -251,6 +328,20 @@ static SOCKET socket_of(long fd)
         ReleaseSRWLockShared(&tables);
     }
     return s;
+}
+
+static int is_datagram_socket(long fd)
+{
+    int datagram = 0;
+
+    if (fd > 2) {
+        AcquireSRWLockShared(&tables);
+        if (fd < nfiles && files[fd].handle && files[fd].socket == 2) {
+            datagram = 1;
+        }
+        ReleaseSRWLockShared(&tables);
+    }
+    return datagram;
 }
 
 /* Give h, a socket if socket is nonzero, the lowest free descriptor
@@ -339,7 +430,8 @@ long os_close(long fd)
             SetLastError(ERROR_INVALID_HANDLE);
             return fail();
         }
-        return (socket ? closesocket((SOCKET)h) == 0 : CloseHandle(h) != 0) ? 0 : fail();
+        return socket ? (closesocket((SOCKET)h) == 0 ? 0 : -(long)WSAGetLastError())
+                      : (CloseHandle(h) != 0 ? 0 : fail());
     }
     h = handle_of(fd);
     if (!h || !CloseHandle(h)) {
@@ -426,7 +518,7 @@ long os_write(long fd, const void *buf, size_t bytes)
         int n = send(s, at + done, (int)(bytes - done), 0);
 
         if (n < 0) {
-            return fail();
+            return done > 0 ? (long)done : -(long)WSAGetLastError();
         }
         done += (size_t)n;
     }
@@ -446,7 +538,7 @@ long os_write(long fd, const void *buf, size_t bytes)
         DWORD want = bytes - done > 0x40000000 ? 0x40000000 : (DWORD)(bytes - done);
 
         if (!WriteFile(h, at + done, want, &n, 0)) {
-            return fail();
+            return done > 0 ? (long)done : fail();
         }
         done += n;
     }
@@ -526,7 +618,7 @@ long os_read(long fd, void *buf, size_t bytes)
     if (s != INVALID_SOCKET) {
         int got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
 
-        return got < 0 ? fail() : got;
+        return got < 0 ? -(long)WSAGetLastError() : got;
     }
     if (fd != 0 || !GetConsoleMode(h, &mode)) {
         DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
@@ -1552,7 +1644,18 @@ long os_socket(int ipv6, int datagram)
     SOCKET s = WSASocketW(ipv6 ? AF_INET6 : AF_INET, datagram ? SOCK_DGRAM : SOCK_STREAM, 0, 0,
                           0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 
-    return s == INVALID_SOCKET ? net_fail() : new_descriptor((HANDLE)s, 1);
+    if (s == INVALID_SOCKET) {
+        return net_fail();
+    }
+    /* Match POSIX: unconnected UDP sockets must not fail recvfrom with
+     * WSAECONNRESET after an ICMP Port Unreachable from a prior sendto. */
+    if (datagram) {
+        BOOL report = FALSE;
+        DWORD bytes = 0;
+
+        WSAIoctl(s, SIO_UDP_CONNRESET, &report, sizeof report, 0, 0, &bytes, 0, 0);
+    }
+    return new_descriptor((HANDLE)s, datagram ? 2 : 1);
 }
 
 long os_bind(long fd, const struct os_address *a)
@@ -1571,13 +1674,105 @@ long os_listen(long fd, int backlog)
     return s == INVALID_SOCKET ? NOT_SOCKET : listen(s, backlog) == 0 ? 0 : net_fail();
 }
 
-long os_connect(long fd, const struct os_address *a)
+static long wait_connect(SOCKET s, int64_t microseconds)
+{
+    int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
+
+    for (;;) {
+        int64_t slice;
+        fd_set wfds, efds;
+        struct timeval tv;
+        int r;
+
+        if (microseconds < 0) {
+            slice = 100000;
+        } else if (microseconds == 0) {
+            slice = 0;
+        } else {
+            int64_t rem = deadline - os_real_time();
+
+            slice = rem <= 0 ? 0 : rem > 100000 ? 100000 : rem;
+        }
+        wfds.fd_count = 1;
+        wfds.fd_array[0] = s;
+        efds.fd_count = 1;
+        efds.fd_array[0] = s;
+        tv.tv_sec = (long)(slice / 1000000);
+        tv.tv_usec = (long)(slice % 1000000);
+        r = select(0, 0, &wfds, &efds, &tv);
+        if (r < 0) {
+            return net_fail();
+        }
+        if (r > 0) {
+            int so_err = 0;
+            int len = (int)sizeof so_err;
+
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &len) != 0) {
+                return net_fail();
+            }
+            return so_err == 0 ? 0 : -(long)so_err;
+        }
+        if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
+            return -(long)ERROR_OPERATION_ABORTED;
+        }
+        if (microseconds >= 0 && (microseconds == 0 || os_real_time() >= deadline)) {
+            return -(long)WSAETIMEDOUT;
+        }
+    }
+}
+
+long os_connect_timeout(long fd, const struct os_address *a, int64_t microseconds)
 {
     SOCKET s = socket_of(fd);
     union address u;
-    int n = to_sockaddr(a, &u);
+    u_long nonblock;
+    long code;
+    int n, r;
 
-    return s == INVALID_SOCKET ? NOT_SOCKET : connect(s, &u.sa, n) == 0 ? 0 : net_fail();
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    if (!a) {
+        code = wait_connect(s, microseconds);
+        nonblock = 0;
+        if (ioctlsocket(s, FIONBIO, &nonblock) != 0 && code == 0) {
+            code = net_fail();
+        }
+        return code;
+    }
+    n = to_sockaddr(a, &u);
+    nonblock = 1;
+    if (ioctlsocket(s, FIONBIO, &nonblock) != 0) {
+        return net_fail();
+    }
+    r = connect(s, &u.sa, n);
+    if (r == 0) {
+        code = 0;
+    } else {
+        int err = WSAGetLastError();
+
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            code = -(long)err;
+        } else {
+            code = wait_connect(s, microseconds);
+        }
+    }
+    nonblock = 0;
+    if (ioctlsocket(s, FIONBIO, &nonblock) != 0 && code == 0) {
+        code = net_fail();
+    }
+    if (code == 0 && is_datagram_socket(fd)) {
+        BOOL report = TRUE;
+        DWORD bytes = 0;
+
+        WSAIoctl(s, SIO_UDP_CONNRESET, &report, sizeof report, 0, 0, &bytes, 0, 0);
+    }
+    return code;
+}
+
+long os_connect(long fd, const struct os_address *a)
+{
+    return os_connect_timeout(fd, a, -1);
 }
 
 long os_accept(long fd)
@@ -1588,7 +1783,42 @@ long os_accept(long fd)
         return NOT_SOCKET;
     }
     c = accept(s, 0, 0);
-    return c == INVALID_SOCKET ? net_fail() : new_descriptor((HANDLE)c, 1);
+    if (c == INVALID_SOCKET) {
+        return net_fail();
+    }
+    SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
+    return new_descriptor((HANDLE)c, 1);
+}
+
+long os_accept_nonblocking(long fd)
+{
+    SOCKET s = socket_of(fd), c;
+    u_long nonblock = 1;
+    int err = 0;
+
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    if (ioctlsocket(s, FIONBIO, &nonblock) != 0) {
+        return net_fail();
+    }
+    c = accept(s, 0, 0);
+    if (c == INVALID_SOCKET) {
+        err = WSAGetLastError();
+    }
+    nonblock = 0;
+    ioctlsocket(s, FIONBIO, &nonblock);
+    if (c == INVALID_SOCKET) {
+        return -(long)err;
+    }
+    /* Winsock accept() inherits nonblocking mode from the listener. */
+    if (ioctlsocket(c, FIONBIO, &nonblock) != 0) {
+        err = WSAGetLastError();
+        closesocket(c);
+        return -(long)err;
+    }
+    SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
+    return new_descriptor((HANDLE)c, 1);
 }
 
 long os_socket_address(long fd, int peer, struct os_address *a)
@@ -1603,20 +1833,20 @@ long os_socket_address(long fd, int peer, struct os_address *a)
     if ((peer ? getpeername(s, &u.sa, &n) : getsockname(s, &u.sa, &n)) != 0) {
         return net_fail();
     }
-    from_sockaddr(&u, a);
-    return 0;
+    return from_sockaddr(&u, a) == 0 ? 0 : -(long)WSAEAFNOSUPPORT;
 }
 
 long os_send_to(long fd, const void *buf, size_t bytes, const struct os_address *to)
 {
     SOCKET s = socket_of(fd);
     union address u;
-    int n = to_sockaddr(to, &u), sent;
+    int n = to ? to_sockaddr(to, &u) : 0;
+    int want = bytes > INT_MAX ? INT_MAX : (int)bytes, sent;
 
     if (s == INVALID_SOCKET) {
         return NOT_SOCKET;
     }
-    sent = sendto(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0, &u.sa, n);
+    sent = to ? sendto(s, buf, want, 0, &u.sa, n) : send(s, buf, want, 0);
     return sent < 0 ? net_fail() : sent;
 }
 
@@ -1634,7 +1864,9 @@ long os_receive_from(long fd, void *buf, size_t bytes, struct os_address *from)
     if (got < 0 && WSAGetLastError() != WSAEMSGSIZE) {
         return net_fail();
     }
-    from_sockaddr(&u, from);
+    if (from_sockaddr(&u, from) != 0) {
+        return -(long)WSAEAFNOSUPPORT;
+    }
     return got < 0 ? want : got;
 }
 
@@ -1656,7 +1888,7 @@ long os_lookup(const char *host, struct os_address **list, size_t *count)
     e = GetAddrInfoW(w, 0, &hints, &found);
     free(w);
     if (e) {
-        return e == WSAHOST_NOT_FOUND || e == WSANO_DATA ? 0 : -(long)e;
+        return -(long)e;
     }
     if (collect_addresses(found, list, count) != 0) {
         status = -(long)ERROR_NOT_ENOUGH_MEMORY;
@@ -1665,13 +1897,92 @@ long os_lookup(const char *host, struct os_address **list, size_t *count)
     return status;
 }
 
+long os_reverse_lookup(const struct os_address *a, char **name)
+{
+    union address u;
+    int n = to_sockaddr(a, &u);
+    wchar_t host[NI_MAXHOST];
+    int e;
+
+    *name = 0;
+    e = GetNameInfoW(&u.sa, n, host, NI_MAXHOST, 0, 0, NI_NAMEREQD);
+    if (e) {
+        return -(long)e;
+    }
+    *name = narrow(host);
+    return *name ? 0 : -(long)ERROR_NOT_ENOUGH_MEMORY;
+}
+
 long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *ready)
 {
-    WSAPOLLFD *p = malloc(n * sizeof *p + 1);
-    int64_t left = microseconds;
+    WSAPOLLFD *p;
+    int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
     long count = 0;
     size_t i;
 
+    if (n == 0) {
+        if (microseconds == 0) {
+            return 0;
+        }
+        for (;;) {
+            int64_t rem = microseconds < 0 ? 100000 : deadline - os_real_time();
+            DWORD wait = rem <= 0 ? 0 : rem > 100000 ? 100 : (DWORD)((rem + 999) / 1000);
+
+            if (my_interrupt()) {
+                if (WaitForSingleObject(my_interrupt(), wait) == WAIT_OBJECT_0) {
+                    return -(long)ERROR_OPERATION_ABORTED;
+                }
+            } else {
+                Sleep(wait);
+            }
+            if (microseconds >= 0 && os_real_time() >= deadline) {
+                return 0;
+            }
+        }
+    }
+    if (n == 1 && microseconds == 0 && socket_of(fds[0]) == INVALID_SOCKET) {
+        HANDLE h = handle_of(fds[0]);
+        DWORD type;
+
+        if (!h) {
+            return fail();
+        }
+        type = GetFileType(h);
+        if (type == FILE_TYPE_DISK) {
+            ready[0] = 1;
+            return 1;
+        }
+        if (type == FILE_TYPE_PIPE) {
+            DWORD avail = 0;
+
+            if (PeekNamedPipe(h, 0, 0, 0, &avail, 0)) {
+                ready[0] = avail > 0 ? 1 : 0;
+                return ready[0];
+            }
+            if (GetLastError() == ERROR_BROKEN_PIPE) {
+                /* EOF: a read returns 0 immediately without blocking. */
+                ready[0] = 1;
+                return 1;
+            }
+            ready[0] = 0;
+            return 0;
+        }
+        if (type == FILE_TYPE_CHAR) {
+            DWORD mode;
+
+            if (fds[0] == 0 && GetConsoleMode(h, &mode)) {
+                /* Check buffered console bytes or pending key input. */
+                AcquireSRWLockShared(&console_in);
+                ready[0] = typed_start < typed_end ? 1 : 0;
+                ReleaseSRWLockShared(&console_in);
+                return ready[0];
+            }
+            ready[0] = 1;
+            return 1;
+        }
+        return NOT_SOCKET;
+    }
+    p = malloc(n * sizeof *p);
     if (!p) {
         return -(long)ERROR_NOT_ENOUGH_MEMORY;
     }
@@ -1683,44 +1994,182 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
     }
     /* Wait in slices, so that Ctrl-C can end the wait. */
     while (count == 0) {
-        int slice = left < 0 || left > 100000 ? 100 : (int)((left + 999) / 1000);
+        int slice;
 
+        if (microseconds < 0) {
+            slice = 100;
+        } else if (microseconds == 0) {
+            slice = 0;
+        } else {
+            int64_t rem = deadline - os_real_time();
+
+            slice = rem <= 0 ? 0 : rem > 100000 ? 100 : (int)((rem + 999) / 1000);
+        }
         count = WSAPoll(p, (ULONG)n, slice);
         if (count < 0) {
             count = net_fail();
         } else if (count == 0 && my_interrupt() &&
                    WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
             count = -(long)ERROR_OPERATION_ABORTED;
-        } else if (count == 0 && left >= 0 && (left -= (int64_t)slice * 1000) <= 0) {
+        } else if (count == 0 && microseconds >= 0 &&
+                   (microseconds == 0 || os_real_time() >= deadline)) {
             break;
         }
     }
+    for (i = 0; count > 0 && i < n; i++) {
+        if (p[i].revents & POLLNVAL) {
+            count = -(long)WSAEBADF;
+        }
+    }
     for (i = 0; i < n; i++) {
-        ready[i] = count > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR | POLLNVAL));
+        ready[i] = count > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR));
     }
     free(p);
     return count;
 }
 
-long os_socket_option(long fd, int option, int on)
+static int socket_option_ids(int option, int *level, int *name)
+{
+    switch (option) {
+    case MISER_SOCKET_REUSE_ADDRESS:
+        *level = SOL_SOCKET;
+        *name = SO_REUSEADDR;
+        return 1;
+    case MISER_SOCKET_NODELAY:
+        *level = IPPROTO_TCP;
+        *name = TCP_NODELAY;
+        return 1;
+    case MISER_SOCKET_KEEPALIVE:
+        *level = SOL_SOCKET;
+        *name = SO_KEEPALIVE;
+        return 1;
+    case MISER_SOCKET_BROADCAST:
+        *level = SOL_SOCKET;
+        *name = SO_BROADCAST;
+        return 1;
+    case MISER_SOCKET_IPV6_ONLY:
+        *level = IPPROTO_IPV6;
+        *name = IPV6_V6ONLY;
+        return 1;
+    case MISER_SOCKET_RECEIVE_TIMEOUT:
+        *level = SOL_SOCKET;
+        *name = SO_RCVTIMEO;
+        return 1;
+    case MISER_SOCKET_SEND_TIMEOUT:
+        *level = SOL_SOCKET;
+        *name = SO_SNDTIMEO;
+        return 1;
+    case MISER_SOCKET_RECEIVE_BUFFER:
+        *level = SOL_SOCKET;
+        *name = SO_RCVBUF;
+        return 1;
+    case MISER_SOCKET_SEND_BUFFER:
+        *level = SOL_SOCKET;
+        *name = SO_SNDBUF;
+        return 1;
+    case MISER_SOCKET_EXCLUSIVE_ADDRESS:
+        *level = SOL_SOCKET;
+        *name = SO_EXCLUSIVEADDRUSE;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+long os_socket_option(long fd, int option, int64_t value)
 {
     SOCKET s = socket_of(fd);
-    int level = option == MISER_SOCKET_NODELAY ? IPPROTO_TCP : SOL_SOCKET;
-    int name = option == MISER_SOCKET_REUSE_ADDRESS ? SO_REUSEADDR
-               : option == MISER_SOCKET_NODELAY ? TCP_NODELAY
-               : option == MISER_SOCKET_KEEPALIVE ? SO_KEEPALIVE : SO_BROADCAST;
+    int level, name;
 
-    return s == INVALID_SOCKET ? NOT_SOCKET
-           : setsockopt(s, level, name, (const char *)&on, (int)sizeof on) == 0 ? 0 : net_fail();
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    if (!socket_option_ids(option, &level, &name)) {
+        return -(long)WSAEINVAL;
+    }
+    if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
+        uint64_t uval, ms64;
+        DWORD ms;
+
+        if (value < 0) {
+            return -(long)WSAEINVAL;
+        }
+        uval = (uint64_t)value;
+        if (uval > UINT64_MAX - 999) {
+            return -(long)WSAEINVAL;
+        }
+        ms64 = uval == 0 ? 0 : (uval + 999) / 1000;
+        if (ms64 > UINT32_MAX) {
+            return -(long)WSAEINVAL;
+        }
+        ms = (DWORD)ms64;
+        return setsockopt(s, level, name, (const char *)&ms, (int)sizeof ms) == 0 ? 0 : net_fail();
+    }
+    if (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER) {
+        int v;
+
+        if (value < 0 || value > INT_MAX) {
+            return -(long)WSAEINVAL;
+        }
+        v = (int)value;
+        return setsockopt(s, level, name, (const char *)&v, (int)sizeof v) == 0 ? 0 : net_fail();
+    }
+    {
+        int on = value != 0 ? 1 : 0;
+
+        return setsockopt(s, level, name, (const char *)&on, (int)sizeof on) == 0 ? 0 : net_fail();
+    }
+}
+
+long os_get_socket_option(long fd, int option, int64_t *value)
+{
+    SOCKET s = socket_of(fd);
+    int level, name;
+
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    if (!socket_option_ids(option, &level, &name)) {
+        return -(long)WSAEINVAL;
+    }
+    if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
+        DWORD ms = 0;
+        int len = (int)sizeof ms;
+
+        if (getsockopt(s, level, name, (char *)&ms, &len) != 0) {
+            return net_fail();
+        }
+        *value = (int64_t)ms * 1000;
+        return 0;
+    }
+    {
+        int v = 0;
+        int len = (int)sizeof v;
+
+        if (getsockopt(s, level, name, (char *)&v, &len) != 0) {
+            return net_fail();
+        }
+        *value = (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER)
+                     ? (int64_t)v : (v != 0 ? 1 : 0);
+        return 0;
+    }
 }
 
 long os_shutdown(long fd, int how)
 {
     SOCKET s = socket_of(fd);
+    long code;
 
-    return s == INVALID_SOCKET ? NOT_SOCKET
-           : shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0
-                                                                              : net_fail();
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    code = shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0 : net_fail();
+    /* On Winsock, shutdown(SD_BOTH) alone does not wake a thread already
+     * blocked in recv() or send(); cancel pending I/O on the overlapped socket. */
+    if (how == 2) {
+        CancelIoEx((HANDLE)s, 0);
+    }
+    return code;
 }
 
 /* Threads. */

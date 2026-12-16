@@ -40,6 +40,30 @@ static int fail(const char *path, const char *problem)
     return -1;
 }
 
+/* Write all bytes to fd, continuing past partial counts and interrupts so
+ * callers get the real OS error code on failure. */
+static long write_all(long fd, const void *buf, size_t bytes)
+{
+    const char *at = buf;
+    size_t done = 0;
+
+    while (done < bytes) {
+        long n = os_write(fd, at + done, bytes - done);
+
+        if (n < 0) {
+            if (os_error_kind(n) == OS_ERROR_INTERRUPTED) {
+                continue;
+            }
+            return n;
+        }
+        if (n == 0) {
+            return os_invalid();
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
 /* Whether word i of an object of shape s holds a value. */
 static int holds_value(const struct shape *s, size_t i)
 {
@@ -623,9 +647,9 @@ static void profile_finish(void)
     h[1] = vm.image.span;
     h[2] = image_hash(profile_original);
     fd = os_open(profile_path, MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_TRUNCATE);
-    ok = fd >= 0 && os_write(fd, h, sizeof h) == (long)sizeof h &&
-         os_write(fd, profile.read, n * 8) == (long)(n * 8) &&
-         os_write(fd, profile.written, n * 8) == (long)(n * 8);
+    ok = fd >= 0 && write_all(fd, h, sizeof h) == 0 &&
+         write_all(fd, profile.read, n * 8) == 0 &&
+         write_all(fd, profile.written, n * 8) == 0;
     if (fd >= 0 && os_close(fd) < 0) {
         ok = 0;
     }
@@ -1074,10 +1098,10 @@ static void order(struct list *l)
 static void flush(void)
 {
     if (sv.buffered && !sv.failed) {
-        long n = os_write(sv.fd, sv.buffer, sv.buffered);
+        long status = write_all(sv.fd, sv.buffer, sv.buffered);
 
-        if (n != (long)sv.buffered) {
-            failure(n < 0 ? n : os_invalid());
+        if (status < 0) {
+            failure(status);
         }
     }
     sv.buffered = 0;

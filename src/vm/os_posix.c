@@ -11,6 +11,10 @@
  * visible under -std=c11, before any header is included. glibc before
  * 2.19, which releases are built against, knows _DEFAULT_SOURCE by its
  * parts: POSIX.1-2008 and _BSD_SOURCE. */
+/* Make GNU accept4 visible on Linux under -std=c11. */
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #define _DEFAULT_SOURCE
 #ifdef __linux__
 #define _POSIX_C_SOURCE 200809L
@@ -38,6 +42,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -163,14 +168,138 @@ long os_no_memory(void)
     return -ENOMEM;
 }
 
+/* Synthetic negative error codes for getaddrinfo/getnameinfo failures
+ * that are not POSIX errno values. */
+enum {
+    DNS_HOST_NOT_FOUND = 1000001,
+    DNS_TRY_AGAIN = 1000002,
+    DNS_NO_RECOVERY = 1000003
+};
+
+static long dns_fail(int e)
+{
+#ifdef EAI_NODATA
+    if (e == EAI_NODATA) {
+        return -(long)DNS_HOST_NOT_FOUND;
+    }
+#endif
+    switch (e) {
+    case EAI_NONAME:
+        return -(long)DNS_HOST_NOT_FOUND;
+    case EAI_AGAIN:
+        return -(long)DNS_TRY_AGAIN;
+    case EAI_FAIL:
+        return -(long)DNS_NO_RECOVERY;
+    case EAI_MEMORY:
+        return -ENOMEM;
+    case EAI_SYSTEM:
+        return fail();
+    default:
+        return -EINVAL;
+    }
+}
+
 void os_error_message(long code, char *buf, size_t size)
 {
     /* strerror may use a static buffer. */
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
+    if (-code == DNS_HOST_NOT_FOUND) {
+        snprintf(buf, size, "Host not found");
+        return;
+    }
+    if (-code == DNS_TRY_AGAIN) {
+        snprintf(buf, size, "Temporary failure in name resolution");
+        return;
+    }
+    if (-code == DNS_NO_RECOVERY) {
+        snprintf(buf, size, "Non-recoverable failure in name resolution");
+        return;
+    }
     pthread_mutex_lock(&lock);
     snprintf(buf, size, "%s", strerror((int)-code));
     pthread_mutex_unlock(&lock);
+}
+
+int os_socket_error_kind(long code)
+{
+    switch (-code) {
+    case EINTR:
+        return MISER_SOCKET_ERROR_INTERRUPTED;
+    case EBADF:
+    case ENOTSOCK:
+        return MISER_SOCKET_ERROR_BAD_FILE_DESCRIPTOR;
+    case EPERM:
+    case EACCES:
+        return MISER_SOCKET_ERROR_OPERATION_NOT_PERMITTED;
+    case EINVAL:
+        return MISER_SOCKET_ERROR_INVALID_ARGUMENT;
+    case ENOMEM:
+        return MISER_SOCKET_ERROR_OUT_OF_MEMORY;
+    case ENOBUFS:
+        return MISER_SOCKET_ERROR_NO_BUFFERS;
+    case EPROTONOSUPPORT:
+    case EPROTOTYPE:
+    case ENOPROTOOPT:
+        return MISER_SOCKET_ERROR_PROTOCOL_NOT_SUPPORTED;
+    case EAFNOSUPPORT:
+#ifdef ESOCKTNOSUPPORT
+    case ESOCKTNOSUPPORT:
+#endif
+        return MISER_SOCKET_ERROR_SOCKET_TYPE_NOT_SUPPORTED;
+    case EOPNOTSUPP:
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    case ENOTSUP:
+#endif
+        return MISER_SOCKET_ERROR_OPERATION_NOT_SUPPORTED;
+    case EADDRINUSE:
+        return MISER_SOCKET_ERROR_ADDRESS_IN_USE;
+    case EADDRNOTAVAIL:
+        return MISER_SOCKET_ERROR_ADDRESS_NOT_AVAILABLE;
+    case ENETDOWN:
+        return MISER_SOCKET_ERROR_NETWORK_DOWN;
+    case ENETUNREACH:
+        return MISER_SOCKET_ERROR_NETWORK_UNREACHABLE;
+    case ENETRESET:
+        return MISER_SOCKET_ERROR_NETWORK_RESET;
+    case ECONNABORTED:
+    case EPIPE:
+        return MISER_SOCKET_ERROR_CONNECTION_ABORTED;
+    case ECONNRESET:
+        return MISER_SOCKET_ERROR_CONNECTION_RESET;
+#ifdef ESHUTDOWN
+    case ESHUTDOWN:
+        return MISER_SOCKET_ERROR_ALREADY_SHUTDOWN;
+#endif
+    case ETIMEDOUT:
+        return MISER_SOCKET_ERROR_TIMEOUT;
+    case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK:
+#endif
+        return MISER_SOCKET_ERROR_WOULD_BLOCK;
+    case ECONNREFUSED:
+        return MISER_SOCKET_ERROR_CONNECTION_REFUSED;
+#ifdef EHOSTDOWN
+    case EHOSTDOWN:
+        return MISER_SOCKET_ERROR_HOST_DOWN;
+#endif
+    case EHOSTUNREACH:
+        return MISER_SOCKET_ERROR_HOST_UNREACHABLE;
+    case ENOTCONN:
+        return MISER_SOCKET_ERROR_NOT_CONNECTED;
+    case EINPROGRESS:
+    case EALREADY:
+        return MISER_SOCKET_ERROR_IN_PROGRESS;
+    case DNS_HOST_NOT_FOUND:
+        return MISER_SOCKET_ERROR_HOST_NOT_FOUND;
+    case DNS_TRY_AGAIN:
+        return MISER_SOCKET_ERROR_TRY_AGAIN;
+    case DNS_NO_RECOVERY:
+        return MISER_SOCKET_ERROR_NO_RECOVERY;
+    default:
+        return MISER_SOCKET_ERROR_OTHER;
+    }
 }
 
 /* Descriptors. */
@@ -234,11 +363,8 @@ long os_write(long fd, const void *buf, size_t bytes)
     while (done < bytes) {
         ssize_t n = write((int)fd, at + done, bytes - done);
 
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
         if (n < 0) {
-            return fail();
+            return done > 0 ? (long)done : fail();
         }
         done += (size_t)n;
     }
@@ -821,22 +947,147 @@ long os_listen(long fd, int backlog)
     return listen((int)fd, backlog) == 0 ? 0 : fail();
 }
 
-long os_connect(long fd, const struct os_address *a)
+static long wait_connect(long fd, int64_t microseconds)
+{
+    int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
+
+    for (;;) {
+        int wait_ms;
+        struct pollfd pfd;
+        int r;
+
+        if (microseconds < 0) {
+            wait_ms = -1;
+        } else if (microseconds == 0) {
+            wait_ms = 0;
+        } else {
+            int64_t rem = deadline - os_real_time();
+
+            wait_ms = rem <= 0 ? 0
+                      : rem / 1000 >= INT_MAX ? INT_MAX : (int)((rem + 999) / 1000);
+        }
+        pfd.fd = (int)fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        r = poll(&pfd, 1, wait_ms);
+        if (r < 0) {
+            return fail();
+        }
+        if (r > 0) {
+            int so_err = 0;
+            socklen_t len = sizeof so_err;
+
+            if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0) {
+                return fail();
+            }
+            return so_err == 0 ? 0 : -(long)so_err;
+        }
+        if (microseconds == 0 || os_real_time() >= deadline) {
+            return -ETIMEDOUT;
+        }
+    }
+}
+
+long os_connect_timeout(long fd, const struct os_address *a, int64_t microseconds)
 {
     union address u;
-    socklen_t n = to_sockaddr(a, &u);
+    socklen_t n;
+    int flags, r;
+    long code;
 
-    return connect((int)fd, &u.sa, n) == 0 ? 0 : fail();
+    if (!a) {
+        return wait_connect(fd, microseconds);
+    }
+    n = to_sockaddr(a, &u);
+    if (microseconds < 0) {
+        return connect((int)fd, &u.sa, n) == 0 ? 0 : fail();
+    }
+    flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags < 0) {
+        return fail();
+    }
+    if (!(flags & O_NONBLOCK) && fcntl((int)fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return fail();
+    }
+    r = connect((int)fd, &u.sa, n);
+    if (r == 0) {
+        code = 0;
+    } else if (errno != EINPROGRESS && errno != EALREADY) {
+        code = fail();
+    } else {
+        code = wait_connect(fd, microseconds);
+    }
+    if (!(flags & O_NONBLOCK) && fcntl((int)fd, F_SETFL, flags) < 0 && code == 0) {
+        code = fail();
+    }
+    return code;
+}
+
+long os_connect(long fd, const struct os_address *a)
+{
+    return os_connect_timeout(fd, a, -1);
 }
 
 long os_accept(long fd)
 {
-    int s = accept((int)fd, 0, 0);
+    int s;
 
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    s = accept4((int)fd, 0, 0, SOCK_CLOEXEC);
+    if (s < 0) {
+        return fail();
+    }
+#else
+    s = accept((int)fd, 0, 0);
     if (s < 0) {
         return fail();
     }
     close_on_exec(s);
+#endif
+    return s;
+}
+
+long os_accept_nonblocking(long fd)
+{
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    int s, saved_errno = 0;
+
+    if (flags < 0) {
+        return fail();
+    }
+    if (!(flags & O_NONBLOCK) && fcntl((int)fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return fail();
+    }
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    s = accept4((int)fd, 0, 0, SOCK_CLOEXEC);
+    if (s < 0) {
+        saved_errno = errno;
+    }
+#else
+    /* Non-blocking accept returns immediately; serialize with fork() so the
+     * accepted descriptor cannot leak before FD_CLOEXEC is set. */
+    pthread_mutex_lock(&process_lock);
+    s = accept((int)fd, 0, 0);
+    if (s < 0) {
+        saved_errno = errno;
+    } else {
+        close_on_exec(s);
+    }
+    pthread_mutex_unlock(&process_lock);
+#endif
+    if (!(flags & O_NONBLOCK)) {
+        fcntl((int)fd, F_SETFL, flags);
+    }
+    if (s < 0) {
+        return -(long)saved_errno;
+    }
+    /* BSD/macOS inherit O_NONBLOCK on accepted sockets; ensure blocking mode. */
+    flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0 || ((flags & O_NONBLOCK) && fcntl(s, F_SETFL, flags & ~O_NONBLOCK) < 0)) {
+        saved_errno = errno;
+        close(s);
+        return -(long)saved_errno;
+    }
     return s;
 }
 
@@ -848,19 +1099,15 @@ long os_socket_address(long fd, int peer, struct os_address *a)
     if ((peer ? getpeername((int)fd, &u.sa, &n) : getsockname((int)fd, &u.sa, &n)) != 0) {
         return fail();
     }
-    from_sockaddr(&u, a);
-    return 0;
+    return from_sockaddr(&u, a) == 0 ? 0 : -EAFNOSUPPORT;
 }
 
 long os_send_to(long fd, const void *buf, size_t bytes, const struct os_address *to)
 {
     union address u;
-    socklen_t n = to_sockaddr(to, &u);
-    ssize_t sent;
+    socklen_t n = to ? to_sockaddr(to, &u) : 0;
+    ssize_t sent = to ? sendto((int)fd, buf, bytes, 0, &u.sa, n) : send((int)fd, buf, bytes, 0);
 
-    do {
-        sent = sendto((int)fd, buf, bytes, 0, &u.sa, n);
-    } while (sent < 0 && errno == EINTR);
     return sent < 0 ? fail() : (long)sent;
 }
 
@@ -873,7 +1120,9 @@ long os_receive_from(long fd, void *buf, size_t bytes, struct os_address *from)
     if (got < 0) {
         return fail();
     }
-    from_sockaddr(&u, from);
+    if (from_sockaddr(&u, from) != 0) {
+        return -EAFNOSUPPORT;
+    }
     return (long)got;
 }
 
@@ -889,19 +1138,30 @@ long os_lookup(const char *host, struct os_address **list, size_t *count)
     *list = 0;
     *count = 0;
     e = getaddrinfo(host, 0, &hints, &found);
-#ifdef EAI_NODATA
-    e = e == EAI_NODATA ? EAI_NONAME : e;
-#endif
     if (e) {
-        /* The resolver's own codes are not error numbers. */
-        return e == EAI_NONAME ? 0 : e == EAI_SYSTEM ? fail() : e == EAI_MEMORY ? -ENOMEM
-               : e == EAI_AGAIN ? -EAGAIN : -EINVAL;
+        return dns_fail(e);
     }
     if (collect_addresses(found, list, count) != 0) {
         status = -ENOMEM;
     }
     freeaddrinfo(found);
     return status;
+}
+
+long os_reverse_lookup(const struct os_address *a, char **name)
+{
+    union address u;
+    socklen_t n = to_sockaddr(a, &u);
+    char host[1025];
+    int e;
+
+    *name = 0;
+    e = getnameinfo(&u.sa, n, host, sizeof host, 0, 0, NI_NAMEREQD);
+    if (e) {
+        return dns_fail(e);
+    }
+    *name = strdup(host);
+    return *name ? 0 : -ENOMEM;
 }
 
 long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *ready)
@@ -924,21 +1184,144 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
     if (count < 0) {
         count = fail();
     }
+    for (i = 0; count > 0 && i < n; i++) {
+        if (p[i].revents & POLLNVAL) {
+            count = -EBADF;
+        }
+    }
     for (i = 0; i < n; i++) {
-        ready[i] = count > 0 && (p[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL));
+        ready[i] = count > 0 && (p[i].revents & (POLLIN | POLLHUP | POLLERR));
     }
     free(p);
     return count;
 }
 
-long os_socket_option(long fd, int option, int on)
+static int socket_option_ids(int option, int *level, int *name)
 {
-    int level = option == MISER_SOCKET_NODELAY ? IPPROTO_TCP : SOL_SOCKET;
-    int name = option == MISER_SOCKET_REUSE_ADDRESS ? SO_REUSEADDR
-               : option == MISER_SOCKET_NODELAY ? TCP_NODELAY
-               : option == MISER_SOCKET_KEEPALIVE ? SO_KEEPALIVE : SO_BROADCAST;
+    switch (option) {
+    case MISER_SOCKET_REUSE_ADDRESS:
+        *level = SOL_SOCKET;
+        *name = SO_REUSEADDR;
+        return 1;
+    case MISER_SOCKET_NODELAY:
+        *level = IPPROTO_TCP;
+        *name = TCP_NODELAY;
+        return 1;
+    case MISER_SOCKET_KEEPALIVE:
+        *level = SOL_SOCKET;
+        *name = SO_KEEPALIVE;
+        return 1;
+    case MISER_SOCKET_BROADCAST:
+        *level = SOL_SOCKET;
+        *name = SO_BROADCAST;
+        return 1;
+    case MISER_SOCKET_IPV6_ONLY:
+        *level = IPPROTO_IPV6;
+        *name = IPV6_V6ONLY;
+        return 1;
+    case MISER_SOCKET_RECEIVE_TIMEOUT:
+        *level = SOL_SOCKET;
+        *name = SO_RCVTIMEO;
+        return 1;
+    case MISER_SOCKET_SEND_TIMEOUT:
+        *level = SOL_SOCKET;
+        *name = SO_SNDTIMEO;
+        return 1;
+    case MISER_SOCKET_RECEIVE_BUFFER:
+        *level = SOL_SOCKET;
+        *name = SO_RCVBUF;
+        return 1;
+    case MISER_SOCKET_SEND_BUFFER:
+        *level = SOL_SOCKET;
+        *name = SO_SNDBUF;
+        return 1;
+    default:
+        return 0;
+    }
+}
 
-    return setsockopt((int)fd, level, name, &on, sizeof on) == 0 ? 0 : fail();
+long os_socket_option(long fd, int option, int64_t value)
+{
+    int level, name;
+
+    if (option == MISER_SOCKET_EXCLUSIVE_ADDRESS) {
+        int reuse = value != 0 ? 0 : 1;
+
+        return setsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) == 0 ? 0
+                                                                                        : fail();
+    }
+    if (!socket_option_ids(option, &level, &name)) {
+        return -EINVAL;
+    }
+    if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
+        struct timeval tv;
+        int64_t secs;
+
+        if (value < 0) {
+            return -EINVAL;
+        }
+        secs = value / 1000000;
+        if ((int64_t)(time_t)secs != secs) {
+            return -EINVAL;
+        }
+        tv.tv_sec = (time_t)secs;
+        tv.tv_usec = (suseconds_t)(value % 1000000);
+        return setsockopt((int)fd, level, name, &tv, sizeof tv) == 0 ? 0 : fail();
+    }
+    if (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER) {
+        int v;
+
+        if (value < 0 || value > INT_MAX) {
+            return -EINVAL;
+        }
+        v = (int)value;
+        return setsockopt((int)fd, level, name, &v, sizeof v) == 0 ? 0 : fail();
+    }
+    {
+        int on = value != 0 ? 1 : 0;
+
+        return setsockopt((int)fd, level, name, &on, sizeof on) == 0 ? 0 : fail();
+    }
+}
+
+long os_get_socket_option(long fd, int option, int64_t *value)
+{
+    int level, name;
+
+    if (option == MISER_SOCKET_EXCLUSIVE_ADDRESS) {
+        int v = 0;
+        socklen_t len = sizeof v;
+
+        if (getsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &v, &len) != 0) {
+            return fail();
+        }
+        *value = v ? 0 : 1;
+        return 0;
+    }
+    if (!socket_option_ids(option, &level, &name)) {
+        return -EINVAL;
+    }
+    if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
+        struct timeval tv;
+        socklen_t len = sizeof tv;
+
+        if (getsockopt((int)fd, level, name, &tv, &len) != 0) {
+            return fail();
+        }
+        *value = (int64_t)tv.tv_sec * 1000000 + (int64_t)tv.tv_usec;
+        return 0;
+    }
+    {
+        int v = 0;
+        socklen_t len = sizeof v;
+
+        if (getsockopt((int)fd, level, name, &v, &len) != 0) {
+            return fail();
+        }
+        *value = (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER)
+                     ? (int64_t)v : (v != 0 ? 1 : 0);
+        return 0;
+    }
 }
 
 long os_shutdown(long fd, int how)

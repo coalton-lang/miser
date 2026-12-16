@@ -471,19 +471,54 @@ int test_os_sockets(void)
     CHECK(memcmp(obj(obj(v)[1]) + 1, obj(here) + 1, 4) == 0);
     CHECK(is_type(P(MISER_PRIM_OS_LOOKUP, 1, S("localhost")), MISER_WIDETAG_SIMPLE_VECTOR));
     v = P(MISER_PRIM_OS_LOOKUP, 1, S("miser-no-such-host.invalid"));
-    CHECK(v == vm.nil || is_code(v));
+    CHECK(is_code(v));
+    v = P(MISER_PRIM_OS_SOCKET_ERROR_KIND, 1, v);
+    CHECK(v == FIX(MISER_SOCKET_ERROR_HOST_NOT_FOUND) ||
+          v == FIX(MISER_SOCKET_ERROR_TRY_AGAIN));
+    v = P(MISER_PRIM_OS_REVERSE_LOOKUP, 1, here);
+    CHECK(is_type(v, MISER_WIDETAG_STRING) || is_code(v));
+
+    /* Polling an empty descriptor vector succeeds without error. */
+    v = P(MISER_PRIM_OS_POLL, 2, alloc_object(&th, MISER_WIDETAG_SIMPLE_VECTOR, 0), FIX(0));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(v)[0]) == 0);
 
     server = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.nil);
     CHECK(P(MISER_PRIM_OS_SOCKET_OPTION, 3, server, FIX(MISER_SOCKET_REUSE_ADDRESS), vm.t) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_GET_SOCKET_OPTION, 2, server, FIX(MISER_SOCKET_REUSE_ADDRESS)) == FIX(1));
     CHECK(P(MISER_PRIM_OS_BIND, 3, server, here, FIX(0)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_LISTEN, 2, server, FIX(4)) == FIX(0));
+    /* Non-blocking accept with no pending client returns WOULD_BLOCK. */
+    v = P(MISER_PRIM_OS_ACCEPT_NONBLOCKING, 1, server);
+    CHECK(is_code(v));
+    CHECK(P(MISER_PRIM_OS_SOCKET_ERROR_KIND, 1, v) == FIX(MISER_SOCKET_ERROR_WOULD_BLOCK));
     client = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.nil);
-    CHECK(P(MISER_PRIM_OS_CONNECT, 3, client, here, port_of(server)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_CONNECT_TIMEOUT, 4, client, here, port_of(server), FIX(5000000)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_SOCKET_OPTION, 3, client, FIX(MISER_SOCKET_NODELAY), vm.t) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_GET_SOCKET_OPTION, 2, client, FIX(MISER_SOCKET_NODELAY)) == FIX(1));
+    CHECK(P(MISER_PRIM_OS_SOCKET_OPTION, 3, client, FIX(MISER_SOCKET_RECEIVE_TIMEOUT), FIX(250000)) ==
+          FIX(0));
+    v = P(MISER_PRIM_OS_GET_SOCKET_OPTION, 2, client, FIX(MISER_SOCKET_RECEIVE_TIMEOUT));
+    CHECK(is_fixnum(v) && fixnum_value(v) >= 250000);
+#ifdef _WIN32
+    /* 30 days in microseconds exceeds signed INT_MAX ms, but fits unsigned DWORD ms. */
+    CHECK(P(MISER_PRIM_OS_SOCKET_OPTION, 3, client, FIX(MISER_SOCKET_RECEIVE_TIMEOUT),
+            FIX(INT64_C(2592000000000))) == FIX(0));
+    v = P(MISER_PRIM_OS_GET_SOCKET_OPTION, 2, client, FIX(MISER_SOCKET_RECEIVE_TIMEOUT));
+    CHECK(is_fixnum(v) && fixnum_value(v) == INT64_C(2592000000000));
+    /* Exceeding UINT32_MAX ms is rejected rather than silently shortened. */
+    v = P(MISER_PRIM_OS_SOCKET_OPTION, 3, client, FIX(MISER_SOCKET_RECEIVE_TIMEOUT),
+          FIX(INT64_C(5000000000000)));
+    CHECK(is_code(v));
+    CHECK(P(MISER_PRIM_OS_SOCKET_ERROR_KIND, 1, v) == FIX(MISER_SOCKET_ERROR_INVALID_ARGUMENT));
+#endif
+    CHECK(P(MISER_PRIM_OS_SOCKET_OPTION, 3, client, FIX(MISER_SOCKET_RECEIVE_TIMEOUT), vm.nil) ==
+          FIX(0));
+    CHECK(P(MISER_PRIM_OS_GET_SOCKET_OPTION, 2, client, FIX(MISER_SOCKET_RECEIVE_TIMEOUT)) ==
+          FIX(0));
     obj(fds)[1] = server;
     v = P(MISER_PRIM_OS_POLL, 2, fds, FIX(5000000));
     CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == vm.t);
-    peer = P(MISER_PRIM_OS_ACCEPT, 1, server);
+    peer = P(MISER_PRIM_OS_ACCEPT_NONBLOCKING, 1, server);
     CHECK(is_fixnum(peer) && fixnum_value(peer) > 2);
     v = P(MISER_PRIM_OS_SOCKET_ADDRESS, 2, peer, vm.t);
     CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[2] == port_of(client));
@@ -492,6 +527,11 @@ int test_os_sockets(void)
     CHECK(strcmp(drain(peer), "hi") == 0);
     CHECK(P(MISER_PRIM_OS_CLOSE, 1, client) == FIX(0));
     CHECK(P(MISER_PRIM_OS_CLOSE, 1, server) == FIX(0));
+    /* Closed descriptor classifies as bad-file-descriptor. */
+    v = P(MISER_PRIM_OS_GET_SOCKET_OPTION, 2, client, FIX(MISER_SOCKET_NODELAY));
+    CHECK(is_code(v));
+    CHECK(P(MISER_PRIM_OS_SOCKET_ERROR_KIND, 1, v) ==
+          FIX(MISER_SOCKET_ERROR_BAD_FILE_DESCRIPTOR));
 
     server = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.t);
     CHECK(P(MISER_PRIM_OS_BIND, 3, server, here, FIX(0)) == FIX(0));
@@ -504,6 +544,12 @@ int test_os_sockets(void)
     v = P(MISER_PRIM_OS_RECEIVE_FROM, 4, server, buffer, FIX(0), FIX(16));
     CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(2));
     CHECK(memcmp(obj(buffer) + 1, "yo", 2) == 0 && obj(v)[3] == port_of(client));
+    /* Connected UDP send with NIL destination. */
+    CHECK(P(MISER_PRIM_OS_CONNECT, 3, client, here, port_of(server)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_SEND_TO, 6, client, S("ok"), FIX(0), FIX(2), vm.nil, vm.nil) == FIX(2));
+    v = P(MISER_PRIM_OS_RECEIVE_FROM, 4, server, buffer, FIX(0), FIX(16));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(2));
+    CHECK(memcmp(obj(buffer) + 1, "ok", 2) == 0);
     CHECK(P(MISER_PRIM_OS_CLOSE, 1, client) == FIX(0));
     CHECK(P(MISER_PRIM_OS_CLOSE, 1, server) == FIX(0));
     test_vm_free(&th);

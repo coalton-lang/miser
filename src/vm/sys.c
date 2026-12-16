@@ -31,14 +31,19 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_KILL:
     case MISER_PRIM_OS_LISTEN:
     case MISER_PRIM_OS_SHUTDOWN:
+    case MISER_PRIM_OS_GET_SOCKET_OPTION:
         return "ff";
     case MISER_PRIM_OS_BIND:
     case MISER_PRIM_OS_CONNECT:
         return "faf";
+    case MISER_PRIM_OS_CONNECT_TIMEOUT:
+        return "f...";
     case MISER_PRIM_OS_SEND_TO:
-        return "f...af";
+        return "f.....";
     case MISER_PRIM_OS_RECEIVE_FROM:
         return "f...";
+    case MISER_PRIM_OS_REVERSE_LOOKUP:
+        return "a";
     case MISER_PRIM_OS_SOCKET_OPTION:
         return "ff.";
     case MISER_PRIM_OS_POLL:
@@ -63,10 +68,12 @@ static const char *signature(unsigned prim)
         return "n";
     case MISER_PRIM_OS_CLOSE:
     case MISER_PRIM_OS_ACCEPT:
+    case MISER_PRIM_OS_ACCEPT_NONBLOCKING:
     case MISER_PRIM_OS_FILE_SIZE:
     case MISER_PRIM_OS_TERMINAL_P:
     case MISER_PRIM_OS_SLEEP:
     case MISER_PRIM_OS_ERROR_MESSAGE:
+    case MISER_PRIM_OS_SOCKET_ERROR_KIND:
     case MISER_PRIM_OS_LOCAL_TIME_ZONE:
         return "f";
     case MISER_PRIM_OS_UNIVERSAL_TIME:
@@ -316,6 +323,7 @@ static int address_result(struct thread *th, const struct os_address *a, long co
 static int datagram(struct thread *th, unsigned prim, value *args, value *result)
 {
     int sending = prim == MISER_PRIM_OS_SEND_TO;
+    int has_dest = 0;
     struct os_address a;
     unsigned char *bytes;
     size_t length;
@@ -326,19 +334,29 @@ static int datagram(struct thread *th, unsigned prim, value *args, value *result
     if (status != PRIM_OK) {
         return status;
     }
-    if (sending && !address_of(args[4], args[5], &a)) {
-        *result = make_fixnum(os_invalid());
-        return PRIM_OK;
+    if (sending && (args[4] != vm.nil || args[5] != vm.nil)) {
+        if (!is_type(args[4], MISER_WIDETAG_U8_VECTOR) ||
+            (header_info(obj(args[4])[0]) != 4 && header_info(obj(args[4])[0]) != 16)) {
+            return prim_type_error(th, args[4], MISER_CLASS_U8_VECTOR);
+        }
+        if (!is_fixnum(args[5])) {
+            return prim_type_error(th, args[5], MISER_CLASS_FIXNUM);
+        }
+        if (!address_of(args[4], args[5], &a)) {
+            *result = make_fixnum(os_invalid());
+            return PRIM_OK;
+        }
+        has_dest = 1;
     }
     status = enter_safe_holding(th, holder);
     if (status != PRIM_OK) {
         return status;
     }
-    n = sending ? os_send_to(small(args[0]), bytes, length, &a)
+    n = sending ? os_send_to(small(args[0]), bytes, length, has_dest ? &a : 0)
                 : os_receive_from(small(args[0]), bytes, length, &a);
     leave_safe_holding(th);
     if (sending) {
-        *result = make_fixnum(n);
+        *result = n < 0 && os_error_kind(n) == OS_ERROR_INTERRUPTED ? vm.nil : make_fixnum(n);
         return PRIM_OK;
     }
     if (n < 0) {
@@ -777,13 +795,45 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         }
         *result = make_fixnum(code);
         break;
+    case MISER_PRIM_OS_CONNECT_TIMEOUT: {
+        int resume = args[1] == vm.nil;
+
+        if (args[3] != vm.nil && (!is_fixnum(args[3]) || fixnum_value(args[3]) < 0)) {
+            status = prim_type_error(th, args[3], MISER_CLASS_FIXNUM);
+            break;
+        }
+        if (!resume) {
+            if (!is_type(args[1], MISER_WIDETAG_U8_VECTOR) ||
+                (header_info(obj(args[1])[0]) != 4 && header_info(obj(args[1])[0]) != 16)) {
+                status = prim_type_error(th, args[1], MISER_CLASS_U8_VECTOR);
+                break;
+            }
+            if (!is_fixnum(args[2])) {
+                status = prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
+                break;
+            }
+            if (!address_of(args[1], args[2], &address)) {
+                *result = make_fixnum(os_invalid());
+                break;
+            }
+        }
+        enter_safe(th);
+        code = os_connect_timeout(small(args[0]), resume ? 0 : &address,
+                                  args[3] == vm.nil ? -1 : fixnum_value(args[3]));
+        leave_safe(th);
+        *result = code < 0 && os_error_kind(code) == OS_ERROR_INTERRUPTED ? vm.nil
+                                                                          : make_fixnum(code);
+        break;
+    }
     case MISER_PRIM_OS_LISTEN:
         n = fixnum_value(args[1]);
         *result = make_fixnum(os_listen(small(args[0]), n < 0 ? 0 : n > 4096 ? 4096 : (int)n));
         break;
     case MISER_PRIM_OS_ACCEPT:
+    case MISER_PRIM_OS_ACCEPT_NONBLOCKING:
         enter_safe(th);
-        code = os_accept(small(args[0]));
+        code = prim == MISER_PRIM_OS_ACCEPT ? os_accept(small(args[0]))
+                                            : os_accept_nonblocking(small(args[0]));
         leave_safe(th);
         *result = code < 0 && os_error_kind(code) == OS_ERROR_INTERRUPTED ? vm.nil
                                                                           : make_fixnum(code);
@@ -802,18 +852,56 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_OS_LOOKUP:
         status = lookup(th, path, result);
         break;
+    case MISER_PRIM_OS_REVERSE_LOOKUP:
+        address_of(args[0], make_fixnum(0), &address);
+        enter_safe(th);
+        code = os_reverse_lookup(&address, &text);
+        leave_safe(th);
+        if (code < 0) {
+            *result = make_fixnum(code);
+        } else {
+            status = string_result(th, text, result);
+        }
+        break;
     case MISER_PRIM_OS_POLL:
         status = wait_for_input(th, args, result);
         break;
     case MISER_PRIM_OS_SOCKET_OPTION:
         n = fixnum_value(args[1]);
-        *result = make_fixnum(n >= MISER_SOCKET_REUSE_ADDRESS && n <= MISER_SOCKET_BROADCAST
-                                  ? os_socket_option(small(args[0]), (int)n, args[2] != vm.nil)
-                                  : os_invalid());
+        if ((n >= MISER_SOCKET_REUSE_ADDRESS && n <= MISER_SOCKET_IPV6_ONLY) ||
+            n == MISER_SOCKET_EXCLUSIVE_ADDRESS) {
+            *result = make_fixnum(os_socket_option(small(args[0]), (int)n, args[2] != vm.nil));
+        } else if (n >= MISER_SOCKET_RECEIVE_TIMEOUT && n <= MISER_SOCKET_SEND_BUFFER) {
+            if (args[2] == vm.nil &&
+                (n == MISER_SOCKET_RECEIVE_TIMEOUT || n == MISER_SOCKET_SEND_TIMEOUT)) {
+                *result = make_fixnum(os_socket_option(small(args[0]), (int)n, 0));
+            } else if (!is_fixnum(args[2]) || fixnum_value(args[2]) < 0) {
+                status = prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
+            } else {
+                *result = make_fixnum(os_socket_option(small(args[0]), (int)n, fixnum_value(args[2])));
+            }
+        } else {
+            *result = make_fixnum(os_invalid());
+        }
         break;
+    case MISER_PRIM_OS_GET_SOCKET_OPTION: {
+        int64_t val = 0;
+
+        n = fixnum_value(args[1]);
+        if (n >= MISER_SOCKET_REUSE_ADDRESS && n <= MISER_SOCKET_EXCLUSIVE_ADDRESS) {
+            code = os_get_socket_option(small(args[0]), (int)n, &val);
+            *result = make_fixnum(code < 0 ? code : val);
+        } else {
+            *result = make_fixnum(os_invalid());
+        }
+        break;
+    }
     case MISER_PRIM_OS_SHUTDOWN:
         n = fixnum_value(args[1]);
         *result = make_fixnum(n >= 0 && n <= 2 ? os_shutdown(small(args[0]), (int)n) : os_invalid());
+        break;
+    case MISER_PRIM_OS_SOCKET_ERROR_KIND:
+        *result = make_fixnum(os_socket_error_kind((long)fixnum_value(args[0])));
         break;
     case MISER_PRIM_OS_LOCAL_TIME_ZONE: {
         int64_t west = 0;
