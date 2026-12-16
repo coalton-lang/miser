@@ -127,3 +127,152 @@
                         (declare (inline inner))
                         (inner x))))))
     (check (equal '(6 (5)) (funcall caller 5)))))
+
+(defun %with-live-frame (x function)
+  (declare (optimize (debug 3)) (type integer x))
+  (let ((read-x (lambda () x)))
+    (call-with-debugging-environment
+     (lambda () (funcall function (first (compute-backtrace)))) :skip 0)
+    (funcall read-x)))
+
+(deftest evaluating-in-frame
+  (let ((saved nil))
+    (check (= 8 (%with-live-frame
+                 7 (lambda (frame)
+                     (setq saved frame)
+                     (check (frame-restartable-p frame))
+                     (check (equal '(7 8) (multiple-value-list
+                                           (eval-in-frame '(values x (incf x)) frame))))
+                     (check (typep (nth-value 1 (ignore-errors (eval-in-frame '(setq x nil) frame)))
+                                   'type-error))))))
+    (check (not (frame-restartable-p saved)))
+    (check (typep (nth-value 1 (ignore-errors (restart-frame saved))) 'control-error))
+    (check (typep (nth-value 1 (ignore-errors (eval-in-frame 'x saved))) 'control-error))))
+
+(deftest frame-function-types
+  (declare (optimize (debug 3)))
+  (let ((f #'1+)
+        (g nil))
+    (declare (type (function (integer) integer) f)
+             (type (or null (function (integer) integer)) g))
+    (call-with-debugging-environment
+     (lambda ()
+       (let ((frame (first (compute-backtrace))))
+         (eval-in-frame '(setq f #'1- g f) frame)
+         (check (handler-case (progn (eval-in-frame '(setq g 42) frame) nil)
+                  (type-error (condition) (eql 42 (type-error-datum condition)))))))
+     :skip 0)
+    (check (= 5 (funcall f 6)))
+    (check (= 7 (funcall g 8)))))
+
+(defvar *events* nil)
+
+(defun %transfer (x function)
+  (declare (optimize (debug 3)))
+  (unwind-protect
+       (let ((x (1+ x)))
+         (call-with-debugging-environment
+          (lambda () (funcall function (first (compute-backtrace)))) :skip 0)
+         x)
+    (push 'cleanup *events*)))
+
+(deftest returning-from-frame
+  (let ((*events* '()))
+    (check (equal '(4 5) (multiple-value-list
+                          (%transfer 3 (lambda (frame)
+                                         (return-from-frame frame '(values x (1+ x))))))))
+    (check (equal '(cleanup) *events*))))
+
+(deftest restarting-frame
+  (let ((*events* '())
+        (original #'%transfer))
+    (unwind-protect
+         (check (= 7 (%transfer
+                      7 (lambda (frame)
+                          (setf (fdefinition '%transfer)
+                                (lambda (x function)
+                                  (declare (ignore function))
+                                  (push 'retry *events*)
+                                  x))
+                          (restart-frame frame)))))
+      (setf (fdefinition '%transfer) original))
+    (check (equal '(retry cleanup) *events*))))
+
+(defun %squared (x)
+  (declare (optimize (debug 3)))
+  (values (* x x) x))
+
+(deftest function-breakpoints
+  (let* ((events '())
+         (point (set-breakpoint '%squared
+                                :test (lambda (frame) (evenp (car (frame-arguments frame)))))))
+    (unwind-protect
+         (handler-bind
+             ((debug-stop
+                (lambda (condition)
+                  (let ((frame (first (compute-backtrace))))
+                    (check (eq '%squared (frame-name frame)))
+                    (push (debug-stop-reason condition) events)
+                    (when (eq (debug-stop-reason condition) ':entry)
+                      (check (eq point (debug-stop-breakpoint condition)))
+                      (break-on-return frame)))
+                  (continue))))
+           (check (= 9 (%squared 3)))
+           (check (equal '(16 4) (multiple-value-list (%squared 4)))))
+      (clear-breakpoint point))
+    (check (not (member point (list-breakpoints))))
+    (check (equal '(:return :entry) events))))
+
+(deftest expression-breakpoints
+  (let* ((offset (nth-value 1 (frame-source-location (%inspect-site 3))))
+         (point (set-breakpoint #'%inspect-site :position offset))
+         (stops 0)
+         (miser-ext:*invoke-debugger-hook*
+           (lambda (condition hook)
+             (declare (ignore hook))
+             (check (eq condition *current-condition*))
+             (check (eq ':expression (debug-stop-reason condition)))
+             (call-with-debugging-environment
+              (lambda ()
+                (let ((frame (first (compute-backtrace))))
+                  (incf stops)
+                  (check (eq '%inspect-site (frame-name frame)))
+                  (check (= 6 (eval-in-frame 'x frame))))
+                (continue))))))
+    (unwind-protect (%inspect-site 3)
+      (clear-breakpoint point))
+    (check (= 1 stops))))
+
+(deftest stepping
+  (let ((events '()))
+    (handler-bind
+        ((debug-stop
+           (lambda (condition)
+             (declare (ignore condition))
+             (let ((frame (first (compute-backtrace))))
+               (push (frame-operator frame) events)
+               (case (length events)
+                 ((1 2) (invoke-restart 'step-into))
+                 ((3) (invoke-restart 'step-out))
+                 ((4) (invoke-restart 'step-next))
+                 (otherwise (continue)))))))
+      (check (equal '(5 6)
+                    (multiple-value-list
+                     (eval '(step (progn (%squared 2) (+ 1 (%squared 3)) (values 5 6))))))))
+    (check (equal '(progn %squared values + values) (reverse events)))))
+
+(deftest stepping-through-returns
+  ;; The outer call starts immediately after its argument returns, with no
+  ;; expression event in the caller between the two invocations.
+  (let ((calls '()))
+    (handler-bind
+        ((debug-stop
+           (lambda (condition)
+             (let ((frame (first (compute-backtrace))))
+               (when (and (eq ':return (debug-stop-reason condition))
+                          (eq '%squared (frame-name frame)))
+                 (push (frame-arguments frame) calls))
+               (step-into frame)
+               (continue)))))
+      (check (= 81 (eval '(step (%squared (%squared 3)))))))
+    (check (equal '((9) (3)) calls))))

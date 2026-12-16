@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/compiler/codegen
   (:use #:cl #:miser-internal/compiler/ir)
+  (:import-from #:miser-internal/compiler/convert #:runtime-check-type)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
                     (#:regalloc #:miser-internal/compiler/regalloc)
                     (#:assemble #:miser-internal/compiler/assemble)
@@ -193,6 +194,14 @@ only expression evaluated before the instruction reads the register."
 
 ;;;; Nodes
 
+(defun %debug-event (register)
+  "Notify the debugger of an entry or expression, or with NIL, a return."
+  (let ((area (%area 1 3)))
+    (cond (register (%emit ':lda register))
+          (t (%emit ':lda-nil)))
+    (%emit ':sta (first (regalloc:area-slots area)))
+    (%emit ':call-global (%constant 'prim:%debug-event) area)))
+
 (defun %debug-tag (constructor)
   "Call CONSTRUCTOR with the value in acc and establish a catch for its
 result. The normal unwinder removes the tag on every nonlocal exit."
@@ -200,8 +209,14 @@ result. The normal unwinder removes the tag on every nonlocal exit."
         (landing (%label)))
     (%emit ':sta (first (regalloc:area-slots area)))
     (%emit ':call-global (%constant constructor) area)
-    (%emit ':catch (%acc-register) landing)
-    (push (list ':catch) (fstate-contours *fs*))
+    (let ((tag (%acc-register)))
+      (%emit ':catch tag landing)
+      (push (list ':catch) (fstate-contours *fs*))
+      (when (eq constructor 'prim:%debug-activation)
+        (%emit ':lda-special (%constant 'prim:*debug-activations*))
+        (%emit ':cons tag)
+        (%emit ':bind (%constant 'prim:*debug-activations*)))
+      (%debug-event tag))
     landing))
 
 (defun %end-debug-tag (landing)
@@ -214,7 +229,8 @@ result. The normal unwinder removes the tag on every nonlocal exit."
 The innermost tag identifies the executing expression, including after
 return from a nested argument expression."
   (destructuring-bind (position operator &rest vars) site
-    (%load-constant (list position operator (mapcar 'var-name vars)))
+    (%load-constant (list 'prim:%debug-site position operator (mapcar 'var-name vars)
+                          (mapcar (lambda (var) (runtime-check-type (var-type var))) vars)))
     (let ((descriptor (%acc-register))
           (cells '()))
       (dolist (var vars)
@@ -1487,8 +1503,15 @@ special bindings made."
     (multiple-value-bind (specials parameter-count activation) (%prologue node)
       (%gen-body-with-bindings specials (lambda-node-body node) (if activation ':mv ':tail))
       (when activation
+        (%call-preserving ':mv (lambda () (%debug-event nil)))
+        (%emit ':unbind 1)
+        (%emit ':uncatch)
+        (%emit ':return-mv)
+        ;; A debugger transfer carries a thunk. Run it only after THROW
+        ;; has unwound all the callee's bindings, catches and cleanups.
         (%end-debug-tag activation)
-        (%emit ':return-mv))
+        (let ((thunk (%acc-register)))
+          (%emit-call ':tail ':call ':tail-call thunk (%area 0 3))))
       (multiple-value-bind (code frame-size)
           (regalloc:allocate-registers (reverse (fstate-code *fs*)) (fstate-vregs *fs*)
                                        parameter-count)
