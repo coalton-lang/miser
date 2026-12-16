@@ -96,7 +96,7 @@ SAVE-THE-WORLD does, stripped as PLAN says."
              name))
     (when others
       (error 'world-save-error
-             :format-control "The world ~A cannot be saved while other threads run: ~{~S~^, ~}"
+             :format-control "The world ~A cannot be saved while other threads run: ~S"
              :format-arguments (list name others)))
     (check-plan plan)
     (%call-hooks save-hooks)
@@ -233,7 +233,7 @@ a world, is damaged, or was built for another VM. Otherwise call
       (error 'type-error :datum arguments :expected-type '(vector string)))
     (when others
       (error 'world-run-error
-             :format-control "The world ~A cannot be run while other threads run: ~{~S~^, ~}"
+             :format-control "The world ~A cannot be run while other threads run: ~S"
              :format-arguments (list name others)))
     (let ((problem (%primitive 'run-world name arguments control-stack-size nil)))
       (when problem

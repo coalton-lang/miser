@@ -42,8 +42,8 @@ program is never written into."))
 (defvar *runtime* nil
   "The native namestring of the VM executable that WRITE-PROGRAM copies.")
 
-(defun %fail (control &rest arguments)
-  (error "The VM ~A ~?" *runtime* control arguments))
+(defun %fail (message)
+  (error "The VM ~A ~A" *runtime* message))
 
 ;;;; Bytes
 

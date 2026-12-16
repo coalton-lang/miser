@@ -126,7 +126,8 @@ strings CAPTURES in order, and the captures left over."
               (cond ((stringp piece) (write-string piece out))
                     (t (let ((capture (pop captures)))
                          (cond ((stringp capture) (write-string capture out))
-                               ((consp capture) (format out "~{~A~}" capture))))))))
+                               ((consp capture)
+                                (dolist (part capture) (princ part out)))))))))
           captures))
 
 (defun %flip (component flip)

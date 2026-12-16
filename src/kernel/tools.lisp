@@ -222,25 +222,28 @@ recently traced first.")
   "True while a traced call is printed, so that the functions that print do
 not print their own calls.")
 
-(defun %print-trace (depth control &rest arguments)
-  "Print to *TRACE-OUTPUT* a line for a traced call at DEPTH: FORMAT's CONTROL
-with ARGUMENTS."
+(defun %print-trace (depth call &optional (results nil returned-p))
+  "Print a traced CALL at DEPTH, or its name and RESULTS on return."
   (let ((*trace-printing* t)
         (stream *trace-output*))
     (fresh-line stream)
     (dotimes (i (min depth 20))
       (write-string "  " stream))
-    (format stream "~D: " depth)
-    (apply 'format stream control arguments)
+    (format stream "~D: ~S" depth call)
+    (when returned-p
+      (write-string " returned" stream)
+      (dolist (value results)
+        (write-char #\Space stream)
+        (prin1 value stream)))
     (terpri stream)))
 
 (defun %call-traced (name definition arguments)
   (cond (*trace-printing* (apply definition arguments))
         (t (let ((depth *trace-depth*))
-             (%print-trace depth "~S" (cons name arguments))
+             (%print-trace depth (cons name arguments))
              (let ((values (let ((*trace-depth* (+ depth 1)))
                              (multiple-value-list (apply definition arguments)))))
-               (%print-trace depth "~S returned~{ ~S~}" name values)
+               (%print-trace depth name values)
                (values-list values))))))
 
 (defun %traced-names ()
@@ -300,13 +303,14 @@ allocated to *TRACE-OUTPUT*, and return its values."
            (run (- (get-internal-run-time) run))
            (real (- (get-internal-real-time) real))
            (after (%primitive 'heap-statistics))
+           (collections (- (svref after 3) (svref before 3)))
            (unit (float internal-time-units-per-second 1d0)))
       (format *trace-output*
-              "~&Evaluation took:~%  ~,6F seconds of real time~%  ~,6F seconds of run time~%  ~,6F seconds of GC~%  ~D bytes allocated~%  ~D GC~:P~%"
+              "~&Evaluation took:~%  ~,6F seconds of real time~%  ~,6F seconds of run time~%  ~,6F seconds of GC~%  ~D bytes allocated~%  ~D GC~A~%"
               (/ real unit) (/ run unit)
               (/ (- (svref after 4) (svref before 4)) unit)
               (- (svref after 1) (svref before 1))
-              (- (svref after 3) (svref before 3)))
+              collections (if (= collections 1) "" "s"))
       (values-list values))))
 
 (defun room (&optional (x ':default))
@@ -317,8 +321,8 @@ that has been allocated and the time spent collecting garbage."
     (format t "~&~D bytes were live after the last GC, and ~D bytes have been allocated since.~%The heap holds ~D bytes.~%"
             (svref statistics 2) (svref statistics 0) (svref statistics 5))
     (when x
-      (format t "~D bytes have been allocated in all, and ~D GC~:P took ~,3F seconds.~%"
-              (svref statistics 1) (svref statistics 3)
+      (format t "~D bytes have been allocated in all, and ~D GC~A took ~,3F seconds.~%"
+              (svref statistics 1) (svref statistics 3) (if (= (svref statistics 3) 1) "" "s")
               (/ (svref statistics 4) (float internal-time-units-per-second 1d0))))
     (values)))
 

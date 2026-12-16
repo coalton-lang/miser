@@ -95,7 +95,7 @@ for no reason."
 
 (defun %print-thread (thread stream)
   (print-unreadable-object (thread stream :type t :identity t)
-    (format stream "~S ~(~A~)" (thread-name thread) (thread-state thread))))
+    (format stream "~S ~A" (thread-name thread) (string-downcase (thread-state thread)))))
 
 (defvar *main-thread* (%make-thread "main thread" (%primitive 'current-thread) t)
   "The thread that started the program.")
@@ -116,8 +116,8 @@ for no reason."
 (define-condition join-thread-error (thread-error)
   ((problem :initarg :problem :reader join-thread-problem))
   (:report (lambda (condition stream)
-             (format stream "Joining ~S failed: ~(~A~)." (thread-error-thread condition)
-                     (join-thread-problem condition))))
+             (format stream "Joining ~S failed: ~A." (thread-error-thread condition)
+                     (string-downcase (join-thread-problem condition)))))
   (:documentation "Signaled when a thread cannot be joined, with a problem of
 :TIMEOUT, :ABORT, or :SELF-JOIN."))
 
