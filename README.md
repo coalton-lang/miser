@@ -42,9 +42,13 @@ of three runs. Bold numbers mark the lowest values.
 Download the zip for your system from the
 [releases](https://github.com/coalton-lang/miser/releases), unpack it, and put
 its `miser` directory on your `PATH`. Each zip's `README.md` says how to run
-an unsigned download on macOS and Windows. On Linux, `linux-x86_64` and
-`linux-arm64` need glibc 2.17 or later; the `-musl` zips are static and run on
-any distribution. To build from source, see [Building](#building).
+an unsigned download on macOS and Windows. Choose `x64` or `arm64` for
+your processor. On Linux, the `-glibc` zips need glibc 2.17 or later;
+the `-musl` zips are static and run on any distribution.
+On Windows, the `-static` zips link the C runtime statically.
+The smaller `-ucrt` zips use the Universal CRT supplied with Windows 10 and
+later and Windows Server 2016 and later. Neither Windows variant needs a
+separate Visual C++ Redistributable. To build from source, see [Building](#building).
 
 ## Using Miser
 

@@ -62,7 +62,7 @@ case "${1-}" in
         ;;
     cross)
         case "$2" in
-            Linux) host=linux-x86-64 ;;
+            Linux) host=linux-x64-glibc ;;
             macOS) host=macos-arm64 ;;
             Windows) host=windows-x64-static ;;
             *) echo "check-executables: unknown host $2" >&2; exit 1 ;;

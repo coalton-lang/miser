@@ -11,15 +11,12 @@
 #       tools/libraries.lisp asdf), make build/miser-PLATFORM-ASSET-VERSION.zip
 #       of the directory miser/: the miser executable, README.md, LICENSE,
 #       the on-demand modules, including ASDF and its license,
-#       and toolkit/, which holds the bare VM and the world as cl.mir. PLATFORM is linux-x86_64,
-#       linux-arm64, whose VM is linked against glibc, linux-x86_64-musl,
-#       linux-arm64-musl, whose VM is linked statically against musl,
-#       macos-arm64, windows-x86_64, or windows-arm64. VERSION is the version
-#       that the VM and the world were built with, MISER_VERSION, which
-#       README.md names, such as 0.1.0, or dev+1a2b3c4 for a build that is not
-#       a release, and ASSET-VERSION, which ends the zip's name, is the
-#       release's tag, such as v0.1.0, or else a name for the build, such as
-#       dev-1a2b3c4.
+#       and toolkit/, which holds the bare VM and the world as cl.mir.
+#       PLATFORM is linux-ARCH-glibc, linux-ARCH-musl, windows-ARCH-static,
+#       windows-ARCH-ucrt (ARCH is x64 or arm64), or macos-arm64.
+#       VERSION is the MISER_VERSION used to build the VM and world, such
+#       as 0.1.0 or dev+1a2b3c4. ASSET-VERSION ends the zip's name and is
+#       the release tag (v0.1.0) or the build name (dev-1a2b3c4).
 #   sh tools/release.sh check ZIP VERSION
 #       Unpack ZIP into build/check/ and check what it holds: run miser and the
 #       bare VM, which must both report VERSION, load ASDF with
@@ -38,7 +35,8 @@ case "$(uname -s)" in
     *) host=unknown exe= ;;
 esac
 
-platforms="linux-x86_64 linux-x86_64-musl linux-arm64 linux-arm64-musl macos-arm64 windows-x86_64 windows-arm64"
+platforms="linux-x64-glibc linux-x64-musl linux-arm64-glibc linux-arm64-musl macos-arm64 \
+windows-x64-static windows-x64-ucrt windows-arm64-static windows-arm64-ucrt"
 
 die() {
     echo "release: $*" >&2
@@ -124,7 +122,7 @@ EOF
 }
 readme() {
     # readme SYSTEM VERSION LIBC: the release's README.md, from
-    # tools/release-readme.md, for SYSTEM, and on Linux for LIBC, glibc or musl.
+    # tools/release-readme.md, for SYSTEM and its choice of C runtime.
     case "$1" in
         linux) name=Linux ;;
         macos) name=macOS ;;
@@ -221,7 +219,9 @@ package() {
     fi
     case "$platform" in
         linux-*-musl) libc=musl ;;
-        linux-*) libc=glibc ;;
+        linux-*-glibc) libc=glibc ;;
+        windows-*-ucrt) libc=ucrt ;;
+        windows-*-static) libc=static-crt ;;
         *) libc= ;;
     esac
     readme "$system" "$2" "$libc" > "$directory/README.md"
@@ -339,10 +339,11 @@ notes() {
 
 |         | x64 | ARM64 |
 | ---     | --- | ---   |
-| Linux (glibc 2.17 or later) | [.zip]($url/miser-linux-x86_64-$3.zip) | [.zip]($url/miser-linux-arm64-$3.zip) |
-| Linux (static, any distribution) | [.zip]($url/miser-linux-x86_64-musl-$3.zip) | [.zip]($url/miser-linux-arm64-musl-$3.zip) |
+| Linux (glibc 2.17 or later) | [.zip]($url/miser-linux-x64-glibc-$3.zip) | [.zip]($url/miser-linux-arm64-glibc-$3.zip) |
+| Linux (static musl) | [.zip]($url/miser-linux-x64-musl-$3.zip) | [.zip]($url/miser-linux-arm64-musl-$3.zip) |
 | macOS   | — | [.zip]($url/miser-macos-arm64-$3.zip) |
-| Windows | [.zip]($url/miser-windows-x86_64-$3.zip) | [.zip]($url/miser-windows-arm64-$3.zip) |
+| Windows (static CRT) | [.zip]($url/miser-windows-x64-static-$3.zip) | [.zip]($url/miser-windows-arm64-static-$3.zip) |
+| Windows (system UCRT) | [.zip]($url/miser-windows-x64-ucrt-$3.zip) | [.zip]($url/miser-windows-arm64-ucrt-$3.zip) |
 
 ## Release notes
 
