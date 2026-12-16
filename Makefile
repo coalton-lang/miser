@@ -146,7 +146,8 @@ endif
 # The miser executable: the bare VM with the release world in it, as its
 # default world, written as SAVE-EXECUTABLE writes an executable, plus the
 # on-demand modules in build/modules/.
-MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape build/modules/miser-ffi.tape
+SOCKET_SRC := src/ext/miser-socket.lisp src/sockets/conditions.lisp src/sockets/addresses.lisp src/sockets/sockets.lisp
+MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape build/modules/miser-ffi.tape build/modules/miser-socket.tape
 
 release: build/miser $(MODULES)
 
@@ -161,6 +162,9 @@ build/modules/miser-thread.tape: build/miser-vm build/miser.mir src/ext/miser-th
 
 build/modules/miser-ffi.tape: build/miser-vm build/miser.mir src/ext/miser-ffi.lisp src/ext/ffi.lisp tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-ffi.lisp src/ext/ffi.lisp
+
+build/modules/miser-socket.tape: build/miser-vm build/miser.mir $(SOCKET_SRC) tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ $(SOCKET_SRC)
 
 # The same original Lisp workloads, with reading and compilation untimed.
 bench-lisp: release
@@ -210,7 +214,7 @@ self-host: build/miser-vm
 # needs, into build/libraries/, and load them on the VM through ASDF; select
 # systems with SYSTEMS="alexandria cl-ppcre". Then check UIOP's interface
 # to the system.
-test-libraries: build/miser
+test-libraries: release
 	$(SBCL) --script tools/libraries.lisp
 	./build/miser tools/libraries.lisp $(SYSTEMS)
 	./build/miser tools/uiop-check.lisp

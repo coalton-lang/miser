@@ -205,6 +205,14 @@ package() {
         cat build/package/ffi.log >&2
         die "cannot compile MISER-FFI"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-socket.tape" \
+           src/ext/miser-socket.lisp src/sockets/conditions.lisp \
+           src/sockets/addresses.lisp src/sockets/sockets.lisp \
+           > build/package/socket.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-socket.tape" ]; then
+        cat build/package/socket.log >&2
+        die "cannot compile MISER-SOCKET"
+    fi
     case "$platform" in
         linux-*-musl) libc=musl ;;
         linux-*) libc=glibc ;;
@@ -231,7 +239,7 @@ check() {
     rm -rf build/check
     mkdir -p build/check
     miser=build/check/miser
-    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape modules/miser-ffi.tape modules/miser-gray.tape modules/miser-thread.tape toolkit/cl.mir toolkit/miser-vm$exe "
+    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape modules/miser-ffi.tape modules/miser-gray.tape modules/miser-socket.tape modules/miser-thread.tape toolkit/cl.mir toolkit/miser-vm$exe "
     entries=$(zip_entries "$zip")
     case "$entries" in
         *\\*) die "$zip separates names with backslashes: $entries" ;;
@@ -278,7 +286,7 @@ EOF
         die "(require \"asdf\") and ASDF did not load the system hello"
     fi
 
-    # The bare VM, which has no modules/ next to it, loads the tape by name.
+    # The bare VM, which has no modules/ next to it, loads tapes by name.
     got=$(cd "$miser" && output ./toolkit/miser-vm$exe toolkit/cl.mir \
               -e '(load "modules/asdf.tape")' -e '(princ (asdf:asdf-version))')
     expect "$got" 3.3.7
@@ -296,6 +304,13 @@ EOF
     got=$(cd "$miser" && output ./toolkit/miser-vm$exe toolkit/cl.mir \
               -e '(load "modules/miser-ffi.tape")' -e '(princ (miser-ffi:foreign-type-size :int32))')
     expect "$got" 4
+    socket_check='(progn (assert (null (require "miser-socket"))) (assert (null (require "MISER-SOCKET"))) (assert (miser-ext:package-locked-p "MISER-SOCKET")) (miser-socket:with-socket (u (miser-socket:udp-open)) (assert (miser-socket:socket-open-p u))) (princ (miser-socket:format-address (miser-socket:parse-address "127.0.0.1"))))'
+    got=$(cd build/check && output ./miser/miser$exe \
+              -e '(require :miser-socket)' -e "$socket_check")
+    expect "$got" 127.0.0.1
+    got=$(cd "$miser" && output ./toolkit/miser-vm$exe toolkit/cl.mir \
+              -e '(load "modules/miser-socket.tape")' -e "$socket_check")
+    expect "$got" 127.0.0.1
 
     # The executable saves a program, which runs.
     (cd build/check && output ./miser/miser$exe -e '(defun main () (write-line "Hello, world!"))' \

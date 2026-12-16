@@ -89,8 +89,16 @@ Common Lisp don't yet have upstream support for Miser.
 (asdf:load-system "my-system")
 ```
 
+**On-demand modules** (`miser-gray`, `miser-thread`, `miser-ffi`, and
+`miser-socket`) ship as compiled tapes in `modules/` next to the executable
+and load via `require`:
+
+```lisp
+(require "miser-socket")
+```
+
 If you move `miser`, keep the `modules` directory next to it. Source
-builds don't include ASDF.
+builds write the Miser modules under `build/modules/`, but don't include ASDF.
 
 **Module search.** Without explicit pathnames, `require` tries the
 functions in `miser-ext:*module-provider-functions*` in order.
@@ -300,9 +308,9 @@ for deviations from the standard and known issues.
 | `"miser-thread"` | `MISER-THREAD` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
 | `"miser-gray"` | `MISER-GRAY` | User-defined streams |
 | `"miser-ffi"` | `MISER-FFI` | Foreign pointers, raw memory, vector pinning, shared libraries, foreign calls, and callbacks |
+| `"miser-socket"` | `MISER-SOCKET` | IPv4/IPv6 addresses, DNS, TCP clients and listeners, UDP datagrams, socket streams, options, and readiness polling |
 
-These packages and `COMMON-LISP` are locked. The VM has primitives for
-sockets, but Miser doesn't yet provide a Lisp interface to them.
+These packages and `COMMON-LISP` are locked.
 
 ### Files
 
