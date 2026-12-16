@@ -45,13 +45,16 @@ EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."
               (eql start 0) (null end) (null key) (null test-not)
               (or (null test) (eq test 'char=) (eq test #'char=)
                   (eq test 'eql) (eq test #'eql)))
-         (let* ((length (%header-info sequence))
-                (limit (if from-end -1 length))
-                (step (if from-end -1 1)))
-           (do ((i (if from-end (1- length) 0) (+ i step)))
-               ((= i limit) (values nil nil))
-             (when (eql item (schar sequence i))
-               (return (values item i))))))
+         ;; Characters are immediate. Keep the step constant on each path.
+         (let ((length (%header-info sequence)))
+           (if from-end
+               (do ((i (1- length) (1- i)))
+                   ((minusp i) (values nil nil))
+                 (when (eq item (schar sequence i))
+                   (return (values item i))))
+               (dotimes (i length (values nil nil))
+                 (when (eq item (schar sequence i))
+                   (return (values item i)))))))
         (t (%find (item-predicate item test test-not) sequence from-end start end key))))
 
 (defun find (item sequence &key from-end test test-not (start 0) end key)
