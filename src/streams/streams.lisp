@@ -14,6 +14,7 @@
    #:make-fd-stream
    #:file-stream-fd
    #:file-stream-pathname
+   #:fd-input-buffered-p
    #:install-gray-ops
    #:%close
    #:%open-stream-p
@@ -330,17 +331,42 @@ leave it to be read, without an echo stream echoing it."
     (or (read-string-input-char stream (%read-char stream))
         (%end-of-file stream eof-error-p eof-value))))
 
+(defun %read-char-no-hang (stream)
+  "Return the next character of STREAM without blocking, :EOF at end of file,
+or NIL if no complete character is available yet."
+  (cond ((file-stream-p stream) (fd-read-char-no-hang stream))
+        ((string-input-stream-p stream) (or (string-read-char stream) ':eof))
+        ((synonym-stream-p stream)
+         (%read-char-no-hang (symbol-value (synonym-stream-symbol stream))))
+        ((two-way-stream-p stream)
+         (%read-char-no-hang (two-way-stream-input-stream stream)))
+        ((echo-stream-p stream)
+         (let ((ch (%read-char-no-hang (echo-stream-input-stream stream))))
+           (cond ((characterp ch)
+                  (cond ((echo-stream-unread stream) (setf (echo-stream-unread stream) nil))
+                        (t (%write-char ch (echo-stream-output-stream stream))))
+                  ch)
+                 (t ch))))
+        ((concatenated-stream-p stream)
+         (loop
+           (let ((streams (concatenated-stream-streams stream)))
+             (when (null streams)
+               (return ':eof))
+             (let ((ch (%read-char-no-hang (car streams))))
+               (unless (eq ch ':eof)
+                 (return ch))
+               (setf (concatenated-stream-streams stream) (cdr streams))))))
+        ((%typep stream ':structure) (error 'type-error :datum stream :expected-type 'stream))
+        (t (%call-gray 13 stream))))
+
 (defun read-char-no-hang (&optional stream (eof-error-p t) eof-value recursive-p)
-  "Like READ-CHAR, but return NIL instead of waiting for input from a terminal
-or pipe."
+  "Like READ-CHAR, but return NIL instead of waiting for input from a terminal,
+pipe, or socket."
+  (declare (ignore recursive-p))
   (let* ((stream (input-designator stream))
-         (source (%resolve-input stream)))
-    (cond ((not (%typep source ':structure))
-           (let ((character (%call-gray 13 source)))
-             (cond ((eq character ':eof) (%end-of-file stream eof-error-p eof-value))
-                   (t character))))
-          ((and (file-stream-p source) (null (fd-pathname source)) (not (listen stream))) nil)
-          (t (read-char stream eof-error-p eof-value recursive-p)))))
+         (ch (%read-char-no-hang stream)))
+    (cond ((eq ch ':eof) (%end-of-file stream eof-error-p eof-value))
+          (t ch))))
 
 (defun unread-char (character &optional stream)
   "Put CHARACTER, the last character read from STREAM, back, and return NIL."
@@ -443,10 +469,12 @@ that STREAM is not a stream if it is COMPONENT itself."
 
 (defun %close (stream abort)
   "Close the stream structure STREAM, as CLOSE does."
-  (when (%stream-open-p stream)
-    (when (file-stream-p stream)
-      (fd-close stream abort))
-    (setf (%stream-open-p stream) nil))
+  (when (or (%stream-open-p stream)
+            (and (file-stream-p stream) (fd-open-p stream)))
+    (unwind-protect
+         (when (file-stream-p stream)
+           (fd-close stream abort))
+      (setf (%stream-open-p stream) nil)))
   t)
 
 (defun close (stream &key abort)
@@ -456,7 +484,8 @@ undo what opening it did to its file."
 
 (defun %open-stream-p (stream)
   "True if the stream structure STREAM is open."
-  (%stream-open-p stream))
+  (cond ((file-stream-p stream) (and (%stream-open-p stream) (fd-open-p stream)))
+        (t (%stream-open-p stream))))
 
 (defun open-stream-p (stream)
   "True if STREAM is open."
