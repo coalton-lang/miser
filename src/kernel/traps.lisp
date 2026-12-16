@@ -14,9 +14,9 @@ standard, and their installation in the trap vector, which this file makes at
 cold init.
 
 A handler is a function designator; a symbol is resolved at each trap, so
-redefining its function changes the handler. The traps of generic arithmetic
-call +, -, *, <, >, <=, >=, and =; the numeric tower installs the handler of
-GENERIC-ARITHMETIC (src/numbers/arithmetic.lisp)."))
+redefining its function changes the handler. The ordering traps call <, >,
+<=, and >=. The numeric tower installs the other generic arithmetic handlers
+(src/numbers/arithmetic.lisp)."))
 
 (in-package #:miser-internal/kernel/traps)
 
@@ -182,9 +182,9 @@ opcode, or -(1 + primitive) for a primitive."
                  (division-by-zero . %division-by-zero)
                  (floating-point-overflow . %floating-point-overflow)
                  (floating-point-invalid-operation . %floating-point-invalid-operation)
-                 (generic-add . +) (generic-sub . -) (generic-mul . *) (generic-less . <)
+                 (generic-less . <)
                  (generic-greater . >) (generic-less-eq . <=) (generic-greater-eq . >=)
-                 (generic-num-eq . =) (interrupt . %interrupt)
+                 (interrupt . %interrupt)
                  (finalizers-pending . %finalizers-pending)
                  (too-many-values . %too-many-values)
                  (structure-type-error . %structure-type-error)

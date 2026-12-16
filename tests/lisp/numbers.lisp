@@ -104,6 +104,24 @@
     (check (%near (/ z z) (complex 1d0 0d0)))
     (check (%near (* (sqrt z) (sqrt z)) z))))
 
+(deftest complex-float-arithmetic
+  (dolist (zero '(-0f0 -0d0))
+    (let ((a (complex zero 3)) (b (complex zero 2)))
+      (check (eql (+ a b) (complex zero 5)))
+      (check (eql (- a b) (complex (- zero) 1)))
+      (check (eql (* a b) (complex -6 zero)))))
+  ;; 4097 squared rounds down to 4096 times 4098 in single but not double.
+  (let ((a (complex 4097f0 4096f0)))
+    (check (eql (realpart (* a (complex 4097f0 4098f0))) 0f0))
+    (check (eql (realpart (* a (complex 4097d0 4098d0))) 1d0))))
+
+(deftest floating-magnitudes
+  (check (eql (abs (complex -0d0 -0d0)) 0d0))
+  (check (eql (abs (complex -3f0 4f0)) 5f0))
+  (check (%near (abs (complex 3d300 -4d300)) 5d300))
+  (check (eql (abs (complex -0d0 least-positive-double-float)) least-positive-double-float))
+  (check (= (ext:single-float-bits (abs (ext:make-single-float (- #x7fedcc)))) #x7f801234)))
+
 (deftest rounded-division
   (dolist (row '((floor -4 1) (ceiling -3 -1) (truncate -3 -1) (round -4 1)))
     (multiple-value-bind (q r) (funcall (first row) -7 2)
@@ -309,6 +327,13 @@
                     (floating-point-invalid-operation () t)))
            (check (handler-case (progn (funcall #'* most-positive-double-float 2d0) nil)
                     (floating-point-overflow () t)))
+           ;; The first product overflows, the second multiplies zero by infinity.
+           (let ((a (complex most-positive-double-float 0d0)) (b (complex 2d0 infinity)))
+             (check (handler-case (progn (* a b) nil)
+                      (floating-point-overflow () t)))
+             (ext:with-float-traps-masked (:overflow)
+               (check (handler-case (progn (* a b) nil)
+                        (floating-point-invalid-operation () t)))))
            (check
             (equal (multiple-value-list
                     (ext:with-float-traps-masked
@@ -492,6 +517,12 @@
     (check (not (eq fresh *random-state*)))))
 
 (deftest numeric-errors
+  (dolist (args '((bad worse) (1d0 bad)))
+    (check (handler-case
+               (progn (+ (first args) (second args)) nil)
+             (type-error (condition)
+               (and (eq (type-error-datum condition) 'bad)
+                    (eq (type-error-expected-type condition) 'number))))))
   (check (handler-case (progn (/ 1 0) nil) (division-by-zero () t)))
   (check (handler-case (progn (rem 1 0) nil) (division-by-zero () t)))
   (check (handler-case (progn (float (complex 1 2)) nil) (type-error () t)))

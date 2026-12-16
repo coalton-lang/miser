@@ -8,7 +8,8 @@
   (:documentation
    "Generic arithmetic and VM slow paths. One dispatch selects rational,
 floating, or complex arithmetic; operand pairs do not have a dispatch matrix.
-The VM's ordinary generic traps call the corresponding standard functions."))
+The VM passes two operands to each arithmetic trap, so its handlers can
+call the binary operations without consing a rest list."))
 
 (in-package #:miser-internal/numbers/arithmetic)
 
@@ -59,16 +60,25 @@ the result is in lowest terms without the GCD of its large terms."
          (float-sign x (rep:to-float (if (eql (rep:float-category x) 0) 0 1) format)))
         (t (rep:to-float (cond ((eql x 0) 0) ((minusp x) -1) (t 1)) format))))
 
-(defun %complex-op (op a b)
-  (let ((ar (realpart a)) (ai (imagpart a))
-        (br (realpart b)) (bi (imagpart b)))
-    (case op
-      ((:add) (complex (add2 ar br) (add2 ai bi)))
-      ((:subtract) (complex (subtract2 ar br) (subtract2 ai bi)))
-      ((:multiply)
-       (complex (subtract2 (multiply2 ar br) (multiply2 ai bi))
-                (add2 (multiply2 ar bi) (multiply2 ai br))))
-      (otherwise
+(defun %complex-op (op a b ak bk)
+  ;; Use the arithmetic instructions on the real components. When either
+  ;; operand is a complex float, contagion already gives both results the
+  ;; same float format. Only rational results can collapse to a real.
+  (let ((ar (if (> ak 3) (prim:%primitive 'complex-part a 0) a))
+        (ai (if (> ak 3) (prim:%primitive 'complex-part a 1) (imagpart a)))
+        (br (if (> bk 3) (prim:%primitive 'complex-part b 0) b))
+        (bi (if (> bk 3) (prim:%primitive 'complex-part b 1) (imagpart b))))
+    (cond
+      ((not (eq op ':divide))
+       (multiple-value-bind (real imag)
+           (case op
+             ((:add) (values (+ ar br) (+ ai bi)))
+             ((:subtract) (values (- ar br) (- ai bi)))
+             (otherwise (values (- (* ar br) (* ai bi)) (+ (* ar bi) (* ai br)))))
+         (if (or (> ak 4) (> bk 4))
+             (prim:%primitive 'float-complex real imag)
+             (complex real imag))))
+      (t
        (let* ((format (cond ((or (eql (rep:kind ar) 3) (eql (rep:kind ai) 3)
                                 (eql (rep:kind br) 3) (eql (rep:kind bi) 3)) 3)
                             ((or (floatp ar) (floatp ai) (floatp br) (floatp bi)) 2)
@@ -101,10 +111,12 @@ the result is in lowest terms without the GCD of its large terms."
                (complex real imag))))))))
 
 (defun %binary (op a b)
-  (rep:check-number a)
-  (rep:check-number b)
   (let ((ak (rep:kind a)) (bk (rep:kind b)))
-    (cond ((or (> ak 3) (> bk 3)) (%complex-op op a b))
+    (when (< ak 0)
+      (error 'type-error :datum a :expected-type 'number))
+    (when (< bk 0)
+      (error 'type-error :datum b :expected-type 'number))
+    (cond ((or (> ak 3) (> bk 3)) (%complex-op op a b ak bk))
           ((or (> ak 1) (> bk 1))
            (%float-op op a b (if (or (eql ak 3) (eql bk 3)) 3 2)))
           ((and (eql ak 0) (eql bk 0))
@@ -328,21 +340,37 @@ integers A and B, returning -1, 0, or 1."
   "Return true if INTEGER is odd."
   (not (evenp integer)))
 
+(defun %float-abs (x)
+  ;; Multiplying by -1 also turns negative zero into positive zero, but
+  ;; could quiet a signaling NaN. Change only the sign bit of a NaN.
+  (cond ((not (rep:float-negative-p x)) x)
+        ((eql (rep:float-category x) 4) (float-sign 1f0 x))
+        ((prim:%typep x ':double-float) (* x -1d0))
+        (t (* x -1f0))))
+
 (defun abs (number)
   "Return the nonnegative magnitude of NUMBER without squaring large floats."
-  (rep:check-number number)
-  (cond ((complexp number)
-         (let* ((a (abs (realpart number))) (b (abs (imagpart number))))
-           (cond ((and (rationalp a) (rationalp b))
-                  (sqrt (add2 (multiply2 a a) (multiply2 b b))))
-                 ((zerop a) b)
-                 ((zerop b) a)
-                 (t (let* ((large (max a b)) (small (min a b))
-                           (ratio (divide2 small large)))
-                      (multiply2 large (sqrt (add2 1 (multiply2 ratio ratio)))))))))
-        ((floatp number) (float-sign (float 1 number) number))
-        ((minusp number) (%negate number))
-        (t number)))
+  (let ((kind (rep:kind number)))
+    (when (< kind 0)
+      (error 'type-error :datum number :expected-type 'number))
+    (case kind
+      ((5 6)
+       (let ((a (%float-abs (prim:%primitive 'complex-part number 0)))
+             (b (%float-abs (prim:%primitive 'complex-part number 1)))
+             (zero (if (= kind 6) 0d0 0f0)))
+         (cond ((= a zero) b)
+               ((= b zero) a)
+               ;; As for MAX and MIN, keep A on an unordered comparison.
+               (t (let* ((large (if (> b a) b a))
+                         (small (if (< b a) b a))
+                         (ratio (/ small large))
+                         (one (if (= kind 6) 1d0 1f0)))
+                    (* large (prim:%primitive 'float-sqrt (+ one (* ratio ratio)))))))))
+      ((4)
+       (let ((a (realpart number)) (b (imagpart number)))
+         (sqrt (+ (* a a) (* b b)))))
+      ((2 3) (%float-abs number))
+      (otherwise (if (minusp number) (%negate number) number)))))
 
 (defun signum (number)
   "Return NUMBER if zero, otherwise the number with the same phase and unit size."
@@ -466,4 +494,8 @@ Convert a float remainder only after computing the exact rational result."
     ((#.(miser-internal/layout:opcode 'miser-internal/layout::ash)) (rep:i-ash a b))
     (otherwise (error "Unknown arithmetic opcode ~S." operation))))
 
+(traps:set-trap-handler 'generic-add 'add2)
+(traps:set-trap-handler 'generic-sub 'subtract2)
+(traps:set-trap-handler 'generic-mul 'multiply2)
+(traps:set-trap-handler 'generic-num-eq 'equal2)
 (traps:set-trap-handler 'generic-arithmetic 'generic-arithmetic)
