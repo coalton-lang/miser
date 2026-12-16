@@ -1,0 +1,333 @@
+diff --git a/swank-loader.lisp b/swank-loader.lisp
+index 66207e4..260e880 100644
+--- a/swank-loader.lisp
++++ b/swank-loader.lisp
+@@ -55,2 +55,3 @@
+   #+mezzano '((swank mezzano) (swank gray))
++  #+miser '((swank miser) (swank gray))
+   #+dotcl '((swank dotcl) (swank gray))
+@@ -59,3 +60,3 @@
+ (defparameter *implementation-features*
+-  '(:allegro :lispworks :sbcl :clozure :cmu :clisp :ccl :corman :cormanlisp
++  '(:allegro :lispworks :sbcl :clozure :cmu :clisp :ccl :corman :cormanlisp :miser
+     :armedbear :gcl :ecl :scl :mkcl :clasp :mezzano :dotcl))
+@@ -113,2 +114,3 @@
+   #+clasp (clasp-version-string)
++  #+miser (format nil "~A-~X" (lisp-implementation-version) (miser-ext:abi-fingerprint))
+   #+mezzano (let ((s (lisp-implementation-version)))
+@@ -166,2 +168,5 @@ Return nil if nothing appropriate is available."
+                  ,(unique-dir-name)
++                 ;; Avoid duplicating the entire checkout path under HOME.
++                 #+(and miser windows) ,(format nil "~X" (sxhash (namestring *source-directory*)))
++                 #-(and miser windows)
+                  ,@(if *load-truename* (cdr (pathname-directory *load-truename*)))))
+diff --git a/swank.asd b/swank.asd
+index 980201f..b8ae53e 100644
+--- a/swank.asd
++++ b/swank.asd
+@@ -55,2 +55,3 @@
+                              (:file "mezzano" :if-feature :mezzano)
++                             (:file "miser" :if-feature :miser)
+                              (:file "dotcl" :if-feature :dotcl)
+diff --git a/swank/miser.lisp b/swank/miser.lisp
+new file mode 100644
+index 0000000..af4ff14
+--- /dev/null
++++ b/swank/miser.lisp
+@@ -0,0 +1,296 @@
++;;;; -*- indent-tabs-mode: nil -*-
++;;;; Swank backend for Miser
++
++(eval-when (:compile-toplevel :load-toplevel :execute)
++  (require "miser-gray")
++  (require "miser-socket")
++  (require "miser-thread"))
++
++(defpackage #:swank/miser
++  (:use #:cl #:swank/backend)
++  (:local-nicknames (#:net #:miser-socket)
++                    (#:mt #:miser-thread)
++                    (#:dbg #:miser-debug)
++                    (#:reader #:miser-internal/reader/reader)
++                    (#:codegen #:miser-internal/compiler/codegen)))
++
++(in-package #:swank/miser)
++
++(import-to-swank-mop '(class-name method-qualifiers))
++(import-swank-mop-symbols "MISER-MOP" '(:class-name :method-qualifiers :slot-definition-documentation))
++
++(defun swank-mop:slot-definition-documentation (slot)
++  (documentation slot t))
++
++(defimplementation gray-package-name () "MISER-GRAY")
++(defimplementation getpid () (miser-sys:getpid))
++(defimplementation command-line-args () miser-sys:*command-line*)
++(defimplementation quit-lisp () (miser-sys:exit))
++(defimplementation preferred-communication-style () ':spawn)
++(defimplementation package-local-nicknames (package) (miser-ext:package-local-nicknames package))
++(defimplementation float-nan-p (number) (miser-ext:float-nan-p number))
++(defimplementation float-infinity-p (number) (miser-ext:float-infinity-p number))
++(defimplementation make-weak-key-hash-table (&rest args)
++  (apply #'make-hash-table :weakness ':key args))
++(defimplementation make-weak-value-hash-table (&rest args)
++  (apply #'make-hash-table :weakness ':value args))
++(defimplementation hash-table-weakness (table) (miser-ext:hash-table-weakness table))
++
++(defimplementation create-socket (host port &key backlog)
++  (net:tcp-listen (if (string-equal host "localhost") "127.0.0.1" host)
++                  port :backlog (or backlog 10)))
++
++(defimplementation local-port (socket)
++  (nth-value 1 (net:socket-local-address socket)))
++
++(defimplementation close-socket (socket)
++  (net:socket-close socket))
++
++(defimplementation accept-connection (socket &key external-format buffering timeout)
++  (net:socket-stream
++   (net:tcp-accept socket :timeout timeout
++                   :element-type (if external-format 'character '(unsigned-byte 8))
++                   :external-format (or external-format ':utf-8)
++                   :buffering (case buffering ((nil) ':none) (:line ':line) (t ':full)))))
++
++(defimplementation find-external-format (coding-system)
++  (and (member coding-system '("utf-8" "utf-8-unix") :test #'string-equal) ':utf-8))
++
++;;;; Workers and selective message delivery
++
++(defimplementation spawn (function &key name)
++  (mt:make-thread function :name name))
++
++(defimplementation current-thread () mt:*current-thread*)
++(defimplementation all-threads () (mt:list-all-threads))
++(defimplementation thread-name (thread) (or (mt:thread-name thread) "anonymous"))
++(defimplementation thread-alive-p (thread) (mt:thread-alive-p thread))
++(defimplementation thread-status (thread) (if (mt:thread-alive-p thread) "running" "finished"))
++(defimplementation interrupt-thread (thread function) (mt:interrupt-thread thread function))
++(defimplementation kill-thread (thread) (mt:terminate-thread thread))
++(defimplementation make-lock (&key name) (mt:make-mutex :name name))
++(defimplementation call-with-lock-held (lock function)
++  (mt:with-recursive-lock (lock) (funcall function)))
++
++(defvar *mailboxes* (make-hash-table :test 'eq :weakness ':key))
++(defvar *registry-lock* (make-lock))
++(defvar *next-id* 0)
++(defvar *registered* (make-hash-table :synchronized t))
++
++(defstruct mailbox
++  id
++  (lock (make-lock))
++  (notification (mt:make-semaphore))
++  (messages '()))
++
++(defun mailbox (thread)
++  (mt:without-interrupts
++    (with-lock *registry-lock*
++      (or (gethash thread *mailboxes*)
++          (setf (gethash thread *mailboxes*) (make-mailbox :id (incf *next-id*)))))))
++
++(defimplementation thread-id (thread) (mailbox-id (mailbox thread)))
++(defimplementation find-thread (id) (find id (all-threads) :key #'thread-id))
++(defimplementation register-thread (name thread)
++  (cond (thread (setf (gethash name *registered*) thread))
++        (t (remhash name *registered*))))
++(defimplementation find-registered (name)
++  (let ((thread (gethash name *registered*)))
++    (and thread (thread-alive-p thread) thread)))
++
++(defimplementation wake-thread (thread)
++  (mt:signal-semaphore (mailbox-notification (mailbox thread))))
++
++(defimplementation send (thread message)
++  (let ((box (mailbox thread)))
++    (mt:without-interrupts
++      (with-lock (mailbox-lock box)
++        (setf (mailbox-messages box) (nconc (mailbox-messages box) (list message))))
++      (mt:signal-semaphore (mailbox-notification box)))))
++
++(defimplementation receive-if (predicate &optional timeout)
++  (check-type timeout boolean)
++  (let* ((box (mailbox (current-thread)))
++         (notification (mailbox-notification box)))
++    (loop
++      (check-slime-interrupts)
++      (mt:without-interrupts
++        (with-lock (mailbox-lock box)
++          (let* ((messages (mailbox-messages box))
++                 (match (member-if predicate messages)))
++            (when match
++              (setf (mailbox-messages box) (delete (car match) messages :count 1))
++              (mt:try-semaphore notification)
++              (return (values (car match) nil))))))
++      (when timeout (return (values nil t)))
++      (mt:wait-on-semaphore notification))))
++
++;;;; Compilation and source locations
++
++;; Every template, including local functions and macro-generated methods,
++;; inherits the source name. Keep it a string for Miser's other consumers.
++;; The length lets both the buffer and file names contain colons.
++(defconstant +buffer-prefix+ "swank-buffer:")
++
++(defun buffer-source (buffer filename position)
++  (format nil "~A~D:~D:~A~A" +buffer-prefix+ (or position 1)
++          (length buffer) buffer (or filename "")))
++
++(defun buffer-location (source position)
++  (multiple-value-bind (start colon)
++      (parse-integer source :start (length +buffer-prefix+) :junk-allowed t)
++    (multiple-value-bind (size colon)
++        (parse-integer source :start (1+ colon) :junk-allowed t)
++      (let* ((end (+ 1 colon size))
++             (buffer (subseq source (1+ colon) end)))
++        (make-location (if (= end (length source))
++                           `(:buffer ,buffer)
++                           `(:buffer-and-file ,buffer ,(subseq source end)))
++                       `(:offset ,start ,(or position 0)))))))
++
++(defun location-for (file position)
++  (cond ((and file (eql 0 (search +buffer-prefix+ file)))
++         (buffer-location file position))
++        ((and file position)
++         (make-location `(:file ,(namestring (merge-pathnames file)))
++                        `(:position ,(1+ position))))
++        (t (make-error-location "No source location is available."))))
++
++(defimplementation call-with-compilation-hooks (function)
++  (flet ((note (condition)
++           (signal 'compiler-condition
++                   :original-condition condition
++                   :severity (typecase condition
++                               (style-warning ':style-warning)
++                               (warning ':warning)
++                               (t ':error))
++                   :message (princ-to-string condition)
++                   :location (location-for codegen:*source-file* codegen:*source-position*))))
++    (handler-bind ((warning #'note) (error #'note))
++      (funcall function))))
++
++(defmacro with-policy (policy &body body)
++  `(let ((miser-internal/kernel/environment::*policy*
++           (append ,policy (miser-internal/kernel/primitives:%global-policy))))
++     (with-compilation-hooks () ,@body)))
++
++(defimplementation swank-compile-file (input-file output-file load-p external-format &key policy)
++  (with-policy policy
++    (multiple-value-bind (file warnings failure)
++        (compile-file input-file :output-file output-file :external-format external-format)
++      (when (and load-p file (not failure)) (load file))
++      (values file warnings failure))))
++
++(defimplementation swank-compile-string (string &key buffer position filename line column policy)
++  (declare (ignore line column))
++  (let ((*package* *package*)
++        (*readtable* *readtable*)
++        (*load-pathname* (and filename (pathname filename)))
++        (*load-truename* (and filename (probe-file filename)))
++        (codegen:*source-file* (if buffer (buffer-source buffer filename position) filename)))
++    ;; Read one form at a time so IN-PACKAGE takes effect before the next
++    ;; read. Preserve the reader's character offsets for C-c C-c, distinct
++    ;; from the byte positions COMPILE-FILE records on disk.
++    (with-policy policy
++      (with-input-from-string (input string)
++        (loop
++          (let* ((reader:*source-positions* (make-hash-table :test 'eq))
++                 (form (let ((reader:*source-stream* input)) (read input nil input))))
++            (when (eq form input) (return t))
++            (let ((codegen:*source-position* (gethash form reader:*source-positions*)))
++              (eval form))))))))
++
++(defimplementation arglist (name)
++  (multiple-value-bind (args known) (miser-ext:function-lambda-list name)
++    (if known args ':not-available)))
++
++(defimplementation function-name (function)
++  (nth-value 2 (function-lambda-expression function)))
++
++(defimplementation find-source-location (object)
++  (converting-errors-to-error-location
++    (cond ((functionp object)
++           (multiple-value-call #'location-for (miser-ext:definition-source object)))
++          (t (make-error-location "No source location for an object of type ~S." (type-of object))))))
++
++(defimplementation find-definitions (name)
++  (when (and (valid-function-name-p name) (fboundp name)
++             (not (and (symbolp name) (special-operator-p name))))
++    (let ((macro (and (symbolp name) (macro-function name))))
++      (list (list (list (if macro 'defmacro 'defun) name)
++                  (find-source-location (or macro (fdefinition name))))))))
++
++(defimplementation describe-symbol-for-emacs (symbol)
++  (let ((properties '()))
++    (when (boundp symbol)
++      (setf (getf properties ':variable) (documentation symbol 'variable)))
++    (when (fboundp symbol)
++      (setf (getf properties (cond ((special-operator-p symbol) ':special-operator)
++                                  ((macro-function symbol) ':macro)
++                                  (t ':function)))
++            (documentation symbol 'function)))
++    (when (find-class symbol nil)
++      (setf (getf properties ':class) (documentation symbol 'type)))
++    properties))
++
++(defimplementation describe-definition (name type)
++  (describe (case type
++              (:function (fdefinition name))
++              (:class (find-class name))
++              (otherwise name))))
++
++;;;; SLDB
++
++(defun break-hook (hook)
++  ;; INVOKE-DEBUGGER tries this hook first. Let the standard hook run
++  ;; when present; BREAK specifically binds the standard hook to NIL.
++  (when hook
++    (lambda (condition previous)
++      (unless *debugger-hook* (funcall hook condition previous)))))
++
++(defimplementation install-debugger-globally (hook)
++  (setq *debugger-hook* hook
++        miser-ext:*invoke-debugger-hook* (break-hook hook)))
++
++(defimplementation call-with-debugger-hook (hook function)
++  (let ((*debugger-hook* hook)
++        (miser-ext:*invoke-debugger-hook* (break-hook hook)))
++    (funcall function)))
++
++(defimplementation call-with-debugging-environment (function)
++  (dbg:call-with-debugging-environment function))
++
++(defun frame (index)
++  (or (first (dbg:compute-backtrace index (1+ index)))
++      (error "There is no frame ~D." index)))
++
++(defimplementation compute-backtrace (start end) (dbg:compute-backtrace start end))
++(defimplementation print-frame (frame stream) (dbg:print-frame frame stream))
++(defimplementation frame-function (index) (dbg:frame-function (frame index)))
++(defimplementation frame-restartable-p (frame) (dbg:frame-restartable-p frame))
++(defimplementation frame-call (index)
++  (with-output-to-string (out) (print-frame (frame index) out)))
++(defimplementation frame-package (index)
++  (let ((name (dbg:frame-name (frame index))))
++    (when (and name (symbolp name)) (symbol-package name))))
++(defimplementation frame-source-location (index)
++  (converting-errors-to-error-location
++    (multiple-value-bind (file position) (dbg:frame-source-location (frame index))
++      (location-for file position))))
++(defimplementation frame-locals (index) (dbg:frame-locals (frame index)))
++(defimplementation frame-var-value (index id) (dbg:frame-local-value (frame index) id))
++(defimplementation frame-catch-tags (index) (dbg:frame-catch-tags (frame index)))
++(defimplementation eval-in-frame (form index) (dbg:eval-in-frame form (frame index)))
++(defimplementation return-from-frame (index form) (dbg:return-from-frame (frame index) form))
++(defimplementation restart-frame (index) (dbg:restart-frame (frame index)))
++(defimplementation sldb-break-on-return (index)
++  (dbg:break-on-return (frame index))
++  (format nil "Will break when frame ~D returns." index))
++(defimplementation sldb-break-at-start (name)
++  (dbg:set-breakpoint name)
++  (format nil "Breakpoint set at ~S." name))
++(defimplementation activate-stepping (index) (dbg:step-into (frame index)))
++(defimplementation sldb-stepper-condition-p (condition) (typep condition 'dbg:debug-stop))
++(defimplementation sldb-step-into () (invoke-restart 'dbg:step-into))
++(defimplementation sldb-step-next () (invoke-restart 'dbg:step-next))
++(defimplementation sldb-step-out () (invoke-restart 'dbg:step-out))
