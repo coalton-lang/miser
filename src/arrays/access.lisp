@@ -8,10 +8,8 @@ their SETF functions.
 The AREF1 and SET-AREF1 instructions, %AREF1 and %SET-AREF1 in Lisp, reach the
 elements of any vector through its data and displacement, so an access with
 one subscript is one instruction; other arrays compute a row-major index and
-use their data vector. AREF and its SETF function take their first two
-subscripts as optional parameters, so that an access with two subscripts
-conses no list of them, and read the dimensions and data of an array of rank 2
-from its header."))
+use their data vector. Compiler macros direct calls with two subscripts to
+fixed-arity functions that check each axis without building a list."))
 
 (in-package #:miser-internal/arrays/access)
 
@@ -65,64 +63,51 @@ unless they are valid."
         (return nil))
       (setq axis (1+ axis)))))
 
-(declaim (inline %rank-2-p %rank-2-data))
+(defun aref (array &rest subscripts)
+  "Return the element of ARRAY at SUBSCRIPTS."
+  (cond ((and (vectorp array) (consp subscripts) (null (cdr subscripts)))
+         (%aref1 array (car subscripts)))
+        (t (%row-major-ref array (%row-major-index array subscripts)))))
 
-(defun %rank-2-p (object)
-  "True if OBJECT is an array of rank 2."
-  (and (header-p object) (= (%header-info object) 2)))
+(defun (setf aref) (new-element array &rest subscripts)
+  "Store NEW-ELEMENT in ARRAY at SUBSCRIPTS."
+  (cond ((and (vectorp array) (consp subscripts) (null (cdr subscripts)))
+         (%set-aref1 array (car subscripts) new-element))
+        (t (%row-major-set new-element array (%row-major-index array subscripts)))))
 
-(defun %rank-2-data (array subscript-0 subscript-1)
-  "Return the data vector that holds the elements of ARRAY, an array of rank 2,
-and the index in it of the element at SUBSCRIPT-0 and SUBSCRIPT-1, signaling a
-type error unless each is a subscript of its axis."
-  (let ((dimension-0 (header-dimension array 0))
-        (dimension-1 (header-dimension array 1)))
-    (unless (and (integerp subscript-0) (<= 0 subscript-0) (< subscript-0 dimension-0))
-      (%subscript-error subscript-0 dimension-0))
-    (unless (and (integerp subscript-1) (<= 0 subscript-1) (< subscript-1 dimension-1))
-      (%subscript-error subscript-1 dimension-1))
-    (let ((index (+ (* subscript-0 dimension-1) subscript-1)))
+(declaim (inline %rank-2-data))
+(defun %rank-2-data (array row column)
+  "Return the data vector and index for ROW and COLUMN of ARRAY. Check the
+subscripts separately: an invalid column could otherwise index another row."
+  (unless (and (header-p array) (= (%header-info array) 2))
+    (%wrong-subscripts array 2))
+  (let ((rows (header-dimension array 0))
+        (columns (header-dimension array 1)))
+    (unless (and (integerp row) (<= 0 row) (< row rows))
+      (%subscript-error row rows))
+    (unless (and (integerp column) (<= 0 column) (< column columns))
+      (%subscript-error column columns))
+    (let ((index (+ (* row columns) column)))
       (cond ((integerp (header-displacement array))
              (multiple-value-bind (data offset) (array-data array)
                (values data (+ offset index))))
             (t (values (header-data array) index))))))
 
-(defun %subscripts (subscript-0 subscript-0-p subscript-1 subscript-1-p more-subscripts)
-  "Return the list of the subscripts given to AREF or its SETF function: SUBSCRIPT-0
-and SUBSCRIPT-1 if they were supplied, then MORE-SUBSCRIPTS."
-  (cond (subscript-1-p (list* subscript-0 subscript-1 more-subscripts))
-        (subscript-0-p (list subscript-0))
-        (t '())))
+(defun %aref-2 (array row column)
+  (multiple-value-bind (data index) (%rank-2-data array row column)
+    (%aref1 data index)))
 
-;;; Debug info gives AREF and its SETF function their standard lambda lists.
-;;; The host Lisp that runs tests/host/ does not know the declaration.
+(defun %set-aref-2 (new-element array row column)
+  (multiple-value-bind (data index) (%rank-2-data array row column)
+    (%set-aref1 data index new-element)))
 
-(defun aref (array &optional (subscript-0 nil subscript-0-p) (subscript-1 nil subscript-1-p)
-             &rest more-subscripts)
-  "Return the element of ARRAY at SUBSCRIPTS."
-  #+miser (declare (miser-internal/kernel/early-macros:debug-lambda-list (array &rest subscripts)))
-  (cond ((and subscript-1-p (null more-subscripts) (%rank-2-p array))
-         (multiple-value-bind (data index) (%rank-2-data array subscript-0 subscript-1)
-           (%aref1 data index)))
-        ((and subscript-0-p (not subscript-1-p) (vectorp array))
-         (%aref1 array subscript-0))
-        (t (let ((subscripts (%subscripts subscript-0 subscript-0-p subscript-1 subscript-1-p
-                                          more-subscripts)))
-             (%row-major-ref array (%row-major-index array subscripts))))))
+#+miser
+(define-compiler-macro aref (&whole form &rest arguments)
+  (if (= (length arguments) 3) (cons '%aref-2 arguments) form))
 
-(defun (setf aref) (new-element array &optional (subscript-0 nil subscript-0-p)
-                    (subscript-1 nil subscript-1-p) &rest more-subscripts)
-  "Store NEW-ELEMENT in ARRAY at SUBSCRIPTS."
-  #+miser (declare (miser-internal/kernel/early-macros:debug-lambda-list
-                    (new-element array &rest subscripts)))
-  (cond ((and subscript-1-p (null more-subscripts) (%rank-2-p array))
-         (multiple-value-bind (data index) (%rank-2-data array subscript-0 subscript-1)
-           (%set-aref1 data index new-element)))
-        ((and subscript-0-p (not subscript-1-p) (vectorp array))
-         (%set-aref1 array subscript-0 new-element))
-        (t (let ((subscripts (%subscripts subscript-0 subscript-0-p subscript-1 subscript-1-p
-                                          more-subscripts)))
-             (%row-major-set new-element array (%row-major-index array subscripts))))))
+#+miser
+(define-compiler-macro (setf aref) (&whole form &rest arguments)
+  (if (= (length arguments) 4) (cons '%set-aref-2 arguments) form))
 
 (defun row-major-aref (array index)
   "Return the element of ARRAY at INDEX in row-major order."
