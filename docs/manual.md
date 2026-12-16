@@ -64,6 +64,8 @@ prints a backtrace on standard error.
 running the exit hooks, and flushing the standard streams. Add `:abort t`
 to exit immediately.
 
+## Developing programs
+
 ### Looking things up
 
 Every symbol exported by Miser's extension packages has a docstring.
@@ -89,9 +91,8 @@ Common Lisp don't yet have upstream support for Miser.
 (asdf:load-system "my-system")
 ```
 
-**On-demand modules** (`miser-gray`, `miser-thread`, `miser-ffi`, and
-`miser-socket`) ship as compiled tapes in `modules/` next to the executable
-and load via `require`:
+Use `require` to load an [on-demand extension](#extensions) before
+reading forms that refer to its package. For example:
 
 ```lisp
 (require "miser-socket")
@@ -107,15 +108,9 @@ The default provider searches `miser-ext:*module-directories*`, starting
 with `modules` next to the executable if present. In each directory it
 tries `name.tape` before `name.lisp`, using the lowercase module name.
 
-## Building programs
-
-In short:
-
-- A **tape** (`.tape`) contains compiled code for all or part of a program.
-- A **world** (`.mir`) is a saved Lisp image with an entry point.
-- An **executable** bundles a world with its VM. No Miser installation is needed.
-
 ### Compiling files
+
+`compile-file` writes a **tape** (`.tape`) containing the compiled code.
 
 ```lisp
 (compile-file "foo.lisp")   ; Write foo.tape.
@@ -135,6 +130,186 @@ must be a tape.
 ```
 
 ASDF uses this for `compile-bundle-op` and `monolithic-compile-bundle-op`.
+
+### Debugging
+
+Run `miser -i script.lisp` to enter the debugger on an unhandled error.
+Type `:bt 10` to see the ten innermost stack frames, or `:help` to list
+commands. Invoke a restart by number or by name, as in `:abort`. You can
+also enter Lisp forms to evaluate.
+
+## Common Lisp on Miser
+
+Use `#+miser` for Miser-specific code. See [ANSI conformance](ansi.md)
+for deviations from the standard and known issues.
+
+### Extensions
+
+| Package | Availability | Facilities |
+|---|---|---|
+| `MISER-EXE` | Built in | Saving, stripping, and running worlds and executables |
+| `MISER-SYS` | Built in | Processes, arguments, environment, native file names, interrupts, and hooks |
+| `MISER-EXT` | Built in | Package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
+| `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
+| `MISER-GRAY` | `(require "miser-gray")` | User-defined streams |
+| `MISER-THREAD` | `(require "miser-thread")` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
+| `MISER-SOCKET` | `(require "miser-socket")` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
+| `MISER-FFI` | `(require "miser-ffi")` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
+
+These packages and `COMMON-LISP` are locked.
+
+### Files
+
+**Current directory.** `*default-pathname-defaults*` names the directory
+where Miser started. Changing `(miser-sys:current-directory)` doesn't
+update it. Bind it to `#p""` to follow the process's current directory.
+
+- `truename`, `probe-file`, and `directory` resolve symbolic links.
+- `directory` with `:resolve-symlinks nil` returns the names as found.
+- `rename-file` replaces an existing destination.
+- `file-write-date` returns `nil` for a missing file.
+
+### Subprocesses
+
+`miser-sys:run-program` takes a list to run a program directly, or a
+string to run a shell command. It returns a process object.
+
+| Value of `:input`, `:output`, or `:error` | Meaning |
+|---|---|
+| `nil` (default) | Use the null device. |
+| `t` | Inherit the corresponding standard stream. |
+| Pathname designator | Redirect to or from a file. |
+| Stream | Use the stream directly for files, otherwise copy through a pipe. |
+| `:stream` | Open a pipe to Lisp. Requires `:wait nil`. |
+| `:output` | Merge standard error into standard output (`:error` only). |
+
+**Waiting.** By default `run-program` waits for the child to exit.
+With `:wait nil`, use `miser-sys:process-wait` to wait for the exit code.
+Read any piped output before waiting so the child can't block on a full pipe.
+
+### Threads and shared data
+
+**Special variables.** New threads see global values, not their creator's
+dynamic bindings.
+
+**Floating point.** Each thread starts with overflow, invalid operation,
+and division by zero traps enabled. Rounding is to nearest, ties to even.
+
+**Hash tables.** `make-hash-table` accepts three additional options:
+
+- `:hash-function` supplies a hash function for a custom test.
+- `:synchronized t` locks the table for each operation. Use
+  `miser-ext:with-locked-hash-table` across several operations.
+- `:weakness` selects weak keys, values, or both. With `:key-and-value`
+  both must stay live to retain the entry. With `:key-or-value` either suffices.
+
+### Sockets
+
+`miser-socket:with-socket` closes the socket when its body exits. This
+example opens a TCP listener on the loopback address and prints the
+port the operating system assigned:
+
+```lisp
+(require "miser-socket")
+(miser-socket:with-socket (listener (miser-socket:tcp-listen "127.0.0.1" 0))
+  (multiple-value-bind (address port) (miser-socket:socket-local-address listener)
+    (format t "~A:~D~%" (miser-socket:format-address address) port)))
+```
+
+Use `miser-socket:tcp-accept` to accept a connection and
+`miser-socket:make-socket-stream` to read and write it as a Lisp stream.
+
+### Foreign function interface
+
+`MISER-FFI` provides low-level foreign primitives for calling C libraries
+directly or building higher-level interfaces such as CFFI.
+
+- **Types.** All supported foreign type designators resolve at runtime for
+  the running VM:
+  - Fixed-width: `:uint8`, `:int8`, `:uint16`, `:int16`, `:uint32`, `:int32`,
+    `:uint64`, `:int64`, `:float`, `:double`, `:pointer`, and `:void` (return
+    type only).
+  - Standard C: `:char`, `:signed-char`, `:unsigned-char`, `:short`,
+    `:unsigned-short`, `:int`, `:unsigned-int`, `:long`, `:unsigned-long`,
+    `:long-long`, `:unsigned-long-long`, `:size-t`, `:ssize-t`, `:intptr-t`,
+    `:uintptr-t`, `:ptrdiff-t`, and `:wchar-t`.
+  - Aggregates: `(:struct field...)` and `(:array element count)` (for
+    fixed-size arrays inside a struct).
+
+  Use `miser-ffi:foreign-type-size` and `miser-ffi:foreign-type-alignment`
+  rather than hardcoding platform sizes in portable worlds.
+- **Libraries and calls.** `miser-ffi:open-foreign-library` opens a shared
+  library (or `nil` for the current process), `miser-ffi:foreign-symbol-pointer`
+  resolves a symbol, and `miser-ffi:make-foreign-signature` prepares a
+  signature for `miser-ffi:foreign-call`, `miser-ffi:foreign-call-into`
+  (struct return), or `miser-ffi:foreign-call-var`.
+  `miser-ffi:foreign-last-error` reads or sets the per-thread `errno`
+  (POSIX) or `GetLastError` (Windows) captured across calls.
+- **Memory and pinning.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
+  and `(setf) miser-ffi:foreign-ref` manage raw memory. On Windows (`/MT`),
+  `foreign-free` must only be passed pointers returned by `foreign-alloc`.
+  `miser-ffi:with-vector-data-pointer` pins a specialized vector or string
+  and keeps it live across its body.
+- **Callbacks, structs by value, and `libffi`.** Dynamic builds link
+  `libffi` by default (`:miser-ffi-full` in `*features*`), supporting
+  arbitrary signatures up to 32 arguments, `single-float`, variadic calls,
+  passing and returning C structs by value, and
+  `miser-ffi:make-foreign-callback`. Callbacks live for the process
+  lifetime, must be entered on a thread currently inside `foreign-call`,
+  and cannot unwind across C frames. Builds without `:miser-ffi-full` use
+  a fixed signature table without `float`, varargs, structs by value, or
+  callbacks; static musl builds cannot load shared libraries (no
+  `:miser-ffi-libraries`).
+- **Saved worlds.** Saving a world zeroes every `miser-ffi:foreign-pointer`
+  address in the image and marks saved `miser-ffi:foreign-library` handles
+  closed when the world restarts. Reopen libraries from
+  `miser-sys:*init-hooks*`.
+
+## Performance
+
+### Compilation and optimization
+
+Miser compiles to bytecode, including code passed to `eval`.
+
+- **Tail calls** reuse the caller's frame at every optimization setting,
+  even through `funcall` and `apply`. A special binding or `unwind-protect`
+  can prevent a tail call.
+- **Safety.** Primitives always check their operands. At safety 1 and above,
+  Miser also checks declared types on binding and assignment, and `the`
+  outside tail position.
+- **Optimization declarations.** `speed` has no effect on code generation.
+
+### Data representation
+
+- **Numbers.** Fixnums are 62 bits. Single-floats and most ordinary
+  double-floats are immediate.
+- **Strings.** UTF-8. Random access to long non-ASCII strings can be
+  expensive; sequential access is cheap.
+- **Characters.** `char-code-limit` is `#x110000`. Case conversion and
+  alphabetic properties cover only Latin-1.
+
+### Garbage collection
+
+Miser uses a precise, nonmoving mark-region collector. All Lisp threads
+pause during collection.
+
+- **Frequency.** Allocation triggers collection. Miser adjusts the
+  allocation threshold based on the size of the live heap and the time
+  spent collecting.
+- **Pause time.** The heap has no generations. A large list built at
+  startup is traced on every collection while it remains reachable.
+  If you build the list before saving the world and leave it unchanged,
+  ordinary collections skip that traversal.
+
+`time` reports allocation and GC time for a form. `room` reports heap
+usage and cumulative GC time. Set `MISER_GC_VERBOSE` to see the duration
+of each collection and how much memory it freed.
+
+## Delivering programs
+
+A **world** (`.mir`) is a saved Lisp image with an entry point. An
+**executable** bundles a world with its VM so that the program can run
+without a Miser installation.
 
 ### Saving a world
 
@@ -284,159 +459,6 @@ the listed packages and their definitions.
 - A trailing `*` matches a prefix, as in `"ASDF/*"`.
 - Locked packages, `KEYWORD`, and `COMMON-LISP-USER` are exempt.
 - Check the `:report` file for references to dropped definitions.
-
-## Common Lisp on Miser
-
-Use `#+miser` for Miser-specific code. See [ANSI conformance](ansi.md)
-for deviations from the standard and known issues.
-
-### Extensions
-
-**Built-in packages.** Loaded in the default world.
-
-| Package | Facilities |
-|---|---|
-| `MISER-EXE` | Saving, stripping, and running worlds and executables |
-| `MISER-SYS` | Processes, arguments, environment, native file names, interrupts, and hooks |
-| `MISER-EXT` | Package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
-| `MISER-MOP` | The CLOS metaobject protocol and Closer MOP utilities |
-
-**On-demand modules.** Loaded from `modules/` with `require`.
-
-| Module | Package | Facilities |
-|---|---|---|
-| `"miser-thread"` | `MISER-THREAD` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
-| `"miser-gray"` | `MISER-GRAY` | User-defined streams |
-| `"miser-ffi"` | `MISER-FFI` | Foreign pointers, raw memory, vector pinning, shared libraries, foreign calls, and callbacks |
-| `"miser-socket"` | `MISER-SOCKET` | IPv4/IPv6 addresses, DNS, TCP clients and listeners, UDP datagrams, socket streams, options, and readiness polling |
-
-These packages and `COMMON-LISP` are locked.
-
-### Files
-
-**Current directory.** `*default-pathname-defaults*` names the directory
-where Miser started. Changing `(miser-sys:current-directory)` doesn't
-update it. Bind it to `#p""` to follow the process's current directory.
-
-- `truename`, `probe-file`, and `directory` resolve symbolic links.
-- `directory` with `:resolve-symlinks nil` returns the names as found.
-- `rename-file` replaces an existing destination.
-- `file-write-date` returns `nil` for a missing file.
-
-### Subprocesses
-
-`miser-sys:run-program` takes a list to run a program directly, or a
-string to run a shell command. It returns a process object.
-
-| Value of `:input`, `:output`, or `:error` | Meaning |
-|---|---|
-| `nil` (default) | Use the null device. |
-| `t` | Inherit the corresponding standard stream. |
-| Pathname designator | Redirect to or from a file. |
-| Stream | Use the stream directly for files, otherwise copy through a pipe. |
-| `:stream` | Open a pipe to Lisp. Requires `:wait nil`. |
-| `:output` | Merge standard error into standard output (`:error` only). |
-
-**Waiting.** By default `run-program` waits for the child to exit.
-With `:wait nil`, use `miser-sys:process-wait` to wait for the exit code.
-Read any piped output before waiting so the child can't block on a full pipe.
-
-### Threads and shared data
-
-**Special variables.** New threads see global values, not their creator's
-dynamic bindings.
-
-**Floating point.** Each thread starts with overflow, invalid operation,
-and division by zero traps enabled. Rounding is to nearest, ties to even.
-
-**Hash tables.** `make-hash-table` accepts three additional options:
-
-- `:hash-function` supplies a hash function for a custom test.
-- `:synchronized t` locks the table for each operation. Use
-  `miser-ext:with-locked-hash-table` across several operations.
-- `:weakness` selects weak keys, values, or both. With `:key-and-value`
-  both must stay live to retain the entry. With `:key-or-value` either suffices.
-
-### Foreign function interface
-
-`MISER-FFI` provides low-level foreign primitives for calling C libraries
-directly or building higher-level interfaces such as CFFI.
-
-- **Types.** All supported foreign type designators resolve at runtime for
-  the running VM:
-  - Fixed-width: `:uint8`, `:int8`, `:uint16`, `:int16`, `:uint32`, `:int32`,
-    `:uint64`, `:int64`, `:float`, `:double`, `:pointer`, and `:void` (return
-    type only).
-  - Standard C: `:char`, `:signed-char`, `:unsigned-char`, `:short`,
-    `:unsigned-short`, `:int`, `:unsigned-int`, `:long`, `:unsigned-long`,
-    `:long-long`, `:unsigned-long-long`, `:size-t`, `:ssize-t`, `:intptr-t`,
-    `:uintptr-t`, `:ptrdiff-t`, and `:wchar-t`.
-  - Aggregates: `(:struct field...)` and `(:array element count)` (for
-    fixed-size arrays inside a struct).
-
-  Use `miser-ffi:foreign-type-size` and `miser-ffi:foreign-type-alignment`
-  rather than hardcoding platform sizes in portable worlds.
-- **Libraries and calls.** `miser-ffi:open-foreign-library` opens a shared
-  library (or `nil` for the current process), `miser-ffi:foreign-symbol-pointer`
-  resolves a symbol, and `miser-ffi:make-foreign-signature` prepares a
-  signature for `miser-ffi:foreign-call`, `miser-ffi:foreign-call-into`
-  (struct return), or `miser-ffi:foreign-call-var`.
-  `miser-ffi:foreign-last-error` reads or sets the per-thread `errno`
-  (POSIX) or `GetLastError` (Windows) captured across calls.
-- **Memory and pinning.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
-  and `(setf) miser-ffi:foreign-ref` manage raw memory. On Windows (`/MT`),
-  `foreign-free` must only be passed pointers returned by `foreign-alloc`.
-  `miser-ffi:with-vector-data-pointer` pins a specialized vector or string
-  and keeps it live across its body.
-- **Callbacks, structs by value, and `libffi`.** Dynamic builds link
-  `libffi` by default (`:miser-ffi-full` in `*features*`), supporting
-  arbitrary signatures up to 32 arguments, `single-float`, variadic calls,
-  passing and returning C structs by value, and
-  `miser-ffi:make-foreign-callback`. Callbacks live for the process
-  lifetime, must be entered on a thread currently inside `foreign-call`,
-  and cannot unwind across C frames. Builds without `:miser-ffi-full` use
-  a fixed signature table without `float`, varargs, structs by value, or
-  callbacks; static musl builds cannot load shared libraries (no
-  `:miser-ffi-libraries`).
-- **Saved worlds.** Saving a world zeroes every `miser-ffi:foreign-pointer`
-  address in the image and marks saved `miser-ffi:foreign-library` handles
-  closed when the world restarts. Reopen libraries from
-  `miser-sys:*init-hooks*`.
-
-### Compilation and performance
-
-Miser compiles to bytecode, including code passed to `eval`.
-
-- **Tail calls** reuse the caller's frame at every optimization setting,
-  even through `funcall` and `apply`. A special binding or `unwind-protect`
-  can prevent a tail call.
-- **Safety.** Primitives always check their operands. At safety 1 and above,
-  Miser also checks declared types on binding and assignment, and `the`
-  outside tail position.
-- **Optimization declarations.** `speed` has no effect on code generation.
-- **Numbers.** Fixnums are 62 bits. Single-floats and most ordinary
-  double-floats are immediate.
-- **Strings.** UTF-8. Random access to long non-ASCII strings can be
-  expensive; sequential access is cheap.
-- **Characters.** `char-code-limit` is `#x110000`. Case conversion and
-  alphabetic properties cover only Latin-1.
-
-### Garbage collection
-
-Miser uses a precise, nonmoving mark-region collector. All Lisp threads
-pause during collection.
-
-- **Frequency.** Allocation triggers collection. Miser adjusts the
-  allocation threshold based on the size of the live heap and the time
-  spent collecting.
-- **Pause time.** The heap has no generations. A large list built at
-  startup is traced on every collection while it remains reachable.
-  If you build the list before saving the world and leave it unchanged,
-  ordinary collections skip that traversal.
-
-`time` reports allocation and GC time for a form. `room` reports heap
-usage and cumulative GC time. Set `MISER_GC_VERBOSE` to see the duration
-of each collection and how much memory it freed.
 
 ## Compatibility
 
