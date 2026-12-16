@@ -627,7 +627,9 @@ static int frames(struct thread *th, value *args, value *result)
 
 int prim_call(struct thread *th, unsigned prim, value *args, value *result)
 {
-    if (prim >= MISER_PRIM_FOREIGN_LIBRARY_OPEN && prim <= MISER_PRIM_FOREIGN_CALLBACK) {
+    if ((prim >= MISER_PRIM_FOREIGN_LIBRARY_OPEN && prim <= MISER_PRIM_FOREIGN_CALLBACK) ||
+        prim == MISER_PRIM_FFI_INFO || prim == MISER_PRIM_FOREIGN_CALL_VAR ||
+        prim == MISER_PRIM_FOREIGN_LAST_ERROR || prim == MISER_PRIM_FOREIGN_CALL_STRUCT) {
         return ffi_prim(th, prim, args, result);
     }
     if ((prim >= MISER_PRIM_INTEGER_ADD && prim <= MISER_PRIM_FLOAT_CLASSIFY) ||

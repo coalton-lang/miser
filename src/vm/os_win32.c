@@ -1909,6 +1909,21 @@ int os_library_close(void *library)
     return FreeLibrary(library) ? 0 : -1;
 }
 
+int os_library_supported(void)
+{
+    return 1;
+}
+
+int64_t os_last_error(void)
+{
+    return (int64_t)GetLastError();
+}
+
+void os_set_last_error(int64_t code)
+{
+    SetLastError((DWORD)code);
+}
+
 char *os_getenv(const char *name)
 {
     wchar_t *w = wide(name);

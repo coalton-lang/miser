@@ -227,6 +227,11 @@ void *os_library_open(const char *path, char **why);
 void *os_library_symbol(void *library, const char *name);
 /* Close the library; return 0, or -1 if it cannot be closed. */
 int os_library_close(void *library);
+/* True if this build can load shared libraries dynamically. */
+int os_library_supported(void);
+/* Read or set the current thread's OS error code (errno / GetLastError). */
+int64_t os_last_error(void);
+void os_set_last_error(int64_t code);
 
 /* The process. */
 /* Prepare the process, before anything else here is used. */

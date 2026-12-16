@@ -85,6 +85,7 @@ struct thread {
      * the code that called the foreign function now calling back. */
     size_t exit_floor;
     unsigned callbacks;     /* foreign functions now calling back */
+    int64_t foreign_errno;  /* errno / GetLastError saved across foreign calls */
     struct stack regs, binds, ctl;
     unsigned nhandles;
     value handles[THREAD_HANDLES];

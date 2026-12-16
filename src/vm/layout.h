@@ -175,6 +175,10 @@
 #define MISER_FOREIGN_TYPE_POINTER 10
 /* Foreign type: no value, as what a function returns. */
 #define MISER_FOREIGN_TYPE_VOID 11
+/* FFI-INFO capability bit: the VM is linked with libffi. */
+#define MISER_FFI_CAP_LIBFFI 1
+/* FFI-INFO capability bit: the VM can load shared libraries. */
+#define MISER_FFI_CAP_DYNAMIC_LOADING 2
 /* FLOAT-TRAPS bit: a float result too large traps FLOATING-POINT-OVERFLOW. */
 #define MISER_FLOAT_TRAP_OVERFLOW 1
 /* FLOAT-TRAPS bit: a NaN from operands that are not NaNs traps FLOATING-POINT-INVALID-OPERATION. */
@@ -988,7 +992,15 @@
 #define MISER_PRIM_OS_REPLACE_FILE 142
 /* Store in the first COUNT bits of the bit vector RESULT the bits that the fixnum TABLE makes of those of the bit vectors A and B: bit 2a+b of TABLE for bits a and b. Return RESULT. */
 #define MISER_PRIM_BIT_BOOLE 143
-#define MISER_PRIM_COUNT 144
+/* Return a simple vector of four fixnums describing this VM's FFI: capability bits (FFI-CAP-LIBFFI, FFI-CAP-DYNAMIC-LOADING), sizeof(long), sizeof(wchar_t), and 1 if C char is signed or 0 otherwise. */
+#define MISER_PRIM_FFI_INFO 144
+/* Call the variadic foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a u8-vector of the FOREIGN-TYPE- result type and argument types, says, with FIXED-COUNT fixed arguments and the rest variadic, and return its result, NIL for VOID. */
+#define MISER_PRIM_FOREIGN_CALL_VAR 145
+/* Return the current thread's OS error code (errno on POSIX, GetLastError on Windows) saved by the most recent FOREIGN-CALL or FOREIGN-CALL-VAR. If VALUE is not NIL, set both the saved code and the thread's OS error code to the fixnum VALUE first. */
+#define MISER_PRIM_FOREIGN_LAST_ERROR 146
+/* Call the foreign FUNCTION using a SIGNATURE simple vector of foreign type descriptors (each a FOREIGN-TYPE- fixnum or a non-empty simple vector of field descriptors for a C struct), optional FIXED-COUNT fixnum for variadic calls or NIL, simple vector ARGUMENTS (Lisp values for scalars, non-null foreign pointers for structs), and RESULT-BUFFER (a non-null foreign pointer if the return type is a struct, or NIL otherwise). Return the result, NIL for VOID, or RESULT-BUFFER for a struct return. Requires libffi. */
+#define MISER_PRIM_FOREIGN_CALL_STRUCT 147
+#define MISER_PRIM_COUNT 148
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1133,6 +1145,10 @@
 #define MISER_PRIM_WEAKEN_FROM_ROOTS_ARGS 1
 #define MISER_PRIM_OS_REPLACE_FILE_ARGS 2
 #define MISER_PRIM_BIT_BOOLE_ARGS 5
+#define MISER_PRIM_FFI_INFO_ARGS 0
+#define MISER_PRIM_FOREIGN_CALL_VAR_ARGS 4
+#define MISER_PRIM_FOREIGN_LAST_ERROR_ARGS 1
+#define MISER_PRIM_FOREIGN_CALL_STRUCT_ARGS 5
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1279,7 +1295,11 @@
     X(SHA256, "sha256", 3) \
     X(WEAKEN_FROM_ROOTS, "weaken-from-roots", 1) \
     X(OS_REPLACE_FILE, "os-replace-file", 2) \
-    X(BIT_BOOLE, "bit-boole", 5)
+    X(BIT_BOOLE, "bit-boole", 5) \
+    X(FFI_INFO, "ffi-info", 0) \
+    X(FOREIGN_CALL_VAR, "foreign-call-var", 4) \
+    X(FOREIGN_LAST_ERROR, "foreign-last-error", 1) \
+    X(FOREIGN_CALL_STRUCT, "foreign-call-struct", 5)
 
 /* Image roots. */
 /* The symbol NIL. */
