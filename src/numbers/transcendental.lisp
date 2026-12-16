@@ -13,8 +13,7 @@ Integer powers and perfect rational roots remain exact."))
 (in-package #:miser-internal/numbers/transcendental)
 
 (defun %format (x &optional y)
-  (if (or (eql (rep:kind x) 3) (eql (rep:kind x) 6)
-          (eql (rep:kind y) 3) (eql (rep:kind y) 6)) 3 2))
+  (or (rep:float-format (rep:kind x) (rep:kind y)) 2))
 
 (defun %parts (z)
   (let ((format (%format z)))
