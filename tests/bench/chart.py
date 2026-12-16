@@ -29,8 +29,8 @@ PANELS = {
     "sudoku": "Sudoku  /  Screamer",
     "mallet": "Lint Miser  /  Mallet",
     "maxima": "Relativity  /  Maxima",
-    "load-coalton": "Load Coalton to idle REPL",
-    "compile-coalton": "Compile Coalton to idle REPL",
+    "load-coalton": "Load precompiled Coalton",
+    "compile-coalton": "Build Coalton from source",
 }
 STATUS = {
     "unavailable": "Unavailable",
