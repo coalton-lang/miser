@@ -6,9 +6,9 @@
 #       build/miser, check it, and save build/hello from it at level 3.
 #       Use build/miser-test to check that both images map without copying.
 #   sh tools/check-executables.sh cross HOST
-#       With the bare VMs that CI's jobs made, in build/vm-NAME/, and the
-#       world in build/world/, save a program for each platform into
-#       build/saved/, on the platform HOST (Linux, macOS, or Windows).
+#       Save one portable world on HOST (Linux, macOS, or Windows).
+#       Use the release build tool to package it with each VM from
+#       build/vm-NAME/, writing the executables to build/saved/.
 #   sh tools/check-executables.sh run NAME
 #       Run each program in build/saved/ for the platform NAME, and on
 #       macOS verify its code signature.
@@ -38,14 +38,6 @@ size() {
     wc -c < "$1" | tr -d ' '
 }
 
-save_hello() {
-    # save_hello MISER FILE MESSAGE [PLATFORM]
-    platform=
-    if [ -n "${4-}" ]; then platform=" :platform \"$4\""; fi
-    "$1" -e "(defun main () (write-line \"$3\"))" \
-         -e "(miser-exe:save-executable \"$2\" :toplevel (quote main) :level 3$platform)"
-}
-
 case "${1-}" in
     "")
         ./build/miser-vm$exe build/miser.mir tools/build-executable.lisp \
@@ -54,7 +46,8 @@ case "${1-}" in
         output ./build/miser$exe --version
         expect "$(printf '(* 6 7)\n' | output ./build/miser$exe)" 42
         expect "$(printf '(+ 1 2)\n' | output ./build/miser$exe build/miser.mir)" 3
-        save_hello ./build/miser$exe build/hello$exe "Hello, world!"
+        ./build/miser$exe -e '(defun main () (write-line "Hello, world!"))' \
+            -e '(miser-exe:save-executable "build/hello" :toplevel (quote main) :level 3)'
         ./build/miser-test$exe mapped build/hello$exe
         expect "$(output ./build/hello$exe)" "Hello, world!"
         line="| $(uname -s) $(uname -m) | $(size build/miser-vm$exe) | $(size build/miser$exe) | $(size build/hello$exe) |"
@@ -75,9 +68,10 @@ case "${1-}" in
             *) echo "check-executables: unknown host $2" >&2; exit 1 ;;
         esac
         mkdir -p build/saved
-        chmod +x build/vm-*/miser-vm*
-        ./build/vm-$host/miser-vm$exe build/world/miser.mir tools/build-executable.lisp \
-            build/miser$exe build/world/miser.mir build/vm-$host/miser-vm$exe
+        host_vm=./build/vm-$host/miser-vm$exe
+        chmod +x "$host_vm"
+        "$host_vm" build/world/miser.mir -e "(defun main () (write-line \"Hello from $2!\"))" \
+            -e '(miser-exe:save-the-world "build/hello.mir" :toplevel (quote main) :level 3 :exit t)'
         for directory in build/vm-*; do
             name=${directory#build/vm-}
             vm=$(ls "$directory"/miser-vm*)
@@ -85,7 +79,8 @@ case "${1-}" in
                 *.exe) file=build/saved/hello-from-$2-for-$name.exe ;;
                 *) file=build/saved/hello-from-$2-for-$name ;;
             esac
-            save_hello ./build/miser$exe "$file" "Hello from $2!" "$vm"
+            "$host_vm" build/world/miser.mir tools/build-executable.lisp \
+                "$file" build/hello.mir "$vm"
             echo "saved $file, $(size "$file") bytes"
         done
         ;;

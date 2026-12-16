@@ -6,8 +6,7 @@ this to make build/miser from the unstripped release world.
 
 Run as: build/miser-vm build/miser.mir tools/build-executable.lisp OUTPUT WORLD VM
 
-OUTPUT, WORLD, and VM are native file names; VM may be another
-platform's bare VM."))
+OUTPUT, WORLD, and VM are native file names."))
 
 (in-package #:miser-internal/tools/build-executable)
 

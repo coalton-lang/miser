@@ -175,6 +175,9 @@ Put the following in `hello.lisp`:
 `miser hello.lisp` writes `hello` (`hello.exe` on Windows) and exits.
 Run `./hello Ada` or `.\hello.exe Ada` to print `Hello, Ada!`.
 
+**Platform.** `save-executable` copies the running VM. Build the program
+and its libraries on the target operating system and architecture.
+
 **Signing.** Use `signtool` on Windows or `codesign` on macOS. Miser
 signs macOS executables ad hoc. Linux executables can be stripped with
 `strip`.
@@ -192,7 +195,6 @@ signs macOS executables ad hoc. Linux executables can be stripped with
 | `:exit t` | `save-the-world` | Exit instead of returning the file's truename. |
 | `:run-hooks nil` | `save-the-world` | Skip the save and init hooks during the save. |
 | `:verbose t` | `save-the-world` | Report file size, elapsed time, and hooks called. |
-| `:platform FILE` | `save-executable` | Use the target VM from FILE instead of the running VM. |
 
 **Toplevel.** By default, a saved program uses Miser's command line.
 With your own toplevel, `(miser-sys:program-arguments)` returns *all*

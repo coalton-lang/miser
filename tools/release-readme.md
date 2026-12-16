@@ -51,8 +51,8 @@ directory on your `PATH`:
 A program finds its arguments with `(miser-sys:program-arguments)`. The file
 can be Lisp source, a compiled tape, or a saved world.
 
-A program can save itself as a standalone executable, stripped of what it
-doesn't need at a level from 0 to 4:
+`miser-exe:save-executable` bundles the program with the running VM.
+Build on the target platform. This example strips unused code at level 3:
 
 ```lisp
 (defun main () (write-line "Hello, world!"))
@@ -92,14 +92,12 @@ ASDF builds and loads systems of Lisp files. `(require "asdf")` loads it from
 
 ## The toolkit
 
-`@VM@ @WORLD@` runs the same Miser as `@MISER@`, from the world
-file, and takes the same options and files after it, as in
-`@VM@ @WORLD@ hello.lisp`. It has no `modules/` next to it, so there
-ASDF is loaded by its name, as `(load "modules/asdf.tape")` from the `miser`
-directory. The bare VM also runs a world that a program saved with
-`(miser-exe:save-the-world "app")`, as `@VM@ app.mir`, and it lets a Miser on
-another platform make executables for this one, with
-`(miser-exe:save-executable "hello@EXE@" :toplevel 'main :level 3 :platform "@VMFILE@")`.
+`@VM@ @WORLD@` runs the same world as `@MISER@` and takes the same
+options. To run a world saved with `(miser-exe:save-the-world "app")`,
+use `@VM@ app.mir`.
+
+The bare VM has no `modules/` directory next to it. To load ASDF from
+the `miser` directory, use `(load "modules/asdf.tape")`.
 @if macos
 
 ## Running an unsigned download

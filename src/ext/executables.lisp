@@ -30,8 +30,7 @@ The image starts at a multiple of SEGMENT-ALIGNMENT in the file, so that the
 VM maps it, and a trailer of PROGRAM-TRAILER-WORDS words follows it. Only the
 VM's part of the executable is copied, never an image in it. The program is
 written under another name, made executable, and renamed, so a running
-program is never written into. All of this is Lisp, so a program for any of
-these platforms can be written on any of them, from that platform's VM."))
+program is never written into."))
 
 (in-package #:miser-internal/ext/executables)
 
