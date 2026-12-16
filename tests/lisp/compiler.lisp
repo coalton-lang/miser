@@ -92,6 +92,22 @@ build/lisp-test-compiler/."))
                       'trusted)
              'trusted)))
 
+(deftest arithmetic-continuations
+  (flet ((add (x y)
+           (let ((sum 0))
+             (declare (fixnum sum))
+             (setq sum (+ x y))
+             (list y sum))))
+    (check (equal '(2 3) (add 1 2)))
+    ;; A generic addition must still run both the result check and the store.
+    (check (equal '(1/2 1) (add 1/2 1/2)))
+    (check (handler-case (progn (add most-positive-fixnum 1) nil)
+             (type-error (e) (= (type-error-datum e) (1+ most-positive-fixnum))))))
+  (check (%type-error-p (lambda (x) (list (the single-float (+ x x)))) 3))
+  (check (= 4 (funcall (compile nil '(lambda (n)
+                                       (declare (optimize (safety 0)) (fixnum n))
+                                       (dotimes (i n i)))) 7/2))))
+
 (defun %call-with-vector (function)
   (declare (type (function (vector fixnum) (or null fixnum)) function))
   (funcall function #(1 2) 0))
