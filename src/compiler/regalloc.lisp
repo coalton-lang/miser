@@ -20,7 +20,9 @@ operands, and a pseudo-instruction (:area-start area) marks where the code
 that fills it begins. (:label n) marks a jump target.
 
 ALLOCATE-REGISTERS computes the live range of every virtual register and
-assigns frame registers by a linear scan over the code. An area is placed
+assigns frame registers by a linear scan over the code. In a function with
+many virtual registers, only those that may be live on entry to a label
+or the function need bits in the liveness masks. An area is placed
 above every register in use where it starts, leaving GAP registers free below
 it, three for a call's frame header, so that no register live across a call
 is at or above its first argument less three."))
@@ -40,33 +42,38 @@ of the register operand that it writes, or NIL."
     ((:move) 1)
     (otherwise nil)))
 
-(defun %role-masks (instruction)
-  "Return masks of the virtual registers that INSTRUCTION uses and of those it
+(defun %roles (instruction)
+  "Return lists of the virtual registers that INSTRUCTION uses and of those it
 defines."
   (let ((op (first instruction))
-        (uses 0)
-        (defs 0))
+        (uses '())
+        (defs '()))
     (unless (or (eq op ':label) (eq op ':area-start))
       (let ((kinds (target:opcode-operands op))
             (defining (%defining-index op))
             (index 0))
         (dolist (operand (rest instruction))
           (cond ((area-p operand)
-                 (let ((mask (%mask (area-slots operand))))
-                   (cond ((eq op ':mv-bind) (setq defs (logior defs mask)))
-                         (t (setq uses (logior uses mask)))))
+                 (cond ((eq op ':mv-bind) (setq defs (append (area-slots operand) defs)))
+                       (t (setq uses (append (area-slots operand) uses))))
                  (setq kinds (cddr kinds)))
                 ((let ((kind (pop kinds)))
                    (or (eq kind ':reg) (eq kind ':reg16)))
-                 (cond ((eql index defining) (setq defs (logior defs (ash 1 operand))))
-                       (t (setq uses (logior uses (ash 1 operand)))))))
+                 (cond ((eql index defining) (push operand defs))
+                       (t (push operand uses)))))
           (incf index))))
     (values uses defs)))
 
-(defun %mask (registers)
+(defun %mask (registers numbers)
+  "Return the mask of the bits of REGISTERS: by the NUMBERS of the registers, a
+vector in which a register without a bit has NIL, or by the registers
+themselves if NUMBERS is NIL."
   (let ((mask 0))
     (dolist (register registers mask)
-      (setf mask (logior mask (ash 1 register))))))
+      (let ((number (cond (numbers (svref numbers register))
+                          (t register))))
+        (when number
+          (setf mask (logior mask (ash 1 number))))))))
 
 (defun %label-positions (code)
   "Return a vector of the positions in CODE of its labels, by label number."
@@ -93,19 +100,60 @@ defines."
       ((:return :return-mv :throw :exit-to) '())
       (otherwise next))))
 
-(defun %liveness (code)
+(defun %number-globals (code uses defs starts ends)
+  "Number the registers that need liveness analysis, returning the maps from
+register to bit and back, or two NILs for the identity maps. Fill in STARTS
+and ENDS directly for the rest.
+
+If a register is written before any use and no label intervenes between its
+first and last occurrences, no jump can enter that interval. Its live range
+therefore spans just those occurrences. This keeps a long run of independent
+temporaries from making every mask a bignum."
+  (let ((count (length starts)))
+    ;; No need to compact masks that already fit in a fixnum.
+    (when (<= count (integer-length most-positive-fixnum))
+      (return-from %number-globals (values nil nil)))
+    (let ((numbers (make-array count :initial-element nil))
+          (globals '())
+          (next 0)
+          (boundary 0))
+      (dotimes (i (length code))
+        (when (eq (first (svref code i)) ':label)
+          (setq boundary i))
+        (dolist (r (svref uses i))
+          (when (or (null (svref starts r)) (< (svref starts r) boundary))
+            (setf (svref numbers r) t))
+          (setf (svref ends r) i))
+        (dolist (r (svref defs i))
+          (unless (svref starts r)
+            (setf (svref starts r) i))
+          (when (< (svref starts r) boundary)
+            (setf (svref numbers r) t))
+          (setf (svref ends r) i)))
+      (dotimes (r count)
+        (when (svref numbers r)
+          (setf (svref numbers r) next
+                (svref starts r) nil
+                (svref ends r) nil)
+          (push r globals)
+          (incf next)))
+      (values numbers (coerce (nreverse globals) 'simple-vector)))))
+
+(defun %liveness (code starts ends)
   "Return vectors of the masks of virtual registers live into each instruction
-of CODE, a vector, and of those each instruction defines."
+of CODE and of those each instruction defines, and the registers by bit.
+Fill in STARTS and ENDS for the registers omitted from the masks."
   (let* ((count (length code))
          (labels (%label-positions code))
          (uses (make-array count))
          (defs (make-array count))
          (successors (make-array count))
          (live-in (make-array count :initial-element 0))
-         (backward-p nil))
+         (backward-p nil)
+         (globals nil))
     (dotimes (position count)
       (let ((instruction (svref code position)))
-        (multiple-value-bind (used defined) (%role-masks instruction)
+        (multiple-value-bind (used defined) (%roles instruction)
           (let ((next (%successors instruction position labels count)))
             (dolist (successor next)
               (when (<= successor position)
@@ -113,6 +161,11 @@ of CODE, a vector, and of those each instruction defines."
             (setf (svref uses position) used
                   (svref defs position) defined
                   (svref successors position) next)))))
+    (multiple-value-bind (numbers registers) (%number-globals code uses defs starts ends)
+      (setq globals registers)
+      (dotimes (i count)
+        (setf (svref uses i) (%mask (svref uses i) numbers)
+              (svref defs i) (%mask (svref defs i) numbers))))
     ;; A pass from the end settles code without backward jumps at once, since
     ;; every successor of an instruction comes after it. Loops take passes
     ;; until nothing changes.
@@ -128,36 +181,42 @@ of CODE, a vector, and of those each instruction defines."
             (unless (= in (svref live-in position))
               (setf (svref live-in position) in
                     changed backward-p))))))
-    (values live-in defs)))
+    (values live-in defs globals)))
 
-(defun %set-bits (table mask value)
-  "Store VALUE in TABLE, a simple vector, at the position of each set bit of MASK."
+(defun %set-bits (table mask value registers)
+  "Store VALUE in TABLE, a simple vector, at the register of each set bit of
+MASK: the element of REGISTERS at the bit's number, or if REGISTERS is NIL,
+the number itself."
   (do ((rest mask))
       ((zerop rest))
     (let ((bit (1- (integer-length rest))))
-      (setf (svref table bit) value)
+      (setf (svref table (cond (registers (svref registers bit))
+                               (t bit)))
+            value)
       (setq rest (logxor rest (ash 1 bit))))))
 
-(defun %intervals (code vreg-count parameter-count live-in defs)
+(defun %intervals (code vreg-count parameter-count)
   "Return vectors of the first and last positions at which each virtual register
-is live or written. Each register's bits are visited only where it is first
-seen, scanning forward for its start and backward for its end."
+is live or written. %LIVENESS fills in local intervals directly. Visit each
+remaining bit only where it is first seen, scanning forward for its start
+and backward for its end."
   (let ((starts (make-array vreg-count :initial-element nil))
         (ends (make-array vreg-count :initial-element nil))
         (count (length code))
         (seen 0))
-    (do ((position (1- count) (1- position)))
-        ((minusp position))
-      (let ((new (logandc2 (logior (svref live-in position) (svref defs position)) seen)))
-        (unless (zerop new)
-          (%set-bits ends new position)
-          (setq seen (logior seen new)))))
-    (setq seen 0)
-    (dotimes (position count)
-      (let ((new (logandc2 (logior (svref live-in position) (svref defs position)) seen)))
-        (unless (zerop new)
-          (%set-bits starts new position)
-          (setq seen (logior seen new)))))
+    (multiple-value-bind (live-in defs globals) (%liveness code starts ends)
+      (do ((position (1- count) (1- position)))
+          ((minusp position))
+        (let ((new (logandc2 (logior (svref live-in position) (svref defs position)) seen)))
+          (unless (zerop new)
+            (%set-bits ends new position globals)
+            (setq seen (logior seen new)))))
+      (setq seen 0)
+      (dotimes (position count)
+        (let ((new (logandc2 (logior (svref live-in position) (svref defs position)) seen)))
+          (unless (zerop new)
+            (%set-bits starts new position globals)
+            (setq seen (logior seen new))))))
     (dotimes (vreg parameter-count)
       (setf (svref starts vreg) 0
             (svref ends vreg) (or (svref ends vreg) 0)))
@@ -406,19 +465,18 @@ of parameters, the two highest narrow registers become scratch registers once
 after the moves once it has. Return the instructions, the assignments, and a
 list of the scratch registers, if any."
   (let ((code (%code-vector instructions)))
-    (multiple-value-bind (live-in defs) (%liveness code)
-      (multiple-value-bind (starts ends) (%intervals code vreg-count parameter-count live-in defs)
-        (let ((registers (%assign code vreg-count parameter-count starts ends)))
-          (cond ((not (and (> (%frame-size registers parameter-count) *narrow-limit*)
-                           (%scratch-needed-p code registers)))
-                 (values (%remove-round-trips instructions starts ends) registers '()))
-                (t (multiple-value-bind (registers scratch)
-                       (%assign-with-scratch code vreg-count parameter-count starts ends relocated)
-                     (cond (scratch (values (%remove-round-trips instructions starts ends)
-                                            registers scratch))
-                           (t (multiple-value-bind (relocated count after)
-                                  (%relocate-parameters instructions vreg-count parameter-count)
-                                (%assign-registers relocated count parameter-count after))))))))))))
+    (multiple-value-bind (starts ends) (%intervals code vreg-count parameter-count)
+      (let ((registers (%assign code vreg-count parameter-count starts ends)))
+        (cond ((not (and (> (%frame-size registers parameter-count) *narrow-limit*)
+                         (%scratch-needed-p code registers)))
+               (values (%remove-round-trips instructions starts ends) registers '()))
+              (t (multiple-value-bind (registers scratch)
+                     (%assign-with-scratch code vreg-count parameter-count starts ends relocated)
+                   (cond (scratch (values (%remove-round-trips instructions starts ends)
+                                          registers scratch))
+                         (t (multiple-value-bind (relocated count after)
+                                (%relocate-parameters instructions vreg-count parameter-count)
+                              (%assign-registers relocated count parameter-count after)))))))))))
 
 (defun allocate-registers (instructions vreg-count parameter-count)
   "Assign frame registers to the virtual registers of INSTRUCTIONS, a list, whose
