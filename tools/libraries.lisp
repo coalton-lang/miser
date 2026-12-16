@@ -32,6 +32,7 @@ status 1."))
     ("mgl-pax" "MIT")
     ("named-readtables" "BSD")
     ("trivial-garbage" "public domain")
+    ("usocket" "MIT")
     ("computable-reals" "BSD")
     ("coalton" "MIT"))
   "The libraries to fetch into build/libraries/, as (directory licence) lists.
@@ -41,7 +42,7 @@ The source URLs and commits are shared with the benchmark suite.")
   '("alexandria" "split-sequence" "trivial-features" "trivial-gray-streams" "babel" "cffi"
     "cl-ppcre" "closer-mop" "acclimation" "concrete-syntax-tree" "eclector"
     "eclector-concrete-syntax-tree" "trivial-indent" "documentation-utils" "float-features"
-    "mgl-pax-bootstrap" "named-readtables" "trivial-garbage" "coalton-compiler")
+    "mgl-pax-bootstrap" "named-readtables" "trivial-garbage" "usocket" "coalton-compiler")
   "The systems to load by default, in order: the de facto standard libraries
 first, then what Coalton's compiler needs.")
 
