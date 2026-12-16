@@ -37,9 +37,13 @@ boundary.
 
 **Code generation.** The compiler distinguishes four contexts: effect,
 single value, multiple values, and tail position. It emits instructions
-on virtual registers. A linear-scan allocator assigns frame slots, and
-the assembler selects narrow or wide encodings according to operand size.
-It combines common pairs of narrow instructions within a basic block.
+on virtual registers.
+
+**Assembly.** The assembler threads jumps as it follows transfers from
+the entry point, including nonlocal exits and cleanup paths. Only reachable
+code needs frame slots and constants. After linear-scan register allocation
+the assembler drops branches to the next instruction and combines common
+instruction pairs within a basic block.
 
 **Functions.** A code template contains bytecode, a constant pool, a
 frame size, and optional debug information. A template with no free

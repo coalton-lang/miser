@@ -15,12 +15,11 @@
   (:documentation
    "The assembler.
 
-ASSEMBLE encodes instructions with frame registers into bytecode as
-src/layout.lisp specifies, choosing the wide form of an instruction whose
-register or constant operand does not fit in a byte, a 32-bit jump where a
-16-bit offset does not reach, and placing first the constants that ENTRY,
-which has no wide form, and the instructions on special variables, global
-functions, and structures name."))
+ASSEMBLE simplifies control flow before allocating frame registers and
+encodes bytecode as src/layout.lisp specifies. It uses wide instructions
+when operands do not fit in a byte and 32-bit jumps when 16 bits do not
+reach. ENTRY, which has no wide form, has first claim on the constant
+pool, followed by special variables, global functions, and structures."))
 
 (in-package #:miser-internal/compiler/assemble)
 
@@ -76,6 +75,12 @@ its operands fit, or else its wide form."
   (and (not (eq op ':label))
        (position-if (lambda (kind) (member kind '(:jump16 :jump32))) (target:opcode-operands op))))
 
+(defun %jump-to (instruction op label)
+  "Return INSTRUCTION with opcode OP and its last operand changed to LABEL."
+  (cond ((and (eq op (first instruction)) (eql label (car (last instruction)))) instruction)
+        ((cddr instruction) (list op (second instruction) label))
+        (t (list op label))))
+
 (defun %expand (instruction long label)
   "Return the instructions for INSTRUCTION, with a 32-bit jump if LONG. The
 labels that a long instruction needs are numbered LABEL and LABEL + 1. An
@@ -89,8 +94,7 @@ code that continues after the instruction jumps over."
           ((eq op ':store-jump)
            (list (list ':sta (second instruction)) (list ':jump-w (third instruction))))
           ((assoc op *inverse-jumps*)
-           (list (append (list (cdr (assoc op *inverse-jumps*))) (butlast (rest instruction))
-                         (list label))
+           (list (%jump-to instruction (cdr (assoc op *inverse-jumps*)) label)
                  (list ':jump-w (car (last instruction)))
                  (list ':label label)))
           (t (let ((operands (copy-list (rest instruction))))
@@ -187,21 +191,24 @@ each instruction."
             (setq offset end)))))))
 
 (defun %constant-rank (instruction)
-  "Return the constant that INSTRUCTION names, if it is one that %CONSTANT-ORDER
-places early, and its rank: 0 for ENTRY's, which has no wide form, and 1 for
-the others that instructions name often, whose narrow forms are shorter."
+  "Return the constant that INSTRUCTION names, if any, and its rank.
+ENTRY has no wide form. Give the next indices to frequently used names."
   (case (first instruction)
     ((:entry :debug-entry) (values (second instruction) 0))
     ((:lda-special :sta-special :lda-function :bind :struct-ref :struct-typep)
      (values (second instruction) 1))
-    ((:struct-set) (values (third instruction) 1))
+    ((:struct-set :struct-set-w) (values (third instruction) 1))
+    ((:lda-const :call-global :tail-call-global :make-closure
+      :lda-const-w :call-global-w :tail-call-global-w :make-closure-w
+      :lda-special-w :sta-special-w :lda-function-w :bind-w :struct-ref-w :struct-typep-w)
+     (values (second instruction) 2))
     (otherwise nil)))
 
 (defun %constant-order (instructions count)
-  "Return a vector mapping old constant indices to new ones, so that ENTRY's
-constant comes first, then the others that %CONSTANT-RANK ranks, then the rest."
-  (let ((ranks (make-array count :initial-element 2))
-        (order (make-array count))
+  "Return the new indices of the constants still used, in rank order, and
+their number. Unused constants have no index."
+  (let ((ranks (make-array count :initial-element 3))
+        (order (make-array count :initial-element nil))
         (next 0))
     (dolist (instruction instructions)
       (multiple-value-bind (constant rank) (%constant-rank instruction)
@@ -212,52 +219,66 @@ constant comes first, then the others that %CONSTANT-RANK ranks, then the rest."
         (when (= (svref ranks index) rank)
           (setf (svref order index) next)
           (incf next))))
-    order))
+    (values order next)))
 
 (defun %jump-p (op)
-  "True if instructions with the opcode OP have a last operand that is a label
-they may jump to."
+  "True if OP transfers control to its last operand without other effects."
   (case op
-    ((:jump :jump-if-nil :jump-if-not-nil :jump-if-eq :jump-if-not-eq :jump-if-unbound) t)
+    ((:jump :jump-w :jump-if-nil :jump-if-not-nil :jump-if-eq :jump-if-not-eq :jump-if-unbound) t)
     (otherwise nil)))
 
 (defun %terminator-p (op)
   "True if control never continues after an instruction with the opcode OP with
 the next instruction."
   (case op
-    ((:jump :return :return-mv :throw :exit-to) t)
+    ((:jump :jump-w :store-jump :return :return-mv :throw :exit-to) t)
     (otherwise nil)))
 
-(defun %label-targets (instructions)
-  "Return a vector, indexed by label number, of the instruction after each label
-of INSTRUCTIONS, whose labels are numbers."
-  (let ((highest 0))
+(defun %label-starts (instructions)
+  "Index the tails of INSTRUCTIONS immediately after each label."
+  (let ((highest -1))
     (dolist (instruction instructions)
       (when (eq (first instruction) ':label)
         (setq highest (max highest (second instruction)))))
-    (let ((targets (make-array (1+ highest) :initial-element nil))
-          (pending '()))
-      (dolist (instruction instructions targets)
-        (cond ((eq (first instruction) ':label) (push (second instruction) pending))
-              (t (dolist (label pending)
-                   (setf (svref targets label) instruction))
-                 (setf pending '())))))))
+    (let ((starts (make-array (1+ highest) :initial-element nil)))
+      (loop :for tail :on instructions
+            :for instruction := (first tail)
+            :when (eq (first instruction) ':label)
+              :do (setf (svref starts (second instruction)) (rest tail)))
+      starts)))
 
-(defun %final-label (label targets)
-  "Return the label that a jump to LABEL reaches by following unconditional jumps."
-  (let ((seen '()))
-    (loop
-      (let ((next (svref targets label)))
-        (when (or (not (eq (first next) ':jump)) (member label seen))
-          (return label))
-        (push label seen)
-        (setf label (second next))))))
+(defun %final-label (op label starts)
+  "Follow adjacent labels and unconditional jumps from LABEL. On the taken
+edge of a test of acc for NIL, the same test must still succeed."
+  ;; A longer chain must repeat a label.
+  (dotimes (i (length starts) label)
+    (let ((next (first (svref starts label))))
+      (unless (or (member (first next) '(:label :jump))
+                  (and (eq (first next) op) (member op '(:jump-if-nil :jump-if-not-nil))))
+        (return label))
+      (setf label (second next)))))
 
 (defun %falls-to-p (instructions label)
   "True if LABEL is among the labels that start INSTRUCTIONS."
   (dolist (instruction instructions nil)
     (cond ((not (eq (first instruction) ':label)) (return nil))
           ((eql (second instruction) label) (return t)))))
+
+(defun %thread-jump (tail starts)
+  "Thread the jump at TAIL, inverting a conditional around a jump first.
+Neither change moves a label, so STARTS stays valid."
+  (let* ((instruction (first tail))
+         (op (first instruction))
+         (label (car (last instruction)))
+         (inverse (and (eq (first (second tail)) ':jump) (cdr (assoc op *inverse-jumps*))))
+         (after (and inverse (member ':label (cddr tail) :key 'first))))
+    (when (and after (%falls-to-p after label))
+      (setf op inverse
+            label (second (second tail))
+            (cdr tail) after))
+    (setf label (%final-label op label starts)
+          (first tail) (%jump-to instruction op label))
+    label))
 
 (defun %load-p (op)
   "True if instructions with the opcode OP only load acc."
@@ -281,48 +302,79 @@ of INSTRUCTIONS, whose labels are numbers."
   "True if INSTRUCTION, after the instruction PREVIOUS and before the instructions
 FOLLOWING, does nothing: a store of acc in a register already holding it,
 a load of the register it was just stored in, a load of acc that the
-next instruction replaces, or a jump to the label that follows it."
+next instruction replaces."
   (let ((op (first instruction)))
-    (case op
-      ((:sta) (or (%register-instruction-p previous ':lda (second instruction))
-                  (%register-instruction-p previous ':sta (second instruction))))
-      ((:jump) (%falls-to-p following (second instruction)))
-      (otherwise
-       (and (%load-p op)
-            (or (and (eq op ':lda) (%register-instruction-p previous ':sta (second instruction)))
-                (%load-p (first (%next-instruction following)))))))))
+    (cond ((eq op ':sta)
+           (or (%register-instruction-p previous ':lda (second instruction))
+               (%register-instruction-p previous ':sta (second instruction))))
+          ((%load-p op)
+           (or (and (eq op ':lda) (%register-instruction-p previous ':sta (second instruction)))
+               (let ((next (first (%next-instruction following))))
+                 (or (%load-p next)
+                     (member next '(:call :call-global :tail-call :tail-call-global)))))))))
 
-(defun %remove-useless (instructions)
-  "Return INSTRUCTIONS without the useless ones, which removing others can make."
-  (let ((result '())
-        (removed nil))
-    (do ((tail instructions (rest tail)))
-        ((null tail))
-      (cond ((%useless-p (first tail) (first result) (rest tail)) (setq removed t))
-            (t (push (first tail) result))))
-    (setf result (nreverse result))
-    (cond (removed (%remove-useless result))
-          (t result))))
+(defun %remove-useless (instructions uses)
+  "Remove useless instructions, including branches to the next instruction.
+A deleted branch can leave its target free to fuse with its predecessor."
+  (let ((head (cons nil instructions)))
+    (do ((removed t))
+        ((not removed) (cdr head))
+      (setq removed nil)
+      (do ((previous head))
+          ((null (cdr previous)))
+        (let* ((instruction (second previous))
+               (op (first instruction))
+               (following (cddr previous))
+               (target (and (%jump-p op) (car (last instruction)))))
+          (cond ((and (eq op ':label) (zerop (svref uses (second instruction))))
+                 (setf (cdr previous) following))
+                ((or (and target (%falls-to-p following target))
+                     (%useless-p instruction (first previous) following))
+                 (when target
+                   (decf (svref uses target)))
+                 (setf (cdr previous) following
+                       removed t))
+                (t (setq previous (cdr previous)))))))))
 
-(defun %peephole (instructions)
-  "Return INSTRUCTIONS with jumps to unconditional jumps sent to their final
-targets, and without unreachable code and useless instructions."
-  (let ((targets (%label-targets instructions))
-        (reachable '())
-        (dead nil))
-    (dolist (instruction instructions)
-      (cond ((eq (first instruction) ':label)
-             (setf dead nil)
-             (push instruction reachable))
-            ((not dead)
-             (push (cond ((%jump-p (first instruction))
-                          (append (butlast instruction)
-                                  (list (%final-label (car (last instruction)) targets))))
-                         (t instruction))
-                   reachable)
-             (when (%terminator-p (first instruction))
-               (setf dead t)))))
-    (%remove-useless (nreverse reachable))))
+(defun %prune-blocks (instructions uses)
+  "Splice out dead blocks and unused labels from a fresh instruction list."
+  (let ((head (cons nil instructions)))
+    (do ((previous head))
+        ((null (cdr previous)) (cdr head))
+      (let* ((instruction (second previous))
+             (dead (if (eq (first instruction) ':label)
+                       (zerop (or (svref uses (second instruction)) 0))
+                       (%terminator-p (first (first previous))))))
+        (cond (dead (setf (cdr previous) (cddr previous)))
+              (t (setq previous (cdr previous))))))))
+
+(defun %control-flow (instructions)
+  "Thread reachable jumps and count their targets before allocating registers.
+NIL means a label has not been reached, zero means only by fall-through.
+Schedule the code after each label just once, even on a backward edge."
+  (let* ((starts (%label-starts instructions))
+         (uses (make-array (length starts) :initial-element nil))
+         (work (and (plusp (length starts)) (list instructions))))
+    (do () ((null work))
+      (do ((tail (pop work) (rest tail)))
+          ((null tail))
+        (let* ((instruction (first tail))
+               (op (first instruction))
+               (target (cond ((%jump-p op) (%thread-jump tail starts))
+                             ((member op '(:catch :exit-point :protect :protect-w :store-jump))
+                              (car (last instruction))))))
+          (cond (target
+                 (unless (svref uses target)
+                   (push (svref starts target) work)
+                   (setf (svref uses target) 0))
+                 (incf (svref uses target)))
+                ((eq op ':label)
+                 (when (svref uses (second instruction))
+                   (return))
+                 (setf (svref uses (second instruction)) 0)))
+          (when (%terminator-p op)
+            (return)))))
+    (values (%prune-blocks instructions uses) uses)))
 
 (defun %acc-replaced-p (instruction)
   "True if INSTRUCTION sets acc without reading it, so that the value acc had
@@ -370,20 +422,27 @@ could let control enter a pair in the middle keeps the instructions apart."
                (setq tail (rest tail)))
               (t (push first result)))))))
 
-(defun assemble (template instructions frame-size constants)
-  "Fill in TEMPLATE with the bytecode of INSTRUCTIONS, a list with frame
-registers, its FRAME-SIZE, and its CONSTANTS, a vector. Return TEMPLATE."
-  (let* ((instructions (%peephole instructions))
-         (order (%constant-order instructions (length constants)))
-         (prepared (mapcar (lambda (instruction)
-                             (cond ((eq (first instruction) ':label) instruction)
-                                   (t (%prepare instruction order))))
-                           instructions))
-         (final (make-array (length constants))))
-    (dotimes (index (length constants))
-      (setf (aref final (aref order index)) (aref constants index)))
-    (multiple-value-bind (expanded size labels) (%relax (%fuse prepared))
-      (setf (template-frame-size template) frame-size
-            (template-constants template) final
-            (template-bytecode template) (%encode expanded labels size)))
-    template))
+(defun assemble (template instructions frame-size constants &key virtual-register-count)
+  "Fill in TEMPLATE with the bytecode of INSTRUCTIONS and its constants.
+With VIRTUAL-REGISTER-COUNT, take ownership of the instruction list spine.
+FRAME-SIZE then counts just the parameters; allocate the rest of the frame
+for the reachable instructions."
+  (multiple-value-bind (code uses)
+      (%control-flow (if virtual-register-count instructions (copy-list instructions)))
+    (when virtual-register-count
+      (multiple-value-setq (code frame-size)
+        (regalloc:allocate-registers code virtual-register-count frame-size)))
+    (setq code (%remove-useless code uses))
+    (multiple-value-bind (order count) (%constant-order code (length constants))
+      (let ((final (make-array count)))
+        (loop :for tail :on code
+              :unless (eq (first (first tail)) ':label)
+                :do (setf (first tail) (%prepare (first tail) order)))
+        (dotimes (index (length constants))
+          (when (svref order index)
+            (setf (aref final (svref order index)) (aref constants index))))
+        (multiple-value-bind (expanded size labels) (%relax (%fuse code))
+          (setf (template-frame-size template) frame-size
+                (template-constants template) final
+                (template-bytecode template) (%encode expanded labels size)))
+        template))))
