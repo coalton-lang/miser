@@ -218,6 +218,15 @@ and the templates in it."
     (check (= 1 (assemble:template-frame-size template))
            "An immutable alias needs no register: ~S" (%instructions template))))
 
+(deftest discarded-lists
+  (let ((code (%opcodes (%compile "(lambda ()
+                                    (list (cons (f) (g)) (list* (h) (multiple-value-list (k))))
+                                    nil)"))))
+    (check (and (= 4 (count ':call-global code)) (not (intersection '(:cons :mv-list) code)))
+           "A discarded list was allocated or an argument was dropped: ~S" code))
+  (check (member ':call (%opcodes (%compile "(lambda (x) (declare (notinline list)) (list x) nil)")))
+         "A NOTINLINE list constructor was discarded"))
+
 (deftest literal-bindings
   (let* ((template (%compile "(lambda () (let ((x 7)) (flet ((f () x)) #'f)))"))
          (inner (second (%templates template))))

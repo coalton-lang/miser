@@ -53,6 +53,8 @@ the value already in the accumulator rather than load it again.
 The tests in an `and` can branch directly to a common alternative.
 An `eql` test against a known symbol, character, or fixnum needs only
 an identity comparison.
+When the result of `cons`, `list`, `list*`, or `multiple-value-list` is
+discarded, the arguments still run in order but no list is built.
 
 A single-variable `multiple-value-bind` needs only the primary value,
 as in `let`. `multiple-value-setq` captures the requested values in
