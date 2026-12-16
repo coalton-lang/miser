@@ -1,0 +1,10 @@
+(progn
+  (dotimes (i 2)
+    #+miser (miser-ext:gc :full t)
+    #+sbcl (sb-ext:gc :full t)
+    #+ccl (ccl:gc)
+    #+clisp (ext:gc)
+    #+ecl (ext:gc t))
+  (format t "~&~%BENCH-IDLE ~A~%" (lisp-implementation-version))
+  (finish-output)
+  (values))
