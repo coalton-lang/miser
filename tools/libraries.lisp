@@ -20,6 +20,7 @@ status 1."))
     ("trivial-features" "MIT")
     ("trivial-gray-streams" "MIT")
     ("babel" "MIT")
+    ("cffi" "MIT")
     ("cl-ppcre" "BSD")
     ("closer-mop" "MIT")
     ("acclimation" "BSD")
@@ -37,7 +38,7 @@ status 1."))
 The source URLs and commits are shared with the benchmark suite.")
 
 (defparameter *systems*
-  '("alexandria" "split-sequence" "trivial-features" "trivial-gray-streams" "babel"
+  '("alexandria" "split-sequence" "trivial-features" "trivial-gray-streams" "babel" "cffi"
     "cl-ppcre" "closer-mop" "acclimation" "concrete-syntax-tree" "eclector"
     "eclector-concrete-syntax-tree" "trivial-indent" "documentation-utils" "float-features"
     "mgl-pax-bootstrap" "named-readtables" "trivial-garbage" "coalton-compiler")
