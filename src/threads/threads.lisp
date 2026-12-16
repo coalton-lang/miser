@@ -7,10 +7,7 @@
                 #:layout-of #:layout-parent #:layout-slots
                 #:slot-description-index #:slot-description-read-only #:slot-description-accessor)
   (:import-from #:miser-internal/kernel/hash-tables #:run-pending-finalizers #:published)
-  (:import-from #:miser-ext #:with-timeout #:timeout #:timeout-seconds)
-  (:import-from #:miser-sys
-                #:exit #:without-interrupts #:with-interrupts #:allow-with-interrupts
-                #:with-local-interrupts)
+  (:import-from #:miser-sys #:exit)
   (:import-from #:miser-thread
                 #:thread #:threadp #:thread-name #:thread-alive-p #:*current-thread*
                 #:main-thread #:main-thread-p #:list-all-threads #:make-thread
@@ -23,7 +20,10 @@
                 #:condition-notify #:condition-broadcast #:semaphore #:semaphorep
                 #:make-semaphore #:semaphore-name #:semaphore-count #:signal-semaphore
                 #:wait-on-semaphore #:try-semaphore
-                #:compare-and-swap #:atomic-incf #:atomic-decf)
+                #:with-timeout #:timeout #:timeout-seconds
+                #:compare-and-swap #:atomic-incf #:atomic-decf
+                #:without-interrupts #:with-interrupts #:allow-with-interrupts
+                #:with-local-interrupts)
   (:documentation
    "Threads: threads, mutexes, condition variables, and semaphores, made of the
 VM's threads, PARK and UNPARK, and compare-and-swap, and the atomic updates
@@ -927,5 +927,8 @@ any that are still ending."
                   (thread-yield))))
     others))
 
-(push '%reset *system-init-functions*)
+(pushnew '%reset *system-init-functions*)
 (setq *other-threads-hook* '%other-threads)
+(miser-ext:lock-package "MISER-THREAD")
+(provide "miser-thread")
+(provide "MISER-THREAD")

@@ -49,8 +49,6 @@ or else dev, a development build.")
     ("kernel/common-lisp.lisp" :host nil :target t)
     ("ext/miser-ext.lisp" :host t :target t)
     ("ext/miser-sys.lisp" :host t :target t)
-    ("ext/miser-thread.lisp" :host t :target t)
-    ("ext/miser-gray.lisp" :host t :target t)
     ("ext/miser-mop.lisp" :host t :target t)
     ("ext/miser-exe.lisp" :host t :target t)
     ("kernel/early-macros.lisp" :host t :target t)
@@ -68,6 +66,7 @@ or else dev, a development build.")
     ("conditions/" :host nil :target t)
     ("kernel/objects.lisp" :host nil :target t)
     ("kernel/traps.lisp" :host nil :target t)
+    ("kernel/locks.lisp" :host nil :target t)
     ("kernel/hash-tables.lisp" :host nil :target t)
     ("kernel/packages.lisp" :host nil :target t)
     ("streams/" :host nil :target t)
@@ -81,13 +80,11 @@ or else dev, a development build.")
     ("types/deftype.lisp" :host t :target nil)
     ("types/" :host nil :target t)
     ("kernel/repl.lisp" :host nil :target t)
-    ("threads/" :host nil :target t)
     ("pprint/pprint.lisp" :host t :target t)
     ("format/format.lisp" :host t :target t)
     ("pprint/integration.lisp" :host nil :target t)
     ("clos/syntax.lisp" :host t :target nil)
     ("clos/" :host nil :target t)
-    ("gray/" :host nil :target t)
     ("reader/" :host t :target t)
     ("compiler/" :host t :target t)
     ("kernel/tools.lisp" :host nil :target t)
@@ -98,10 +95,12 @@ or else dev, a development build.")
     ("ext/processes.lisp" :host nil :target t))
   "The build stages, in order, as (path :host host-p :target target-p).
 
-The public packages of src/ext/, MISER-EXT, MISER-SYS, MISER-THREAD,
-MISER-GRAY, MISER-MOP, and MISER-EXE, come first, so that they own the symbols
-they export; the files that define those symbols import them. The host loads
-them too, since files that it loads, such as the reader, import from them. The
+The public packages of src/ext/ in the base world, MISER-EXT, MISER-SYS,
+MISER-MOP, and MISER-EXE, come first, so that they own the symbols they
+export; the files that define those symbols import them. MISER-GRAY and
+MISER-THREAD are compiled into on-demand modules (modules/miser-gray.tape and
+modules/miser-thread.tape). The host loads the base public packages too, since
+files that it loads, such as the reader, import from them. The
 reader and the compiler are both loaded into the host, where they make
 up the cross-compiler, and cross-compiled, so that Miser can read, evaluate,
 and compile code; so are the character names that the reader shares with

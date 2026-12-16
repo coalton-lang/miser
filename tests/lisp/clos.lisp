@@ -352,14 +352,17 @@
         (check (%note-boundp object)))))
 
   (deftest slot-cache-publication
+    (check (null (find-package "MISER-THREAD")))
+    (require "miser-thread")
     (defclass note-first () ((note :initform 'first) (padding :initform nil)))
     (defclass note-last () ((padding :initform nil) (note :initform 'last)))
     (let ((a (make-instance 'note-first)) (b (make-instance 'note-last)))
       (flet ((read-repeatedly (object expected)
                (loop :repeat 2000 :always (eq expected (%note object)))))
-        (let ((worker (miser-thread:make-thread (lambda () (read-repeatedly b 'last)))))
+        (let ((worker (funcall (find-symbol "MAKE-THREAD" "MISER-THREAD")
+                               (lambda () (read-repeatedly b 'last)))))
           (check (read-repeatedly a 'first))
-          (check (miser-thread:join-thread worker))))
+          (check (funcall (find-symbol "JOIN-THREAD" "MISER-THREAD") worker))))
       ;; A reader may still hold the previous entry after another thread replaces it.
       (let ((cache (list nil)))
         (miser-internal/clos/instances:cached-slot-value a 'note cache)
@@ -380,9 +383,11 @@
       (flet ((marked-p (x) (typep x 'marked)))
         (flet ((repeat-test (x expected)
                  (loop :repeat 2000 :always (eq expected (marked-p x)))))
-          (let ((worker (miser-thread:make-thread (lambda () (repeat-test other nil)))))
+          (require "miser-thread")
+          (let ((worker (funcall (find-symbol "MAKE-THREAD" "MISER-THREAD")
+                                 (lambda () (repeat-test other nil)))))
             (check (repeat-test object t))
-            (check (miser-thread:join-thread worker))))
+            (check (funcall (find-symbol "JOIN-THREAD" "MISER-THREAD") worker))))
         ;; No class name is rebound, and the instance still has its old wrapper.
         (reinitialize-instance (find-class 'branch)
                                :direct-superclasses (list (find-class 'standard-object)))

@@ -184,6 +184,20 @@ package() {
         cat build/package/asdf.log >&2
         die "cannot compile ASDF"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-gray.tape" \
+           src/ext/miser-gray.lisp src/gray/streams.lisp \
+           > build/package/gray.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-gray.tape" ]; then
+        cat build/package/gray.log >&2
+        die "cannot compile MISER-GRAY"
+    fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-thread.tape" \
+           src/ext/miser-thread.lisp src/threads/threads.lisp \
+           > build/package/thread.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-thread.tape" ]; then
+        cat build/package/thread.log >&2
+        die "cannot compile MISER-THREAD"
+    fi
     case "$platform" in
         linux-*-musl) libc=musl ;;
         linux-*) libc=glibc ;;
@@ -210,7 +224,7 @@ check() {
     rm -rf build/check
     mkdir -p build/check
     miser=build/check/miser
-    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape toolkit/cl.mir toolkit/miser-vm$exe "
+    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape modules/miser-gray.tape modules/miser-thread.tape toolkit/cl.mir toolkit/miser-vm$exe "
     entries=$(zip_entries "$zip")
     case "$entries" in
         *\\*) die "$zip separates names with backslashes: $entries" ;;
@@ -261,6 +275,14 @@ EOF
     got=$(cd "$miser" && output ./toolkit/miser-vm$exe toolkit/cl.mir \
               -e '(load "modules/asdf.tape")' -e '(princ (asdf:asdf-version))')
     expect "$got" 3.3.7
+
+    # On-demand Miser modules load via (require ...) next to the executable.
+    got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-gray")' \
+              -e '(princ (typep (make-instance (quote miser-gray:fundamental-stream)) (quote stream)))')
+    expect "$got" T
+    got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-thread")' \
+              -e '(princ (miser-thread:join-thread (miser-thread:make-thread (lambda () 42))))')
+    expect "$got" 42
 
     # The executable saves a program, which runs.
     (cd build/check && output ./miser/miser$exe -e '(defun main () (write-line "Hello, world!"))' \

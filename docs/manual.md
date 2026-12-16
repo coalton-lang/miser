@@ -284,14 +284,21 @@ for deviations from the standard and known issues.
 
 ### Extensions
 
+**Built-in packages.** Loaded in the default world.
+
 | Package | Facilities |
 |---|---|
 | `MISER-EXE` | Saving, stripping, and running worlds and executables |
 | `MISER-SYS` | Processes, arguments, environment, native file names, interrupts, and hooks |
-| `MISER-EXT` | Package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, timeouts, GC, tapes, and modules |
-| `MISER-THREAD` | Native threads, locks, condition variables, semaphores, and atomic operations |
+| `MISER-EXT` | Package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
 | `MISER-MOP` | The CLOS metaobject protocol and Closer MOP utilities |
-| `MISER-GRAY` | User-defined streams |
+
+**On-demand modules.** Loaded from `modules/` with `require`.
+
+| Module | Package | Facilities |
+|---|---|---|
+| `"miser-thread"` | `MISER-THREAD` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
+| `"miser-gray"` | `MISER-GRAY` | User-defined streams |
 
 These packages and `COMMON-LISP` are locked. The VM has primitives for
 foreign calls and sockets, but Miser doesn't yet provide Lisp interfaces

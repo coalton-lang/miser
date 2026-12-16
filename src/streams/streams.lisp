@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/streams/streams
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/streams/base #:miser-internal/streams/fd
-        #:miser-internal/streams/string #:miser-internal/streams/composite #:miser-gray)
+        #:miser-internal/streams/string #:miser-internal/streams/composite)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings
                 #:make-builder #:builder-add-char #:builder-add-bytes #:builder-string
@@ -14,6 +14,7 @@
    #:make-fd-stream
    #:file-stream-fd
    #:file-stream-pathname
+   #:install-gray-ops
    #:%close
    #:%open-stream-p
    #:%input-stream-p
@@ -23,19 +24,32 @@
   (:documentation
    "The standard stream functions (chapter 21 of the standard). Each dispatches
 on the kind of stream, passes the operations of streams made of other streams
-on to those streams, and calls the generic functions of Gray streams for a
-stream that is an instance of a class."))
+on to those streams, and delegates CLOS instances to the Gray stream hooks
+installed when MISER-GRAY is loaded."))
 
 (in-package #:miser-internal/streams/streams)
 
+(defvar *gray-ops* nil
+  "When MISER-GRAY is loaded, a simple vector of its twenty stream operation
+function designators; NIL otherwise.")
+
+(defun install-gray-ops (vector)
+  "Register VECTOR, a 20-element simple vector of Gray stream generic functions,
+for dispatching standard stream operations on CLOS instances."
+  (setq *gray-ops* vector))
+
 (defun %gray (stream)
-  "Return STREAM, which must be a Gray stream, after checking that it is an
-instance of a class, which may be a funcallable instance; signal that it is not
-a stream otherwise."
+  "Return STREAM, which must be a Gray stream, after checking that MISER-GRAY
+is loaded and STREAM is a CLOS instance; signal a TYPE-ERROR otherwise."
   (let ((code (%type-code stream)))
-    (unless (or (= code +widetag-standard-instance+) (= code +widetag-funcallable-instance+))
+    (unless (and *gray-ops*
+                 (or (= code +widetag-standard-instance+)
+                     (= code +widetag-funcallable-instance+)))
       (error 'type-error :datum stream :expected-type 'stream)))
   stream)
+
+(defmacro %call-gray (index stream &rest arguments)
+  `(funcall (svref *gray-ops* ,index) (%gray ,stream) ,@arguments))
 
 ;;;; Streams made of streams
 
@@ -71,7 +85,7 @@ two-way streams."
          (let ((streams (broadcast-stream-streams stream)))
            (and streams (stream-column (car (last streams))))))
         ((%typep stream ':structure) (%stream-column stream))
-        (t (stream-line-column (%gray stream)))))
+        (t (%call-gray 0 stream))))
 
 (defun file-stream-pathname (stream)
   "Return the pathname of the file stream that STREAM is or is a synonym for, or
@@ -101,7 +115,7 @@ NIL if it has none."
          (dolist (target (broadcast-stream-streams stream))
            (%write-char character target)))
         ((%typep stream ':structure) (error 'type-error :datum stream :expected-type 'stream))
-        (t (stream-write-char (%gray stream) character)))
+        (t (%call-gray 1 stream character)))
   character)
 
 (defun %write-string (string start end stream)
@@ -129,8 +143,8 @@ START to END to the output STREAM."
            (%write-string string start end target)))
         ((%typep stream ':structure) (error 'type-error :datum stream :expected-type 'stream))
         (t (let ((index (character-count string 0 start)))
-             (stream-write-string (%gray stream) string index
-                                  (+ index (character-count string start end)))))))
+             (%call-gray 2 stream string index
+                         (+ index (character-count string start end)))))))
 
 (defun %finish (stream finish)
   "Write the buffered output of STREAM; for a Gray stream, with
@@ -141,8 +155,8 @@ STREAM-FINISH-OUTPUT if FINISH, or else STREAM-FORCE-OUTPUT."
            (dolist (target (broadcast-stream-streams stream))
              (%finish target finish)))
           ((%typep stream ':structure) nil)
-          (finish (stream-finish-output (%gray stream)))
-          (t (stream-force-output (%gray stream))))
+          (finish (%call-gray 3 stream))
+          (t (%call-gray 4 stream)))
     nil))
 
 (defun write-char (character &optional stream)
@@ -172,14 +186,14 @@ return STRING."
   "Write a newline to STREAM, and return NIL."
   (let ((stream (output-designator stream)))
     (cond ((%typep stream ':structure) (%write-char #\Newline stream))
-          (t (stream-terpri (%gray stream)))))
+          (t (%call-gray 5 stream))))
   nil)
 
 (defun fresh-line (&optional stream)
   "Write a newline to STREAM unless it is at the start of a line, and return
 true if it wrote one."
   (let ((stream (output-designator stream)))
-    (cond ((not (%typep stream ':structure)) (stream-fresh-line (%gray stream)))
+    (cond ((not (%typep stream ':structure)) (%call-gray 6 stream))
           ((eql (stream-column stream) 0) nil)
           (t (%write-char #\Newline stream)
              t))))
@@ -196,7 +210,7 @@ true if it wrote one."
   "Discard any buffered output of STREAM, and return NIL."
   (let ((stream (%resolve (output-designator stream))))
     (cond ((file-stream-p stream) (fd-clear-output stream))
-          ((not (%typep stream ':structure)) (stream-clear-output (%gray stream))))
+          ((not (%typep stream ':structure)) (%call-gray 7 stream)))
     nil))
 
 (defun %not-binary (stream)
@@ -217,7 +231,7 @@ true if it wrote one."
          (dolist (target (broadcast-stream-streams stream))
            (%write-byte integer target)))
         ((%typep stream ':structure) (%not-binary stream))
-        (t (stream-write-byte (%gray stream) integer))))
+        (t (%call-gray 8 stream integer))))
 
 (defun write-byte (integer stream)
   "Write INTEGER to the binary STREAM, and return INTEGER."
@@ -255,7 +269,7 @@ STREAM, dropping each component on which it is NIL, or NIL if none is left."
            character))
         ((concatenated-stream-p stream) (%from-components stream '%read-char))
         ((%typep stream ':structure) (error 'type-error :datum stream :expected-type 'stream))
-        (t (let ((character (stream-read-char (%gray stream))))
+        (t (let ((character (%call-gray 9 stream)))
              (cond ((eq character ':eof) nil)
                    (t character))))))
 
@@ -272,7 +286,7 @@ STREAM, dropping each component on which it is NIL, or NIL if none is left."
         ((concatenated-stream-p stream)
          (%unread-char character (car (concatenated-stream-streams stream))))
         ((%typep stream ':structure) (error 'type-error :datum stream :expected-type 'stream))
-        (t (stream-unread-char (%gray stream) character))))
+        (t (%call-gray 10 stream character))))
 
 (defun %peek-char (stream)
   "Return the next character of the input STREAM, or NIL at end of file, and
@@ -286,7 +300,7 @@ leave it to be read, without an echo stream echoing it."
            (when character
              (%unread-char character stream))
            character))
-        (t (let ((character (stream-peek-char (%gray stream))))
+        (t (let ((character (%call-gray 11 stream)))
              (cond ((eq character ':eof) nil)
                    (t character))))))
 
@@ -305,7 +319,7 @@ leave it to be read, without an echo stream echoing it."
            byte))
         ((concatenated-stream-p stream) (%from-components stream '%read-byte))
         ((%typep stream ':structure) (%not-binary stream))
-        (t (let ((byte (stream-read-byte (%gray stream))))
+        (t (let ((byte (%call-gray 12 stream)))
              (cond ((eq byte ':eof) nil)
                    (t byte))))))
 
@@ -322,7 +336,7 @@ or pipe."
   (let* ((stream (input-designator stream))
          (source (%resolve-input stream)))
     (cond ((not (%typep source ':structure))
-           (let ((character (stream-read-char-no-hang (%gray source))))
+           (let ((character (%call-gray 13 source)))
              (cond ((eq character ':eof) (%end-of-file stream eof-error-p eof-value))
                    (t character))))
           ((and (file-stream-p source) (null (fd-pathname source)) (not (listen stream))) nil)
@@ -374,7 +388,7 @@ ended at end of file rather than with a newline."
   (declare (ignore recursive-p))
   (let ((stream (input-designator stream)))
     (cond ((%typep stream ':structure) (%read-line stream eof-error-p eof-value))
-          (t (multiple-value-bind (line missing-newline-p) (stream-read-line (%gray stream))
+          (t (multiple-value-bind (line missing-newline-p) (%call-gray 14 stream)
                (cond ((and missing-newline-p (= (length line) 0))
                       (values (%end-of-file stream eof-error-p eof-value) t))
                      (t (values line missing-newline-p))))))))
@@ -396,13 +410,13 @@ ended at end of file rather than with a newline."
            (let ((streams (concatenated-stream-streams stream)))
              (and streams (listen (car streams)))))
           ((%typep stream ':structure) nil)
-          (t (stream-listen (%gray stream))))))
+          (t (%call-gray 15 stream)))))
 
 (defun clear-input (&optional stream)
   "Discard the buffered input of STREAM, and return NIL."
   (let ((stream (%resolve-input (input-designator stream))))
     (cond ((file-stream-p stream) (fd-clear-input stream))
-          ((not (%typep stream ':structure)) (stream-clear-input (%gray stream))))
+          ((not (%typep stream ':structure)) (%call-gray 16 stream)))
     nil))
 
 ;;;; Streams in general
@@ -548,8 +562,8 @@ broadcast stream, use its last component, or return 0."
                                     (t (file-position last))))
                             0))
           ((%typep stream ':structure) nil)
-          (position-p (stream-file-position (%gray stream) position))
-          (t (stream-file-position (%gray stream))))))
+          (position-p (%call-gray 17 stream position))
+          (t (%call-gray 17 stream)))))
 
 (defun file-string-length (stream object)
   "Return the number of bytes that writing OBJECT, a character or string, to the
@@ -599,7 +613,7 @@ after the last element stored."
   (let ((end (checked-end (length sequence) start end))
         (file (%resolve-input stream)))
     (cond ((not (%typep file ':structure))
-           (stream-read-sequence (%gray file) sequence start end))
+           (%call-gray 18 file sequence start end))
           ((and (file-stream-p file)
                 (multiple-value-bind (data offset) (%byte-data sequence)
                   (let ((index (and data (fd-read-bytes file data (+ start offset)
@@ -626,7 +640,7 @@ SEQUENCE."
   (let ((end (checked-end (length sequence) start end))
         (file (%resolve stream)))
     (cond ((not (%typep file ':structure))
-           (stream-write-sequence (%gray file) sequence start end))
+           (%call-gray 19 file sequence start end))
           ((and (file-stream-p file)
                 (multiple-value-bind (data offset) (%byte-data sequence)
                   (and data (fd-write-bytes file data (+ start offset) (+ end offset))))))

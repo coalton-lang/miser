@@ -4,6 +4,8 @@
   (:import-from #:miser-internal/conditions/types #:conditionp)
   (:import-from #:miser-internal/kernel/symbols #:name-hash)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
+  (:import-from #:miser-internal/kernel/locks
+                #:make-lock #:lock-owner #:lock-payload #:call-with-lock)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:non-simple-string-p)
   (:import-from #:miser-ext
                 #:define-hash-table-test #:hash-table-weakness #:hash-table-synchronized-p
@@ -411,21 +413,13 @@ its previous value."
                     (load-time-value (find-layout 'hash-table t) t)))
      (error 'type-error :datum ,table :expected-type 'hash-table)))
 
-;;; A table's lock is NIL, or a simple vector of the VM id of the thread that
-;;; holds it, or NIL; the number of threads that wait for it; and whether the
-;;; table is synchronized, so that every operation on it holds the lock, rather
-;;; than only WITH-LOCKED-HASH-TABLE. An operation that must hold the lock calls
-;;; itself again holding it.
-
-(defconstant +lock-owner+ 1)
-(defconstant +lock-waiters+ 2)
-(defconstant +lock-synchronized+ 3)
+;;; A table's lock is NIL, or an internal lock (src/kernel/locks.lisp) whose
+;;; payload says whether the table is synchronized, so that every operation on
+;;; it holds the lock, rather than only WITH-LOCKED-HASH-TABLE. An operation
+;;; that must hold the lock calls itself again holding it.
 
 (defun %make-lock (synchronized)
-  (let ((lock (%allocate-vector ':simple-vector 3)))
-    (%object-set-x lock +lock-waiters+ 0)
-    (%object-set-x lock +lock-synchronized+ synchronized)
-    lock))
+  (make-lock synchronized))
 
 (declaim (inline %must-lock-p))
 (defun %must-lock-p (table)
@@ -433,43 +427,17 @@ its previous value."
 hold its lock."
   (let ((lock (%slot table lock)))
     (and lock
-         (%object-ref-x lock +lock-synchronized+)
-         (not (eql (%object-ref-x lock +lock-owner+) (%primitive 'current-thread))))))
-
-(defun %grab-lock (lock self)
-  "Take LOCK for the thread whose VM id is SELF, waiting while another thread
-holds it."
-  (loop
-    (let ((owner (%primitive 'compare-and-swap lock +lock-owner+ nil self)))
-      (when (null owner)
-        (return))
-      (%primitive 'atomic-add lock +lock-waiters+ 1)
-      (%primitive 'park lock +lock-owner+ owner nil)
-      (%primitive 'atomic-add lock +lock-waiters+ -1))))
-
-(defun %release-lock (lock self)
-  "Let LOCK go if the thread whose VM id is SELF holds it, waking the threads
-that wait for it."
-  (when (and (eql (%primitive 'compare-and-swap lock +lock-owner+ self nil) self)
-             (> (%primitive 'atomic-add lock +lock-waiters+ 0) 0))
-    (%primitive 'unpark lock +lock-owner+)))
+         (lock-payload lock)
+         (not (eql (lock-owner lock) (%primitive 'current-thread))))))
 
 (defun %call-locked (table function)
   "Call FUNCTION holding the lock of TABLE, which gets one if it has none, and
 return its values."
   (%check-table table)
-  ;; The lock's words change only by compare-and-swap and ATOMIC-ADD, which
-  ;; read their latest values, so a lock that another thread made needs no
-  ;; fence; the owner is read only to see whether it is this thread.
   (let ((lock (or (%slot table lock)
                   (let ((new (%make-lock nil)))
-                    (or (%cas-slot table lock nil new) new))))
-        (self (%primitive 'current-thread)))
-    (cond ((eql (%object-ref-x lock +lock-owner+) self) (funcall function))
-          (t (unwind-protect
-                  (progn (%grab-lock lock self)
-                         (funcall function))
-               (%release-lock lock self))))))
+                    (or (%cas-slot table lock nil new) new)))))
+    (call-with-lock lock function)))
 
 (defmacro with-locked-hash-table ((table) &body body)
   "Evaluate BODY holding the lock of TABLE, and return its values. Meanwhile,
@@ -482,7 +450,7 @@ synchronized."
 :SYNCHRONIZED true."
   (%check-table table)
   (let ((lock (%slot table lock)))
-    (and lock (%object-ref-x lock +lock-synchronized+) t)))
+    (and lock (lock-payload lock) t)))
 
 (defun %print-hash-table (table stream)
   (when *print-readably*

@@ -93,9 +93,10 @@ and performance.
 - `MISER-EXT`: package locks and package-local
   nicknames; weak pointers, weak vectors, and weak hash tables; finalizers;
   user-defined hash table tests; IEEE float bits,
-  infinities, and traps; debugger hooks and backtraces; `with-timeout`;
+  infinities, and traps; debugger hooks and backtraces;
   module providers for `require`.
-- `MISER-THREAD`: threads, mutexes, condition variables, and semaphores.
+- `MISER-THREAD`: threads, mutexes, condition variables, semaphores, timeouts,
+  atomics, and interrupt control.
 - `MISER-MOP`: the metaobject protocol.
 - `MISER-GRAY`: Gray streams.
 - `MISER-SYS`: the command line and program arguments, environment variables,

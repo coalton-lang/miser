@@ -80,14 +80,18 @@ which needs glibc 2.17 or later.
 @if linux
 
 @end
-## ASDF
+## Modules
 
-ASDF builds and loads systems of Lisp files. `(require "asdf")` loads it from
-`modules/`, next to `@MISER@`, so keep the two together if you move them:
+ASDF, Gray streams (`MISER-GRAY`), and native threads (`MISER-THREAD`) ship as
+on-demand modules in `modules/`, next to `@MISER@`, so keep the two together if
+you move them:
 
 ```lisp
 (require "asdf")
 (asdf:load-system "my-system")
+
+(require "miser-gray")
+(require "miser-thread")
 ```
 
 ## The toolkit
@@ -96,8 +100,9 @@ ASDF builds and loads systems of Lisp files. `(require "asdf")` loads it from
 options. To run a world saved with `(miser-exe:save-the-world "app")`,
 use `@VM@ app.mir`.
 
-The bare VM has no `modules/` directory next to it. To load ASDF from
-the `miser` directory, use `(load "modules/asdf.tape")`.
+The bare VM has no `modules/` directory next to it. To load a module from
+the `miser` directory, use `(load "modules/asdf.tape")` (or
+`miser-gray.tape`, `miser-thread.tape`).
 @if macos
 
 ## Running an unsigned download
