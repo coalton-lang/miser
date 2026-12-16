@@ -4,7 +4,7 @@
   (:import-from #:miser-ext #:simple-program-error)
   (:local-nicknames (#:mop #:miser-mop))
   (:export #:clos-program-error #:required-args #:section-parameters #:method-body-form #:standard-method-lambda
-           #:method-lambda-protocol
+           #:method-lambda-protocol #:direct-method-arity-p
            #:next-method-call #:install-method #:define-generic #:define-short
            #:define-long #:group-methods #:effective-arguments #:effective-option-form #:cached-slot-value
            #:cached-slot-boundp #:start-instance #:note-class)
@@ -86,6 +86,10 @@ MAKE-METHOD-LAMBDA methods.")
        (equal options '(:contextual-function t))
        (let ((inner (apply #'%standard-form (list* 'lambda ll body) (second *entry-candidate*))))
          (equal form (apply #'%contextual-form inner (third *entry-candidate*))))))
+
+(defun direct-method-arity-p (arity)
+  "True if the fixed discriminator and the MOP adapter support ARITY."
+  (<= 1 arity 3))
 
 (defun %direct-lambda (parameters body)
   "Bind the user parameters separately so SETQ cannot change the original
@@ -274,7 +278,7 @@ name SPEC names: a class name, (EQL form), or a class itself."
         ;; MAKE-METHOD-LAMBDA may splice its input. Keep the original lists
         ;; for the direct-entry check and installation, sharing literal objects.
         (let* ((expr (list* 'lambda (copy-list (%permissive-ll ll)) (copy-list body)))
-               (*entry-candidate* (and (null qualifiers) (<= 1 (length ll) 3)
+               (*entry-candidate* (and (null qualifiers) (direct-method-arity-p (length ll))
                                        (notany (lambda (p) (member p lambda-list-keywords)) ll)
                                        (list expr nil nil))))
           (multiple-value-bind (lambda-form options)

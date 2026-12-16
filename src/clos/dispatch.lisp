@@ -5,7 +5,7 @@
   (:import-from #:miser-internal/kernel/hash-tables #:make-ephemeron)
   (:import-from #:miser-internal/conditions/types #:*condition-class-names* #:find-condition-class)
   (:import-from #:miser-internal/clos/syntax #:required-args #:section-parameters #:install-method
-                #:define-generic #:clos-program-error #:cached-slot-value)
+                #:define-generic #:clos-program-error #:cached-slot-value #:direct-method-arity-p)
   (:local-nicknames (#:mop #:miser-mop) (#:classes #:miser-internal/clos/classes)
                     (#:comb #:miser-internal/clos/combination) (#:prim #:miser-internal/kernel/primitives))
   (:export #:weaken-class-links #:restore-class-links #:weaken-methods #:restore-methods
@@ -725,7 +725,7 @@ effective method still use a list."
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
-      (cond ((and (eql min max) (<= 1 min 3)
+      (cond ((and (eql min max) (direct-method-arity-p min)
                   (null (cdr profile)) (null (cdar profile))
                   (some #'direct-entry (g-methods gf)))
              (%fixed-discriminator gf min profile cell))
