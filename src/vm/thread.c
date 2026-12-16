@@ -371,11 +371,12 @@ static void *bucket_cond(const value *word)
  * before UNPARK is never missed. The wait is in slices so that an
  * interrupt, even Ctrl-C, ends it, unless a cleanup runs, which no
  * interrupt can stop. */
-static int park(struct thread *th, value *args, value *result)
+static int park(struct thread *th, value *args, value *result, int precise)
 {
     value *word, timeout = args[3];
     int64_t left;
-    int timed_out = 0, status = find_word(th, args[0], args[1], 0, &word);
+    long timed_out;
+    int status = find_word(th, args[0], args[1], 0, &word);
 
     if (status != PRIM_OK) {
         return status;
@@ -397,7 +398,12 @@ static int park(struct thread *th, value *args, value *result)
     for (;;) {
         int64_t slice = left < 0 || left > PARK_SLICE ? PARK_SLICE : left;
 
-        timed_out = os_cond_wait(bucket_cond(word), bucket_mutex(word), slice);
+        timed_out = precise && left > 0
+                        ? os_cond_wait_precise(bucket_cond(word), bucket_mutex(word), slice)
+                        : os_cond_wait(bucket_cond(word), bucket_mutex(word), slice);
+        if (timed_out < 0) {
+            break;
+        }
         if (!timed_out ||
             (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT))) {
             timed_out = 0;
@@ -409,7 +415,7 @@ static int park(struct thread *th, value *args, value *result)
     }
     os_mutex_unlock(bucket_mutex(word));
     leave_safe(th);
-    *result = timed_out ? vm.nil : vm.t;
+    *result = timed_out < 0 ? make_fixnum(timed_out) : timed_out ? vm.nil : vm.t;
     return PRIM_OK;
 }
 
@@ -522,7 +528,8 @@ int thread_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_INTERRUPT_THREAD:
         return interrupt_thread(th, args[0], result);
     case MISER_PRIM_PARK:
-        return park(th, args, result);
+    case MISER_PRIM_PARK_PRECISE:
+        return park(th, args, result, prim == MISER_PRIM_PARK_PRECISE);
     case MISER_PRIM_COMPARE_AND_SWAP:
     case MISER_PRIM_CAS_SYMBOL_VALUE:
     case MISER_PRIM_ATOMIC_ADD:

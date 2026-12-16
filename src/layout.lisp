@@ -1026,7 +1026,10 @@ at the time of the request (possibly stale), the microseconds from request to po
 one template and byte offset pair per frame as in FRAMES, innermost first. A thread that
 did not stop at a poll gives NIL and 0 for the request. Negate the count if the positive
 fixnum DEPTH cut the stack short. Return the number of words written, or NIL if the buffer
-was too small, in which case discard its contents."))
+was too small, in which case discard its contents.")
+    (park-precise (object index expected timeout)
+     "Like PARK, but use a high-resolution timer for finite waits. Return a negative OS error
+code if the timer cannot be used. UNPARK wakes both kinds of waiters."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

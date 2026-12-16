@@ -771,6 +771,7 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_THREAD_YIELD:
     case MISER_PRIM_INTERRUPT_THREAD:
     case MISER_PRIM_PARK:
+    case MISER_PRIM_PARK_PRECISE:
     case MISER_PRIM_UNPARK:
     case MISER_PRIM_COMPARE_AND_SWAP:
     case MISER_PRIM_CAS_SYMBOL_VALUE:

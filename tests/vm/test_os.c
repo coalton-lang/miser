@@ -558,19 +558,25 @@ int test_os_sockets(void)
 
 /* Shared by the threads of test_os_threads. */
 static struct {
-    void *mutex, *cond;
+    void *mutex, *cond, *ready;
     long count;
-    int go;
+    int waiting, go;
 } shared;
 
-static void count_up(void *unused)
+static void count_up(void *precise)
 {
     int i;
 
-    (void)unused;
     os_mutex_lock(shared.mutex);
+    shared.waiting++;
+    os_cond_broadcast(shared.ready);
     while (!shared.go) {
-        os_cond_wait(shared.cond, shared.mutex, -1);
+        if (!precise) {
+            os_cond_wait(shared.cond, shared.mutex, -1);
+        } else if (os_cond_wait_precise(shared.cond, shared.mutex, 5000000) != 0) {
+            os_mutex_unlock(shared.mutex);
+            return;
+        }
     }
     os_mutex_unlock(shared.mutex);
     for (i = 0; i < 10000; i++) {
@@ -583,8 +589,8 @@ static void count_up(void *unused)
     }
 }
 
-/* Threads wait on a condition variable for the signal to start, then
- * count under a mutex; a wait with a timeout ends. */
+/* A broadcast wakes both ordinary and precise waiters on the same
+ * condition. Only threads that got the signal count up. */
 int test_os_threads(void)
 {
     void *threads[4];
@@ -592,14 +598,19 @@ int test_os_threads(void)
 
     shared.mutex = os_mutex_new();
     shared.cond = os_cond_new();
-    CHECK(shared.mutex && shared.cond);
+    shared.ready = os_cond_new();
+    CHECK(shared.mutex && shared.cond && shared.ready);
     for (i = 0; i < 4; i++) {
-        CHECK(os_thread_start(count_up, 0, &threads[i]) == 0);
+        CHECK(os_thread_start(count_up, i % 2 ? &shared : 0, &threads[i]) == 0);
     }
     os_mutex_lock(shared.mutex);
+    while (shared.waiting < 4) {
+        os_cond_wait(shared.ready, shared.mutex, -1);
+    }
     for (i = 0; i < 100 && !os_cond_wait(shared.cond, shared.mutex, 1000); i++) {
     }
     CHECK(i < 100);
+    CHECK(os_cond_wait_precise(shared.cond, shared.mutex, 1000) == 1);
     shared.go = 1;
     os_cond_broadcast(shared.cond);
     os_mutex_unlock(shared.mutex);
@@ -607,6 +618,7 @@ int test_os_threads(void)
         os_thread_join(threads[i]);
     }
     CHECK(shared.count == 40000);
+    os_cond_free(shared.ready);
     os_cond_free(shared.cond);
     os_mutex_free(shared.mutex);
     return 0;
