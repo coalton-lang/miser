@@ -536,6 +536,70 @@ specifier. Check the position before evaluating INTEGER, as BYTE would."
                       (byte ,size ,pos))
                     (logand ,mask (ash ,integer (- 0 ,pos))))))))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %lambda-expression-p (form)
+    (and (consp form) (eq (first form) 'lambda)))
+
+  (defun %simple-lambda-list-p (lambda-list)
+    (every (lambda (item) (and (symbolp item) (not (member item lambda-list-keywords))))
+           lambda-list))
+
+  (defun %mapping-lambda (arguments environment)
+    "Return the lambda expression that is the function of ARGUMENTS, the
+arguments of MAPC or MAPCAR, if it has one required parameter, there is one
+list, and the loop of the call would mean the same in ENVIRONMENT. Otherwise
+return NIL."
+    (let* ((function (first arguments))
+           (expression (cond ((and (consp function) (eq (first function) 'function)
+                                   (consp (rest function)) (null (cddr function)))
+                              (second function))
+                             (t function))))
+      (and (consp (rest arguments))
+           (null (cddr arguments))
+           (%lambda-expression-p expression)
+           (consp (rest expression))
+           (consp (second expression))
+           (null (rest (second expression)))
+           (%simple-lambda-list-p (second expression))
+           (notany (lambda (operator) (lookup-function environment operator))
+                   '(function lambda let tagbody go when if progn setq car cdr cons nreconc))
+           expression)))
+
+  (defun %list-loop (tail step)
+    "Run STEP on successive tails without introducing a block around the
+lambda's exits. STEP reads CAR before invoking the lambda, checking the
+tail even when the lambda ignores its argument."
+    (let ((next (make-symbol "NEXT")))
+      `(tagbody
+          ,next
+          (when ,tail
+            ,step
+            (setq ,tail (cdr ,tail))
+            (go ,next))))))
+
+(define-compiler-macro mapc (&whole form &rest arguments &environment environment)
+  "Call a literal lambda expression of one parameter in place on each element
+of one list, without making a closure, binding its parameter afresh for each."
+  (let ((expression (%mapping-lambda arguments environment)))
+    (cond ((null expression) form)
+          (t (let ((list (make-symbol "LIST"))
+                   (tail (make-symbol "TAIL")))
+               `(let ((,list ,(second arguments)))
+                  (let ((,tail ,list))
+                    ,(%list-loop tail `(,expression (car ,tail)))
+                    ,list)))))))
+
+(define-compiler-macro mapcar (&whole form &rest arguments &environment environment)
+  "Use the single-list algorithm of MAPCAR with an immediate lambda call."
+  (let ((expression (%mapping-lambda arguments environment)))
+    (cond ((null expression) form)
+          (t (let* ((tail (make-symbol "TAIL"))
+                    (result (make-symbol "RESULT"))
+                    (call `(,expression (car ,tail))))
+               `(let ((,tail ,(second arguments)) (,result nil))
+                  ,(%list-loop tail `(setq ,result (cons ,call ,result)))
+                  (nreconc ,result nil)))))))
+
 (defun %expand-compiler-macro (form name environment status)
   "Return the expansion of FORM by the compiler macro of the global function
 NAME, and true, or FORM and NIL if there is none, it declines, or NAME is
@@ -729,9 +793,6 @@ before entering the expansion, so (f (f x)) is not recursion."
            (symbolp (second object))
            (null (cddr object)))))
 
-(defun %lambda-expression-p (form)
-  (and (consp form) (eq (first form) 'lambda)))
-
 (defun %convert-funcall (arguments environment)
   (let* ((function (first arguments))
          (literal (and (consp function) (consp (rest function)) (null (cddr function))))
@@ -767,10 +828,6 @@ call of APPLY, which signals the wrong number of arguments."
                        (inline-status environment 'apply)))
         (t (make-apply-node (convert (first arguments) environment)
                             (%convert-arguments (rest arguments) environment)))))
-
-(defun %simple-lambda-list-p (lambda-list)
-  (every (lambda (item) (and (symbolp item) (not (member item lambda-list-keywords))))
-         lambda-list))
 
 (defun %convert-lambda-call (lambda arguments environment)
   "Convert ((lambda lambda-list . body) . arguments)."

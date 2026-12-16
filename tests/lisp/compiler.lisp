@@ -809,7 +809,9 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
                            (let ((cleaned nil))
                              (list (unwind-protect (progn ,@body 1) (setq cleaned t)) cleaned))))
                   '(1 t)))
+    ;; NOTINLINE keeps the lambda a closure, so that RETURN-FROM uses an exit point.
     (check (eql (%run `(lambda (x)
+                         (declare (notinline mapc))
                          (block out
                            (mapc (lambda (y) (when y (return-from out y))) (list x))
                            ,@body
@@ -910,6 +912,39 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
     (check (%signals-type-error-p (lambda () (%vertex3-z p)) p '%vertex3))
     (check (%signals-type-error-p (lambda () (setf (%vertex-x 5) 1)) 5 '%vertex))
     (check (%signals-type-error-p (lambda () (%vertex-y nil)) nil '%vertex))))
+
+(deftest literal-mapping-functions
+  ;; MAPC and MAPCAR of a literal lambda and one list loop in place: the list
+  ;; is evaluated once, each element is bound afresh, exits reach the caller's
+  ;; blocks and tags, and a list that ends in an atom other than NIL is a type
+  ;; error after its elements.
+  (check (equal (mapcar (lambda (x) (* x 2)) '(1 2 3)) '(2 4 6)))
+  (let ((list (list 1 2))
+        (sum 0))
+    (check (eq (mapc #'(lambda (x) (incf sum x)) (progn (incf sum 10) list)) list))
+    (check (= sum 13)))
+  (let ((cells (mapcar (lambda (x) (cons (lambda () x) (lambda (y) (setq x y)))) '(1 2 3))))
+    (funcall (cdr (first cells)) 10)
+    (check (equal (mapcar (lambda (cell) (funcall (car cell))) cells) '(10 2 3))))
+  (check (equal (mapcar 'funcall (%run '(lambda (list) (mapcar (lambda (x) (lambda () x)) list))
+                                       '(1 2)))
+                '(1 2)))
+  (let ((seen '()))
+    (check (%signals-type-error-p (lambda () (mapc (lambda (x) (push x seen)) '(1 2 . 3))) 3 'list))
+    (check (equal seen '(2 1))))
+  (check (%signals-type-error-p (lambda () (mapcar (lambda (x) (list x)) 5)) 5 'list))
+  (check (%signals-type-error-p
+          (lambda () (mapc (lambda (x) (declare (ignore x)) nil) '(1 . 2))) 2 'list))
+  (check (eq (block nil (mapc (lambda (x) (return x)) '(a b)) 'after) 'a))
+  (let ((count 0))
+    (tagbody
+       (mapcar (lambda (x) (when (= x 2) (go out)) (incf count)) '(1 2 3))
+     out)
+    (check (= count 1)))
+  (check (equal (labels ((double (tree)
+                           (mapcar (lambda (x) (cond ((consp x) (double x)) (t (* x 2)))) tree)))
+                  (double '(1 (2 (3)) 4)))
+                '(2 (4 (6)) 8))))
 
 (defvar *%cleaned* nil
   "True once the cleanup of %RETURN-THROUGH-CLEANUP has run.")
