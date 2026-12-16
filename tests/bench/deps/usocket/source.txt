@@ -1,0 +1,1 @@
+https://github.com/usocket/usocket.git 0dde0e8b9086efb1c399606323892f1e88d71a96
