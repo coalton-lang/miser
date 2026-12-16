@@ -107,33 +107,39 @@ vector's fill pointer, which is ignored, then becomes the number stored."
                      (setq tail (cdr tail)))))))
   result-sequence)
 
-(defun %some (predicate sequences every)
-  "Return the first true value of PREDICATE on the elements of SEQUENCES at an index,
-or, if EVERY, return NIL at the first false value; else return EVERY."
-  (block nil
-    (%map predicate sequences nil
-          (lambda (index value)
-            (declare (ignore index))
-            (cond (every (unless value (return nil)))
-                  (value (return value)))))
-    every))
+(defun %some (predicate first more every)
+  "Test corresponding elements of FIRST and the sequences in MORE. Return the
+first true value, or, if EVERY, NIL at the first false value; else return EVERY."
+  (cond ((and (null more) (listp first))
+         (do ((tail first (cdr tail)))
+             ((atom tail) (check-list-end tail 0 nil) every)
+           (let ((value (funcall predicate (car tail))))
+             (cond (every (unless value (return nil)))
+                   (value (return value))))))
+        (t (block nil
+             (%map predicate (cons first more) nil
+                   (lambda (index value)
+                     (declare (ignore index))
+                     (cond (every (unless value (return nil)))
+                           (value (return value)))))
+             every))))
 
 (defun some (predicate first-sequence &rest more-sequences)
   "Return the first true value of PREDICATE on the elements of the sequences at an
 index, or NIL."
-  (%some predicate (cons first-sequence more-sequences) nil))
+  (%some predicate first-sequence more-sequences nil))
 
 (defun every (predicate first-sequence &rest more-sequences)
   "True if PREDICATE is true of the elements of the sequences at every index."
-  (%some predicate (cons first-sequence more-sequences) t))
+  (%some predicate first-sequence more-sequences t))
 
 (defun notany (predicate first-sequence &rest more-sequences)
   "True if PREDICATE is false of the elements of the sequences at every index."
-  (not (%some predicate (cons first-sequence more-sequences) nil)))
+  (not (%some predicate first-sequence more-sequences nil)))
 
 (defun notevery (predicate first-sequence &rest more-sequences)
   "True if PREDICATE is false of the elements of the sequences at some index."
-  (not (%some predicate (cons first-sequence more-sequences) t)))
+  (not (%some predicate first-sequence more-sequences t)))
 
 (defun reduce (function sequence &key key from-end (start 0) end
                                       (initial-value nil initial-value-p))
