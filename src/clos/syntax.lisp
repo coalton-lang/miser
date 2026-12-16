@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/clos/syntax
   (:use #:cl)
   (:import-from #:miser-mop #:required-args)
+  (:import-from #:miser-internal/kernel/early-macros #:section-parameters)
   (:import-from #:miser-ext #:simple-program-error)
   (:local-nicknames (#:mop #:miser-mop))
   (:export #:clos-program-error #:required-args #:section-parameters #:method-body-form #:standard-method-lambda
@@ -14,7 +15,7 @@
 
 (defun required-args (lambda-list &optional (collector #'identity))
   "Return the results of COLLECTOR on the required parameters of LAMBDA-LIST."
-  (loop :for arg :in lambda-list :until (member arg lambda-list-keywords) :collect (funcall collector arg)))
+  (section-parameters lambda-list nil collector))
 
 (defun mop:fix-slot-initargs (initargs)
   "Return the canonical slot definition INITARGS, already in AMOP format on Miser."
@@ -327,10 +328,6 @@ name SPEC names: a class name, (EQL form), or a class itself."
 (defun %argument-var (p)
   (let ((var (if (consp p) (car p) p)))
     (if (consp var) (second var) var)))
-
-(defun section-parameters (ll section)
-  "Return the parameters following SECTION, up to the next lambda-list keyword."
-  (required-args (cdr (member section ll))))
 
 (defun %argument-form (gf ll form)
   ;; Required, optional and rest/key sections correspond *separately*;
