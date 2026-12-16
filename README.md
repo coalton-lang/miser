@@ -31,22 +31,11 @@ pages. "Stripped" means [level 3](docs/manual.md#stripping). Miser's static
 `-musl` build is 3.5 MB including libc, idles in 1.1 MB, and produces a
 1.3 MB stripped "hello, world".
 
-![Resident memory of Miser, SBCL, CCL, ECL, and CLISP on six workloads](docs/memory.svg)
+The [application benchmarks](tests/bench) use Miser `e5dac25` on Linux
+x86-64 under WSL2. The [results](tests/bench/comparison.tsv) are medians
+of three runs. Bold numbers mark the lowest values.
 
-Miser's idle REPL uses a fifth of the memory of SBCL or CCL. The advantage
-shrinks on large heaps. Compiling Coalton, Miser peaks at 127 MB, about the
-same as CCL and under half of SBCL, but takes 213 s to their 39 s and 26 s.
-
-[Compiled benchmarks](tools/benchmark.lisp), in milliseconds:
-
-| Workload                         | Miser | SBCL | CCL  | CLISP | ECL   |
-|----------------------------------|------:|-----:|-----:|------:|------:|
-| `fib` 28, 3 times                |  43   |  9.7 |  4.6 |   88  |   27  |
-| `tak` 18 12 6, 3 times           |   2.8 |  0.5 |  0.3 |   3.4 |   1.6 |
-| Consing 10,000 elements, 50 times|  16   |  4.3 |  4.9 |   43  |   29  |
-| String output, 20 times          |  27   |  5.9 |  4.6 |   45  |   42  |
-| Floating point, 10^6 iterations  |  13   |  5.1 |   13 |  147  |  207  |
-| Generic function calls, 300,000  |  53   |  1.5 |  2.6 | 2,660 |   75  |
+![Elapsed time, peak RSS and idle RSS for eleven workloads across five Common Lisps](tests/bench/comparison.svg)
 
 ## Getting Miser
 
