@@ -441,11 +441,13 @@ of those that lost methods or dispatched on EQL specializers."
   ;; The contextual entry is used for calls through the MOP and for
   ;; arbitrary method combinations. Preserve the actual current method,
   ;; even if it is not the first method in CONTEXT.
-  (if (cdr ll)
-      (lambda (args next self context)
-        (funcall direct (car args) (cadr args) next self context))
-      (lambda (args next self context)
-        (funcall direct (car args) next self context))))
+  (ecase (length ll)
+    ((1) (lambda (args next self context)
+           (funcall direct (car args) next self context)))
+    ((2) (lambda (args next self context)
+           (funcall direct (car args) (cadr args) next self context)))
+    ((3) (lambda (args next self context)
+           (funcall direct (car args) (cadr args) (third args) next self context)))))
 
 (defun install-method-entry (gf class ll specializers entry &optional qualifiers extra)
   "Add ENTRY to GF, using raw method allocation until MAKE-INSTANCE can dispatch."
@@ -655,7 +657,18 @@ of those that lost methods or dispatched on EQL specializers."
 (declaim (inline %single-key-hit))
 (defun %single-key-hit (key cache)
   (cond ((consp cache) (and (eq key (caar cache)) (cdr cache)))
-        (cache (%probe cache key nil nil))))
+        (cache (%probe-single-key cache key))))
+
+(defun %probe-single-key (cache key)
+  ;; With only one key, %HASH is just %KEY-HASH. The cache can be full.
+  (let* ((size (prim:%header-info cache))
+         (mask (1- size))
+         (i (logand mask (%key-hash key))))
+    (dotimes (n size)
+      (let ((entry (svref cache i)))
+        (cond ((null entry) (return nil))
+              ((eq key (caar entry)) (return (cdr entry)))))
+      (setq i (logand mask (1+ i))))))
 
 (defun %dispatch (gf profile cell args)
   ;; Compute each key once, find the effective method, and tail-call it.
@@ -690,19 +703,18 @@ of those that lost methods or dispatched on EQL specializers."
   "Pass ordinary arguments on a direct hit. The miss and every other
 effective method still use a list."
   (let ((pos (caar profile)))
-    (if (= min 1)
-        (lambda (x)
-          (let ((hit (if pos (%fixed-hit x cell) (cdar cell))))
-            (if (consp hit)
-                (let ((context (cdr hit)))
-                  (funcall (car hit) x (cddr context) (cadr context) context))
-                (let ((args (list x))) (funcall (or hit (%miss gf args cell)) args)))))
-        (lambda (x y)
-          (let ((hit (if pos (%fixed-hit (if (eql pos 0) x y) cell) (cdar cell))))
-            (if (consp hit)
-                (let ((context (cdr hit)))
-                  (funcall (car hit) x y (cddr context) (cadr context) context))
-                (let ((args (list x y))) (funcall (or hit (%miss gf args cell)) args))))))))
+    (macrolet ((fixed (parameters argument)
+                 `(lambda ,parameters
+                    (let ((hit (if pos (%fixed-hit ,argument cell) (cdar cell))))
+                      (cond ((consp hit)
+                             (let ((context (cdr hit)))
+                               (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
+                            (t (let ((args (list ,@parameters)))
+                                 (funcall (or hit (%miss gf args cell)) args))))))))
+      (ecase min
+        ((1) (fixed (x) x))
+        ((2) (fixed (x y) (if (eql pos 0) x y)))
+        ((3) (fixed (x y z) (case pos ((0) x) ((1) y) (otherwise z))))))))
 
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
@@ -713,7 +725,7 @@ effective method still use a list."
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
-      (cond ((and (eql min max) (or (= min 1) (= min 2))
+      (cond ((and (eql min max) (<= 1 min 3)
                   (null (cdr profile)) (null (cdar profile))
                   (some #'direct-entry (g-methods gf)))
              (%fixed-discriminator gf min profile cell))
