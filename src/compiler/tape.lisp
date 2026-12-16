@@ -238,12 +238,13 @@ rest is the sign of the last byte's bit 6."
              (return))
             (t (%byte (logior #x80 low)))))))
 
-(defun %op (name)
-  (let ((code 0))
-    (dolist (operation *tape-operations* (error "Unknown tape operation: ~S" name))
-      (when (eq operation name)
-        (return (%byte code)))
-      (setq code (+ code 1)))))
+(defmacro %op (name)
+  "Emit the code for the quoted operation NAME, looked up at compile time."
+  (let ((code (and (consp name) (eq (first name) 'quote)
+                   (position (second name) *tape-operations*))))
+    (unless code
+      (error "Unknown tape operation: ~S" name))
+    `(%byte ,code)))
 
 (defun %octets (octets)
   (let ((count (length octets)))
