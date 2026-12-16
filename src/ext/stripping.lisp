@@ -500,7 +500,7 @@ all of them if it did not reach the table."
                          (push entry kept)))))
                   (t entries))))))
 
-(defun %shake (options keep-compiler toplevel)
+(defun %shake (options keep-compiler toplevel markers)
   "Delete Miser's implementation packages, other than those that OPTIONS keep,
 and COMMON-LISP if KEEP-COMPILER, and the packages that OPTIONS drop, whose
 symbols lose their definitions, and empty the cache of upgraded array element
@@ -539,8 +539,10 @@ that had definitions and that the program still refers to."
                    (generics nil))
                (when links
                  (multiple-value-setq (methods generics) (weaken-methods)))
+               ;; The writer will add MARKERS to *FEATURES* after the
+               ;; collection. Keep them interned in KEYWORD until then.
                (unless (%primitive 'weaken-from-roots
-                                   (list (program-entry toplevel) (weak-package-holders)
+                                   (list (program-entry toplevel) markers (weak-package-holders)
                                          links methods entries referred))
                  (gc :full t))
                (when links
@@ -566,7 +568,12 @@ be written. The image leaves out the cold section if PLAN removes both debug
 info and docstrings."
   (let* ((options (plan-options plan))
          (kept (plan-kept plan))
-         (debug-info (or (member ':debug-info kept) (member ':documentation kept)))
+         (markers (remove nil (list (unless (member ':documentation kept) ':miser-no-documentation)
+                                    (unless (or (member ':debug-info kept) (member ':documentation kept))
+                                      ':miser-no-debug-info)
+                                    (unless (member ':compiler kept) ':miser-no-compiler)
+                                    (unless (member ':debugger kept) ':miser-no-debugger)
+                                    (unless (member ':exe kept) ':miser-no-exe))))
          (late (remove-if-not 'sixth (%removed plan)))
          (late-symbols (mapcan '%feature-symbols late))
          (stubs (and late (%stubs late-symbols (%keep-option (first late)))))
@@ -580,13 +587,13 @@ info and docstrings."
           (%remove-feature feature)))
       (when (>= (plan-level plan) 3)
         (multiple-value-setq (deleted removed dropped referred)
-          (%shake options (member ':compiler kept) toplevel))))
+          (%shake options (member ':compiler kept) toplevel markers))))
     (when (getf options ':report)
       (%report (getf options ':report) (plan-level plan) kept deleted removed dropped referred))
     (lambda (name toplevel control-stack-size)
       (let ((problem nil))
         (%call-without late-symbols stubs
                        (lambda ()
-                         (setq problem (write-world-image name toplevel debug-info
+                         (setq problem (write-world-image name toplevel markers
                                                           control-stack-size))))
         problem))))
