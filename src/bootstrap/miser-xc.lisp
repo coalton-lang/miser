@@ -70,9 +70,7 @@ and the host's COMMON-LISP as symbols of Miser's COMMON-LISP."))
   "Miser's bignums."
   '(and integer (not fixnum)))
 
-(cl:defvar *features*
-  '(:miser :ansi-cl :common-lisp :64-bit :little-endian :ieee-floating-point
-    :package-local-nicknames :unicode)
+(cl:defvar *features* (miser-internal/build-order:target-features)
   "The features of the target. The operating system and architecture are
 added at startup, never when the world is built.")
 

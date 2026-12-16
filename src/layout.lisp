@@ -56,7 +56,7 @@ it and invalidates existing images and tapes."))
   "src/vm/abi.h, which tools/gen-headers.lisp writes with the ABI fingerprint.")
 
 (defun abi-fingerprint ()
-  "Return the ABI fingerprint that worlds and tapes carry in their headers:
+  "Return the ABI fingerprint of the VM that worlds carry in their headers:
 MISER_ABI_FINGERPRINT of src/vm/abi.h, a hash of the headers generated from
 this file."
   (let ((prefix "#define MISER_ABI_FINGERPRINT UINT64_C(0x"))

@@ -57,8 +57,11 @@ return the tapes' paths."
 
 (defun cross-compile (&key (root host:*root*) (output (merge-pathnames "build/xc/" root)))
   "Cross-compile the target files in build order and return their tape paths."
-  (cross-compile-files (with-standard-io-syntax (order:build-files root :target t))
-                       :root root :output output))
+  (multiple-value-bind (files bootstrap)
+      (with-standard-io-syntax (order:build-files root :target t))
+    (loop :for source :in files
+          :for tape :in (cross-compile-files files :root root :output output)
+          :unless (member source bootstrap) :collect tape)))
 
 (defun build-world (&key (root host:*root*) (output (merge-pathnames "build/cold.mir" root))
                          (tapes (cross-compile :root root)) operations)

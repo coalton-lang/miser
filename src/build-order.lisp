@@ -2,6 +2,10 @@
   (:use #:cl)
   (:export
    #:*version*
+   #:*omitted-features*
+   #:subset-omissions
+   #:target-features
+   #:tape-abi-fingerprint
    #:*stages*
    #:stage-files
    #:build-files)
@@ -43,6 +47,54 @@ cold world (:target). The host build and the self build use this order."))
 alike: the environment variable MISER_VERSION, such as 0.1.0 for a release,
 or else dev, a development build.")
 
+(defparameter *optional-features*
+  '(:clos :development-tools :processes :loop :pretty-printer
+    :transcendentals :extended-format)
+  "Optional parts of the implementation. A stage's :FEATURE can omit a
+whole file, or a reader conditional can omit part of it, as in FORMAT.
+Append only: positions identify tape ABIs.")
+
+(defvar *omitted-features* '()
+  "The parts omitted from this target. Set before loading the cross-compiler.")
+
+(defun subset-omissions (base &key enable disable)
+  "Return the omissions for BASE with the requested changes, in canonical order."
+  (let ((absent (case base
+                  ((:complete) '())
+                  ((:microcl) *optional-features*)
+                  (otherwise (error "Unknown implementation subset ~S." base)))))
+    (dolist (names (list enable disable))
+      (unless (and (listp names) (list-length names))
+        (error "Expected a proper list of implementation features."))
+      (dolist (name names)
+        (unless (member name *optional-features*)
+          (error "Unknown implementation feature ~S. Choose from ~S." name *optional-features*))))
+    (dolist (name enable)
+      (when (member name disable)
+        (error "Feature ~S is both enabled and disabled." name)))
+    (setq absent (append disable (set-difference absent enable)))
+    (remove-if-not (lambda (name) (member name absent)) *optional-features*)))
+
+(defun target-features ()
+  "The target reader's features, without those added by the running VM."
+  (append (list ':miser (if *omitted-features* ':miser-subset ':ansi-cl))
+          '(:common-lisp :64-bit :little-endian :ieee-floating-point
+            :package-local-nicknames :unicode)
+          (mapcar (lambda (name)
+                    (intern (concatenate 'string "MISER-NO-" (symbol-name name)) "KEYWORD"))
+                  *omitted-features*)))
+
+(defun tape-abi-fingerprint (vm-abi)
+  "Encode the target's omissions in the high half used by compiled-file
+caches. The full language keeps the VM's fingerprint. The VM itself loads
+worlds of every subset, so their image headers must not change."
+  (let ((abi vm-abi))
+    (loop :for feature :in *optional-features*
+          :for bit :from 32
+          :when (member feature *omitted-features*)
+            :do (setq abi (logxor abi (ash 1 bit))))
+    abi))
+
 (defparameter *stages*
   '(("layout.lisp" :host t :target nil)
     ("kernel/primitives.lisp" :host t :target t)
@@ -50,7 +102,7 @@ or else dev, a development build.")
     ("ext/miser-ext.lisp" :host t :target t)
     ("ext/miser-debug.lisp" :host t :target t)
     ("ext/miser-sys.lisp" :host t :target t)
-    ("ext/miser-mop.lisp" :host t :target t)
+    ("ext/miser-mop.lisp" :host t :target t :feature :clos)
     ("ext/miser-exe.lisp" :host t :target t)
     ("kernel/early-macros.lisp" :host t :target t)
     ("kernel/widetags.lisp" :host t :target t)
@@ -58,7 +110,7 @@ or else dev, a development build.")
     ("kernel/macros.lisp" :host t :target t)
     ("kernel/setf.lisp" :host t :target t)
     ("kernel/defstruct.lisp" :host t :target t)
-    ("loop/" :host t :target t)
+    ("loop/" :host t :target t :feature :loop :bootstrap t)
     ("kernel/character-names.lisp" :host t :target t)
     ("kernel/lists.lisp" :host nil :target t)
     ("kernel/strings.lisp" :host nil :target t)
@@ -75,28 +127,34 @@ or else dev, a development build.")
     ("kernel/system.lisp" :host nil :target t)
     ("format/digits.lisp" :host t :target t)
     ("kernel/printer.lisp" :host nil :target t)
-    ("numbers/" :host nil :target t)
+    ("numbers/" :host nil :target t :except ("transcendental"))
+    ("numbers/transcendental.lisp" :host nil :target t :feature :transcendentals)
     ("arrays/" :host nil :target t)
     ("sequences/" :host nil :target t)
     ("types/deftype.lisp" :host t :target nil)
     ("types/" :host nil :target t)
     ("kernel/repl.lisp" :host nil :target t)
     ("pprint/columns.lisp" :host t :target t)
-    ("pprint/pprint.lisp" :host t :target t)
+    ("pprint/pprint.lisp" :host t :target t :feature :pretty-printer)
     ("format/format.lisp" :host t :target t)
-    ("pprint/integration.lisp" :host nil :target t)
+    ("pprint/integration.lisp" :host nil :target t :feature :pretty-printer)
     ("clos/syntax.lisp" :host t :target nil)
-    ("clos/" :host nil :target t)
+    ("clos/" :host nil :target t :feature :clos)
     ("reader/" :host t :target t)
-    ("compiler/" :host t :target t)
+    ("compiler/" :host t :target t :except ("disassemble"))
+    ("compiler/disassemble.lisp" :host t :target t :feature :development-tools)
     ("kernel/stepping.lisp" :host nil :target t)
-    ("kernel/tools.lisp" :host nil :target t)
+    ("kernel/tools.lisp" :host nil :target t :feature :development-tools)
     ("ext/float.lisp" :host nil :target t)
     ("ext/executables.lisp" :host nil :target t)
     ("ext/stripping.lisp" :host nil :target t)
     ("ext/worlds.lisp" :host nil :target t)
-    ("ext/processes.lisp" :host nil :target t))
-  "The build stages, in order, as (path :host host-p :target target-p).
+    ("ext/processes.lisp" :host nil :target t :feature :processes))
+  "The build stages, in order. :EXCEPT excludes the named files from a
+directory for a separate stage. :FEATURE gates only the target. A :BOOTSTRAP
+stage must still run at compile time even if its tape is not installed:
+early-macros installs simple LOOP, and compiling loop/ restores the full
+expander needed by the rest of the build.
 
 The public packages of src/ext/ in the base world, MISER-EXT, MISER-DEBUG,
 MISER-SYS, MISER-MOP, and MISER-EXE, come first, so that they own the symbols they
@@ -178,16 +236,25 @@ ROOT is the repository directory."
   (let ((path (merge-pathnames (first stage) (merge-pathnames "src/" root))))
     (cond
       ((pathname-name path) (list path))
-      (t (%order-files (%directory-files path))))))
+      (t (let ((except (getf (rest stage) ':except)))
+           (%order-files (remove-if (lambda (file)
+                                      (member (pathname-name file) except :test 'string=))
+                                    (%directory-files path))))))))
 
 (defun build-files (root &key host target)
   "Return the source files of every stage, in order, that is loaded into the
-host (HOST true) or cross-compiled (TARGET true). ROOT is the repository
-directory."
-  (let ((files '()))
+host (HOST true) or cross-compiled (TARGET true), and as a second value the
+files compiled only for their compile-time effects. ROOT is the repository."
+  (let ((files '())
+        (bootstrap '()))
     (dolist (stage *stages*)
-      (when (or (and host (getf (rest stage) ':host))
-                (and target (getf (rest stage) ':target)))
-        (dolist (file (stage-files stage root))
-          (push file files))))
-    (nreverse files)))
+      (let* ((options (rest stage))
+             (omit (member (getf options ':feature) *omitted-features*)))
+        (when (or (and host (getf options ':host))
+                  (and target (getf options ':target)
+                       (or (not omit) (getf options ':bootstrap))))
+          (dolist (file (stage-files stage root))
+            (push file files)
+            (when (and target omit)
+              (push file bootstrap))))))
+    (values (nreverse files) bootstrap)))
