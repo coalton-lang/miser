@@ -18,7 +18,8 @@
    #:function-info-source-location
    #:flat #:hotspots #:call-tree #:callers #:callees #:entry #:entry-function #:entry-name
    #:entry-source-location #:entry-self-samples #:entry-estimated-samples
-   #:entry-total-samples #:entry-samples #:entry-children #:print-report)
+   #:entry-total-samples #:entry-samples #:entry-children #:print-report
+   #:save-profile #:load-profile #:invalid-profile #:write-speedscope)
   (:documentation
    "Statistical profiling of Lisp programs.
 
@@ -34,6 +35,13 @@ therefore have many more samples than snapshots.
 
 Sampling intervals are randomized. On Windows the sampler uses a
 high-resolution waitable timer (Windows 10 version 1803 or later).
+
+To keep the values of the form you profile, use WITH-RECORDING:
+
+  (let ((r (miser-prof:make-recording :max-samples 5000)))
+    (multiple-value-prog1
+        (miser-prof:with-recording (r) (compile-file \"foo.lisp\"))
+      (miser-prof:save-profile (miser-prof:result r) \"compile.prof\")))
 
 To record across REPL commands, call START and STOP on the same recording.
 STOP returns the profile. Use a fresh recording for each run. Overlapping
@@ -81,7 +89,16 @@ For example, to find the longest delay between a request and a poll:
     (miser-prof:map-samples
      (lambda (s) (setq longest (max longest (miser-prof:sample-delay-us s))))
      *run*)
-    longest)"))
+    longest)
+
+Saving profiles
+
+  (miser-prof:save-profile *run* \"before.prof\")
+  (miser-prof:write-speedscope *run* \"before.speedscope.json\")
+
+LOAD-PROFILE reads a saved profile in any Miser process, even without
+the profiled program. Open the JSON file in Speedscope to explore the
+observed stacks by thread."))
 
 (in-package #:miser-prof)
 
@@ -705,6 +722,205 @@ defaulting to active stacks."
                       (walk (entry-children row) (+ indent 2)))))
            (walk rows 0))))))
   (values))
+
+;;;; Native files
+
+;; MPRF, version, counters, descriptions, stack links, samples. Unsigned
+;; base-128 integers, low group first. Optional lengths and source positions
+;; are biased by one, leaving zero for NIL. No Lisp reader or package lookup.
+(define-condition invalid-profile (file-error)
+  ((reason :initarg :reason :reader %reason))
+  (:documentation "LOAD-PROFILE found a malformed profile or an unsupported file version.")
+  (:report (lambda (condition stream)
+             (format stream "Invalid profile ~A: ~A."
+                     (file-error-pathname condition) (%reason condition)))))
+
+(defun save-profile (profile path)
+  "Write PROFILE to PATH as a versioned binary file. Return the pathname."
+  (check-type profile profile)
+  (with-open-file (out path :direction ':output :if-exists ':supersede
+                            :element-type '(unsigned-byte 8))
+    (labels ((uint (value)
+               (loop :while (>= value 128) :do
+                 (write-byte (logior 128 (logand value 127)) out)
+                 (setq value (ash value -7)))
+               (write-byte value out))
+             (text (string)
+               (cond (string
+                      (let ((bytes (miser-internal/compiler/tape:utf-8-encode string)))
+                        (uint (1+ (length bytes)))
+                        (write-sequence bytes out)))
+                     (t (uint 0))))
+             (words (vector)
+               (uint (length vector))
+               (map nil #'uint vector)))
+      (map nil (lambda (c) (uint (char-code c))) "MPRF")
+      (uint 1)
+      (uint (profile-interval-us profile))
+      (uint (profile-max-depth profile))
+      (uint (profile-max-samples profile))
+      (uint (profile-elapsed-us profile))
+      (uint (profile-gc-us profile))
+      (uint (profile-snapshots profile))
+      (uint (profile-late profile))
+      (uint (profile-dropped profile))
+      (uint (profile-truncated profile))
+      (uint (length (profile-infos profile)))
+      (loop :for info :across (profile-infos profile) :do
+        (text (%info-name info))
+        (text (%info-package info))
+        (text (%info-file info))
+        (uint (1+ (or (%info-position info) -1))))
+      (words (profile-links profile))
+      (words (profile-data profile))))
+  (truename path))
+
+(defun %validate (profile path)
+  (let* ((functions (length (profile-infos profile)))
+         (links (profile-links profile))
+         (stacks (truncate (length links) 3))
+         (depths (make-array (1+ stacks) :element-type '(unsigned-byte 32) :initial-element 0))
+         (data (profile-data profile))
+         (time 0)
+         (snapshot 0)
+         (truncated 0))
+    (unless (and (plusp (profile-interval-us profile))
+                 (plusp (profile-max-depth profile))
+                 (plusp (profile-max-samples profile))
+                 (<= (profile-sample-count profile) (profile-max-samples profile))
+                 (<= (profile-late profile) (profile-snapshots profile)))
+      (error 'invalid-profile :pathname path :reason "invalid recording counters"))
+    (loop :for i :from 0 :below (length links) :by 3 :for id :from 1
+          :for parent = (aref links i) :do
+      (unless (and (< parent id) (< (aref depths parent) (profile-max-depth profile))
+                   (<= 1 (aref links (+ i 1)) functions))
+        (error 'invalid-profile :pathname path :reason "invalid stack link"))
+      (setf (aref depths id) (1+ (aref depths parent))))
+    (loop :for i :from 0 :below (length data) :by +sample-width+ :do
+      (unless (and (<= (max 1 snapshot) (aref data i) (profile-snapshots profile))
+                   (<= time (aref data (+ i 1)) (profile-elapsed-us profile))
+                   (plusp (aref data (+ i 2)))
+                   (< (aref data (+ i 3)) 4)
+                   (<= 1 (aref data (+ i 4)) stacks)
+                   (<= (aref data (+ i 5)) functions)
+                   (or (/= snapshot (aref data i)) (= time (aref data (+ i 1))))
+                   (or (not (logbitp 1 (aref data (+ i 3))))
+                       (= (aref depths (aref data (+ i 4))) (profile-max-depth profile))))
+        (error 'invalid-profile :pathname path :reason "invalid sample"))
+      (when (logbitp 1 (aref data (+ i 3))) (incf truncated))
+      (setq snapshot (aref data i) time (aref data (+ i 1))))
+    (unless (= truncated (profile-truncated profile))
+      (error 'invalid-profile :pathname path :reason "invalid truncation count")))
+  profile)
+
+(defun load-profile (path)
+  "Read a native profile from PATH. No recorded code or packages need be loaded."
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (let ((remaining (file-length in)))
+      (labels ((invalid (reason)
+                 (error 'invalid-profile :pathname path :reason reason))
+               (uint ()
+                 (loop :with n = 0 :for shift :from 0 :by 7
+                       :for b = (read-byte in nil) :do
+                   (unless b (invalid "unexpected end of file"))
+                   (decf remaining)
+                   (when (and (= shift 63) (> b 1)) (invalid "oversized integer"))
+                   (setq n (logior n (ash (logand b 127) shift)))
+                   (when (< b 128) (return n))))
+               (size (n)
+                 (unless (and (<= n remaining) (< n array-dimension-limit))
+                   (invalid "invalid length"))
+                 n)
+               (text ()
+                 (let ((n (uint)))
+                   (when (plusp n)
+                     (let ((bytes (make-array (size (1- n)) :element-type '(unsigned-byte 8))))
+                       (unless (= (read-sequence bytes in) (length bytes))
+                         (invalid "short string"))
+                       (decf remaining (length bytes))
+                       (handler-case (miser-internal/compiler/load:utf-8-decode bytes)
+                         (type-error () (invalid "invalid UTF-8")))))))
+               (description (id)
+                 (let ((name (text)) (package (text)) (file (text)) (position (uint)))
+                   (%function id name package file (when (plusp position) (1- position)))))
+               (words (width)
+                 (let ((n (size (uint))))
+                   (unless (zerop (mod n width)) (invalid "incomplete record"))
+                   (let ((vector (make-array n :element-type '(unsigned-byte 64))))
+                     (dotimes (i n vector)
+                       (setf (aref vector i) (uint)))))))
+        (unless (every (lambda (c) (= (uint) (char-code c))) "MPRF")
+          (invalid "not a Miser profile"))
+        (unless (= (uint) 1) (invalid "unknown version"))
+        (let* ((interval (uint)) (depth (uint)) (limit (uint))
+               (elapsed (uint)) (gc (uint)) (snapshots (uint))
+               (late (uint)) (dropped (uint)) (truncated (uint))
+               (n (size (uint))))
+          (when (> (* n 4) remaining) (invalid "short function table"))
+          (let ((infos (make-array n)))
+            (dotimes (i n) (setf (svref infos i) (description (1+ i))))
+            (let ((links (words 3)) (data (words +sample-width+)))
+              (unless (zerop remaining) (invalid "trailing data"))
+              (%validate (%make-profile :interval-us interval :max-depth depth :max-samples limit
+                                        :elapsed-us elapsed :gc-us gc :snapshots snapshots
+                                        :late late :dropped dropped :truncated truncated
+                                        :infos infos :links links :data data)
+                         path))))))))
+
+;;;; Speedscope
+
+(defun %json-string (string out)
+  (write-char #\" out)
+  (loop :for c :across string :for code = (char-code c) :do
+    (cond ((or (char= c #\") (char= c #\\))
+           (write-char #\\ out)
+           (write-char c out))
+          ((or (< code 32) (<= #xD800 code #xDFFF))
+           (format out "\\u~4,'0X" code))
+          (t (write-char c out))))
+  (write-char #\" out))
+
+(defun write-speedscope (profile path &key (state ':active) thread (start 0) end)
+  "Export observed stacks as Speedscope JSON, one track per selected thread.
+Weights are sample counts, not elapsed time. Return the pathname."
+  (let ((tracks (make-hash-table)))
+    (map-samples (lambda (sample)
+                   (push (map 'vector (lambda (frame) (1- (function-info-id (frame-function frame))))
+                              (reverse (sample-frames sample)))
+                         (gethash (sample-thread sample) tracks)))
+                 profile :state state :thread thread :start start :end end)
+    (with-open-file (out path :direction ':output :if-exists ':supersede :external-format ':utf-8)
+      (write-string "{\"$schema\":\"https://www.speedscope.app/file-format-schema.json\"," out)
+      (write-string "\"shared\":{\"frames\":[" out)
+      (loop :for info :across (profile-functions profile) :for i :from 0 :do
+        (unless (zerop i) (write-char #\, out))
+        (write-string "{\"name\":" out)
+        (%json-string (%label info) out)
+        (let ((file (function-info-source-location info)))
+          (when file
+            (write-string ",\"file\":" out)
+            (%json-string file out)))
+        (write-char #\} out))
+      (write-string "]},\"profiles\":[" out)
+      (loop :for id :in (sort (loop :for id :being :the :hash-keys :of tracks :collect id) #'<)
+            :for stacks = (reverse (gethash id tracks)) :for i :from 0 :do
+        (unless (zerop i) (write-char #\, out))
+        (format out "{\"type\":\"sampled\",\"name\":\"Thread ~D\",\"unit\":\"none\"," id)
+        (format out "\"startValue\":0,\"endValue\":~D,\"samples\":[" (length stacks))
+        (loop :for stack :in stacks :for j :from 0 :do
+          (unless (zerop j) (write-char #\, out))
+          (write-char #\[ out)
+          (loop :for index :across stack :for k :from 0 :do
+            (unless (zerop k) (write-char #\, out))
+            (format out "~D" index))
+          (write-char #\] out))
+        (write-string "],\"weights\":[" out)
+        (loop :for j :below (length stacks) :do
+          (unless (zerop j) (write-char #\, out))
+          (write-char #\1 out))
+        (write-string "]}" out))
+      (write-string "]}" out)))
+  (truename path))
 
 (miser-ext:lock-package "MISER-PROF")
 (provide "miser-prof")

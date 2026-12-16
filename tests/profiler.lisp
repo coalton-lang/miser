@@ -118,4 +118,20 @@
     (setf (aref frames 0) nil (char name 0) #\x)
     (assert (eq car-info (miser-prof:frame-function
                           (aref (miser-prof:sample-frames (first (samples p))) 0))))
-    (assert (equal "COMMON-LISP:CAR" (miser-prof:function-info-name car-info)))))
+    (assert (equal "COMMON-LISP:CAR" (miser-prof:function-info-name car-info))))
+  (let ((file "build/test-profiler.prof")
+        (json "build/test-profiler.speedscope.json"))
+    (unwind-protect
+         (let ((copy (miser-prof:load-profile (miser-prof:save-profile p file))))
+           (assert (equalp (samples p) (samples copy)))
+           (assert (equalp estimated (miser-prof:flat copy)))
+           (miser-prof:write-speedscope copy json :state ':all)
+           (miser-prof:print-report copy :stream (make-broadcast-stream))
+           (miser-prof:print-report copy :type ':graph :stream (make-broadcast-stream))
+           (with-open-file (out file :direction ':output :if-exists ':append
+                                     :element-type '(unsigned-byte 8))
+             (write-byte 0 out))
+           (assert (handler-case (progn (miser-prof:load-profile file) nil)
+                     (miser-prof:invalid-profile () t))))
+      (when (probe-file file) (delete-file file))
+      (when (probe-file json) (delete-file json)))))
