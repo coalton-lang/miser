@@ -170,6 +170,11 @@ opcode, or -(1 + primitive) for a primitive."
                   :format-control "~S was applied to a circular list."
                   :format-arguments (list function)))))
 
+(defun %bind-global-variable (symbol)
+  (error 'simple-program-error
+         :format-control "The global variable ~S cannot be dynamically bound."
+         :format-arguments (list symbol)))
+
 (dolist (entry '((type-error . %type-error) (wrong-argument-count . %wrong-argument-count)
                  (undefined-function . %undefined-function)
                  (unbound-variable . %unbound-variable)
@@ -188,7 +193,8 @@ opcode, or -(1 + primitive) for a primitive."
                  (finalizers-pending . %finalizers-pending)
                  (too-many-values . %too-many-values)
                  (structure-type-error . %structure-type-error)
-                 (too-many-arguments . %too-many-arguments)))
+                 (too-many-arguments . %too-many-arguments)
+                 (bind-global-variable . %bind-global-variable)))
   (set-trap-handler (car entry) (cdr entry)))
 
 ;;; A list that does not match a destructuring lambda list is a program error,

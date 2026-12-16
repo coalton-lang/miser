@@ -2,7 +2,8 @@
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/early-macros #:check-package-lock #:%check-symbol #:%set-property)
   (:export
-   #:remove-compile-time-properties)
+   #:remove-compile-time-properties
+   #:*init-global-hook*)
   (:documentation
    "The global environment of the cold runtime: the definition and query
 functions of MISER-INTERNAL/KERNEL/PRIMITIVES, SPECIAL-OPERATOR-P, PROCLAIM, the
@@ -51,20 +52,56 @@ the cold world, so their definitions here serve Miser once it runs."))
   name)
 
 (defun %define-symbol-macro (name expansion)
+  (%check-symbol name)
+  (when (%global-global-p name)
+    (error "~S names a global variable, which cannot be defined as a symbol macro." name))
   (check-package-lock "Defining the symbol macro" name)
   (%set-property name 'symbol-macro expansion)
   name)
 
 (defun %defconstant (name value)
-  (check-package-lock "Defining the constant" name)
   (%check-symbol name)
+  (when (%global-global-p name)
+    (error "~S names a global variable, which cannot be defined as a constant." name))
+  (check-package-lock "Defining the constant" name)
   (%object-set name ':symbol ':value value)
   (%set-property name 'constant t)
   name)
 
 (defun %proclaim-special (name)
+  (%check-symbol name)
+  (when (%global-global-p name)
+    (error "~S names a global variable, which cannot be proclaimed special." name))
   (check-package-lock "Proclaiming special" name)
   (%set-property name 'proclaimed-special t)
+  name)
+
+(defun %proclaim-global (name)
+  (%check-symbol name)
+  (when (or (null name) (eq name t) (keywordp name) (nth-value 1 (%global-constant name)))
+    (error "~S names a constant, which cannot be proclaimed global." name))
+  (when (%global-special-p name)
+    (error "~S is already proclaimed special, and cannot be proclaimed global." name))
+  (when (nth-value 1 (%global-symbol-macro name))
+    (error "~S names a symbol macro, which cannot be proclaimed global." name))
+  (check-package-lock "Proclaiming global" name)
+  (unless (%primitive 'set-symbol-global name t)
+    (error "~S has been dynamically bound, and cannot be proclaimed global." name))
+  name)
+
+(defvar *init-global-hook* nil
+  "A function of a symbol and a zero-argument thunk that initializes a global
+variable once across threads, or NIL during early cold init.")
+
+(defun %init-global (name thunk)
+  "Initialize the global variable NAME with the result of calling THUNK if NAME
+is currently unbound, publishing atomically only if still unbound."
+  (%check-symbol name)
+  (unless (boundp name)
+    (cond ((and (boundp '*init-global-hook*) *init-global-hook*)
+           (funcall *init-global-hook* name thunk))
+          (t (let ((value (funcall thunk)))
+               (%primitive 'cas-symbol-value name (%unbound-marker) value)))))
   name)
 
 (defun %global-macro (name)
@@ -80,6 +117,9 @@ the cold world, so their definitions here serve Miser once it runs."))
 
 (defun %global-special-p (name)
   (values (%property name 'proclaimed-special)))
+
+(defun %global-global-p (name)
+  (%primitive 'symbol-global-p name))
 
 (defun %global-constant (name)
   (cond ((or (keywordp name) (eq name t) (eq name nil)) (values name t))
@@ -138,12 +178,16 @@ signal a TYPE-ERROR if NAME is neither."
 
 (defun remove-compile-time-properties (symbol)
   "Remove from SYMBOL the definitions that only the compiler uses: macros,
-compiler macros, symbol macros, special proclamations, inlining, and function
-types. Stripping calls it when it removes the compiler."
-  (dolist (indicator '(macro compiler-macro-expander setf-compiler-macro-expander symbol-macro
-                       proclaimed-special inline-status setf-inline
+compiler macros, symbol macro expansions, inlining, and function types.
+Stripping calls it when it removes the compiler. Special proclamations and the
+presence of symbol macros are kept so runtime checks still detect conflicts
+with DEFGLOBAL and package locks."
+  (dolist (indicator '(macro compiler-macro-expander setf-compiler-macro-expander
+                       inline-status setf-inline
                        inline-expansion setf-inline-expansion ftype setf-ftype))
     (remprop symbol indicator))
+  (when (nth-value 1 (%property symbol 'symbol-macro))
+    (%set-property symbol 'symbol-macro t))
   symbol)
 
 (defvar *policy* '()

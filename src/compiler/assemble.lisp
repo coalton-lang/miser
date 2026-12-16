@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/compiler/assemble
   (:use #:cl)
+  (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
                     (#:regalloc #:miser-internal/compiler/regalloc))
   (:export
@@ -32,7 +33,7 @@ is the octets of its debug info record, or NIL."
   (bytecode (make-array 0 :element-type '(unsigned-byte 8)) :type (simple-array (unsigned-byte 8) (*)))
   (debug-info nil))
 
-(defparameter *inverse-jumps*
+(defglobal *inverse-jumps*
   '((:jump-if-nil . :jump-if-not-nil) (:jump-if-not-nil . :jump-if-nil)
     (:jump-if-eq . :jump-if-not-eq) (:jump-if-not-eq . :jump-if-eq))
   "Conditional jumps and their inverses.")
@@ -195,12 +196,13 @@ each instruction."
 ENTRY has no wide form. Give the next indices to frequently used names."
   (case (first instruction)
     ((:entry :debug-entry) (values (second instruction) 0))
-    ((:lda-special :sta-special :lda-function :bind :struct-ref :struct-typep)
+    ((:lda-special :sta-special :lda-global :sta-global :lda-function :bind :struct-ref :struct-typep)
      (values (second instruction) 1))
     ((:struct-set :struct-set-w) (values (third instruction) 1))
     ((:lda-const :call-global :tail-call-global :make-closure
       :lda-const-w :call-global-w :tail-call-global-w :make-closure-w
-      :lda-special-w :sta-special-w :lda-function-w :bind-w :struct-ref-w :struct-typep-w)
+      :lda-special-w :sta-special-w :lda-global-w :sta-global-w
+      :lda-function-w :bind-w :struct-ref-w :struct-typep-w)
      (values (second instruction) 2))
     (otherwise nil)))
 
@@ -382,9 +384,9 @@ before it is dead."
   (and instruction
        (member (first instruction)
                '(:lda :lda-nil :lda-t :lda-fixnum :lda-const :lda-closed :lda-special
-                 :lda-function :call :call-global :tail-call :tail-call-global :apply
+                 :lda-global :lda-function :call :call-global :tail-call :tail-call-global :apply
                  :tail-apply :lda-w :lda-const-w :lda-closed-w :lda-special-w
-                 :lda-function-w :call-w :call-global-w :tail-call-w :tail-call-global-w
+                 :lda-global-w :lda-function-w :call-w :call-global-w :tail-call-w :tail-call-global-w
                  :apply-w :tail-apply-w))))
 
 (defun %fused-op (first second following)

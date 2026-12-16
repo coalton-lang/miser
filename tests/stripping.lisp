@@ -46,6 +46,13 @@ nothing refers to but what level 3 makes weak."))
                        (declare (ignore object))
                        (write-string "unprinted" stream)))
 (defun stripping-dropped::helper () 42)
+(miser-ext:defglobal stripping-dropped::**dropped-global** 1)
+
+(defvar *retained-special* 1
+  "A special variable never dynamically bound before stripping.")
+(define-symbol-macro retained-symbol-macro nil)
+(miser-ext:defglobal **retained-global** 42
+  "A global variable retained across stripping.")
 
 (define-method-combination wrapped ()
   ((primary ()))
@@ -159,6 +166,22 @@ signals."
   ;; Level 3 drops the package STRIPPING-DROPPED, and its symbols' definitions.
   (check (eq (null (find-package "STRIPPING-DROPPED")) (= *level* 3)))
   (check (eq (not (fboundp 'stripping-dropped::helper)) (= *level* 3)))
+  ;; Retained special, symbol-macro, and global declarations still enforce
+  ;; DEFGLOBAL conflicts and protections after stripping.
+  (check (handler-case
+             (progn (miser-internal/kernel/primitives:%proclaim-global '*retained-special*) nil)
+           (error () t)))
+  (check (eql (progv '(*retained-special*) '(2) *retained-special*) 2))
+  (check (handler-case
+             (progn (miser-internal/kernel/primitives:%proclaim-global 'retained-symbol-macro) nil)
+           (error () t)))
+  (check (eql **retained-global** 42))
+  (setf (symbol-plist '**retained-global**) nil)
+  (dolist (thunk (list (lambda () (proclaim '(special **retained-global**)))
+                       (lambda () (makunbound '**retained-global**))
+                       (lambda () (progv '(**retained-global**) '(1) **retained-global**))))
+    (check (handler-case (progn (funcall thunk) nil)
+             (error () t))))
   (let ((plugin (%load-plugin))
         (package (find-package "STRIPPING-PLUGIN")))
     (check (or (null package) (not (miser-ext:package-locked-p package))))

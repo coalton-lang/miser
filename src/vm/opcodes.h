@@ -312,7 +312,15 @@
 #define MISER_OP_STA_14 152
 /* Register 15 := acc. */
 #define MISER_OP_STA_15 153
-#define MISER_OP_COUNT 154
+/* acc := global value of the symbol constant. Trap UNBOUND-VARIABLE if unbound. */
+#define MISER_OP_LDA_GLOBAL 154
+/* Store acc in the global value slot of the symbol constant. */
+#define MISER_OP_STA_GLOBAL 155
+/* Wide LDA-GLOBAL. */
+#define MISER_OP_LDA_GLOBAL_W 156
+/* Wide STA-GLOBAL. */
+#define MISER_OP_STA_GLOBAL_W 157
+#define MISER_OP_COUNT 158
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -469,6 +477,10 @@
     X(STA_12, 150, "", 1) \
     X(STA_13, 151, "", 1) \
     X(STA_14, 152, "", 1) \
-    X(STA_15, 153, "", 1)
+    X(STA_15, 153, "", 1) \
+    X(LDA_GLOBAL, 154, "k", 2) \
+    X(STA_GLOBAL, 155, "k", 2) \
+    X(LDA_GLOBAL_W, 156, "K", 3) \
+    X(STA_GLOBAL_W, 157, "K", 3)
 
 #endif

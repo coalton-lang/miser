@@ -602,7 +602,7 @@ perform the tape OPERATIONS, as a last tape would, and return the image."
   (let ((*objects* (make-array 1024 :adjustable t :fill-pointer 0))
         (*conses* (make-array 1024 :adjustable t :fill-pointer 0))
         (*cold* (make-array 4096 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-        (*memo* (make-hash-table :test 'eq))
+        (*memo* (make-hash-table :test 'eql))
         (*function-cells* (make-hash-table :test 'equal))
         (*packages* '())
         (*nil* nil)

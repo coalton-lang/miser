@@ -246,14 +246,25 @@ static int tls_commit(struct thread *th, size_t words)
 /* Give symbol a thread-local index, with room for it in every thread;
  * return it, or 0 if none is left or memory runs out. The world stops,
  * since other threads read the symbol's header. */
-static unsigned tls_assign(struct thread *th, value symbol)
+/* Give symbol a thread-local index if it has none. Return the index (> 0),
+ * 0 if special variables are exhausted or memory ran out, or -1 if symbol
+ * is a global variable (MISER_FLAG_GLOBAL) and cannot be dynamically bound. */
+static int tls_assign(struct thread *th, value symbol)
 {
     size_t page = os_page_size() / WORD_BYTES;
     unsigned index;
     struct thread *t;
 
+    if (word_load(obj(symbol)) & HEADER_FLAG(MISER_FLAG_GLOBAL)) {
+        return -1;
+    }
     world_lock();
     stop_world(th);
+    if (word_load(obj(symbol)) & HEADER_FLAG(MISER_FLAG_GLOBAL)) {
+        start_world();
+        world_unlock();
+        return -1;
+    }
     index = tls_index(symbol);
     if (!index && vm.tls_count + 1 < MISER_TLS_INDEX_LIMIT) {
         index = vm.tls_count + 1;
@@ -267,12 +278,12 @@ static unsigned tls_assign(struct thread *th, value symbol)
         }
         if (index) {
             vm.tls_count = index;
-            obj(symbol)[0] |= (value)index << TLS_INDEX_SHIFT;
+            word_fetch_or(obj(symbol), (value)index << TLS_INDEX_SHIFT);
         }
     }
     start_world();
     world_unlock();
-    return index;
+    return (int)index;
 }
 
 int thread_setup(struct thread *th, size_t stack_bytes, int state)
@@ -1154,6 +1165,27 @@ static int run(struct thread *th, value fn)
             store(special_cell(th, k[U16(0)]), acc);
             pc += 2;
             continue;
+        case MISER_OP_LDA_GLOBAL_W:
+            f = k[U16(0)];
+            pc += 2;
+            goto lda_global;
+        case MISER_OP_LDA_GLOBAL:
+            f = k[pc[0]];
+            pc += 1;
+        lda_global:
+            acc = word_load(&obj(f)[MISER_SYMBOL_VALUE]);
+            if (acc == MISER_UNBOUND_MARKER) {
+                TRAP1(MISER_TRAP_UNBOUND_VARIABLE, f);
+            }
+            continue;
+        case MISER_OP_STA_GLOBAL:
+            store(&obj(k[pc[0]])[MISER_SYMBOL_VALUE], acc);
+            pc += 1;
+            continue;
+        case MISER_OP_STA_GLOBAL_W:
+            store(&obj(k[U16(0)])[MISER_SYMBOL_VALUE], acc);
+            pc += 2;
+            continue;
         case MISER_OP_LDA_FUNCTION_W:
             f = k[U16(0)];
             pc += 2;
@@ -1498,11 +1530,17 @@ static int run(struct thread *th, value fn)
         bind:
             slot = tls_index(f);
             if (!slot) {
+                int assigned;
+
                 SAVE();
-                slot = tls_assign(th, f);
-                if (!slot) {
+                assigned = tls_assign(th, f);
+                if (assigned < 0) {
+                    TRAP1(MISER_TRAP_BIND_GLOBAL_VARIABLE, f);
+                }
+                if (assigned == 0) {
                     TRAP1(MISER_TRAP_SPECIAL_VARIABLES_EXHAUSTED, f);
                 }
+                slot = (unsigned)assigned;
             }
             status = STACK_OK;
             if ((size_t)(th->binds.fast - th->bsp) < 2) {

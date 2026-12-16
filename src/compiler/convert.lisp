@@ -2,7 +2,7 @@
   (:use #:cl #:miser-internal/compiler/ir #:miser-internal/compiler/env)
   (:import-from #:miser-internal/kernel/early-macros #:macro-expander #:debug-lambda-list)
   (:import-from #:miser-internal/clos/syntax #:required-args #:section-parameters)
-  (:import-from #:miser-ext #:simple-program-error)
+  (:import-from #:miser-ext #:simple-program-error #:defglobal)
   (:import-from #:miser-internal/reader/reader #:*source-positions*)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:defstruct #:miser-internal/kernel/defstruct)
@@ -220,6 +220,10 @@ and, if DOCUMENTATION is true, the docstring among them."
     (dolist (declaration declarations (nreverse names))
       (when (and (consp declaration) (eq (first declaration) 'special))
         (dolist (name (rest declaration))
+          (when (and (symbolp name) (prim:%global-global-p name))
+            (error 'simple-program-error
+                   :format-control "The global variable ~S cannot be declared special."
+                   :format-arguments (list name)))
           (push name names))))))
 
 (defun %special-p (name declarations)
@@ -237,7 +241,7 @@ the type that the binding declares."
                                  (t (make-special-binding))))
                 entries))))))
 
-(defparameter *declaration-identifiers*
+(defglobal *declaration-identifiers*
   '(special type ftype inline notinline optimize ignore ignorable dynamic-extent declaration
     values)
   "The declaration identifiers of COMMON-LISP, and VALUES, which declares the
@@ -325,6 +329,10 @@ ignored, as the standard allows."
   "Return a new variable for NAME, bound by a form with DECLARATIONS, and its
 environment entry."
   (%check-variable name)
+  (when (prim:%global-global-p name)
+    (error 'simple-program-error
+           :format-control "The global variable ~S cannot be bound."
+           :format-arguments (list name)))
   (let ((var (make-var name (and (%special-p name declarations) t) *lambda*)))
     (setf (var-type var) (%declared-type name declarations)
           (var-ignore var) (%declared-ignore name declarations))
@@ -428,7 +436,9 @@ the policy is safe, as %ASSIGNED-VALUE checks a lexical variable's value."
   (multiple-value-bind (value constantp) (prim:%global-constant symbol)
     (cond ((and constantp (or (numberp value) (characterp value) (symbolp value)))
            (make-constant-node value))
-          (t (unless (or constantp (prim:%global-special-p symbol))
+          ((or constantp (prim:%global-global-p symbol))
+           (make-global-ref-node symbol t))
+          (t (unless (prim:%global-special-p symbol)
                (%warn-undefined-variable symbol))
              (make-global-ref-node symbol)))))
 
@@ -853,7 +863,7 @@ call of APPLY, which signals the wrong number of arguments."
     (prim:named-lambda . %convert-named-lambda) (lambda . %convert-lambda-form))
   "The special operators and the functions that convert them.")
 
-(defparameter *special-operator-buckets*
+(defglobal *special-operator-buckets*
   (let ((buckets (make-array 32 :initial-element '())))
     (dolist (entry (reverse *special-operators*) buckets)
       (push entry (svref buckets (logand (target:symbol-hash (car entry)) 31)))))
@@ -1004,10 +1014,12 @@ binding, and the other declarations to the body only."
              (make-set-node binding (%assigned-value binding (convert value environment)
                                                      environment)))
             (t (%check-variable name)
-               (unless (or (special-binding-p binding) (prim:%global-special-p name))
-                 (%warn-undefined-variable name))
-               (make-global-set-node name (%assigned-special-value
-                                           binding (convert value environment) environment)))))))
+               (let ((globalp (and (prim:%global-global-p name) t)))
+                 (unless (or globalp (special-binding-p binding) (prim:%global-special-p name))
+                   (%warn-undefined-variable name))
+                 (make-global-set-node name (%assigned-special-value
+                                             binding (convert value environment) environment)
+                                       globalp)))))))
 
 (defun %local-binding (definition)
   (destructuring-bind (name lambda-list &rest body) definition
@@ -1101,7 +1113,9 @@ if FORM does not have exactly one object."
   "Return the environment entry of the SYMBOL-MACROLET BINDING, (name expansion)."
   (let ((name (first binding)))
     (when (and (symbolp name)
-               (or (prim:%global-special-p name) (nth-value 1 (prim:%global-constant name))))
+               (or (prim:%global-special-p name)
+                   (prim:%global-global-p name)
+                   (nth-value 1 (prim:%global-constant name))))
       (error 'simple-program-error :format-control "SYMBOL-MACROLET cannot bind the global variable ~S."
                                    :format-arguments (list name)))
     (%check-variable name)
@@ -1223,14 +1237,22 @@ tail position, if the policy is safe."
 MULTIPLE-VALUE-BIND makes and which accepts and ignores extra values, else NIL."
   (let* ((lambda-list (second lambda))
          (tail (member '&rest lambda-list))
-         (variables (ldiff (rest lambda-list) tail)))
+         (variables (ldiff (rest lambda-list) tail))
+         (rest (and (= (length tail) 2) (second tail))))
     (and (eq (first lambda-list) '&optional)
          variables
          (every (lambda (item)
                   (and (symbolp item) item (not (member item lambda-list-keywords))))
                 variables)
-         (= (length tail) 2)
-         (equal (third lambda) `(declare (ignore ,(second tail))))
+         (symbolp rest)
+         rest
+         (not (keywordp rest))
+         (not (eq rest t))
+         (not (nth-value 1 (prim:%global-constant rest)))
+         (not (prim:%global-global-p rest))
+         (not (prim:%global-special-p rest))
+         (equal (third lambda) `(declare (ignore ,rest)))
+         (not (member rest (%declared-specials (parse-body (cdddr lambda)))))
          variables)))
 
 (defun %convert-multiple-value-call (form environment)
@@ -1265,7 +1287,7 @@ MULTIPLE-VALUE-BIND makes and which accepts and ignores extra values, else NIL."
     (cond ((consp spec) (values (first spec) (second spec) default supplied))
           (t (values (intern (symbol-name spec) '#:keyword) spec default supplied)))))
 
-(defparameter *lambda-parameters-limit*
+(defconstant +lambda-parameters-limit+
   #.(miser-internal/layout:constant-value 'miser-internal/layout::lambda-parameters-limit)
   "Miser's LAMBDA-PARAMETERS-LIMIT, in the cross-compiler too.")
 
@@ -1276,10 +1298,10 @@ or more."
     (dolist (item lambda-list)
       (unless (member item lambda-list-keywords)
         (setq count (+ count 1))))
-    (when (>= count *lambda-parameters-limit*)
+    (when (>= count +lambda-parameters-limit+)
       (error 'simple-program-error
              :format-control "A lambda list has ~D parameters, but fewer than ~D are allowed."
-             :format-arguments (list count *lambda-parameters-limit*)))))
+             :format-arguments (list count +lambda-parameters-limit+)))))
 
 (defun %parameter-body (vars aux declarations forms environment &optional node)
   "Convert the body of an ordinary or inlined function after binding VARS.

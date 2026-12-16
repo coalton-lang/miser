@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/compiler/codegen
   (:use #:cl #:miser-internal/compiler/ir)
   (:import-from #:miser-internal/compiler/convert #:runtime-check-type)
+  (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
                     (#:regalloc #:miser-internal/compiler/regalloc)
                     (#:assemble #:miser-internal/compiler/assemble)
@@ -262,11 +263,15 @@ return from a nested argument expression."
      (%store-var (set-node-var node))
      (%single-value-done context))
     (global-ref-node
-     (%emit ':lda-special (%constant (global-ref-node-symbol node)))
+     (%emit (cond ((global-ref-node-global-p node) ':lda-global)
+                  (t ':lda-special))
+            (%constant (global-ref-node-symbol node)))
      (%single-value-done context))
     (global-set-node
      (%gen (global-set-node-value node) ':value)
-     (%emit ':sta-special (%constant (global-set-node-symbol node)))
+     (%emit (cond ((global-set-node-global-p node) ':sta-global)
+                  (t ':sta-special))
+            (%constant (global-set-node-symbol node)))
      (%single-value-done context))
     (function-node
      (%emit ':lda-function (%constant (%function-constant (function-node-name node))))
@@ -569,7 +574,7 @@ it."
 
 ;;;; Calls
 
-(defparameter *count-limit* (1- (ash 1 (* 8 (target:operand-size ':count))))
+(defconstant +count-limit+ (1- (ash 1 (* 8 (target:operand-size ':count))))
   "The greatest count operand, and so the most arguments or values that one
 instruction passes. Calls that pass more apply the function to a list.")
 
@@ -647,7 +652,7 @@ is followed by RETURN-MV, which runs if a trap in the tail call returns."
           ((and (eq context ':effect) generator (member function '(cons list list*)))
            (dolist (argument arguments)
              (%gen argument ':effect)))
-          ((> count *count-limit*) (%gen-long-call function arguments context))
+          ((> count +count-limit+) (%gen-long-call function arguments context))
           (generator (funcall generator arguments context))
           ((not (node-p function))
            (let ((area (%fill-area arguments (%call-gap context))))
@@ -696,7 +701,7 @@ evaluated first and a global function is found last."
 
 (defun %gen-apply (node context)
   (let ((arguments (apply-node-args node)))
-    (cond ((> (length arguments) *count-limit*)
+    (cond ((> (length arguments) +count-limit+)
            (%gen-spread-call (apply-node-function node) (butlast arguments)
                              (car (last arguments)) context))
           (t (let* ((register (%function-register (apply-node-function node)))
@@ -765,7 +770,7 @@ for more values than an instruction counts."
   (let ((vars (mv-bind-node-vars node))
         (specials '()))
     (%gen (mv-bind-node-form node) ':mv)
-    (let ((slots (cond ((> (length vars) *count-limit*) (%spread-values (length vars)))
+    (let ((slots (cond ((> (length vars) +count-limit+) (%spread-values (length vars)))
                        (t (let ((area (%area (length vars) 0)))
                             (%emit ':mv-bind area)
                             (regalloc:area-slots area))))))
@@ -1429,7 +1434,7 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
   "Open-coded functions, as (name arity generator). An arity of NIL means any
 number of arguments, and (n) at least n.")
 
-(defparameter *primitive-buckets*
+(defglobal *primitive-buckets*
   (let ((buckets (make-array 64 :initial-element '())))
     (dolist (entry (reverse *primitives*) buckets)
       (push entry (svref buckets (logand (target:symbol-hash (first entry)) 63)))))
@@ -1544,7 +1549,7 @@ special bindings made."
            (%emit ':lda (%vreg))
            (setf activation (%debug-tag 'prim:%debug-activation)))
           ((and (null optional) (null rest) (not (lambda-node-key-p node))
-                (<= (length parameters) *count-limit*))
+                (<= (length parameters) +count-limit+))
            (%emit ':entry-exact (length parameters)))
           (t (%emit ':entry (%constant (%descriptor node)))))
     (dolist (var (lambda-node-required node))

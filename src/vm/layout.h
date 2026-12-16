@@ -69,6 +69,8 @@
 #define MISER_FLAG_ASCII 2
 /* Header flag of a string: its first data word points to a string buffer. */
 #define MISER_FLAG_INDIRECT 3
+/* Header flag of a symbol: the symbol is a global variable (DEFGLOBAL) and cannot be dynamically bound. */
+#define MISER_FLAG_GLOBAL 7
 /* Shift, within the flags, of a weak vector's 3-bit weakness kind. */
 #define MISER_WEAKNESS_SHIFT 4
 /* Weakness kind: each element is weak. */
@@ -702,7 +704,9 @@
 #define MISER_TRAP_STRUCTURE_TYPE_ERROR 30
 /* APPLY or TAIL-APPLY of FUNCTION to LIST, which is circular or has so many elements that there would be CALL-ARGUMENTS-LIMIT arguments or more. */
 #define MISER_TRAP_TOO_MANY_ARGUMENTS 31
-#define MISER_TRAP_COUNT 32
+/* BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not return. */
+#define MISER_TRAP_BIND_GLOBAL_VARIABLE 32
+#define MISER_TRAP_COUNT 33
 #define MISER_TRAP_TYPE_ERROR_ARGS 2
 #define MISER_TRAP_WRONG_ARGUMENT_COUNT_ARGS 2
 #define MISER_TRAP_UNDEFINED_FUNCTION_ARGS 1
@@ -735,6 +739,7 @@
 #define MISER_TRAP_TOO_MANY_VALUES_ARGS 1
 #define MISER_TRAP_STRUCTURE_TYPE_ERROR_ARGS 2
 #define MISER_TRAP_TOO_MANY_ARGUMENTS_ARGS 2
+#define MISER_TRAP_BIND_GLOBAL_VARIABLE_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_TRAP_LIST(X) \
@@ -769,7 +774,8 @@
     X(UNSUPPORTED_FOREIGN_TYPE, "unsupported-foreign-type", 1) \
     X(TOO_MANY_VALUES, "too-many-values", 1) \
     X(STRUCTURE_TYPE_ERROR, "structure-type-error", 2) \
-    X(TOO_MANY_ARGUMENTS, "too-many-arguments", 2)
+    X(TOO_MANY_ARGUMENTS, "too-many-arguments", 2) \
+    X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1)
 
 /* Primitives. */
 /* Write bytes START to END of a string or u8-vector to descriptor FD. Return the number written. */
@@ -1084,7 +1090,11 @@
 #define MISER_PRIM_PARK_PRECISE 154
 /* Return pairs of caller-relative frame index and active catch tag, innermost first, as a simple vector. Exclude catches beyond a foreign callback boundary. */
 #define MISER_PRIM_FRAME_CATCHES 155
-#define MISER_PRIM_COUNT 156
+/* Return T if SYMBOL has the global flag set, else NIL. */
+#define MISER_PRIM_SYMBOL_GLOBAL_P 156
+/* Set SYMBOL's global flag if FLAG is true and SYMBOL has no thread-local index, returning T if set or NIL if SYMBOL already has a thread-local index; or clear the global flag and return NIL if FLAG is NIL. */
+#define MISER_PRIM_SET_SYMBOL_GLOBAL 157
+#define MISER_PRIM_COUNT 158
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1241,6 +1251,8 @@
 #define MISER_PRIM_THREAD_FRAMES_ARGS 2
 #define MISER_PRIM_PARK_PRECISE_ARGS 4
 #define MISER_PRIM_FRAME_CATCHES_ARGS 0
+#define MISER_PRIM_SYMBOL_GLOBAL_P_ARGS 1
+#define MISER_PRIM_SET_SYMBOL_GLOBAL_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1399,7 +1411,9 @@
     X(OS_ACCEPT_NONBLOCKING, "os-accept-nonblocking", 1) \
     X(THREAD_FRAMES, "thread-frames", 2) \
     X(PARK_PRECISE, "park-precise", 4) \
-    X(FRAME_CATCHES, "frame-catches", 0)
+    X(FRAME_CATCHES, "frame-catches", 0) \
+    X(SYMBOL_GLOBAL_P, "symbol-global-p", 1) \
+    X(SET_SYMBOL_GLOBAL, "set-symbol-global", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

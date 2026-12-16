@@ -3,15 +3,15 @@
   (:local-nicknames (#:target #:miser-internal/compiler/target)
                     (#:prim #:miser-internal/kernel/primitives))
   (:import-from #:miser-ext
-                #:concatenate-tapes #:invalid-tape #:abi-fingerprint
+                #:concatenate-tapes #:invalid-tape #:abi-fingerprint #:defglobal
                 #:*module-provider-functions* #:*module-directories*)
   (:export
    #:*tape-magic*
-   #:*tape-version*
-   #:*tape-abi-fingerprint*
+   #:+tape-version+
+   #:+tape-abi-fingerprint+
    #:*tape-miser-version*
    #:*tape-operations*
-   #:*debug-info-version*
+   #:+debug-info-version+
    #:read-tape
    #:miser-object
    #:tape-file-p
@@ -51,27 +51,27 @@ running executable, if there is one, found when the world starts."))
 
 (in-package #:miser-internal/compiler/load)
 
-(defparameter *tape-magic* "MISERTAP"
+(defglobal *tape-magic* "MISERTAP"
   "The bytes at the start of every tape file.")
 
-(defparameter *tape-version* 3
+(defconstant +tape-version+ 3
   "The version of the tape format.")
 
-(defparameter *tape-abi-fingerprint* #.(miser-internal/layout:abi-fingerprint)
+(defconstant +tape-abi-fingerprint+ #.(miser-internal/layout:abi-fingerprint)
   "The ABI fingerprint of the VM, which a tape's header carries after the
 format's version.")
 
-(defparameter *tape-miser-version* #.miser-internal/build-order:*version*
+(defglobal *tape-miser-version* #.miser-internal/build-order:*version*
   "The version of Miser, which a tape's header carries last.")
 
-(defparameter *tape-operations*
+(defglobal *tape-operations*
   '(:end :ref :save :nil :t :integer :ratio :single-float :double-float :complex :character
     :string :package :symbol :uninterned :cons :list :list* :vector :template
     :unbound-marker :cell :patch :thunk :call :function-cell :create :init :array :pathname
     :cold-string :structure :slots :hash-table :entries)
   "Tape operations; an operation's code is its position.")
 
-(defparameter *debug-info-version* 1
+(defconstant +debug-info-version+ 1
   "The version of debug info records.")
 
 ;;;; Decoding
@@ -303,21 +303,21 @@ INVALID-TAPE if it is not one."
                (%invalid-tape path "~A ends within its tape header." path))
              (%read-uint bytes start)))
       (multiple-value-bind (format next) (uint magic-end)
-        (unless (= format *tape-version*)
+        (unless (= format +tape-version+)
           (%invalid-tape path "~A has the tape format ~D, but this Miser reads format ~D."
-                         path format *tape-version*))
+                         path format +tape-version+))
         (multiple-value-bind (abi next) (uint next)
           (multiple-value-bind (count next) (uint next)
             (let ((end (+ next count)))
               (when (> end length)
                 (%invalid-tape path "~A ends within its tape header." path))
               (let ((version (utf-8-decode bytes next end)))
-                (unless (and (= abi *tape-abi-fingerprint*)
+                (unless (and (= abi +tape-abi-fingerprint+)
                              (string= version *tape-miser-version*))
                   (%invalid-tape path "~A was written by Miser ~A with the ABI ~16,'0X, ~
                                        but this is Miser ~A with the ABI ~16,'0X; ~
                                        compile it again."
-                                 path version abi *tape-miser-version* *tape-abi-fingerprint*)))
+                                 path version abi *tape-miser-version* +tape-abi-fingerprint+)))
               end)))))))
 
 (defun read-tape (path perform &optional (make 'miser-object))
@@ -450,7 +450,7 @@ that reading them is reading each tape's file in turn."
 the tapes it writes carry. Tapes load only in a Miser with the same
 fingerprint and version, so a program that keeps compiled files, as ASDF does,
 can keep them apart by it."
-  *tape-abi-fingerprint*)
+  +tape-abi-fingerprint+)
 
 #-miser-xc-host
 (defun %check-tape (path)
@@ -526,7 +526,7 @@ object that the record could not represent becomes an uninterned symbol."
                    ((7) (make-symbol "OBJECT"))
                    (otherwise (error "Bad debug info datum ~D at ~D." tag (1- position)))))))
       (let ((end (+ (uint) position)))
-        (unless (eql (aref octets position) *debug-info-version*)
+        (unless (eql (aref octets position) +debug-info-version+)
           (error "Unknown debug info version at ~D." position))
         (incf position)
         (let ((data (list (datum) (datum) (datum) (datum) (datum))))

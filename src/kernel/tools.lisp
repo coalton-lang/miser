@@ -132,7 +132,10 @@ under it."
 (defun %describe-symbol (symbol stream)
   (format stream "  Package: ~S~%" (symbol-package symbol))
   (when (boundp symbol)
-    (format stream "  ~A: ~S~%" (cond ((constantp symbol) "Constant") (t "Value"))
+    (format stream "  ~A: ~S~%"
+            (cond ((constantp symbol) "Constant")
+                  ((%global-global-p symbol) "Global value")
+                  (t "Value"))
             (symbol-value symbol)))
   (when (fboundp symbol)
     (format stream "  ~A~%" (cond ((special-operator-p symbol) "Special operator")

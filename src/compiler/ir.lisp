@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/compiler/ir
   (:use #:cl)
+  (:import-from #:miser-ext #:defglobal)
   (:export
    #:var #:make-var #:var-p #:var-name #:var-special-p #:var-lambda #:var-captured-p
    #:var-assigned-p #:var-constant #:var-cell-p #:var-type #:var-type-verified-p
@@ -9,8 +10,9 @@
    #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var
    #:set-node #:make-set-node #:set-node-p #:set-node-var #:set-node-value
    #:global-ref-node #:make-global-ref-node #:global-ref-node-p #:global-ref-node-symbol
+   #:global-ref-node-global-p
    #:global-set-node #:make-global-set-node #:global-set-node-p #:global-set-node-symbol
-   #:global-set-node-value
+   #:global-set-node-value #:global-set-node-global-p
    #:function-node #:make-function-node #:function-node-p #:function-node-name
    #:if-node #:make-if-node #:if-node-p #:if-node-test #:if-node-then #:if-node-else
    #:progn-node #:make-progn-node #:progn-node-p #:progn-node-forms
@@ -152,13 +154,17 @@ if they are known."))
   "An assignment of a lexical variable."
   var value)
 
-(defstruct (global-ref-node (:include node) (:constructor make-global-ref-node (symbol)))
-  "A reference to a special variable."
-  symbol)
+(defstruct (global-ref-node (:include node)
+                            (:constructor make-global-ref-node (symbol &optional global-p)))
+  "A reference to a special variable, or to a global variable if GLOBAL-P."
+  symbol
+  (global-p nil))
 
-(defstruct (global-set-node (:include node) (:constructor make-global-set-node (symbol value)))
-  "An assignment of a special variable."
-  symbol value)
+(defstruct (global-set-node (:include node)
+                            (:constructor make-global-set-node (symbol value &optional global-p)))
+  "An assignment of a special variable, or of a global variable if GLOBAL-P."
+  symbol value
+  (global-p nil))
 
 (defstruct (function-node (:include node) (:constructor make-function-node (name)))
   "The global function of a symbol."
@@ -321,7 +327,7 @@ its tags, and whether a GO reaches it from another function."
 (setf symbol)."
   name)
 
-(defvar *function-cells* (make-hash-table :test 'equal)
+(defglobal *function-cells* (make-hash-table :test 'equal)
   "The function-cells, by name.")
 
 (defun function-cell (name)
@@ -395,7 +401,8 @@ and load-time values alone. CALLER owns the outermost bindings."
                  (set-node (make-set-node (resolve (set-node-var node))
                                           (walk (set-node-value node))))
                  (global-set-node (make-global-set-node (global-set-node-symbol node)
-                                                         (walk (global-set-node-value node))))
+                                                         (walk (global-set-node-value node))
+                                                         (global-set-node-global-p node)))
                  (if-node (make-if-node (walk (if-node-test node)) (walk (if-node-then node))
                                        (walk (if-node-else node))))
                  (progn-node (make-progn-node (mapcar #'walk (progn-node-forms node))))

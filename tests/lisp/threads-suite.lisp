@@ -9,6 +9,9 @@
 (defvar *special* ':global
   "A special variable for the tests.")
 
+(miser-ext:defglobal **shared-global** 0
+  "A global variable shared by all threads.")
+
 (defun register-garbage (box)
   (miser-ext:finalize (list 1 2 3) (lambda () (setf (car box) ':finalized)))
   nil)
@@ -146,6 +149,68 @@
                                                    *special*))))
                ':inner))
     (check (eq *special* ':outer)))
+
+  ;; shared-defglobal
+  (setq **shared-global** ':initial)
+  (check (eq (mt:join-thread (mt:make-thread (lambda ()
+                                               (let ((seen **shared-global**))
+                                                 (setq **shared-global** ':updated)
+                                                 seen))))
+             ':initial))
+  (check (eq **shared-global** ':updated))
+  (setq **shared-global** 0)
+  (mapc 'mt:join-thread
+        (loop :repeat 4
+              :collect (mt:make-thread (lambda ()
+                                         (dotimes (i 1000)
+                                           (mt:atomic-incf (symbol-value '**shared-global**)))))))
+  (check (eql **shared-global** 4000))
+  ;; Concurrent DEFGLOBAL runs the initializer once and never overwrites a
+  ;; published value.
+  (let* ((sym (make-symbol "CONCURRENT-GLOBAL"))
+         (entered (mt:make-semaphore))
+         (release (mt:make-semaphore))
+         (runs (list 0))
+         (t1 (mt:make-thread
+              (lambda ()
+                (eval `(miser-ext:defglobal ,sym
+                         (progn
+                           (mt:atomic-incf (car ',runs))
+                           (mt:signal-semaphore ,entered)
+                           (mt:wait-on-semaphore ,release)
+                           11))))))
+         (t2 nil))
+    (mt:wait-on-semaphore entered)
+    (setq t2 (mt:make-thread
+              (lambda ()
+                (eval `(miser-ext:defglobal ,sym
+                         (progn
+                           (mt:atomic-incf (car ',runs))
+                           22))))))
+    (sleep 0.02)
+    (mt:signal-semaphore release)
+    (mt:join-thread t1)
+    (mt:join-thread t2)
+    (check (eql (car runs) 1))
+    (check (eql (symbol-value sym) 11)))
+  ;; Direct SET + update while another thread is inside DEFGLOBAL's initializer
+  ;; is preserved by atomic publish-if-unbound.
+  (let* ((sym (make-symbol "RACE-SET-GLOBAL"))
+         (entered (mt:make-semaphore))
+         (release (mt:make-semaphore))
+         (t1 (mt:make-thread
+              (lambda ()
+                (eval `(miser-ext:defglobal ,sym
+                         (progn
+                           (mt:signal-semaphore ,entered)
+                           (mt:wait-on-semaphore ,release)
+                           1)))))))
+    (mt:wait-on-semaphore entered)
+    (set sym 20)
+    (mt:atomic-incf (symbol-value sym))
+    (mt:signal-semaphore release)
+    (mt:join-thread t1)
+    (check (eql (symbol-value sym) 21)))
 
   ;; mutexes
   (let ((mutex (mt:make-mutex :name "counter"))

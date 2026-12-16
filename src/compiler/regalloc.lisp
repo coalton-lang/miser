@@ -354,7 +354,7 @@ the result of calling FUNCTION on it."
 
 ;;;; Distant registers
 
-(defparameter *narrow-limit* (ash 1 (* 8 (target:operand-size ':reg)))
+(defconstant +narrow-limit+ (ash 1 (* 8 (target:operand-size ':reg)))
   "The number of frame registers that a narrow register operand can name.")
 
 (defun %routed-p (instruction)
@@ -367,7 +367,7 @@ operand. Every instruction with an area has a wide form."
          (let ((kinds (target:opcode-operands op)))
            (dolist (operand (rest instruction) nil)
              (cond ((area-p operand) (setq kinds (cddr kinds)))
-                   ((and (eq (pop kinds) ':reg) (>= operand *narrow-limit*)) (return t))))))))
+                   ((and (eq (pop kinds) ':reg) (>= operand +narrow-limit+)) (return t))))))))
 
 (defun %route (instruction scratch)
   "Return instructions that do what INSTRUCTION, with frame registers, does, with
@@ -385,7 +385,7 @@ from there after INSTRUCTION if it writes it."
       (cond ((area-p operand)
              (setq kinds (cddr kinds))
              (push operand operands))
-            ((and (eq (pop kinds) ':reg) (>= operand *narrow-limit*))
+            ((and (eq (pop kinds) ':reg) (>= operand +narrow-limit+))
              (let ((register (pop scratch)))
                (cond ((eql index defining) (push (list ':move register operand) after))
                      (t (push (list ':move operand register) before)))
@@ -424,10 +424,10 @@ registers, or NIL if a scratch register is not narrow."
     (replace wide-ends ends)
     (let* ((registers (%assign code (+ vreg-count 2) parameter-count wide-starts wide-ends
                                (and fixed-start
-                                    (list (list vreg-count (- *narrow-limit* 2))
-                                          (list (1+ vreg-count) (1- *narrow-limit*))))))
+                                    (list (list vreg-count (- +narrow-limit+ 2))
+                                          (list (1+ vreg-count) (1- +narrow-limit+))))))
            (scratch (list (svref registers vreg-count) (svref registers (1+ vreg-count)))))
-      (and (< (max (first scratch) (second scratch)) *narrow-limit*)
+      (and (< (max (first scratch) (second scratch)) +narrow-limit+)
            (values registers scratch)))))
 
 (defun %relocate-parameters (instructions vreg-count parameter-count)
@@ -439,7 +439,7 @@ virtual registers and the position of the first instruction after the moves."
   (let ((renames '())
         (moves '())
         (next vreg-count))
-    (dolist (parameter (list (- *narrow-limit* 2) (1- *narrow-limit*)))
+    (dolist (parameter (list (- +narrow-limit+ 2) (1- +narrow-limit+)))
       (when (< parameter parameter-count)
         (push (cons parameter next) renames)
         (push (list ':move parameter next) moves)
@@ -491,7 +491,7 @@ list of the scratch registers, if any."
   (let ((code (%code-vector instructions)))
     (multiple-value-bind (starts ends) (%intervals code vreg-count parameter-count)
       (let ((registers (%assign code vreg-count parameter-count starts ends)))
-        (cond ((not (and (> (%frame-size registers parameter-count) *narrow-limit*)
+        (cond ((not (and (> (%frame-size registers parameter-count) +narrow-limit+)
                          (%scratch-needed-p code registers)))
                (values (%remove-round-trips instructions starts ends) registers '()))
               (t (multiple-value-bind (registers scratch)

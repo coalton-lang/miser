@@ -109,6 +109,7 @@ this file."
     (flag-pinned 1 "Header flag: the object must not move.")
     (flag-ascii 2 "Header flag of a string: every character is below 128.")
     (flag-indirect 3 "Header flag of a string: its first data word points to a string buffer.")
+    (flag-global 7 "Header flag of a symbol: the symbol is a global variable (DEFGLOBAL) and cannot be dynamically bound.")
     (weakness-shift 4 "Shift, within the flags, of a weak vector's 3-bit weakness kind.")
     (weakness-element 1 "Weakness kind: each element is weak.")
     (weakness-key 2 "Weakness kind: pairs whose key is weak.")
@@ -624,7 +625,14 @@ layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")
     (sta-12 () "Register 12 := acc.")
     (sta-13 () "Register 13 := acc.")
     (sta-14 () "Register 14 := acc.")
-    (sta-15 () "Register 15 := acc."))
+    (sta-15 () "Register 15 := acc.")
+
+    ;; Global variables (DEFGLOBAL): never dynamically bound, so accessed
+    ;; directly in the symbol's value slot without checking TLS.
+    (lda-global (const) "acc := global value of the symbol constant. Trap UNBOUND-VARIABLE if unbound.")
+    (sta-global (const) "Store acc in the global value slot of the symbol constant.")
+    (lda-global-w (const16) "Wide LDA-GLOBAL.")
+    (sta-global-w (const16) "Wide STA-GLOBAL."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
@@ -679,7 +687,10 @@ returned.")
 layout does not allow the slot.")
     (too-many-arguments (function list)
      "APPLY or TAIL-APPLY of FUNCTION to LIST, which is circular or has so many elements that
-there would be CALL-ARGUMENTS-LIMIT arguments or more."))
+there would be CALL-ARGUMENTS-LIMIT arguments or more.")
+    (bind-global-variable (symbol)
+     "BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not
+return."))
   "Traps, as (name arguments doc). A trap calls the function at the trap's
 number in the trap vector (root TRAP-VECTOR) with the arguments, as an
 ordinary Lisp call; its value becomes acc and execution continues after the
@@ -1055,7 +1066,13 @@ was too small, in which case discard its contents.")
 code if the timer cannot be used. UNPARK wakes both kinds of waiters.")
     (frame-catches ()
      "Return pairs of caller-relative frame index and active catch tag, innermost first,
-as a simple vector. Exclude catches beyond a foreign callback boundary."))
+as a simple vector. Exclude catches beyond a foreign callback boundary.")
+    (symbol-global-p (symbol)
+     "Return T if SYMBOL has the global flag set, else NIL.")
+    (set-symbol-global (symbol flag)
+     "Set SYMBOL's global flag if FLAG is true and SYMBOL has no thread-local index, returning T if
+set or NIL if SYMBOL already has a thread-local index; or clear the global flag and return NIL if
+FLAG is NIL."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

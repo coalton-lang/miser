@@ -5,11 +5,12 @@
   (:shadow
    ;; Definers whose definitions must reach the cross-compiler's environment.
    #:defmacro #:define-compiler-macro #:define-symbol-macro #:defconstant #:deftype
+   #:defvar #:defparameter #:declaim
    ;; Defined by the compiler.
    #:compile-file #:macroexpand #:macroexpand-1 #:macro-function
    #:compiler-macro-function #:*macroexpand-hook* #:constantp #:special-operator-p
    ;; Defined by the bootstrap over the cross-compiler's environment.
-   #:proclaim #:find-package #:package-name
+   #:proclaim #:find-package #:package-name #:progv #:makunbound #:eval
    ;; Defined by the reader.
    #:*readtable* #:readtable #:readtablep #:copy-readtable #:readtable-case #:read
    #:read-preserving-whitespace #:read-from-string #:read-delimited-list
@@ -69,13 +70,13 @@ and the host's COMMON-LISP as symbols of Miser's COMMON-LISP."))
   "Miser's bignums."
   '(and integer (not fixnum)))
 
-(defvar *features*
+(cl:defvar *features*
   '(:miser :ansi-cl :common-lisp :64-bit :little-endian :ieee-floating-point
     :package-local-nicknames :unicode)
   "The features of the target. The operating system and architecture are
 added at startup, never when the world is built.")
 
-(defvar *gensym-counter* 0
+(cl:defvar *gensym-counter* 0
   "The target's counter, independent of gensyms used by the host's compiler.")
 
 (defun gensym (&optional (x "G"))
@@ -125,5 +126,5 @@ header holds.")
   (dolist (name '(boole-clr boole-set boole-1 boole-2 boole-c1 boole-c2 boole-and
                   boole-ior boole-xor boole-eqv boole-nand boole-nor boole-andc1
                   boole-andc2 boole-orc1 boole-orc2))
-    (eval `(cl:defconstant ,name ,number))
+    (cl:eval `(cl:defconstant ,name ,number))
     (incf number)))

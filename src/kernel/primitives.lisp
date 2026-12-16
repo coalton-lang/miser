@@ -41,6 +41,8 @@
    #:%define-symbol-macro
    #:%defconstant
    #:%proclaim-special
+   #:%proclaim-global
+   #:%init-global
    #:%defpackage
    #:%in-package
    #:%set-documentation
@@ -57,6 +59,7 @@
    #:%global-compiler-macro
    #:%global-symbol-macro
    #:%global-special-p
+   #:%global-global-p
    #:%global-constant
    ;; Proclamations that only the compiler uses.
    #:%global-inline
@@ -109,6 +112,9 @@ Miser on its own (src/kernel/environment.lisp):
   (%define-symbol-macro name expansion)     Make NAME a global symbol macro.
   (%defconstant name value)                 Make NAME a constant.
   (%proclaim-special name)                  Proclaim NAME special.
+  (%proclaim-global name)                   Proclaim NAME global (DEFGLOBAL).
+  (%init-global name thunk)                 Initialize global NAME with (FUNCALL THUNK)
+                                            if unbound, once across threads.
   (%defpackage name options)                Define a package; OPTIONS is a
                                             plist of normalized options.
   (%in-package name)                        Make the package NAME current.
@@ -123,6 +129,7 @@ Miser on its own (src/kernel/environment.lisp):
   (%global-symbol-macro name)               NAME's expansion and true, or NIL
                                             and NIL.
   (%global-special-p name)                  True if NAME is special.
+  (%global-global-p name)                   True if NAME is global (DEFGLOBAL).
   (%global-constant name)                   NAME's value and true if NAME is a
                                             constant, else NIL and NIL.
   (%global-inline name)                     INLINE or NOTINLINE if the function
