@@ -734,6 +734,16 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
 #define S32(i) ((int64_t)((U16(i) | (uint32_t)U16((i) + 2) << 16) ^ 0x80000000u) - \
                 INT64_C(0x80000000))
 
+/* Dispatch a frequent successor directly, but only after success. A trap
+ * must still return to the next opcode, not past it. */
+#define FOLLOW(name, label)                                               \
+    do {                                                                  \
+        if (*pc == MISER_OP_##name) {                                     \
+            pc++;                                                         \
+            goto label;                                                   \
+        }                                                                 \
+    } while (0)
+
 /* Store the interpreter's registers before anything that can collect. */
 #define SAVE() (th->acc = acc, th->fn = fn, th->fp = fp, th->pc = pc)
 
@@ -816,15 +826,15 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
     pc += 1;                                                              \
     if (((a | b) & 3) == 0) {                                             \
         acc = (a ^ SIGN_BIT) OP (b ^ SIGN_BIT) ? t : nil;                 \
-        continue;                                                         \
+        goto test_result;                                                 \
     }                                                                     \
     if (is_flonum(a) && is_flonum(b)) {                                   \
         acc = flonum_value(a) OP flonum_value(b) ? t : nil;               \
-        continue;                                                         \
+        goto test_result;                                                 \
     }                                                                     \
     if (is_single_float(a) && is_single_float(b)) {                       \
         acc = single_float_value(a) OP single_float_value(b) ? t : nil;   \
-        continue;                                                         \
+        goto test_result;                                                 \
     }                                                                     \
     TRAP2(number, a, b)
 
@@ -836,7 +846,8 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
                                                                           \
         if (isfinite(result)) {                                           \
             acc = make_single_float(result);                              \
-            continue;                                                     \
+            op = MISER_CLASS_SINGLE_FLOAT;                                \
+            goto numeric_result;                                          \
         }                                                                 \
     }
 
@@ -1009,6 +1020,7 @@ static int run(struct thread *th)
             pc += 1;
             continue;
         case MISER_OP_STA:
+        store_acc:
             fp[pc[0]] = acc;
             pc += 1;
             continue;
@@ -1123,6 +1135,7 @@ static int run(struct thread *th)
             continue;
 
         case MISER_OP_STORE_JUMP:
+        store_jump:
             fp[*pc++] = acc;
             /* fall through */
         case MISER_OP_JUMP: {
@@ -1131,6 +1144,7 @@ static int run(struct thread *th)
             pc += 2 + offset;
             if (offset < 0) {
                 POLL();
+                FOLLOW(LD_LESS, ld_less);
             }
             continue;
         }
@@ -1144,7 +1158,8 @@ static int run(struct thread *th)
             continue;
         }
         case MISER_OP_JUMP_IF_NIL:
-        case MISER_OP_JUMP_IF_NOT_NIL: {
+        case MISER_OP_JUMP_IF_NOT_NIL:
+        conditional_jump: {
             int offset = S16(0);
 
             pc += 2;
@@ -1575,7 +1590,7 @@ static int run(struct thread *th)
 
                 if (!(((a ^ sum) & (b ^ sum)) >> 63)) {
                     acc = sum;
-                    continue;
+                    goto fixnum_result;
                 }
             } else if (is_flonum(a) && is_flonum(b)) {
                 x = flonum_value(a);
@@ -1595,7 +1610,7 @@ static int run(struct thread *th)
 
                 if (!(((a ^ b) & (a ^ difference)) >> 63)) {
                     acc = difference;
-                    continue;
+                    goto fixnum_result;
                 }
             } else if (is_flonum(a) && is_flonum(b)) {
                 x = flonum_value(a);
@@ -1612,7 +1627,7 @@ static int run(struct thread *th)
             pc += 1;
             if (((a | b) & 3) == 0) {
                 if (fixnum_multiply(a, b, &acc)) {
-                    continue;
+                    goto fixnum_result;
                 }
             } else if (is_flonum(a) && is_flonum(b)) {
                 x = flonum_value(a);
@@ -1627,6 +1642,7 @@ static int run(struct thread *th)
             acc = fp[*pc++];
             /* fall through */
         case MISER_OP_ADD_FIXNUM:
+        add_fixnum:
             a = acc;
             b = make_fixnum(S8(0));
             pc += 1;
@@ -1635,11 +1651,22 @@ static int run(struct thread *th)
 
                 if (!(((a ^ sum) & (b ^ sum)) >> 63)) {
                     acc = sum;
-                    continue;
+                    goto fixnum_result;
                 }
             }
             TRAP2(MISER_TRAP_GENERIC_ADD, a, b);
+        fixnum_result:
+            op = MISER_CLASS_FIXNUM;
+        numeric_result:
+            if (*pc == MISER_OP_CHECK_CLASS && pc[1] == op) {
+                pc += 2;
+            }
+            FOLLOW(STORE_JUMP, store_jump);
+            FOLLOW(STLD, stld);
+            FOLLOW(STA, store_acc);
+            continue;
         case MISER_OP_LD_LESS:
+        ld_less:
             acc = fp[*pc++];
             /* fall through */
         case MISER_OP_LESS:
@@ -1693,6 +1720,8 @@ static int run(struct thread *th)
         case MISER_OP_TYPEP_CLASS:
             acc = typep_class(acc, pc[0]) ? t : nil;
             pc += 1;
+        test_result:
+            FOLLOW(JUMP_IF_NIL, conditional_jump);
             continue;
         case MISER_OP_CHECK_CLASS:
             op = pc[0];
@@ -1936,9 +1965,11 @@ static int run(struct thread *th)
             pc += 2;
             continue;
         case MISER_OP_STLD:
+        stld:
             fp[pc[0]] = acc;
             acc = fp[pc[1]];
             pc += 2;
+            FOLLOW(ADD_FIXNUM, add_fixnum);
             continue;
         default:
             vm_fatal("invalid instruction");
@@ -2190,7 +2221,8 @@ static int run(struct thread *th)
 
         if (v) {
             acc = v;
-            continue;
+            op = MISER_CLASS_DOUBLE_FLOAT;
+            goto numeric_result;
         }
         trapno = float_trap(d, x, y, 0, th->float_traps);
         if (trapno >= 0) {
