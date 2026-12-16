@@ -194,6 +194,45 @@ build/lisp-test-compiler/."))
   (check (= (%square 7) 49))
   (check (= (funcall '%square 5) 25)))
 
+(declaim (inline %inline-arguments))
+
+(defun %inline-arguments (*a* &optional (x *a* xp) &rest tail
+                          &key ((:item y) (list x xp) yp) (z (list y yp))
+                          &aux (summary (list *a* x xp)))
+  (values summary z tail))
+
+(deftest inline-arguments
+  (check (equal (multiple-value-list (%inline-arguments 'inner))
+                '((inner inner nil) ((inner nil) nil) nil)))
+  ;; All actuals precede the special binding. Even the discarded duplicate
+  ;; and unknown keyword values are evaluated once, in order.
+  (let ((i 0))
+    (check (equal (multiple-value-list
+                   (funcall #'%inline-arguments 'inner *a* :item (incf i) :item (incf i)
+                            :other (incf i) :allow-other-keys t))
+                  '((inner outer t) (1 t) (:item 1 :item 2 :other 3 :allow-other-keys t))))
+    (check (= i 3))
+    (check (eq *a* 'outer)))
+  (let ((i 0))
+    (check (equal ((lambda (&key a b &allow-other-keys &aux (c (+ a b)))
+                     (list a b c i))
+                   :b (incf i) :other (incf i) :a (incf i) :b (incf i))
+                  '(3 1 4 4)))))
+
+(deftest inline-local-functions
+  (let ((x 5))
+    (flet ((%square (y &optional (z x)) (return-from %square (+ y z))))
+      (declare (inline %square))
+      (let ((x 3))
+        (check (equal (list (%square x) (funcall #'%square x 1)
+                            (funcall '%square x) (funcall (identity #'%square) x))
+                      '(8 4 9 8))))))
+  (let ((x 1))
+    (labels ((step-x (&optional (n (incf x))) (lambda () (incf n))))
+      (declare (inline step-x))
+      (let ((a (step-x)) (b (step-x)))
+        (check (equal (list (funcall a) (funcall b) (funcall a) x) '(3 4 4 3)))))))
+
 (defun %count-down (n)
   (cond ((zerop n) 'done)
         (t (%count-down (- n 1)))))
@@ -444,6 +483,18 @@ build/lisp-test-compiler/."))
   `(handler-case (progn ,@body nil)
      (,type () t)))
 
+(deftest inline-argument-checks
+  (let ((key ':item)
+        (i 0))
+    (check (equal (nth-value 1 (%inline-arguments 'x nil key 3)) '(3 t)))
+    (check (%signals program-error (%inline-arguments 'x nil :item)))
+    (check (%signals program-error
+             (%inline-arguments 'x nil :other (incf i) :allow-other-keys nil :allow-other-keys t)))
+    (check (= i 1)))
+  (check (%signals program-error ((lambda (x &optional y) (list x y)) 1 2 3)))
+  (check (%signals type-error
+           (funcall (lambda (&key n) (declare (fixnum n)) n) :n 'bad))))
+
 (deftest malformed-forms
   (check (%signals program-error (eval '(quote))))
   (check (%signals program-error (eval '(quote 1 2))))
@@ -471,6 +522,45 @@ warning was a style warning."
           (compile nil form))
       (declare (ignore function))
       (list (and warnings-p t) (and failure-p t) style-p))))
+
+(deftest recursive-inlining
+  ;; Rejected expansions contribute neither load-time values nor references.
+  (let ((*a* 0))
+    (handler-bind ((miser-internal/compiler/ir:recursive-inlining-warning #'muffle-warning))
+      (eval '(declaim (inline %recursive-value)))
+      (eval '(defun %recursive-value (n)
+               (cond ((minusp n) (%unresolved))
+                     ((zerop n) (load-time-value (incf *a*)))
+                     (t (%recursive-value (1- n))))))
+      (multiple-value-bind (names results)
+          (%undefined-functions (lambda () (compile nil '(lambda (x) (%recursive-value x)))))
+        (check (null names))
+        (check (= 1 *a* (funcall (first results) 1))))))
+  (let ((cycles '()))
+    (multiple-value-bind (function warnings-p failure-p)
+        (handler-bind ((miser-internal/compiler/ir:recursive-inlining-warning
+                         (lambda (warning)
+                           (push (miser-internal/compiler/ir:recursive-inlining-warning-names
+                                  warning) cycles)
+                           (muffle-warning warning))))
+          (compile nil '(lambda (n)
+                          (labels ((even (n) (if (zerop n) t (odd (1- n))))
+                                   (odd (n) (if (zerop n) nil (funcall #'even (1- n)))))
+                            (declare (inline even odd))
+                            (even n)))))
+      (check (and warnings-p (not failure-p)))
+      (check (equal cycles '((even odd))))
+      (check (funcall function 10000))
+      (check (not (funcall function 10001)))))
+  ;; The argument and the identically named outer FLET are not recursive.
+  (check (equal (%compilation-warnings
+                 '(lambda (x)
+                    (flet ((f (x) (1+ x)))
+                      (declare (inline f))
+                      (flet ((f (x) (f x)))
+                        (declare (inline f))
+                        (f (f x))))))
+                '(nil nil t))))
 
 (deftest undefined-variables
   (check (equal (%compilation-warnings '(lambda () %undefined-variable)) '(t nil t)))

@@ -296,6 +296,12 @@ new one unless NODE is a variable that is only ever bound in a register."
                            ((var-special-p var)
                             (%gen value ':value)
                             (push (cons var (%acc-register)) specials))
+                           ;; An unused inlined &REST needs the effects of its
+                           ;; arguments, but not the list or a register for it.
+                           ((and (not (var-referenced-p var)) (null (var-type var))
+                                 (call-node-p value) (eq (call-node-function value) 'list))
+                            (dolist (argument (call-node-args value))
+                              (%gen argument ':effect)))
                            (t (%gen value ':value)
                               (%bind-lexical var))))
                    (let-node-vars node) (let-node-values node))
