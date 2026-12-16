@@ -921,10 +921,10 @@ any that are still ending."
   (%stop-timer)
   (let ((others (remove *current-thread* (published *all-threads*))))
     (unless others
-      (loop :while *ended*
-            :do (%reap)
-                (when *ended*
-                  (thread-yield))))
+      (do () ((null *ended*))
+        (%reap)
+        (when *ended*
+          (thread-yield))))
     others))
 
 (pushnew '%reset *system-init-functions*)

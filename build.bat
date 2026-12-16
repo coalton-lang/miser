@@ -2,6 +2,7 @@
 rem build.bat -- Build the Miser VM and its tests on Windows.
 rem
 rem   build.bat [msvc^|clang-cl] [test^|bench^|release-world^|release^|ansi-test] [ANSI prefixes...]
+rem   build.bat [msvc^|clang-cl] subset NAME-OR-FILE [--strip]
 rem
 rem build\miser-vm.exe is the bare VM; release-world also builds the release
 rem world, build\miser.mir, and release the miser executable, build\miser.exe,
@@ -104,6 +105,10 @@ for %%f in (tests\vm\*.c) do set TEST_SRC=!TEST_SRC! %%f
 
 %CC% %FLAGS% /Fobuild\ /Fe:build\miser-vm.exe %VM_SRC% %LIBS% %LINKFLAGS% || exit /b 1
 
+if /i "%2"=="subset" (
+  sbcl --script tools\build-world.lisp --implementation-subset %3 %4 %5 %6 %7 %8 %9
+  exit /b !errorlevel!
+)
 if /i "%2"=="ansi-test" (
   sbcl --script tools\ansi-test.lisp %3 %4 %5 %6 %7 %8 %9
   exit /b !errorlevel!

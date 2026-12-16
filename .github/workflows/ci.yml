@@ -237,6 +237,8 @@ jobs:
         run: make test-lisp
       - name: Stripped worlds and executables
         run: make test-stripping
+      - name: Implementation subsets and tape compatibility
+        run: make test-subsets
       - name: Self-hosting, stages 1, 2, and 3 identical
         run: make self-host
       - name: ANSI conformance (non-blocking)
