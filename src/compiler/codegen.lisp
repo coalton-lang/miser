@@ -417,12 +417,7 @@ branch leaves the second operand."
                             (push (cons var (%acc-register)) specials))
                            ((and (zerop (var-uses var)) (not (var-cell-p var))
                                  (null (var-type var)))
-                            ;; An unused inlined &REST needs only the effects
-                            ;; of the arguments, not the list itself.
-                            (cond ((and (call-node-p value) (eq (call-node-function value) 'list))
-                                   (dolist (argument (call-node-args value))
-                                     (%gen argument ':effect)))
-                                  (t (%gen value ':effect))))
+                            (%gen value ':effect))
                            ;; SETF and type checks often give a value another
                            ;; name. Share its location if neither name can change.
                            ((and (ref-node-p value)
@@ -643,6 +638,9 @@ is followed by RETURN-MV, which runs if a trap in the tail call returns."
          (count (length arguments))
          (generator (%primitive function count)))
     (cond ((call-node-jump-p node) (%gen-jump node context))
+          ((and (eq context ':effect) generator (member function '(cons list list*)))
+           (dolist (argument arguments)
+             (%gen argument ':effect)))
           ((> count *count-limit*) (%gen-long-call function arguments context))
           (generator (funcall generator arguments context))
           ((not (node-p function))
@@ -702,9 +700,10 @@ evaluated first and a global function is found last."
 (defun %gen-mv-call (node context)
   (let ((function (mv-call-node-function node)))
     (cond ((and (function-node-p function) (eq (function-node-name function) 'list))
-           (%gen (mv-call-node-form node) ':mv)
-           (%emit ':mv-list)
-           (%single-value-done context))
+           (cond ((eq context ':effect) (%gen (mv-call-node-form node) ':effect))
+                 (t (%gen (mv-call-node-form node) ':mv)
+                    (%emit ':mv-list)
+                    (%single-value-done context))))
           (t (let ((register (%function-register function)))
                (%gen (mv-call-node-form node) ':mv)
                (%emit-call context ':mv-call ':tail-mv-call register (%area 0 3)))))))
@@ -1246,11 +1245,11 @@ are quiet, so that no one can tell."
 
 (defun %gen-set-cons (op)
   (lambda (arguments context)
-    (let ((cons (%register-of (first arguments))))
-      (%gen (second arguments) ':value)
+    (let ((cons (%binary-operands arguments)))
       (%emit op cons)
-      (%emit ':lda cons)
-      (%single-value-done context))))
+      (unless (eq context ':effect)
+        (%emit ':lda cons)
+        (%single-value-done context)))))
 
 (defun %gen-object-ref (arguments context)
   (let ((object (%register-of (first arguments))))
