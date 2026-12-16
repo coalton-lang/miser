@@ -99,6 +99,8 @@ and performance.
   atomics, and interrupt control.
 - `MISER-MOP`: the metaobject protocol.
 - `MISER-GRAY`: Gray streams.
+- `MISER-SOCKET`: [TCP and UDP sockets](docs/manual.md#sockets) and DNS.
+- `MISER-PROF`: [statistical profiling](docs/manual.md#statistical-profiling).
 - `MISER-FFI`: foreign pointers, memory, shared libraries, calls, structs by value, and callbacks.
 - `MISER-SYS`: the command line and program arguments, environment variables,
   the current directory and native file names, running programs, exiting,
@@ -121,7 +123,8 @@ build.bat clang-cl release   &rem or msvc
 build\miser.exe
 ```
 
-`build/miser` is the only file to install. The build also produces the
+`build/miser` is the only file required. To use the [optional modules](docs/manual.md#extensions),
+keep the `build/modules` directory next to it. The build also produces the
 bare VM, `build/miser-vm`, for running a world directly:
 `miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]`.
 

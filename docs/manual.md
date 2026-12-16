@@ -155,6 +155,7 @@ for deviations from the standard and known issues.
 | `MISER-THREAD` | `(require "miser-thread")` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
 | `MISER-SOCKET` | `(require "miser-socket")` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
 | `MISER-FFI` | `(require "miser-ffi")` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
+| `MISER-PROF` | `(require "miser-prof")` | [Statistical profiling](#statistical-profiling) |
 
 These packages and `COMMON-LISP` are locked.
 
@@ -216,8 +217,8 @@ port the operating system assigned:
     (format t "~A:~D~%" (miser-socket:format-address address) port)))
 ```
 
-Use `miser-socket:tcp-accept` to accept a connection and
-`miser-socket:make-socket-stream` to read and write it as a Lisp stream.
+`miser-socket:tcp-accept` returns a socket with a character stream
+attached by default. Use `miser-socket:socket-stream` to get the stream.
 
 ### Foreign function interface
 
@@ -304,6 +305,20 @@ pause during collection.
 `time` reports allocation and GC time for a form. `room` reports heap
 usage and cumulative GC time. Set `MISER_GC_VERBOSE` to see the duration
 of each collection and how much memory it freed.
+
+### Statistical profiling
+
+`miser-prof` samples Lisp stacks while a program runs. It loads
+`miser-thread` automatically. To see where the compiler spends its time:
+
+```lisp
+(require "miser-prof")
+(defparameter *run* (miser-prof:profile () (compile-file "foo.lisp")))
+(miser-prof:print-report *run*)
+```
+
+For help interpreting the report, querying samples and comparing runs,
+evaluate `(describe (find-package "MISER-PROF"))`.
 
 ## Delivering programs
 
