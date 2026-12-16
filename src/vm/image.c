@@ -247,8 +247,8 @@ char *image_world_name(const char *name)
     return concatenate(name, strlen(name), "");
 }
 
-/* The VM reads its own file's headers rather than asking the loader, so that
- * it reads every format on every platform, as SAVE-EXECUTABLE writes them. */
+/* The VM locates the embedded image from the file headers rather than
+ * asking the system loader. The formats match WRITE-PROGRAM in Lisp. */
 
 static uint32_t le16(const unsigned char *p)
 {

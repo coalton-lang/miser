@@ -188,35 +188,31 @@ cannot be written. Either way, the program can go on unless it was stripped."
          :exit exit :run-hooks run-hooks :verbose verbose
          :control-stack-size (%check-stack-size control-stack-size)))
 
-(defun %executable-name (file platform)
-  "Return FILE's pathname, with the type exe if it has none and the executable
-is for Windows: if PLATFORM, a VM's executable, has the type exe, or else if
-this is Windows."
+(defun %executable-name (file)
+  "Return FILE's pathname, defaulting the type to exe on Windows."
   (let ((pathname (pathname file)))
     (merge-pathnames
-     (cond ((pathname-type pathname) pathname)
-           ((cond (platform (equalp (pathname-type (pathname platform)) "exe"))
-                  (t (member ':windows *features*)))
-            (make-pathname :type "exe" :defaults pathname))
-           (t pathname)))))
+     (if (and (member ':windows *features*) (null (pathname-type pathname)))
+         (make-pathname :type "exe" :defaults pathname)
+         pathname))))
 
 (defun save-executable (file &rest options
-                        &key (toplevel '%interact) (level 0) platform control-stack-size
+                        &key (toplevel '%interact) (level 0) control-stack-size
                         &allow-other-keys)
-  "Save an executable named FILE, which gets the type exe if it has none and is
-for Windows, whose program is TOPLEVEL, a function of no arguments, which runs
-the REPL by default, stripped at LEVEL, from 0 to 4, and exit. The executable
-holds a VM, the running one's or the one in the executable PLATFORM, such as
-another platform's bare VM, without any world that it holds, and the world's
-image, and its program gets every command-line argument. CONTROL-STACK-SIZE
-and the other OPTIONS are those of SAVE-THE-WORLD: the megabytes of the main
-thread's control stack, and those that strip the world, the :KEEP- options,
-:DROP-PACKAGES, and :REPORT. Signal WORLD-SAVE-ERROR as SAVE-THE-WORLD does."
-  (%save (%executable-name file platform) toplevel
-         (plan-stripping level options '(:toplevel :level :platform :control-stack-size))
+  "Save the world and a copy of the running VM as the executable FILE, then
+exit. On Windows, FILE defaults to type exe.
+
+The executable calls TOPLEVEL with no arguments and exits when it returns.
+The default TOPLEVEL processes Miser's usual command line. With a custom
+TOPLEVEL, MISER-SYS:PROGRAM-ARGUMENTS returns all command-line arguments.
+
+CONTROL-STACK-SIZE, LEVEL (0 to 4), the :KEEP- options, :DROP-PACKAGES, and
+:REPORT have the same meanings as for SAVE-THE-WORLD. Signal WORLD-SAVE-ERROR
+as SAVE-THE-WORLD does."
+  (%save (%executable-name file) toplevel
+         (plan-stripping level options '(:toplevel :level :control-stack-size))
          :exit t :run-hooks t :control-stack-size (%check-stack-size control-stack-size)
-         :runtime (cond (platform (native-namestring (merge-pathnames platform)))
-                        (t (%executable-path)))))
+         :runtime (%executable-path)))
 
 (defun run-world (file &key arguments control-stack-size)
   "Replace the running world with the world in FILE, a pathname designator,

@@ -90,11 +90,9 @@ what it doesn't need at a level from 0 to 4:
 (miser-exe:save-executable "hello" :toplevel 'main :level 3)
 ```
 
-The executable is one file, which gets every command-line argument. It can be
-signed like any other program, with `signtool` on Windows or `codesign` on
-macOS, where it comes signed ad hoc so that it runs at once, and `strip`
-leaves it working on Linux. With `:platform`, naming another platform's bare
-VM, any platform makes executables for any other.
+The executable includes a copy of the running VM. Build it on the target
+platform. You can sign it with `signtool` on Windows or `codesign` on
+macOS, where Miser signs it ad hoc. On Linux you can use `strip`.
 
 ## Beyond ANSI
 
@@ -132,10 +130,9 @@ build.bat clang-cl release   &rem or msvc
 build\miser.exe
 ```
 
-`build/miser` is the only file to install. The build also leaves the bare VM,
-`build/miser-vm`, for tests and for saving executables for its platform from
-another: `miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]` runs
-the world WORLD.
+`build/miser` is the only file to install. The build also produces the
+bare VM, `build/miser-vm`, for running a world directly:
+`miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]`.
 
 A build reports the version `dev` unless the environment variable
 `MISER_VERSION` gives it one, as in `make MISER_VERSION=0.1.0 release` or

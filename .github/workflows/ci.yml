@@ -144,9 +144,9 @@ jobs:
           path: build/miser-vm.exe
           retention-days: 3
 
-  # Each platform saves an executable for every platform, from its bare VM.
+  # Check that each VM can run the same portable application world.
   cross-save:
-    name: Save executables on ${{ matrix.os }}
+    name: Package a portable world on ${{ matrix.os }}
     needs: [posix, windows]
     runs-on: ${{ matrix.os }}
     strategy:
@@ -159,7 +159,7 @@ jobs:
         with:
           path: build
           pattern: '{world,vm-*}'
-      - name: Save an executable for every platform
+      - name: Bundle the same world with each VM
         shell: bash
         run: sh tools/check-executables.sh cross "${{ runner.os }}"
       - uses: actions/upload-artifact@v4

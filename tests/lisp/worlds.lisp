@@ -82,6 +82,13 @@ exit status."
     (check (equal (parts "app.img") '(nil "app" "img")))
     (check (equal (parts (make-pathname :name "app")) '(nil "app" "mir")))))
 
+(deftest save-executable-rejects-platform
+  ;; If the obsolete option is accepted, stop the save before it exits the test runner.
+  (let ((exe:*save-hooks* (list (lambda () (throw 'saving nil)))))
+    (check (catch 'saving
+             (handler-case (exe:save-executable (%file "other") :platform (sys:executable-pathname))
+               (simple-error () t))))))
+
 (deftest save-and-go-on
   ;; The save hook runs before the world is written and the init hook after,
   ;; and the program goes on. The world starts with what the save hook did,
