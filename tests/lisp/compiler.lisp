@@ -233,6 +233,37 @@ build/lisp-test-compiler/."))
       (let ((a (step-x)) (b (step-x)))
         (check (equal (list (funcall a) (funcall b) (funcall a) x) '(3 4 4 3)))))))
 
+(deftest inline-local-load-time-values
+  (let* ((*a* 0)
+         (function (compile nil '(lambda ()
+                                   (flet ((f () (load-time-value (incf *a*))))
+                                     (declare (inline f))
+                                     (list (f) (f)))))))
+    (check (= *a* 1))
+    (check (equal (funcall function) '(1 1)))
+    (check (= *a* 1)))
+  (let* ((*a* 0)
+         (function (compile nil '(lambda ()
+                                   (labels ((f3 () (f2))
+                                            (f2 () (f1))
+                                            (f1 () (load-time-value (incf *a*))))
+                                     (declare (inline f1 f2 f3))
+                                     (f3))))))
+    (check (= 1 *a* (funcall function))))
+  ;; The default and the body have distinct occurrences. Each is shared
+  ;; between the inline calls and the function taken as a value.
+  (let ((function (compile nil '(lambda ()
+                                  (flet ((f (&optional (x (load-time-value (list 1))))
+                                           (cons x (load-time-value (list 1)))))
+                                    (declare (inline f))
+                                    (list (f) (funcall #'f nil) (funcall (identity #'f))))))))
+    (destructuring-bind (a b c) (funcall function)
+      (check (not (eq (car a) (cdr a))))
+      (check (eq (car a) (car c)))
+      (check (null (car b)))
+      (check (eq (cdr a) (cdr b)))
+      (check (eq (cdr a) (cdr c))))))
+
 (defun %count-down (n)
   (cond ((zerop n) 'done)
         (t (%count-down (- n 1)))))
@@ -564,7 +595,17 @@ warning was a style warning."
 
 (deftest undefined-variables
   (check (equal (%compilation-warnings '(lambda () %undefined-variable)) '(t nil t)))
-  (check (equal (%compilation-warnings '(lambda () (setq %undefined-variable 1))) '(t nil t))))
+  (check (equal (%compilation-warnings '(lambda () (setq %undefined-variable 1))) '(t nil t)))
+  (let ((warnings '()))
+    (handler-bind ((miser-internal/compiler/ir:simple-style-warning
+                     (lambda (condition)
+                       (push (simple-condition-format-arguments condition) warnings)
+                       (muffle-warning condition))))
+      (compile nil '(lambda (x)
+                      (flet ((f (y) (+ y %undefined-variable)))
+                        (declare (inline f))
+                        (f x)))))
+    (check (equal warnings '((%undefined-variable))))))
 
 (defun %undefined-functions (function)
   "Call FUNCTION, muffling the warnings it signals, and return the names of the

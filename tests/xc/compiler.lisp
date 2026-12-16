@@ -572,6 +572,21 @@ operations of its tape."
     (check (find cell (assemble:template-constants (fourth definition)))
            "the function does not read the value's cell")))
 
+(deftest inline-local-load-time-value
+  (let* ((operations (%compile-source "inline-ltv" "
+(defun caller ()
+  (flet ((f () (load-time-value (cons 1 2))))
+    (declare (inline f))
+    (list (f) (funcall #'f))))"))
+         (thunk (second (first operations)))
+         (cell (find-if 'ir:cell-p (assemble:template-constants thunk)))
+         (caller (fourth (car (last operations)))))
+    (check (= 1 (count ':thunk operations :key 'first))
+           "inlining emitted more than one thunk for a load-time value")
+    (check (and cell (find cell (assemble:template-constants caller))
+                (= 2 (count ':cell-ref (%instructions caller) :key 'second)))
+           "the two inline calls did not read the thunk's cell in the caller")))
+
 (deftest tape-cold-strings
   (let* ((operations (%compile-source "cold" "(defvar *cold-doc* 1 \"Cold doc.\")"))
          (call (find 'miser-internal/kernel/primitives:%set-documentation operations :key 'second)))
