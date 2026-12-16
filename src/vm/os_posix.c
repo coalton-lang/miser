@@ -1471,6 +1471,11 @@ int os_cond_wait(void *cond, void *mutex, int64_t microseconds)
 #endif
 }
 
+long os_cond_wait_precise(void *cond, void *mutex, int64_t microseconds)
+{
+    return os_cond_wait(cond, mutex, microseconds);
+}
+
 void os_cond_broadcast(void *cond)
 {
     pthread_cond_broadcast(cond);

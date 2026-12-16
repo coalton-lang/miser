@@ -227,6 +227,9 @@ void os_cond_free(void *cond);
  * thread broadcasts, or perhaps for no reason, or for the microseconds
  * unless they are negative; return 1 if the time ran out, else 0. */
 int os_cond_wait(void *cond, void *mutex, int64_t microseconds);
+/* As above for a short positive timeout, with a high-resolution timer.
+ * Return a negative OS error code on failure. Broadcast with mutex held. */
+long os_cond_wait_precise(void *cond, void *mutex, int64_t microseconds);
 void os_cond_broadcast(void *cond);
 
 /* Shared libraries. Open the library at path, or the program itself if

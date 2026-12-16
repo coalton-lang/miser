@@ -2243,12 +2243,23 @@ void os_mutex_unlock(void *mutex)
     ReleaseSRWLockExclusive(mutex);
 }
 
+struct precise_waiter {
+    HANDLE wake;
+    struct precise_waiter *next;
+};
+
+struct condition {
+    CONDITION_VARIABLE cv;
+    struct precise_waiter *waiters;
+};
+
 void *os_cond_new(void)
 {
-    CONDITION_VARIABLE *c = malloc(sizeof *c);
+    struct condition *c = malloc(sizeof *c);
 
     if (c) {
-        InitializeConditionVariable(c);
+        InitializeConditionVariable(&c->cv);
+        c->waiters = 0;
     }
     return c;
 }
@@ -2260,16 +2271,62 @@ void os_cond_free(void *cond)
 
 int os_cond_wait(void *cond, void *mutex, int64_t microseconds)
 {
+    struct condition *c = cond;
     DWORD ms = microseconds < 0 ? INFINITE
                : microseconds / 1000 >= INFINITE - 1 ? INFINITE - 1
                : (DWORD)((microseconds + 999) / 1000);
 
-    return !SleepConditionVariableSRW(cond, mutex, ms, 0) && GetLastError() == ERROR_TIMEOUT;
+    return !SleepConditionVariableSRW(&c->cv, mutex, ms, 0) && GetLastError() == ERROR_TIMEOUT;
+}
+
+/* Ordinary condition timeouts can synchronize a sampler with the system
+ * clock tick. Wait on a private timer and a broadcast event instead. The
+ * condition's mutex protects the list, including each event's lifetime. */
+long os_cond_wait_precise(void *cond, void *mutex, int64_t microseconds)
+{
+    struct condition *c = cond;
+    struct precise_waiter waiter, **link;
+    HANDLE handles[2];
+    LARGE_INTEGER due;
+    DWORD status;
+    long result;
+
+    handles[1] = CreateWaitableTimerExW(0, 0, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (!handles[1]) {
+        return fail();
+    }
+    handles[0] = waiter.wake = CreateEventW(0, FALSE, FALSE, 0);
+    due.QuadPart = -10 * microseconds;  /* relative time, in 100 ns units */
+    if (!waiter.wake || !SetWaitableTimer(handles[1], &due, 0, 0, 0, FALSE)) {
+        result = fail();
+    } else {
+        waiter.next = c->waiters;
+        c->waiters = &waiter;
+        os_mutex_unlock(mutex);
+        status = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        result = status == WAIT_FAILED ? fail() : status == WAIT_OBJECT_0 + 1;
+        os_mutex_lock(mutex);
+        for (link = &c->waiters; *link != &waiter; link = &(*link)->next) {
+        }
+        *link = waiter.next;
+    }
+    if (waiter.wake) {
+        CloseHandle(waiter.wake);
+    }
+    CloseHandle(handles[1]);
+    return result;
 }
 
 void os_cond_broadcast(void *cond)
 {
-    WakeAllConditionVariable(cond);
+    struct condition *c = cond;
+    struct precise_waiter *w;
+
+    for (w = c->waiters; w; w = w->next) {
+        SetEvent(w->wake);
+    }
+    WakeAllConditionVariable(&c->cv);
 }
 
 /* The process. */

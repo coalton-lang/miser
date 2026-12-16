@@ -1080,7 +1080,9 @@
 #define MISER_PRIM_OS_ACCEPT_NONBLOCKING 152
 /* Stop the world and write into the simple vector BUFFER, for each other thread with a Lisp stack, its id, T if in the system or NIL otherwise, a frame count, the template last saved at the time of the request (possibly stale), the microseconds from request to poll, and one template and byte offset pair per frame as in FRAMES, innermost first. A thread that did not stop at a poll gives NIL and 0 for the request. Negate the count if the positive fixnum DEPTH cut the stack short. Return the number of words written, or NIL if the buffer was too small, in which case discard its contents. */
 #define MISER_PRIM_THREAD_FRAMES 153
-#define MISER_PRIM_COUNT 154
+/* Like PARK, but use a high-resolution timer for finite waits. Return a negative OS error code if the timer cannot be used. UNPARK wakes both kinds of waiters. */
+#define MISER_PRIM_PARK_PRECISE 154
+#define MISER_PRIM_COUNT 155
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1235,6 +1237,7 @@
 #define MISER_PRIM_OS_SOCKET_ERROR_KIND_ARGS 1
 #define MISER_PRIM_OS_ACCEPT_NONBLOCKING_ARGS 1
 #define MISER_PRIM_THREAD_FRAMES_ARGS 2
+#define MISER_PRIM_PARK_PRECISE_ARGS 4
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1391,7 +1394,8 @@
     X(OS_REVERSE_LOOKUP, "os-reverse-lookup", 1) \
     X(OS_SOCKET_ERROR_KIND, "os-socket-error-kind", 1) \
     X(OS_ACCEPT_NONBLOCKING, "os-accept-nonblocking", 1) \
-    X(THREAD_FRAMES, "thread-frames", 2)
+    X(THREAD_FRAMES, "thread-frames", 2) \
+    X(PARK_PRECISE, "park-precise", 4)
 
 /* Image roots. */
 /* The symbol NIL. */
