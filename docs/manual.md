@@ -57,8 +57,8 @@ their own entry point ignore `MISER_PRELOAD`.
 | 1 | Command-line error or unhandled error in batch mode. |
 | 70 | An error occurred before or outside normal error handling. |
 
-Interactive sessions have a debugger. In batch mode an unhandled error
-prints a backtrace on standard error.
+`miser` includes `MISER-DEBUG` by default. Interactive sessions enable the
+debugger. In batch mode an unhandled error prints a backtrace on standard error.
 
 `(miser-sys:exit :code 2)` exits with status 2 after unwinding the stack,
 running the exit hooks, and flushing the standard streams. Add `:abort t`
@@ -451,8 +451,13 @@ setting at save time.
 
 - Batch mode disables the debugger. To enable it, call
   `(miser-ext:enable-debugger)` before saving.
-- Stripping levels 2 and above remove the debugger. `:keep-debugger t`
-  retains it without changing whether it's enabled.
+- `:keep-debugger nil` removes the interactive debugger, `MISER-DEBUG`
+  facilities, and installed breakpoints. This is the default at stripping
+  levels 2 and above. Instrumented code still runs, but `step` evaluates
+  its form without stopping. Unhandled errors still print a backtrace.
+- `:keep-debugger t` retains the debugger without changing whether it's
+  enabled. Keep the compiler for evaluation and debug information for
+  source locations.
 
 **Stack size.** The bare VM can override the saved setting:
 `miser-vm --control-stack-size 32 work.mir`.
@@ -494,7 +499,7 @@ regardless of level.
 |---|---|
 | `:keep-documentation` | Docstrings |
 | `:keep-compiler` | Source loading, `eval`, `compile`, and `compile-file` |
-| `:keep-debugger` | Interactive debugger |
+| `:keep-debugger` | Interactive debugger and `MISER-DEBUG` facilities |
 | `:keep-debug-info` | Debug information, including the VM's symbol table on Linux |
 | `:keep-exe` | Saving worlds and executables |
 
