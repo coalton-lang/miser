@@ -173,7 +173,7 @@
            (let ((miser-internal/kernel/packages::*system-packages-locked-p* nil))
              (miser-internal/kernel/packages:lock-system-packages))
            (dolist (name '("COMMON-LISP" "MISER-INTERNAL/KERNEL/PACKAGES" "MISER-EXT" "MISER-SYS"
-                           "MISER-MOP" "MISER-EXE"))
+                           "MISER-DEBUG" "MISER-MOP" "MISER-EXE"))
              (check (miser-ext:package-locked-p name)))
            (check (not (miser-ext:package-locked-p "COMMON-LISP-USER")))
            (check (not (miser-ext:package-locked-p program)))
@@ -349,7 +349,7 @@
   (setf (documentation '(setf documented) 'function) "Setter.")
   (check (string= (documentation '(setf documented) 'function) "Setter.")))
 (defparameter *public-packages*
-  '("MISER-EXT" "MISER-SYS" "MISER-MOP" "MISER-EXE")
+  '("MISER-EXT" "MISER-DEBUG" "MISER-SYS" "MISER-MOP" "MISER-EXE")
   "The public packages of Miser's base extensions.")
 
 (defun %documentation-types (symbol)

@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/kernel/printer
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
-  (:import-from #:miser-internal/conditions/debugger #:%function-name)
+  (:import-from #:miser-internal/conditions/frames #:%function-name)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-name #:layout-slots #:layout-print-function
                 #:layout-print-object #:slot-description-name #:slot-description-index)

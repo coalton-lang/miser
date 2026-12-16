@@ -215,8 +215,8 @@ lock again those that were locked."
 
 (defun lock-system-packages ()
   "Lock COMMON-LISP, Miser's own packages, whose names start with MISER-INTERNAL/, and
-the public packages of its base extensions, MISER-EXT, MISER-SYS, MISER-MOP,
-and MISER-EXE, the first time this is called, and return T. Packages made
+the public packages of its base extensions, MISER-EXT, MISER-DEBUG, MISER-SYS,
+MISER-MOP, and MISER-EXE, the first time this is called, and return T. Packages made
 afterwards, such as a program's, stay unlocked."
   (unless *system-packages-locked-p*
     (setq *system-packages-locked-p* t)
@@ -224,7 +224,7 @@ afterwards, such as a program's, stay unlocked."
       (let ((name (%package-name package)))
         (when (or (string= name "COMMON-LISP")
                   (and (>= (%header-info name) 15) (string= name "MISER-INTERNAL/" :end1 15))
-                  (member name '("MISER-EXT" "MISER-SYS" "MISER-MOP" "MISER-EXE")
+                  (member name '("MISER-EXT" "MISER-DEBUG" "MISER-SYS" "MISER-MOP" "MISER-EXE")
                           :test 'string=))
           (lock-package package)))))
   t)

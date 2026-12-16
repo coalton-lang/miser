@@ -1,5 +1,7 @@
 (defpackage #:miser-internal/conditions/debugger
-  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
+  (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-internal/conditions/frames #:%function-name #:stack-start)
+  (:import-from #:miser-debug #:call-with-debugging-environment #:compute-backtrace #:print-frame)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/conditions/types
                 #:conditionp #:condition-of-type-p #:condition-type-name)
@@ -49,22 +51,11 @@ an error in the debugger itself causes.")
 
 ;;;; Backtraces
 
-(defun %function-name (function)
-  "Return the name of FUNCTION's template, or NIL."
-  (let ((template (cond ((= (%type-code function) +widetag-closure+)
-                         (%object-ref function ':closure ':template))
-                        (t function))))
-    (cond ((= (%type-code template) +widetag-template+) (%object-ref template ':template ':name))
-          (t nil))))
-
 (defun %frames (count)
   "Return the functions of up to COUNT frames, innermost first, from the frame
 below that of INVOKE-DEBUGGER, or if it has none, from the caller's caller."
   (let* ((top (%primitive 'frames 2 64))
-         (start (do ((i 0 (+ i 2)))
-                    ((>= i (%header-info top)) 2)
-                  (when (eq (svref top i) #'invoke-debugger)
-                    (return (+ 3 (ash i -1))))))
+         (start (+ 2 (stack-start top)))
          (frames (%primitive 'frames start count))
          (functions '()))
     (do ((i (- (%header-info frames) 2) (- i 2)))
@@ -78,7 +69,7 @@ and return no values. The format of what is printed may change."
   (let ((index 0))
     (dolist (function (%frames count))
       (format stream "~&~4D: ~S~%" index (or (%function-name function) '(lambda)))
-      (setq index (+ index 1))))
+      (incf index)))
   (values))
 
 ;;;; Reporting without the printer
@@ -171,6 +162,13 @@ or may not be set up yet."
   (cond (restart (invoke-restart-interactively restart))
         (t (format stream "~&There is no such restart.~%"))))
 
+(defun %show-frames (count stream)
+  (loop for frame in (compute-backtrace 0 count)
+        for index from 0
+        do (format stream "~&~4D: " index)
+           (print-frame frame stream)
+           (terpri stream)))
+
 (defun %evaluate (text stream)
   "Evaluate the form that the line TEXT starts, reading the rest of it from
 STREAM if it continues, and print its values."
@@ -193,8 +191,7 @@ STREAM if it continues, and print its values."
              (let* ((end (or (position #\Space text) (length text)))
                     (name (string-upcase (subseq text 1 end))))
                (cond ((member name '("BACKTRACE" "BT") :test 'string=)
-                      (backtrace :count (or (parse-integer text :start end :junk-allowed t) 20)
-                                 :stream stream))
+                      (%show-frames (or (parse-integer text :start end :junk-allowed t) 20) stream))
                      ((string= name "HELP")
                       (format stream "~&A restart's number, or its name as in :abort, invokes it. ~
                                       :backtrace [count]~%shows the innermost frames of the stack. ~
@@ -221,11 +218,13 @@ printer and exit with status 1."
     ;; the VM would hold Ctrl-C back; leaving the debugger, which is always a
     ;; transfer of control, restores the cleanup depth where it lands.
     (%primitive 'set-cleanup-depth 0)
-    (loop
-      (with-simple-restart (abort "Return to debug level ~D." level)
-        (format stream "~&~D] " level)
-        (finish-output stream)
-        (%command restarts stream)))))
+    (call-with-debugging-environment
+     (lambda ()
+       (loop
+         (with-simple-restart (abort "Return to debug level ~D." level)
+           (format stream "~&~D] " level)
+           (finish-output stream)
+           (%command restarts stream)))))))
 
 ;;;; Entering the debugger
 
