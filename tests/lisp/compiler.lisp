@@ -1372,7 +1372,7 @@ TO."
                   (lambda ()
                     (loop :for char :across miser-internal/compiler/load:*tape-magic*
                           :do (miser-internal/compiler/tape::%byte (char-code char)))
-                    (miser-internal/compiler/tape::%uint miser-internal/compiler/load:*tape-version*)
+                    (miser-internal/compiler/tape::%uint miser-internal/compiler/load:+tape-version+)
                     (miser-internal/compiler/tape::%uint abi)
                     (miser-internal/compiler/tape::%text version))
                   64)))
@@ -1386,7 +1386,7 @@ TO."
   ;; A tape's header names the ABI and the version of the Miser that wrote it,
   ;; and no other Miser loads it.
   (let* ((source (compile-file (%write-source "own.lisp" "(defun %own-tape () 'own)")))
-         (abi miser-internal/compiler/load:*tape-abi-fingerprint*)
+         (abi miser-internal/compiler/load:+tape-abi-fingerprint+)
          (version (lisp-implementation-version))
          (same (%retape source (merge-pathnames "same.tape" *directory*) abi version)))
     (check (load same))

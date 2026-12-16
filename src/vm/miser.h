@@ -254,7 +254,7 @@ static inline void store(value *slot, value v)
 
 static inline unsigned tls_index(value symbol)
 {
-    return (unsigned)(obj(symbol)[0] >> TLS_INDEX_SHIFT);
+    return (unsigned)(word_load(obj(symbol)) >> TLS_INDEX_SHIFT);
 }
 
 /* The cell of a special variable's value in thread th: its innermost

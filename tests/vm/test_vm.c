@@ -43,7 +43,7 @@ static const char *const formats[] = {
 struct assembler {
     unsigned char code[1024];
     size_t length;
-    value constants[32];
+    value constants[300];
     unsigned nconstants;
     long labels[16];
     unsigned nlabels;
@@ -1451,6 +1451,90 @@ int test_wide_forms(void)
     I(LDA_FIXNUM, 1); I(STA_W, 280); I(LDA_FIXNUM, 2); I(STA_W, 281); I(LDA_FIXNUM, 3); I(STA_W, 282);
     I(VALUES_W, 280, 3); I(TAIL_MV_CALL_W, 260, 400, 1); I(RETURN_MV);
     CHECK_RESULT(call(asm_end(&a, 420), 0), FIX(123));
+
+    /* LDA-GLOBAL, STA-GLOBAL, and their wide forms access the symbol's
+     * value slot directly, and trap UNBOUND-VARIABLE if unbound. */
+    {
+        value sym = symbol(), unb = symbol();
+        int i;
+
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(LDA_FIXNUM, 31); I(STA_GLOBAL, K(sym));
+        I(LDA_GLOBAL, K(sym)); I(ADD_FIXNUM, 11); I(STA_GLOBAL, K(sym));
+        I(LDA_GLOBAL, K(sym)); I(RETURN);
+        CHECK_RESULT(call(asm_end(&a, 0), 0), FIX(42));
+        CHECK(obj(sym)[MISER_SYMBOL_VALUE] == FIX(42));
+
+        asm_begin(&a);
+        for (i = 0; i < 260; i++) {
+            K(FIX(i));
+        }
+        I(ENTRY_EXACT, 0);
+        I(LDA_FIXNUM, 99); I(STA_GLOBAL_W, K(sym));
+        I(LDA_GLOBAL_W, K(sym)); I(RETURN);
+        CHECK_RESULT(call(asm_end(&a, 0), 0), FIX(99));
+        CHECK(obj(sym)[MISER_SYMBOL_VALUE] == FIX(99));
+
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(LDA_GLOBAL, K(unb)); I(RETURN);
+        CHECK(call(asm_end(&a, 0), 0) == 100 + MISER_TRAP_UNBOUND_VARIABLE);
+        thread_reset(th);
+
+        /* SET-SYMBOL-GLOBAL / SYMBOL-GLOBAL-P and BIND enforcement. */
+        {
+            value gsym = symbol(), bsym = symbol();
+            value *bsp_before = th->bsp;
+
+            CHECK(primitive(MISER_PRIM_SYMBOL_GLOBAL_P, gsym, 0, 0, 0) == vm.nil);
+            CHECK(primitive(MISER_PRIM_SET_SYMBOL_GLOBAL, gsym, vm.t, 0, 0) == vm.t);
+            CHECK(primitive(MISER_PRIM_SYMBOL_GLOBAL_P, gsym, 0, 0, 0) == vm.t);
+
+            /* BIND, BIND-W, and BIND-X on a global symbol trap before touching bsp. */
+            asm_begin(&a);
+            I(ENTRY_EXACT, 0);
+            I(LDA_FIXNUM, 7); I(BIND, K(gsym)); I(UNBIND, 1); I(RETURN);
+            CHECK(call(asm_end(&a, 0), 0) == 100 + MISER_TRAP_BIND_GLOBAL_VARIABLE);
+            CHECK(th->bsp == bsp_before && tls_index(gsym) == 0);
+            thread_reset(th);
+
+            asm_begin(&a);
+            for (i = 0; i < 260; i++) {
+                K(FIX(i));
+            }
+            I(ENTRY_EXACT, 0);
+            I(LDA_FIXNUM, 7); I(BIND_W, K(gsym)); I(UNBIND, 1); I(RETURN);
+            CHECK(call(asm_end(&a, 0), 0) == 100 + MISER_TRAP_BIND_GLOBAL_VARIABLE);
+            CHECK(th->bsp == bsp_before && tls_index(gsym) == 0);
+            thread_reset(th);
+
+            asm_begin(&a);
+            I(ENTRY_EXACT, 0);
+            I(LDA_CONST, K(gsym)); I(STA, 0);
+            I(LDA_FIXNUM, 7); I(BIND_X, 0); I(UNBIND, 1); I(RETURN);
+            CHECK(call(asm_end(&a, 1), 0) == 100 + MISER_TRAP_BIND_GLOBAL_VARIABLE);
+            CHECK(th->bsp == bsp_before && tls_index(gsym) == 0);
+            thread_reset(th);
+
+            /* A symbol that already has a TLS index cannot be marked global. */
+            asm_begin(&a);
+            I(ENTRY_EXACT, 0);
+            I(LDA_FIXNUM, 1); I(BIND, K(bsym)); I(UNBIND, 1); I(RETURN);
+            CHECK_RESULT(call(asm_end(&a, 0), 0), FIX(1));
+            CHECK(tls_index(bsym) != 0);
+            CHECK(primitive(MISER_PRIM_SET_SYMBOL_GLOBAL, bsym, vm.t, 0, 0) == vm.nil);
+            CHECK(primitive(MISER_PRIM_SYMBOL_GLOBAL_P, bsym, 0, 0, 0) == vm.nil);
+
+            /* Clearing the global flag permits binding again. */
+            CHECK(primitive(MISER_PRIM_SET_SYMBOL_GLOBAL, gsym, vm.nil, 0, 0) == vm.nil);
+            CHECK(primitive(MISER_PRIM_SYMBOL_GLOBAL_P, gsym, 0, 0, 0) == vm.nil);
+            asm_begin(&a);
+            I(ENTRY_EXACT, 0);
+            I(LDA_FIXNUM, 5); I(BIND, K(gsym)); I(LDA_SPECIAL, K(gsym)); I(UNBIND, 1); I(RETURN);
+            CHECK_RESULT(call(asm_end(&a, 0), 0), FIX(5));
+        }
+    }
     end();
     return 0;
 }

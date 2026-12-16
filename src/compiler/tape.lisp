@@ -5,8 +5,8 @@
                     (#:ir #:miser-internal/compiler/ir)
                     (#:prim #:miser-internal/kernel/primitives))
   (:import-from #:miser-internal/compiler/load
-                #:*tape-magic* #:*tape-version* #:*tape-abi-fingerprint* #:*tape-miser-version*
-                #:*tape-operations* #:*debug-info-version*)
+                #:*tape-magic* #:+tape-version+ #:+tape-abi-fingerprint+ #:*tape-miser-version*
+                #:*tape-operations* #:+debug-info-version+)
   (:export
    #:write-tape
    #:compiler-object
@@ -812,8 +812,8 @@ character."
       (%scan (rest operation)))
     (dotimes (index (length *tape-magic*))
       (%byte (char-code (char *tape-magic* index))))
-    (%uint *tape-version*)
-    (%uint *tape-abi-fingerprint*)
+    (%uint +tape-version+)
+    (%uint +tape-abi-fingerprint+)
     (%text *tape-miser-version*)
     (dolist (operation operations)
       (dolist (object (rest operation))
@@ -900,7 +900,7 @@ and a varint code for a character; or 7 for any other object. A string is a
 varint byte length and UTF-8 bytes."
   (%length-prefixed
    (%call-with-output (lambda ()
-                        (%byte *debug-info-version*)
+                        (%byte +debug-info-version+)
                         (dolist (datum (list name file position lambda-list documentation))
                           (%datum datum)))
                       64)))

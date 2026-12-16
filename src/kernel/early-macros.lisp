@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/kernel/early-macros
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-ext #:defglobal)
   (:export
    #:parse-body
    #:destructure
@@ -353,6 +354,18 @@ environment, set it to VALUE."
   `(progn
      (eval-when (:compile-toplevel :load-toplevel :execute)
        (%defconstant ',name ,value))
+     ,@(%variable-documentation name documentation)
+     ',name))
+
+(defmacro defglobal (name value &optional documentation)
+  "Define NAME as a global variable, shared by all threads and never bound
+locally or dynamically, and set it to VALUE if it is not already bound. Global
+variables cannot be declared or proclaimed special, defined as constants or
+symbol macros, or made unbound."
+  `(progn
+     (eval-when (:compile-toplevel :load-toplevel :execute)
+       (%proclaim-global ',name))
+     (%init-global ',name (lambda () ,value))
      ,@(%variable-documentation name documentation)
      ',name))
 

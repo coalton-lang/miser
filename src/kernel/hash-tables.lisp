@@ -3,6 +3,7 @@
   (:import-from #:miser-internal/kernel/defstruct #:layout-of #:layout-name #:layout-length #:find-layout)
   (:import-from #:miser-internal/conditions/types #:conditionp)
   (:import-from #:miser-internal/kernel/symbols #:name-hash)
+  (:import-from #:miser-internal/kernel/environment #:*init-global-hook*)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:lock-owner #:lock-payload #:call-with-lock)
@@ -978,3 +979,37 @@ that are saved."
     (setq *finalizers* (list-remove-if (lambda (entry) (cdr (cdr entry))) all))
     (unwind-protect (funcall function)
       (setq *finalizers* all))))
+
+;;;; Coordinated global variable initialization
+
+(defvar *global-init-table-lock* (make-lock)
+  "The lock guarding *GLOBAL-INIT-LOCKS*.")
+
+(defvar *global-init-locks* nil
+  "A weak table mapping global symbols being initialized to their locks.")
+
+(defun %global-init-lock (symbol)
+  (call-with-lock *global-init-table-lock*
+                  (lambda ()
+                    (unless *global-init-locks*
+                      (setq *global-init-locks* (make-hash-table :test 'eq :weakness ':key)))
+                    (or (gethash symbol *global-init-locks*)
+                        (let ((lock (make-lock)))
+                          (setf (gethash symbol *global-init-locks*) lock)
+                          lock)))))
+
+(defun %coordinated-init-global (symbol thunk)
+  (let ((lock (%global-init-lock symbol)))
+    (call-with-lock lock
+                    (lambda ()
+                      (unless (boundp symbol)
+                        (let ((value (funcall thunk)))
+                          (%primitive 'cas-symbol-value symbol (%unbound-marker) value)))))
+    (when (boundp symbol)
+      (call-with-lock *global-init-table-lock*
+                      (lambda ()
+                        (when (and *global-init-locks*
+                                   (eq (gethash symbol *global-init-locks*) lock))
+                          (remhash symbol *global-init-locks*)))))))
+
+(setq *init-global-hook* '%coordinated-init-global)

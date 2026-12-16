@@ -958,3 +958,108 @@ operations of its tape."
   (let ((template (compile-file:compile-template '(lambda () (load-time-value (list 1 2))))))
     (check (find '(1 2) (assemble:template-constants template) :test 'equal)
            "a load-time value was not computed at compile time")))
+
+(deftest defglobal
+  (let* ((name (%target-symbol "**XC-GLOBAL**"))
+         (operations (%compile-source "defglobal" "
+(miser-ext:defglobal **xc-global** (target-only-init 1) \"Global doc.\")
+(defun read-xc-global () **xc-global**)
+(defun write-xc-global (x) (setq **xc-global** x))
+(defun inline-xc-global (x)
+  (flet ((bump (y) (setq **xc-global** (+ **xc-global** y))))
+    (declare (inline bump))
+    (bump x)))"))
+         (proclaim-call (find 'miser-internal/kernel/primitives:%proclaim-global
+                              operations :key 'second))
+         (doc-call (find 'miser-internal/kernel/primitives:%set-documentation
+                         operations :key 'second)))
+    (unwind-protect
+         (progn
+           (check (and proclaim-call (eq (third proclaim-call) name))
+                  "DEFGLOBAL did not emit %PROCLAIM-GLOBAL")
+           (check (and doc-call
+                       (ir:cold-string-p (fifth doc-call))
+                       (equal (ir:cold-string-text (fifth doc-call)) "Global doc."))
+                  "DEFGLOBAL docstring is not a cold string")
+           (let ((read-ops (%opcodes (fourth (find (%target-symbol "READ-XC-GLOBAL")
+                                                   operations :key 'third))))
+                 (write-ops (%opcodes (fourth (find (%target-symbol "WRITE-XC-GLOBAL")
+                                                    operations :key 'third))))
+                 (inline-ops (%opcodes (fourth (find (%target-symbol "INLINE-XC-GLOBAL")
+                                                     operations :key 'third)))))
+             (check (and (member ':lda-global read-ops) (not (member ':lda-special read-ops)))
+                    "read of global did not use LDA-GLOBAL: ~S" read-ops)
+             (check (and (member ':sta-global write-ops) (not (member ':sta-special write-ops)))
+                    "write of global did not use STA-GLOBAL: ~S" write-ops)
+             (check (and (member ':lda-global inline-ops) (member ':sta-global inline-ops)
+                         (not (member ':lda-special inline-ops))
+                         (not (member ':sta-special inline-ops)))
+                    "inlined local function lost global opcodes: ~S" inline-ops))
+           (check (null (%style-warnings "(lambda (x) (setq **xc-global** (+ **xc-global** x)))"))
+                  "accessing a global signaled a style warning")
+           ;; Non-immediate DEFCONSTANT values also use LDA-GLOBAL.
+           (let ((ops (%opcodes (%compile "(lambda () lambda-list-keywords)"))))
+             (check (and (member ':lda-global ops) (not (member ':lda-special ops)))
+                    "non-immediate constant did not use LDA-GLOBAL: ~S" ops))
+           ;; Wide global instructions when > 256 constants are referenced.
+           (let ((wide-syms (loop :for i :below 270
+                                  :collect (%target-symbol (format nil "**WG-~D**" i)))))
+             (unwind-protect
+                  (progn
+                    (dolist (s wide-syms)
+                      (miser-internal/kernel/primitives:%proclaim-global s))
+                    (let ((opcodes (%opcodes
+                                    (%compile
+                                     (%source "(lambda () (setq ~{**wg-~D** ~:*~D~^ ~}) (list ~{**wg-~D**~^ ~}))"
+                                              (loop :for i :below 270 :collect i)
+                                              (loop :for i :below 270 :collect i))))))
+                      (check (subsetp '(:lda-global-w :sta-global-w) opcodes)
+                             "no wide forms for global instructions: ~S"
+                             (remove-duplicates opcodes))))
+               (dolist (s wide-syms)
+                 (remhash s miser-internal/bootstrap/xc-environment::*globals*))))
+           ;; Binding or declaring special a global variable signals PROGRAM-ERROR.
+           (dolist (source '("(lambda () (let ((**xc-global** 1)) **xc-global**))"
+                             "(lambda () (let* ((**xc-global** 1)) **xc-global**))"
+                             "(lambda (**xc-global**) **xc-global**)"
+                             "(lambda () (multiple-value-bind (**xc-global**) 1 **xc-global**))"
+                             "(lambda () (multiple-value-call (lambda (&optional x &rest **xc-global**) (declare (ignore **xc-global**)) x) (values 1 2)))"
+                             "(lambda () (symbol-macrolet ((**xc-global** 1)) **xc-global**))"
+                             "(lambda () (locally (declare (special **xc-global**)) **xc-global**))"))
+             (check (handler-case (progn (%compile source) nil)
+                      (program-error () t))
+                    "~A did not signal PROGRAM-ERROR" source))
+           ;; Host compile-time / read-time evaluation enforces global restrictions too.
+           (let* ((host-ops (%compile-source "defglobal-host-eval" "
+(defun probe-progv ()
+  #.(handler-case (progv '(**xc-global**) '(2) (symbol-value '**xc-global**))
+      (error () 3)))
+(defun probe-makunbound ()
+  #.(handler-case (makunbound '**xc-global**)
+      (error () 4)))"))
+                  (progv-insns (%instructions (fourth (find (%target-symbol "PROBE-PROGV")
+                                                            host-ops :key 'third))))
+                  (makunbound-insns (%instructions (fourth (find (%target-symbol "PROBE-MAKUNBOUND")
+                                                                 host-ops :key 'third)))))
+             (check (find '(:lda-fixnum 3) progv-insns :key 'cdr :test 'equal)
+                    "read-time PROGV on global was not rejected: ~S" progv-insns)
+             (check (find '(:lda-fixnum 4) makunbound-insns :key 'cdr :test 'equal)
+                    "read-time MAKUNBOUND on global was not rejected: ~S" makunbound-insns))
+           (dolist (source '("(eval-when (:compile-toplevel) (defparameter **xc-global** 2))"
+                             "(eval-when (:compile-toplevel) (defvar **xc-global** 2))"
+                             "(eval-when (:compile-toplevel) (declaim (special **xc-global**)))"
+                             "(eval-when (:compile-toplevel) (let ((**xc-global** 2)) **xc-global**))"
+                             "(eval-when (:compile-toplevel) (locally (declare (special **xc-global**)) **xc-global**))"))
+             (check (handler-case (progn (%compile-source "defglobal-host-err" source) nil)
+                      (error () t))
+                    "compile-time host eval did not reject ~A" source))
+           ;; Proclaiming special, constant, or symbol-macro on a global signals an error.
+           (dolist (thunk (list (lambda () (miser-xc:proclaim `(special ,name)))
+                                (lambda () (miser-internal/kernel/primitives:%defconstant name 1))
+                                (lambda () (miser-internal/kernel/primitives:%define-symbol-macro name 1))
+                                (lambda () (miser-internal/kernel/primitives:%proclaim-global '*print-base*))
+                                (lambda () (miser-internal/kernel/primitives:%proclaim-global 'pi))))
+             (check (handler-case (progn (funcall thunk) nil)
+                      (error () t))
+                    "conflicting proclamation did not signal an error")))
+      (remhash name miser-internal/bootstrap/xc-environment::*globals*))))

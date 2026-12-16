@@ -203,7 +203,7 @@ for deviations from the standard and known issues.
 |---|---|---|
 | `MISER-EXE` | Built in | Saving, stripping, and running worlds and executables |
 | `MISER-SYS` | Built in | Processes, arguments, environment, native file names, interrupts, and hooks |
-| `MISER-EXT` | Built in | Package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
+| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
 | `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | `(require "miser-gray")` | User-defined streams |
@@ -247,6 +247,12 @@ Read any piped output before waiting so the child can't block on a full pipe.
 
 **Special variables.** New threads see global values, not their creator's
 dynamic bindings.
+
+**Global variables.** `miser-ext:defglobal` defines a global variable
+shared by all threads that cannot be locally or dynamically bound,
+declared special, redefined as a constant or symbol macro, or made
+unbound. Accessing a global variable reads or writes its value slot
+directly.
 
 **Floating point.** Each thread starts with overflow, invalid operation,
 and division by zero traps enabled. Rounding is to nearest, ties to even.

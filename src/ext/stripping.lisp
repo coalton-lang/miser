@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/ext/stripping
   (:use #:cl)
   (:import-from #:miser-internal/kernel/primitives
-                #:%primitive #:%global-constant #:%object-ref #:%object-set #:%unbound-marker
+                #:%primitive #:%global-constant #:%global-global-p
+                #:%object-ref #:%object-set #:%unbound-marker
                 #:%debug-activation #:%debug-site #:%debug-event)
   (:import-from #:miser-internal/kernel/setf #:vm-root #:remove-setf-expander)
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
@@ -104,11 +105,13 @@ signal an error. Return NAME."
 (defun %remove-definitions (symbol)
   "Make SYMBOL undefined as a function, a variable, and a class, with an empty
 property list, which also drops its setf function."
-  (fmakunbound symbol)
-  (unless (%constant-p symbol)
-    (makunbound symbol))
-  (setf (find-class symbol) nil)
-  (setf (symbol-plist symbol) '()))
+  (let ((constant (%constant-p symbol)))
+    (fmakunbound symbol)
+    (setf (find-class symbol) nil)
+    (setf (symbol-plist symbol) '())
+    (%primitive 'set-symbol-global symbol nil)
+    (unless constant
+      (makunbound symbol))))
 
 (defun %feature-symbols (feature)
   "Return the symbols whose definitions removing FEATURE removes."
@@ -141,7 +144,8 @@ without them."
                                  (%object-ref symbol ':symbol ':value)
                                  (%object-ref symbol ':symbol ':plist)
                                  (%constant-p symbol)
-                                 (getf stubs symbol (vm-root undefined-function))))
+                                 (getf stubs symbol (vm-root undefined-function))
+                                 (%global-global-p symbol)))
                        symbols)))
     (unwind-protect
          (progn
@@ -150,13 +154,16 @@ without them."
                (%object-set symbol ':symbol ':function (svref entry 5))
                (unless (svref entry 4)
                  (%object-set symbol ':symbol ':value (%unbound-marker)))
-               (%object-set symbol ':symbol ':plist '())))
+               (%object-set symbol ':symbol ':plist '())
+               (%primitive 'set-symbol-global symbol nil)))
            (funcall thunk))
       (dolist (entry saved)
         (let ((symbol (svref entry 0)))
           (%object-set symbol ':symbol ':function (svref entry 1))
           (%object-set symbol ':symbol ':value (svref entry 2))
-          (%object-set symbol ':symbol ':plist (svref entry 3)))))))
+          (%object-set symbol ':symbol ':plist (svref entry 3))
+          (when (svref entry 6)
+            (%primitive 'set-symbol-global symbol t)))))))
 
 (defun %stubs (symbols option)
   "Return a property list of each of SYMBOLS that names an external function

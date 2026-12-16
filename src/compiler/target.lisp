@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/compiler/target
   (:use #:cl)
+  (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:layout #:miser-internal/layout)
                     (#:prim #:miser-internal/kernel/primitives))
   (:export
@@ -57,7 +58,7 @@ the name of the symbol NAME, or signal an error about the unknown WHAT."
   (or (find (symbol-name name) entries :key '%entry-name :test 'string=)
       (error "Unknown ~A: ~S" what name)))
 
-(defparameter *operand-kinds*
+(defglobal *operand-kinds*
   '#.(mapcar (lambda (entry) (list (%keyword (first entry)) (second entry) (third entry)))
              layout:*operand-kinds*)
   "The operand kinds, as (name bytes signedp).")
@@ -78,7 +79,7 @@ the name of the symbol NAME, or signal an error about the unknown WHAT."
            (list kind bytes (- (ash 1 (1- bits))) (1- (ash 1 (1- bits)))))
           (t (list kind bytes 0 (1- (ash 1 bits)))))))
 
-(defparameter *opcode-table*
+(defglobal *opcode-table*
   '#.(coerce (mapcar (lambda (entry) (mapcar '%keyword (cons (first entry) (second entry))))
                      layout:*opcodes*)
              'simple-vector)
@@ -92,7 +93,7 @@ times, and in a host Lisp, its SXHASH."
   #-miser (sxhash symbol)
   #+miser (logand (prim:%header-info symbol) #xFFFFFFFF))
 
-(defparameter *opcodes*
+(defglobal *opcodes*
   (let ((table (make-array 256 :initial-element nil)))
     (dotimes (number (length *opcode-table*) table)
       (let* ((entry (svref *opcode-table* number))
@@ -143,7 +144,7 @@ operand kind, its size in bytes, and the least and greatest values it holds."
   "Return the operand kinds of the opcode NAME."
   (cdddr (%opcode name)))
 
-(defparameter *wide-forms*
+(defglobal *wide-forms*
   (let ((forms '()))
     (dotimes (number (length *opcode-table*) (nreverse forms))
       (let* ((name (first (svref *opcode-table* number)))
@@ -157,14 +158,14 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
   "Return the wide form of the opcode NAME, or NIL if it has none."
   (cdr (assoc name *wide-forms*)))
 
-(defparameter *widetags* '#.(mapcar '%keyword layout:*widetags*)
+(defglobal *widetags* '#.(mapcar '%keyword layout:*widetags*)
   "The widetags. A widetag's number is one more than its position.")
 
 (defun widetag (name)
   "Return the number of the widetag NAME."
   (1+ (%position name *widetags* "widetag")))
 
-(defparameter *type-classes*
+(defglobal *type-classes*
   '#.(mapcar (lambda (entry) (%keyword (first entry))) layout:*type-classes*)
   "The type classes. A type class's number is its position.")
 
@@ -172,7 +173,7 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
   "Return the number of the type class NAME."
   (%position name *type-classes* "type class"))
 
-(defparameter *primitives*
+(defglobal *primitives*
   '#.(coerce (mapcar (lambda (entry) (symbol-name (first entry))) layout:*primitives*)
              'simple-vector)
   "The names of the C primitives, as strings. A primitive's number is its position.")
@@ -181,7 +182,7 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
   "Return the number of the C primitive NAME."
   (%position name *primitives* "primitive"))
 
-(defparameter *object-slots*
+(defglobal *object-slots*
   '#.(mapcar (lambda (entry)
                (cons (%keyword (first entry))
                      (mapcar (lambda (slot) (%keyword (first slot)))
@@ -198,7 +199,7 @@ OBJECT."
       (error "~S has no slot ~S" object slot))
     (1+ position)))
 
-(defparameter *cl-type-classes*
+(defglobal *cl-type-classes*
   '(t fixnum cons list null symbol function character single-float double-float integer
     simple-vector simple-string)
   "The type classes that are also type specifiers of COMMON-LISP.")
@@ -211,7 +212,7 @@ OBJECT."
        (find (symbol-name type) *cl-type-classes* :key 'symbol-name :test 'string=)
        (%keyword type)))
 
-(defparameter *subclasses*
+(defglobal *subclasses*
   '((:fixnum :integer) (:cons :list) (:null :list :symbol))
   "Type classes and the other type classes that include them, besides T.")
 

@@ -46,6 +46,9 @@ The exit status is 0 if every test passes and 1 otherwise."))
 (load (%source "layout.lisp"))
 (load (%source "build-order.lisp"))
 (load (%source "kernel/primitives.lisp"))
+(load (%source "ext/miser-ext.lisp"))
+(defmacro miser-ext:defglobal (name value &optional documentation)
+  `(defvar ,name ,value ,@(when documentation (list documentation))))
 (load (%source "compiler/target.lisp"))
 
 (defpackage #:miser-internal/tests/host/emulation

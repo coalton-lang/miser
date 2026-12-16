@@ -90,12 +90,12 @@ name, which offers restarts that supply a value."
 
 (defun %check-variable (symbol operation)
   "Signal an error if OPERATION, which changes the value of SYMBOL, would change
-a constant, or, continuably, a symbol of a locked package that is not a
-special variable."
+a constant, or, continuably, a symbol of a locked package that is neither a
+special variable nor a global variable."
   (check-type symbol symbol)
   (when (nth-value 1 (%global-constant symbol))
     (error "~S names a constant, whose value cannot change." symbol))
-  (unless (%global-special-p symbol)
+  (unless (or (%global-special-p symbol) (%global-global-p symbol))
     (check-package-lock operation symbol)))
 
 (defun set (symbol value)
@@ -110,7 +110,9 @@ special variable."
   "Return the list SYMBOLS, which PROGV binds, once it is checked that they are
 symbols that can be bound."
   (dolist (symbol symbols symbols)
-    (%check-variable symbol "Binding")))
+    (%check-variable symbol "Binding")
+    (when (%global-global-p symbol)
+      (error "~S names a global variable, which cannot be bound." symbol))))
 
 (defun get-setf-expansion (place &optional environment)
   "Return the five values of the setf expansion of PLACE in ENVIRONMENT: the
@@ -123,6 +125,8 @@ and the accessing form."
   (check-type symbol symbol)
   (when (nth-value 1 (%global-constant symbol))
     (error "~S names a constant, whose value cannot change." symbol))
+  (when (%global-global-p symbol)
+    (error "~S names a global variable, which cannot be made unbound." symbol))
   (check-package-lock "Making unbound" symbol)
   (%primitive 'set-symbol-value symbol (%unbound-marker))
   symbol)

@@ -827,6 +827,31 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
             *result = word_load(special_cell(th, args[0]));
         }
         return PRIM_OK;
+    case MISER_PRIM_SYMBOL_GLOBAL_P:
+        if (!is_type(args[0], MISER_WIDETAG_SYMBOL)) {
+            return prim_type_error(th, args[0], MISER_CLASS_SYMBOL);
+        }
+        *result = (word_load(obj(args[0])) & HEADER_FLAG(MISER_FLAG_GLOBAL)) ? vm.t : vm.nil;
+        return PRIM_OK;
+    case MISER_PRIM_SET_SYMBOL_GLOBAL:
+        if (!is_type(args[0], MISER_WIDETAG_SYMBOL)) {
+            return prim_type_error(th, args[0], MISER_CLASS_SYMBOL);
+        }
+        world_lock();
+        world_yield(th);
+        if (args[1] != vm.nil) {
+            if (tls_index(args[0]) != 0) {
+                *result = vm.nil;
+            } else {
+                word_fetch_or(obj(args[0]), HEADER_FLAG(MISER_FLAG_GLOBAL));
+                *result = vm.t;
+            }
+        } else {
+            word_fetch_and(obj(args[0]), ~HEADER_FLAG(MISER_FLAG_GLOBAL));
+            *result = vm.nil;
+        }
+        world_unlock();
+        return PRIM_OK;
     case MISER_PRIM_MAKE_TEMPLATE:
         return make_template(th, args, result);
     case MISER_PRIM_ROOT:
