@@ -82,9 +82,9 @@ which needs glibc 2.17 or later.
 @end
 ## Modules
 
-ASDF, Gray streams (`MISER-GRAY`), and native threads (`MISER-THREAD`) ship as
-on-demand modules in `modules/`, next to `@MISER@`, so keep the two together if
-you move them:
+ASDF, Gray streams (`MISER-GRAY`), native threads (`MISER-THREAD`), and FFI
+(`MISER-FFI`) ship as on-demand modules in `modules/`, next to `@MISER@`, so
+keep the two together if you move them:
 
 ```lisp
 (require "asdf")
@@ -92,6 +92,7 @@ you move them:
 
 (require "miser-gray")
 (require "miser-thread")
+(require "miser-ffi")
 ```
 
 ## The toolkit
@@ -102,7 +103,7 @@ use `@VM@ app.mir`.
 
 The bare VM has no `modules/` directory next to it. To load a module from
 the `miser` directory, use `(load "modules/asdf.tape")` (or
-`miser-gray.tape`, `miser-thread.tape`).
+`miser-gray.tape`, `miser-thread.tape`, `miser-ffi.tape`).
 @if macos
 
 ## Running an unsigned download

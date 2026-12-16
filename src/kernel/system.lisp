@@ -329,17 +329,32 @@ symbol to the keyword package of a saved world."
     (or (car (member name known :key 'symbol-name :test 'string-equal))
         (intern (string-upcase name) "KEYWORD"))))
 
+(defconstant +ffi-cap-libffi+
+  #.(miser-internal/layout:constant-value 'miser-internal/layout::ffi-cap-libffi)
+  "FFI-INFO capability bit: the VM is linked with libffi.")
+
+(defconstant +ffi-cap-dynamic-loading+
+  #.(miser-internal/layout:constant-value 'miser-internal/layout::ffi-cap-dynamic-loading)
+  "FFI-INFO capability bit: the VM can load shared libraries.")
+
 (defun %platform-features ()
-  "Return the features of the operating system and architecture: the
-architecture, such as :X86-64, the system, such as :LINUX, and the families
-:UNIX, :BSD, and :WIN32 and :WINDOWS that the system belongs to."
-  (let ((system (%platform-keyword 0 '(:windows :linux :darwin :freebsd :netbsd :openbsd)))
-        (architecture (%platform-keyword 1 '(:x86-64 :arm64))))
-    (cons architecture
-          (case system
-            ((:windows) (list ':win32 system))
-            ((:darwin :freebsd :netbsd :openbsd) (list ':unix ':bsd system))
-            (otherwise (list ':unix system))))))
+  "Return the features of the operating system, architecture, and VM: the
+architecture, such as :X86-64, the system, such as :LINUX, the families
+:UNIX, :BSD, and :WIN32 and :WINDOWS that the system belongs to, and the FFI
+capabilities :MISER-FFI-LIBRARIES and :MISER-FFI-FULL of the running VM."
+  (let* ((system (%platform-keyword 0 '(:windows :linux :darwin :freebsd :netbsd :openbsd)))
+         (architecture (%platform-keyword 1 '(:x86-64 :arm64)))
+         (caps (svref (%primitive 'ffi-info) 0))
+         (ffi (append (and (not (= (logand caps +ffi-cap-dynamic-loading+) 0))
+                           (list ':miser-ffi-libraries))
+                      (and (not (= (logand caps +ffi-cap-libffi+) 0))
+                           (list ':miser-ffi-full)))))
+    (append (cons architecture
+                  (case system
+                    ((:windows) (list ':win32 system))
+                    ((:darwin :freebsd :netbsd :openbsd) (list ':unix ':bsd system))
+                    (otherwise (list ':unix system))))
+            ffi)))
 
 (defun %vector-list (vector)
   "Return the elements of the simple vector VECTOR as a list."

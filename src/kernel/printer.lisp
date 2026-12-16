@@ -121,6 +121,8 @@ objects in OBJECT are printed as *PRINT-PRETTY* says."
         ((or (= (%type-code object) +widetag-standard-instance+)
              (= (%type-code object) +widetag-funcallable-instance+))
          (print-object object stream))
+        ((= (%type-code object) +widetag-foreign-pointer+)
+         (%output-foreign-pointer object stream))
         ((functionp object) (%output-function object stream))
         (t (%output-unreadable object stream (symbol-name (type-of object))))))
 
@@ -205,6 +207,16 @@ label, and else prints #n= first if OBJECT is shared."
   (write-char #\Space stream)
   (%output-hex (%primitive 'address object) stream)
   (write-char #\> stream))
+
+(defun %output-foreign-pointer (pointer stream)
+  (when *print-readably*
+    (error 'print-not-readable :object pointer))
+  (let ((address (%primitive 'foreign-pointer-address pointer)))
+    (write-string "#<FOREIGN-POINTER " stream)
+    (cond ((= address 0) (write-string "NULL" stream))
+          (t (write-string "#x" stream)
+             (%output-hex address stream)))
+    (write-char #\> stream)))
 
 (defun %output-hex (integer stream)
   (let ((*print-base* 16)
