@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/ext/stripping
   (:use #:cl)
   (:import-from #:miser-internal/kernel/primitives
-                #:%primitive #:%global-constant #:%object-ref #:%object-set #:%unbound-marker)
+                #:%primitive #:%global-constant #:%object-ref #:%object-set #:%unbound-marker
+                #:%debug-activation #:%debug-site #:%debug-event)
   (:import-from #:miser-internal/kernel/setf #:vm-root #:remove-setf-expander)
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/packages
@@ -207,15 +208,24 @@ and a stub for it that names OPTION."
             (remove-compile-time-properties symbol)
             (remove-setf-expander symbol))))
 
-;;; Removing the debugger keeps what INVOKE-DEBUGGER needs to report an
-;;; unhandled condition and a backtrace and exit, which it then does instead of
-;;; entering the debugger.
+;;; Keep the unhandled-condition reporter and the live backtrace it prints.
+;;; Already compiled STEP forms still call %STEP. Instrumented bytecode
+;;; still establishes catches, whose tags must not intercept user throws.
 (define-executable-feature ':debugger
   :level 2
-  :packages '("MISER-INTERNAL/CONDITIONS/DEBUGGER")
+  :packages '("MISER-DEBUG" "MISER-INTERNAL/CONDITIONS/DEBUGGER"
+              "MISER-INTERNAL/CONDITIONS/FRAMES" "MISER-INTERNAL/KERNEL/STEPPING")
   :keep '(("MISER-INTERNAL/CONDITIONS/DEBUGGER" "*NESTING*" "*FIRST-CONDITION*" "%GIVE-UP" "%WRITE-RAW"
            "%WRITE-RAW-NAME" "%WRITE-RAW-CONDITION" "%RAW-REPORT" "%REPORT-AND-QUIT"
-           "%PRINC-SAFELY" "%FRAMES")))
+           "%PRINC-SAFELY" "%FRAMES")
+          ("MISER-INTERNAL/CONDITIONS/FRAMES" "%FUNCTION-NAME" "STACK-START")
+          ("MISER-INTERNAL/KERNEL/STEPPING" "%STEP"))
+  :hook (lambda ()
+          (let ((tag (list nil)))
+            (flet ((inactive-tag (data) (declare (ignore data)) tag))
+              (setf (fdefinition '%debug-activation) #'inactive-tag
+                    (fdefinition '%debug-site) #'inactive-tag
+                    (fdefinition '%debug-event) #'identity)))))
 
 ;;; The cold section holds the debug info of compiled functions, and the
 ;;; docstrings of the functions and variables of the cold world, so the saved

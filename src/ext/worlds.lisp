@@ -147,8 +147,9 @@ that is NIL. Finalizers registered with :DONT-SAVE are not saved.
 
 LEVEL, from 0 to 4, strips the world of what a program may not need first:
 level 1 removes docstrings; level 2 also the compiler, except for loading
-tapes, the interactive debugger, so that an unhandled error is reported and
-the program exits, debug info, and MISER-EXE; and levels 3 and 4 also Miser's
+tapes, the interactive debugger and MISER-DEBUG facilities, debug info, and
+MISER-EXE. An unhandled error still reports a backtrace and exits.
+Levels 3 and 4 also remove Miser's
 implementation packages, symbols that nothing refers to, packages left with no
 symbols of their own, the classes, condition types, and generic functions that
 nothing refers to but each other, and the methods and pretty-printer entries

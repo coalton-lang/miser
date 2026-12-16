@@ -97,6 +97,14 @@ signals."
                         (funcall (find-symbol "LITERAL-X" "STRIPPING-PLUGIN"))))
     (error (condition) condition)))
 
+(defun %instrumented-throw (x)
+  (declare (optimize (debug 3)))
+  (throw nil (values x (1+ x))))
+
+(defun %instrumented-call (x)
+  (declare (optimize (debug 2)))
+  (catch nil (step (%instrumented-throw x))))
+
 (defun run-checks ()
   "Run the checks of the stripped program, and exit."
   (check (not (fboundp (gensym))))
@@ -105,6 +113,11 @@ signals."
   (check (equal (format nil "~A ~S ~D" "a" ':b 12) "a :B 12"))
   (check (handler-case (car (read-from-string "1")) (type-error () t)))
   (check (handler-case (progn (eval 1) nil) (error () t)))
+  (check (not (fboundp 'miser-debug:compute-backtrace)))
+  (check (not (fboundp 'miser-debug:set-breakpoint)))
+  (check (equal '(7 8) (multiple-value-list (%instrumented-call 7))))
+  (check (plusp (length (with-output-to-string (stream)
+                          (miser-ext:backtrace :count 1 :stream stream)))))
   (check (search "frame" (with-output-to-string (*standard-output*) (disassemble 'car))))
   (check (equal (miser-sys:program-arguments) '("x" "--y")))
   ;; The program runs with an EXIT restart, which the debugger offers.
@@ -170,6 +183,7 @@ signals."
   (setq *level* (parse-integer level))
   (let ((*compile-verbose* nil))
     (compile-file (%write-plugin "build/stripping-plugin.lisp")))
+  (miser-debug:set-breakpoint '%instrumented-throw)
   (let ((options (and (= *level* 3) '(:drop-packages ("STRIPPING-DROPPED")))))
     (handler-bind ((miser-exe:world-save-error
                      (lambda (condition)
