@@ -35,6 +35,11 @@ frame. Normally only references across frames count as captures. A `block` or
 `tagbody` needs a runtime exit point only if an exit crosses a frame
 boundary.
 
+**Mapping.** A call to `mapc` or `mapcar` on one list with a literal
+one-parameter lambda can become a loop with an immediate lambda call.
+Each iteration binds the parameter afresh. The loop introduces no block
+that could intercept a `return` in the lambda.
+
 **Code generation.** The compiler distinguishes four contexts: effect,
 single value, multiple values, and tail position. It emits instructions
 on virtual registers.

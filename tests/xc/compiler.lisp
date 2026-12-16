@@ -479,6 +479,23 @@ it call."
                 "a call of (setf cm-test) is not expanded")
       (miser-internal/kernel/primitives:%define-compiler-macro name nil))))
 
+(deftest literal-mapping-calls
+  (dolist (source '("(lambda (l y) (mapcar (lambda (x) (+ x y)) l))"
+                    "(lambda (l y) (mapc #'(lambda (x) (g x y)) l))"
+                    "(lambda (l y) (funcall #'mapcar (lambda (x) (g x y)) l))"))
+    (let ((template (%compile source)))
+      (check (and (null (rest (%templates template)))
+                  (null (%calls template "MAPCAR")) (null (%calls template "MAPC")))
+             "~A is not a loop without a closure: ~S" source (%opcodes template))))
+  (let ((template (%compile "(lambda (l) (declare (notinline mapc)) (mapc (lambda (x) (g x)) l))")))
+    (check (rest (%templates template)) "MAPC declared NOTINLINE is expanded"))
+  ;; Two lists, other lambda lists, and a local CAR, which the loop would call,
+  ;; leave the call of MAPCAR.
+  (dolist (source '("(lambda (l m) (mapcar (lambda (x) (g x)) l m))"
+                    "(lambda (l) (mapcar (lambda (x &optional y) (g x y)) l))"
+                    "(lambda (l) (flet ((car (x) (g x))) (mapcar (lambda (x) (car x)) l)))"))
+    (check (%calls (%compile source) "MAPCAR") "~A does not call MAPCAR" source)))
+
 (deftest setf-function-names
   (let ((template (%compile "(lambda (x) (funcall #'(setf foo) 1 x) #'(setf foo))")))
     (check (equal (mapcar 'ir:function-cell-name
