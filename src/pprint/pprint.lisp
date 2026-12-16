@@ -1,5 +1,7 @@
 (defpackage #:miser-internal/pprint/pprint
   (:use #:cl)
+  (:import-from #:miser-internal/pprint/columns
+                #:output-stream #:column-after-string #:stream-line-length #:tab-width)
   #+miser-xc-host (:shadow #:pprint-logical-block #:pprint-pop #:pprint-exit-if-list-exhausted)
   (:shadow #:pprint-newline #:pprint-indent #:pprint-tab
            #:pprint-fill #:pprint-linear #:pprint-tabular
@@ -12,8 +14,7 @@
    #:copy-pprint-dispatch #:set-pprint-dispatch #:pprint-dispatch
    #:dispatch-table-p #:dispatch-table-entries
    #:call-with-logical-block #:block-check #:block-consumed #:block-pop
-   #:write-object #:pretty-stream-p #:stream-column #:stream-line-length
-   #:column-after-string #:tab-width #:call-with-output-column #:*stream-line-length-function*)
+   #:write-object #:pretty-stream-p #:stream-column #:call-with-output-column)
   (:documentation
    "A buffered, portable pretty printer implementing CLHS 22.2.
 
@@ -36,9 +37,6 @@ the actual output before emitting it, honoring abbreviation and user printers.
 The host-only layout checks run without the target printer or streams."))
 
 (in-package #:miser-internal/pprint/pprint)
-
-(defvar *stream-line-length-function* nil
-  "Optional stream-layer function (stream) -> positive line length or NIL if unknown.")
 
 (defvar *contexts* '())
 (defvar *depth* 0)
@@ -71,27 +69,13 @@ The host-only layout checks run without the target printer or streams."))
   (section 0)
   (line 0))
 
-(defun %output-stream (stream)
-  (cond ((null stream) *standard-output*)
-        ((eq stream t) *terminal-io*)
-        (t stream)))
-
 (defun %context-for (stream)
   (find stream *contexts* :key 'context-stream :test 'eq))
 
 (defun pretty-stream-p (stream)
   "Return true if STREAM is a dynamically active buffered pretty stream."
-  (let ((context (%context-for (%output-stream stream))))
+  (let ((context (%context-for (output-stream stream))))
     (and context (not (context-tracking-p context)))))
-
-(defun column-after-string (column text)
-  "Advance COLUMN across TEXT, treating tabs as eight-column stops."
-  (loop :for character :across text
-        :do (case character
-              ((#\Newline #\Return #\Page) (setq column 0))
-              ((#\Tab) (incf column (- 8 (mod column 8))))
-              (otherwise (incf column))))
-  column)
 
 (defun %flush-context (context)
   (let ((text (get-output-stream-string (context-stream context))))
@@ -100,18 +84,9 @@ The host-only layout checks run without the target printer or streams."))
         (setf (context-column context) (column-after-string (context-column context) text)))
       (push text (context-events context)))))
 
-(defun stream-line-length (stream)
-  "Ask the stream layer for STREAM's line length, or return NIL if unknown."
-  (cond (*stream-line-length-function*
-         (let ((length (funcall *stream-line-length-function* (%output-stream stream))))
-           (unless (or (null length) (and (integerp length) (plusp length)))
-             (error "Invalid stream line length: ~S." length))
-           length))
-        (t nil)))
-
 (defun stream-column (stream)
   "Return STREAM's current column when known, including buffered flat output."
-  (let* ((stream (%output-stream stream))
+  (let* ((stream (output-stream stream))
          (context (%context-for stream)))
     (cond
       (context
@@ -143,7 +118,7 @@ flush it to STREAM on exit, including a nonlocal exit."
            (write-string text stream)))))))
 
 (defun %event (stream event)
-  (let ((context (%context-for (%output-stream stream))))
+  (let ((context (%context-for (output-stream stream))))
     (when (and context (not (context-tracking-p context)) *print-pretty*)
       (%flush-context context)
       (push event (context-events context))))
@@ -170,17 +145,6 @@ flush it to STREAM on exit, including a nonlocal exit."
     (unless (and (integerp number) (not (minusp number)))
       (error 'type-error :datum number :expected-type '(integer 0 *))))
   (%event stream (list ':tab kind colnum colinc)))
-
-(defun tab-width (kind colnum colinc column section)
-  "Return the number of spaces to the requested line or section tab stop."
-  (let* ((origin (if (member kind '(:section :section-relative)) section 0))
-         (relative (- column origin)))
-    (cond
-      ((member kind '(:line-relative :section-relative))
-       (+ colnum (if (zerop colinc) 0 (mod (- (+ relative colnum)) colinc))))
-      ((< relative colnum) (- colnum relative))
-      ((zerop colinc) 0)
-      (t (- colinc (mod (- relative colnum) colinc))))))
 
 (defun %flat-column (events column section margin section-only-p &optional (end-padding 0))
   "Measure flat EVENTS up to MARGIN, or return NIL at an unavoidable break."
@@ -432,7 +396,7 @@ Emit PREFIX/SUFFIX and arrange the captured output on STREAM. When
 PER-LINE-PREFIX-P is true, PREFIX is repeated after every newline."
   (dolist (string (list prefix suffix))
     (unless (stringp string) (error 'type-error :datum string :expected-type 'string)))
-  (let ((stream (%output-stream stream)))
+  (let ((stream (output-stream stream)))
     (cond
       #-miser-xc-host
       (*print-circle*

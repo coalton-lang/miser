@@ -131,9 +131,10 @@ Use the STEP-INTO, STEP-NEXT, STEP-OUT or CONTINUE restart to proceed."
    (name :initarg :name :reader %stop-name)
    (operator :initarg :operator :reader %stop-operator))
   (:report (lambda (condition stream)
-             (format stream "Stopped at ~A~@[ ~S~] in ~S."
-                     (debug-stop-reason condition) (%stop-operator condition)
-                     (or (%stop-name condition) '(lambda)))))
+             (format stream "Stopped at ~A" (debug-stop-reason condition))
+             (let ((operator (%stop-operator condition)))
+               (when operator (format stream " ~S" operator)))
+             (format stream " in ~S." (or (%stop-name condition) '(lambda)))))
   (:documentation "A stop due to a breakpoint or stepping request."))
 
 (%set-documentation 'debug-stop-reason 'function

@@ -5,7 +5,7 @@
                 #:%interactive-stream-p #:%stream-element-type)
   (:import-from #:miser-internal/clos/dispatch #:install-method)
   (:import-from #:miser-internal/kernel/strings #:make-builder #:builder-add-char #:builder-string)
-  (:import-from #:miser-internal/pprint/pprint #:*stream-line-length-function*)
+  (:import-from #:miser-internal/pprint/columns #:*stream-line-length-function*)
   (:local-nicknames (#:mop #:miser-mop))
   (:documentation
    "Gray streams: classes of streams that programs define with CLOS, as David N.
