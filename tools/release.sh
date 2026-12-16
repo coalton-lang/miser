@@ -197,6 +197,13 @@ package() {
         cat build/package/thread.log >&2
         die "cannot compile MISER-THREAD"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-fiber.tape" \
+           src/ext/miser-fiber.lisp src/threads/fibers.lisp \
+           > build/package/fiber.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-fiber.tape" ]; then
+        cat build/package/fiber.log >&2
+        die "cannot compile MISER-FIBER"
+    fi
     if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-prof.tape" \
            modules/miser-prof.lisp > build/package/prof.log 2>&1 \
        || [ ! -f "$directory/modules/miser-prof.tape" ]; then
@@ -247,7 +254,7 @@ check() {
     mkdir -p build/check
     miser=build/check/miser
     expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape "
-    for module in miser-ffi miser-gray miser-prof miser-socket miser-thread; do
+    for module in miser-ffi miser-fiber miser-gray miser-prof miser-socket miser-thread; do
         expected="${expected}modules/$module.asd modules/$module.tape "
     done
     expected="${expected}toolkit/cl.mir toolkit/miser-vm$exe "
@@ -283,7 +290,7 @@ check() {
     mkdir -p build/check/system
     cat > build/check/system/hello.asd <<'EOF'
 (asdf:defsystem "hello"
-  :depends-on ("miser-ffi" "miser-gray" "miser-prof" "miser-socket")
+  :depends-on ("miser-ffi" "miser-fiber" "miser-gray" "miser-prof" "miser-socket")
   :components ((:file "hello")))
 EOF
     cat > build/check/system/hello.lisp <<'EOF'
@@ -292,6 +299,7 @@ EOF
 (defun greet ()
   (assert (= 4 (miser-ffi:foreign-type-size ':int32)))
   (assert (typep (make-instance 'miser-gray:fundamental-stream) 'stream))
+  (assert (fboundp 'miser-fiber:make-fiber))
   (assert (fboundp 'miser-prof:make-recording))
   (assert (= 42 (miser-thread:join-thread (miser-thread:make-thread (lambda () 42)))))
   (assert (string= "127.0.0.1" (miser-socket:format-address
@@ -322,6 +330,9 @@ EOF
     expect "$got" T
     got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-thread")' \
               -e '(princ (miser-thread:join-thread (miser-thread:make-thread (lambda () 42))))')
+    expect "$got" 42
+    got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-fiber")' \
+              -e '(princ (miser-fiber:with-fiber-thread () (miser-fiber:with-fiber (f (lambda () 42)) (miser-fiber:join-fiber f))))')
     expect "$got" 42
     got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-ffi")' \
               -e '(princ (miser-ffi:foreign-type-size :int32))')

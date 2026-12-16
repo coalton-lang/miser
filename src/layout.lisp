@@ -10,6 +10,7 @@
    #:*opcodes*
    #:*traps*
    #:*primitives*
+   #:*exchange-failures*
    #:*roots*
    #:*image-header*
    #:constant-value
@@ -1082,10 +1083,32 @@ from the operating system, and return 0, or a negative error code.")
     (os-environ ()
      "Return a simple vector of NAME=VALUE strings of the process environment, or a negative error code.")
     (os-unix-time-microseconds ()
-     "Return the current Unix time in microseconds since 1970 began, GMT."))
+     "Return the current Unix time in microseconds since 1970 began, GMT.")
+    (exchange-stack (cell value)
+     "Suspend the stacks that the current thread runs on, leaving them in CELL, and continue
+the stacks that CELL held, giving them VALUE. CELL is a cons. Its car holds a suspended stack, or
+a function, for which this makes new stacks and calls it with VALUE as its one argument; its cdr
+is then the size of the new register stack in bytes, a fixnum, or NIL for the VM's default. The
+function must not return. Return, when a later EXCHANGE-STACK continues the suspended stacks,
+the VALUE given to it. A thread's own bindings stay in place, under those of the stacks it
+continues; the bindings of other stacks leave the thread with them. Return a negative fixnum,
+having done nothing, if the exchange cannot be made: one of *EXCHANGE-FAILURES*.")
+    (release-stack (cell)
+     "Free the suspended stacks that the car of CELL, a cons, holds, or forget the function
+there, and set it to NIL. Return T, or NIL, having done nothing, if it holds neither, or holds
+a thread's own stacks."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
+
+(defparameter *exchange-failures*
+  '((:no-memory "There is no memory for new stacks.")
+    (:in-callback "The thread is inside a foreign callback.")
+    (:no-stacks "The cell holds neither a function nor suspended stacks.")
+    (:other-thread "The cell holds another thread's own stacks.")
+    (:busy "The stacks are running, or the cell changed meanwhile."))
+  "Why EXCHANGE-STACK makes no exchange, as (name doc). It then returns -1
+minus the position of the reason.")
 
 ;;;; Images
 

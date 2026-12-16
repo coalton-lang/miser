@@ -1106,7 +1106,11 @@
 #define MISER_PRIM_OS_ENVIRON 159
 /* Return the current Unix time in microseconds since 1970 began, GMT. */
 #define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS 160
-#define MISER_PRIM_COUNT 161
+/* Suspend the stacks that the current thread runs on, leaving them in CELL, and continue the stacks that CELL held, giving them VALUE. CELL is a cons. Its car holds a suspended stack, or a function, for which this makes new stacks and calls it with VALUE as its one argument; its cdr is then the size of the new register stack in bytes, a fixnum, or NIL for the VM's default. The function must not return. Return, when a later EXCHANGE-STACK continues the suspended stacks, the VALUE given to it. A thread's own bindings stay in place, under those of the stacks it continues; the bindings of other stacks leave the thread with them. Return a negative fixnum, having done nothing, if the exchange cannot be made: one of *EXCHANGE-FAILURES*. */
+#define MISER_PRIM_EXCHANGE_STACK 161
+/* Free the suspended stacks that the car of CELL, a cons, holds, or forget the function there, and set it to NIL. Return T, or NIL, having done nothing, if it holds neither, or holds a thread's own stacks. */
+#define MISER_PRIM_RELEASE_STACK 162
+#define MISER_PRIM_COUNT 163
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1268,6 +1272,8 @@
 #define MISER_PRIM_OS_RANDOM_BYTES_ARGS 3
 #define MISER_PRIM_OS_ENVIRON_ARGS 0
 #define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS_ARGS 0
+#define MISER_PRIM_EXCHANGE_STACK_ARGS 2
+#define MISER_PRIM_RELEASE_STACK_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1431,7 +1437,21 @@
     X(SET_SYMBOL_GLOBAL, "set-symbol-global", 2) \
     X(OS_RANDOM_BYTES, "os-random-bytes", 3) \
     X(OS_ENVIRON, "os-environ", 0) \
-    X(OS_UNIX_TIME_MICROSECONDS, "os-unix-time-microseconds", 0)
+    X(OS_UNIX_TIME_MICROSECONDS, "os-unix-time-microseconds", 0) \
+    X(EXCHANGE_STACK, "exchange-stack", 2) \
+    X(RELEASE_STACK, "release-stack", 1)
+
+/* What EXCHANGE-STACK returns when it makes no exchange. */
+/* There is no memory for new stacks. */
+#define MISER_EXCHANGE_NO_MEMORY (-1)
+/* The thread is inside a foreign callback. */
+#define MISER_EXCHANGE_IN_CALLBACK (-2)
+/* The cell holds neither a function nor suspended stacks. */
+#define MISER_EXCHANGE_NO_STACKS (-3)
+/* The cell holds another thread's own stacks. */
+#define MISER_EXCHANGE_OTHER_THREAD (-4)
+/* The stacks are running, or the cell changed meanwhile. */
+#define MISER_EXCHANGE_BUSY (-5)
 
 /* Image roots. */
 /* The symbol NIL. */

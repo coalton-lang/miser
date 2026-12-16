@@ -119,6 +119,7 @@ void vm_init(void)
 
 void vm_free(void)
 {
+    fibers_free();
     image_unload();
     heap_free();
     threads_free();
@@ -140,16 +141,14 @@ _Noreturn void vm_fatal(const char *message)
  * back after a collection. */
 
 #define STACK_STEP ((size_t)64 * 1024)
-#define REGISTER_RESERVE ((size_t)64 * 1024)
 #define SMALL_STACK ((size_t)16 * 1024 * 1024)
-#define SMALL_RESERVE ((size_t)16 * 1024)
 
 static void stack_update(struct stack *s)
 {
     s->fast = s->committed < s->limit ? s->committed : s->limit;
 }
 
-static int stack_init(struct stack *s, size_t bytes, size_t reserve)
+int stack_init(struct stack *s, size_t bytes, size_t reserve)
 {
     size_t page = os_page_size();
     size_t total = (bytes + reserve + page - 1) / page * page;
@@ -166,7 +165,7 @@ static int stack_init(struct stack *s, size_t bytes, size_t reserve)
     return 0;
 }
 
-static void stack_free(struct stack *s)
+void stack_free(struct stack *s)
 {
     if (s->base) {
         os_release(s->base, (size_t)(s->end - s->base) * WORD_BYTES);
@@ -301,6 +300,7 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
         thread_release(th);
         return -1;
     }
+    th->stack_bytes = stack_bytes;
     th->sp = th->regs.base;
     th->bsp = th->binds.base;
     th->csp = th->ctl.base;
@@ -348,6 +348,7 @@ void thread_free(struct thread *th)
 
 void thread_release(struct thread *th)
 {
+    fiber_thread_exit(th);
     if (th->tls) {
         os_release(th->tls, MISER_TLS_INDEX_LIMIT * WORD_BYTES);
         th->tls = 0;
@@ -592,6 +593,14 @@ static value *undefined_template(void)
     value f = vm.roots[MISER_ROOT_UNDEFINED_FUNCTION];
 
     return is_function(f) ? template_of(f) : 0;
+}
+
+value defined_callable(value f)
+{
+    value name = vm.nil;
+    value callee = callable(f, &name);
+
+    return callee && template_of(callee) != undefined_template() ? callee : 0;
 }
 
 /* Multiply two fixnums; return 0 if the product is not a fixnum. */
@@ -1053,8 +1062,9 @@ static inline unsigned indexed_widetag(value v, value index)
  * keep the pair in a vector and repack it on every trip to dispatch. */
 static int run(struct thread *th, value fn)
 {
-    value *const base = th->regs.base;
-    value *const ctl_base = th->ctl.base;
+    /* EXCHANGE-STACK changes the thread's stacks, and with them these. */
+    value *base = th->regs.base;
+    value *ctl_base = th->ctl.base;
     value *const undefined = undefined_template();
     const value nil = vm.nil;
     const value t = vm.t;
@@ -1380,6 +1390,10 @@ static int run(struct thread *th, value fn)
         case MISER_OP_RETURN_MV:
             f = fp[MISER_FRAME_CALLER_FUNCTION];
             if (f == nil) {
+                /* A callback returns to C from a base frame above this one. */
+                if (th->fiber && !th->fiber->main && fp == base + MISER_FRAME_HEADER_WORDS) {
+                    vm_fatal("the function of a fiber returned");
+                }
                 th->sp = fp - MISER_FRAME_HEADER_WORDS;
                 SAVE();
                 return VM_RETURNED;
@@ -1945,6 +1959,23 @@ static int run(struct thread *th, value fn)
             status = prim_call(th, prim, fp + first, &b);
             if (status == PRIM_EXIT) {
                 return th->exit_code;
+            }
+            if (status == PRIM_SWITCH) {
+                /* Another fiber's stacks and registers: a suspended one
+                 * continues after its own EXCHANGE-STACK, with the value
+                 * given to it, and a new one starts its function, whose pc
+                 * is its first instruction, with that value as its argument. */
+                base = th->regs.base;
+                ctl_base = th->ctl.base;
+                acc = th->acc;
+                fn = th->fn;
+                fp = th->fp;
+                tp = template_of(fn);
+                k = template_constants(tp);
+                code = template_code(tp);
+                pc = th->pc;
+                nargs = th->nargs;
+                continue;
             }
             if (status != PRIM_OK) {
                 trapno = status;

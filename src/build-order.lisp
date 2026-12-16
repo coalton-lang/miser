@@ -158,9 +158,10 @@ expander needed by the rest of the build.
 
 The public packages of src/ext/ in the base world, MISER-EXT, MISER-DEBUG,
 MISER-SYS, MISER-MOP, and MISER-EXE, come first, so that they own the symbols they
-export; the files that define those symbols import them. MISER-GRAY and
-MISER-THREAD are compiled into on-demand modules (modules/miser-gray.tape and
-modules/miser-thread.tape). The host loads the base public packages too, since
+export; the files that define those symbols import them. MISER-GRAY,
+MISER-THREAD, and MISER-FIBER are compiled into on-demand modules
+(modules/miser-gray.tape, modules/miser-thread.tape, and
+modules/miser-fiber.tape). The host loads the base public packages too, since
 files that it loads, such as the reader, import from them. The
 reader and the compiler are both loaded into the host, where they make
 up the cross-compiler, and cross-compiled, so that Miser can read, evaluate,
