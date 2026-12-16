@@ -7,6 +7,7 @@
    #:opcode-encoding
    #:opcode-name
    #:opcode-operands
+   #:+short-store-base+
    #:wide-form
    #:operand-size
    #:operand-signed-p
@@ -134,6 +135,9 @@ operand kind, its size in bytes, and the least and greatest values it holds."
 (defun opcode-name (number)
   "Return the name of the opcode NUMBER, or NIL."
   (and (< number (length *opcode-table*)) (first (svref *opcode-table* number))))
+
+(defconstant +short-store-base+ #.(layout:opcode 'layout::sta-0)
+  "The opcode of the first of the sixteen one-byte register stores.")
 
 (defun opcode-operands (name)
   "Return the operand kinds of the opcode NAME."

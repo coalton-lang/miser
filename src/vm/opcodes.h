@@ -3,7 +3,7 @@
 #ifndef MISER_OPCODES_H
 #define MISER_OPCODES_H
 
-/* Operand letters: r register, R wide register, k constant, K wide constant, n count, N wide count, i signed byte, j 16-bit jump, J 32-bit jump, c type class, w widetag, p primitive. */
+/* Operand letters: r register, R wide register, d packed register pair, k constant, K wide constant, n count, N wide count, i signed byte, j 16-bit jump, J 32-bit jump, c type class, w widetag, p primitive. */
 /* Do nothing. */
 #define MISER_OP_NOP 0
 /* acc := register. */
@@ -276,7 +276,43 @@
 #define MISER_OP_STORE_JUMP 134
 /* Like ENTRY, but store the original argument list just after the parameter registers. */
 #define MISER_OP_DEBUG_ENTRY 135
-#define MISER_OP_COUNT 136
+/* MOVE between two of the first sixteen registers. */
+#define MISER_OP_MOVE4 136
+/* STLD with two of the first sixteen registers. */
+#define MISER_OP_STLD4 137
+/* Register 0 := acc. */
+#define MISER_OP_STA_0 138
+/* Register 1 := acc. */
+#define MISER_OP_STA_1 139
+/* Register 2 := acc. */
+#define MISER_OP_STA_2 140
+/* Register 3 := acc. */
+#define MISER_OP_STA_3 141
+/* Register 4 := acc. */
+#define MISER_OP_STA_4 142
+/* Register 5 := acc. */
+#define MISER_OP_STA_5 143
+/* Register 6 := acc. */
+#define MISER_OP_STA_6 144
+/* Register 7 := acc. */
+#define MISER_OP_STA_7 145
+/* Register 8 := acc. */
+#define MISER_OP_STA_8 146
+/* Register 9 := acc. */
+#define MISER_OP_STA_9 147
+/* Register 10 := acc. */
+#define MISER_OP_STA_10 148
+/* Register 11 := acc. */
+#define MISER_OP_STA_11 149
+/* Register 12 := acc. */
+#define MISER_OP_STA_12 150
+/* Register 13 := acc. */
+#define MISER_OP_STA_13 151
+/* Register 14 := acc. */
+#define MISER_OP_STA_14 152
+/* Register 15 := acc. */
+#define MISER_OP_STA_15 153
+#define MISER_OP_COUNT 154
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -415,6 +451,24 @@
     X(LD_ADD, 132, "rr", 3) \
     X(LD_AREF1, 133, "rr", 3) \
     X(STORE_JUMP, 134, "rj", 4) \
-    X(DEBUG_ENTRY, 135, "k", 2)
+    X(DEBUG_ENTRY, 135, "k", 2) \
+    X(MOVE4, 136, "d", 2) \
+    X(STLD4, 137, "d", 2) \
+    X(STA_0, 138, "", 1) \
+    X(STA_1, 139, "", 1) \
+    X(STA_2, 140, "", 1) \
+    X(STA_3, 141, "", 1) \
+    X(STA_4, 142, "", 1) \
+    X(STA_5, 143, "", 1) \
+    X(STA_6, 144, "", 1) \
+    X(STA_7, 145, "", 1) \
+    X(STA_8, 146, "", 1) \
+    X(STA_9, 147, "", 1) \
+    X(STA_10, 148, "", 1) \
+    X(STA_11, 149, "", 1) \
+    X(STA_12, 150, "", 1) \
+    X(STA_13, 151, "", 1) \
+    X(STA_14, 152, "", 1) \
+    X(STA_15, 153, "", 1)
 
 #endif
