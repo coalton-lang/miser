@@ -23,6 +23,7 @@ license, comes with no warranty, and lives at
 | `@MISER@` | Miser: the REPL, the compiler, and the runtime, with its world inside. It is the only file you need. |
 | `modules/asdf.tape` | ASDF 3.3.7, ported to Miser and compiled. |
 | `modules/miser-socket.tape` | Miser's networking library (`MISER-SOCKET`), loaded with `(require :miser-socket)`. |
+| `modules/miser-prof.tape` | Statistical profiler. `(require "miser-prof")` also loads `miser-thread`. |
 | `@VMFILE@` | The bare virtual machine, which runs the world that its command line names. |
 | `toolkit/cl.mir` | The world inside `@MISER@`, as a file of its own. |
 | `LICENSE` | Miser's license, MIT. |
@@ -83,9 +84,8 @@ which needs glibc 2.17 or later.
 @end
 ## Modules
 
-ASDF, Gray streams (`MISER-GRAY`), native threads (`MISER-THREAD`), FFI
-(`MISER-FFI`), and networking (`MISER-SOCKET`) ship as on-demand modules in
-`modules/`, next to `@MISER@`, so keep the two together if you move them:
+Keep `modules/` next to `@MISER@` if you move it. Load the modules
+you need with `require`:
 
 ```lisp
 (require "asdf")
@@ -95,6 +95,7 @@ ASDF, Gray streams (`MISER-GRAY`), native threads (`MISER-THREAD`), FFI
 (require "miser-thread")
 (require "miser-ffi")
 (require "miser-socket")
+(require "miser-prof")
 ```
 
 ## The toolkit
@@ -106,7 +107,8 @@ use `@VM@ app.mir`.
 The bare VM has no `modules/` directory next to it. To load a module from
 the `miser` directory, use `(load "modules/asdf.tape")` (or
 `miser-gray.tape`, `miser-thread.tape`, `miser-ffi.tape`,
-`miser-socket.tape`).
+`miser-socket.tape`). To use the profiler, load `modules/miser-thread.tape`
+before `modules/miser-prof.tape`.
 @if macos
 
 ## Running an unsigned download

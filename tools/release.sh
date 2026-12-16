@@ -10,7 +10,7 @@
 #       build/libraries/miser-asdf/asdf.lisp (from sbcl --script
 #       tools/libraries.lisp asdf), make build/miser-PLATFORM-ASSET-VERSION.zip
 #       of the directory miser/: the miser executable, README.md, LICENSE,
-#       modules/asdf.tape, which that miser compiles, with modules/asdf-LICENSE,
+#       the on-demand modules, including ASDF and its license,
 #       and toolkit/, which holds the bare VM and the world as cl.mir. PLATFORM is linux-x86_64,
 #       linux-arm64, whose VM is linked against glibc, linux-x86_64-musl,
 #       linux-arm64-musl, whose VM is linked statically against musl,
@@ -198,6 +198,12 @@ package() {
         cat build/package/thread.log >&2
         die "cannot compile MISER-THREAD"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-prof.tape" \
+           modules/miser-prof.lisp > build/package/prof.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-prof.tape" ]; then
+        cat build/package/prof.log >&2
+        die "cannot compile MISER-PROF"
+    fi
     if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-ffi.tape" \
            src/ext/miser-ffi.lisp src/ext/ffi.lisp \
            > build/package/ffi.log 2>&1 \
@@ -239,7 +245,7 @@ check() {
     rm -rf build/check
     mkdir -p build/check
     miser=build/check/miser
-    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape modules/miser-ffi.tape modules/miser-gray.tape modules/miser-socket.tape modules/miser-thread.tape toolkit/cl.mir toolkit/miser-vm$exe "
+    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape modules/miser-ffi.tape modules/miser-gray.tape modules/miser-prof.tape modules/miser-socket.tape modules/miser-thread.tape toolkit/cl.mir toolkit/miser-vm$exe "
     entries=$(zip_entries "$zip")
     case "$entries" in
         *\\*) die "$zip separates names with backslashes: $entries" ;;
@@ -264,6 +270,8 @@ check() {
 
     got=$(cd build/check && output ./miser/miser$exe -e '(princ (+ 5 6))')
     expect "$got" 11
+
+    "./$miser/miser$exe" tests/profiler.lisp
 
     # (require "asdf") loads modules/asdf.tape, next to the executable, and
     # ASDF builds and loads a system.
