@@ -1224,6 +1224,19 @@ the value in acc."
       (%emit op object index)
       (%single-value-done context))))
 
+(defun %gen-indexed-word (op variable-index)
+  "Use OBJECT-REF or OBJECT-SET when the word index fits in the instruction.
+Otherwise generate the indexed operation with VARIABLE-INDEX."
+  (lambda (arguments context)
+    (let ((index (second arguments)))
+      (cond ((and (constant-node-p index) (typep (constant-node-value index) '(integer 1 255)))
+             (let ((object (%register-of (first arguments))))
+               (when (eq op ':object-set)
+                 (%gen (third arguments) ':value))
+               (%emit op object (constant-node-value index))
+               (%single-value-done context)))
+            (t (funcall variable-index arguments context))))))
+
 (defparameter *primitives*
   (list (list 'car 1 (%gen-unary ':car)) (list 'cdr 1 (%gen-unary ':cdr))
         (list 'first 1 (%gen-unary ':car)) (list 'rest 1 (%gen-unary ':cdr))
@@ -1278,8 +1291,8 @@ the value in acc."
         (list 'prim:%byte-set 3 (%gen-ternary ':byte-set))
         (list 'prim:%byte-length 1 (%gen-unary ':byte-length))
         (list 'prim:%set-svref 3 (%gen-ternary ':set-svref))
-        (list 'prim:%object-ref-x 2 (%gen-binary ':object-ref-x))
-        (list 'prim:%object-set-x 3 (%gen-ternary ':object-set-x))
+        (list 'prim:%object-ref-x 2 (%gen-indexed-word ':object-ref (%gen-binary ':object-ref-x)))
+        (list 'prim:%object-set-x 3 (%gen-indexed-word ':object-set (%gen-ternary ':object-set-x)))
         (list 'prim:%unbound-marker 0 '%gen-unbound-marker)
         (list 'prim:%aref1 2 (%gen-binary ':aref1)) (list 'aref 2 (%gen-binary ':aref1))
         (list 'prim:%set-aref1 3 (%gen-ternary ':set-aref1))
