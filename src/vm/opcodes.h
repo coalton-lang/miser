@@ -254,7 +254,27 @@
 #define MISER_OP_STRUCT_SET_W 123
 /* Wide STRUCT-TYPEP. */
 #define MISER_OP_STRUCT_TYPEP_W 124
-#define MISER_OP_COUNT 125
+/* LDA then CAR. */
+#define MISER_OP_LD_CAR 125
+/* LDA then CDR. */
+#define MISER_OP_LD_CDR 126
+/* LDA then RETURN. */
+#define MISER_OP_LD_RETURN 127
+/* LDA then TYPEP-CLASS. */
+#define MISER_OP_LD_TYPE 128
+/* LDA then LESS. */
+#define MISER_OP_LD_LESS 129
+/* LDA then LESS-EQ. */
+#define MISER_OP_LD_LESS_EQ 130
+/* LDA then ADD-FIXNUM. */
+#define MISER_OP_LD_ADDI 131
+/* LDA then ADD. */
+#define MISER_OP_LD_ADD 132
+/* LDA of the index then AREF1 of the vector. */
+#define MISER_OP_LD_AREF1 133
+/* STA then JUMP, polling on a back edge. */
+#define MISER_OP_STORE_JUMP 134
+#define MISER_OP_COUNT 135
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -382,6 +402,16 @@
     X(BIND_W, 121, "K", 3) \
     X(STRUCT_REF_W, 122, "Kn", 4) \
     X(STRUCT_SET_W, 123, "RKn", 6) \
-    X(STRUCT_TYPEP_W, 124, "K", 3)
+    X(STRUCT_TYPEP_W, 124, "K", 3) \
+    X(LD_CAR, 125, "r", 2) \
+    X(LD_CDR, 126, "r", 2) \
+    X(LD_RETURN, 127, "r", 2) \
+    X(LD_TYPE, 128, "rc", 3) \
+    X(LD_LESS, 129, "rr", 3) \
+    X(LD_LESS_EQ, 130, "rr", 3) \
+    X(LD_ADDI, 131, "ri", 3) \
+    X(LD_ADD, 132, "rr", 3) \
+    X(LD_AREF1, 133, "rr", 3) \
+    X(STORE_JUMP, 134, "rj", 4)
 
 #endif

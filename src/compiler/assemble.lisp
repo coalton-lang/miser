@@ -86,6 +86,8 @@ code that continues after the instruction jumps over."
          (index (%jump-operand-index op)))
     (cond ((or (not long) (null index)) (list instruction))
           ((eq op ':jump) (list (cons ':jump-w (rest instruction))))
+          ((eq op ':store-jump)
+           (list (list ':sta (second instruction)) (list ':jump-w (third instruction))))
           ((assoc op *inverse-jumps*)
            (list (append (list (cdr (assoc op *inverse-jumps*))) (butlast (rest instruction))
                          (list label))
@@ -277,12 +279,13 @@ of INSTRUCTIONS, whose labels are numbers."
 
 (defun %useless-p (instruction previous following)
   "True if INSTRUCTION, after the instruction PREVIOUS and before the instructions
-FOLLOWING, does nothing: a store of acc in the register it was just loaded
-from, a load of the register it was just stored in, a load of acc that the
+FOLLOWING, does nothing: a store of acc in a register already holding it,
+a load of the register it was just stored in, a load of acc that the
 next instruction replaces, or a jump to the label that follows it."
   (let ((op (first instruction)))
     (case op
-      ((:sta) (%register-instruction-p previous ':lda (second instruction)))
+      ((:sta) (or (%register-instruction-p previous ':lda (second instruction))
+                  (%register-instruction-p previous ':sta (second instruction))))
       ((:jump) (%falls-to-p following (second instruction)))
       (otherwise
        (and (%load-p op)
@@ -328,40 +331,49 @@ before it is dead."
        (member (first instruction)
                '(:lda :lda-nil :lda-t :lda-fixnum :lda-const :lda-closed :lda-special
                  :lda-function :call :call-global :tail-call :tail-call-global :apply
-                 :tail-apply))))
+                 :tail-apply :lda-w :lda-const-w :lda-closed-w :lda-special-w
+                 :lda-function-w :call-w :call-global-w :tail-call-w :tail-call-global-w
+                 :apply-w :tail-apply-w))))
 
-(defun %narrow-registers-p (&rest registers)
-  (every (lambda (register) (and (integerp register) (< register 256))) registers))
+(defun %fused-op (first second following)
+  "The opcode for two adjacent narrow instructions, in operand order.
+MOVE, unlike LDA followed by STA, leaves the old accumulator intact."
+  (case first
+    ((:lda)
+     (case second
+       ((:sta) (and (%acc-replaced-p (%next-instruction following)) ':move))
+       ((:car) ':ld-car)
+       ((:cdr) ':ld-cdr)
+       ((:return) ':ld-return)
+       ((:typep-class) ':ld-type)
+       ((:less) ':ld-less)
+       ((:less-eq) ':ld-less-eq)
+       ((:add-fixnum) ':ld-addi)
+       ((:add) ':ld-add)
+       ((:aref1) ':ld-aref1)))
+    ((:sta)
+     (case second
+       ((:lda) ':stld)
+       ((:jump) ':store-jump)))))
 
 (defun %fuse (instructions)
-  "Return INSTRUCTIONS with common pairs fused: LDA X, STA Y becomes MOVE X Y when
-the next instruction replaces acc, and STA X, LDA Y becomes STLD X Y. A label
-between the two instructions of a pair, which a jump could enter, keeps them
-apart."
+  "Fuse after operand widening and before jump relaxation. A label that
+could let control enter a pair in the middle keeps the instructions apart."
   (let ((result '()))
     (do ((tail instructions (rest tail)))
         ((null tail) (nreverse result))
-      (let ((first (first tail))
-            (second (second tail)))
-        (cond ((and second
-                    (%register-instruction-p first ':lda (second first))
-                    (%register-instruction-p second ':sta (second second))
-                    (%narrow-registers-p (second first) (second second))
-                    (%acc-replaced-p (%next-instruction (cddr tail))))
-               (push (list ':move (second first) (second second)) result)
-               (setq tail (rest tail)))
-              ((and second
-                    (%register-instruction-p first ':sta (second first))
-                    (%register-instruction-p second ':lda (second second))
-                    (%narrow-registers-p (second first) (second second)))
-               (push (list ':stld (second first) (second second)) result)
+      (let* ((first (first tail))
+             (second (second tail))
+             (op (%fused-op (first first) (first second) (cddr tail))))
+        (cond (op
+               (push (list* op (second first) (rest second)) result)
                (setq tail (rest tail)))
               (t (push first result)))))))
 
 (defun assemble (template instructions frame-size constants)
   "Fill in TEMPLATE with the bytecode of INSTRUCTIONS, a list with frame
 registers, its FRAME-SIZE, and its CONSTANTS, a vector. Return TEMPLATE."
-  (let* ((instructions (%fuse (%peephole instructions)))
+  (let* ((instructions (%peephole instructions))
          (order (%constant-order instructions (length constants)))
          (prepared (mapcar (lambda (instruction)
                              (cond ((eq (first instruction) ':label) instruction)
@@ -370,7 +382,7 @@ registers, its FRAME-SIZE, and its CONSTANTS, a vector. Return TEMPLATE."
          (final (make-array (length constants))))
     (dotimes (index (length constants))
       (setf (aref final (aref order index)) (aref constants index)))
-    (multiple-value-bind (expanded size labels) (%relax prepared)
+    (multiple-value-bind (expanded size labels) (%relax (%fuse prepared))
       (setf (template-frame-size template) frame-size
             (template-constants template) final
             (template-bytecode template) (%encode expanded labels size)))

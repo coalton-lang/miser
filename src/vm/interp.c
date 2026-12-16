@@ -1122,6 +1122,9 @@ static int run(struct thread *th)
             pc += 2;
             continue;
 
+        case MISER_OP_STORE_JUMP:
+            fp[*pc++] = acc;
+            /* fall through */
         case MISER_OP_JUMP: {
             int offset = S16(0);
 
@@ -1230,6 +1233,9 @@ static int run(struct thread *th)
             tail = op == MISER_OP_TAIL_CALL_GLOBAL_W;
             goto call;
 
+        case MISER_OP_LD_RETURN:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_RETURN:
             th->mv_count = 1;
             /* fall through */
@@ -1505,6 +1511,9 @@ static int run(struct thread *th)
             }
             goto unwind;
 
+        case MISER_OP_LD_CAR:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_CAR:
             if (is_cons(acc)) {
                 acc = word_load(&obj(acc)[0]);
@@ -1512,6 +1521,9 @@ static int run(struct thread *th)
                 TYPE_ERROR(acc, MISER_CLASS_LIST);
             }
             continue;
+        case MISER_OP_LD_CDR:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_CDR:
             if (is_cons(acc)) {
                 acc = word_load(&obj(acc)[1]);
@@ -1551,6 +1563,9 @@ static int run(struct thread *th)
             acc = acc == nil ? t : nil;
             continue;
 
+        case MISER_OP_LD_ADD:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_ADD:
             a = fp[pc[0]];
             b = acc;
@@ -1608,6 +1623,9 @@ static int run(struct thread *th)
             }
             SINGLE_ARITHMETIC(*)
             TRAP2(MISER_TRAP_GENERIC_MUL, a, b);
+        case MISER_OP_LD_ADDI:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_ADD_FIXNUM:
             a = acc;
             b = make_fixnum(S8(0));
@@ -1621,10 +1639,16 @@ static int run(struct thread *th)
                 }
             }
             TRAP2(MISER_TRAP_GENERIC_ADD, a, b);
+        case MISER_OP_LD_LESS:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_LESS:
             COMPARE(<, MISER_TRAP_GENERIC_LESS);
         case MISER_OP_GREATER:
             COMPARE(>, MISER_TRAP_GENERIC_GREATER);
+        case MISER_OP_LD_LESS_EQ:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_LESS_EQ:
             COMPARE(<=, MISER_TRAP_GENERIC_LESS_EQ);
         case MISER_OP_GREATER_EQ:
@@ -1663,6 +1687,9 @@ static int run(struct thread *th)
             acc = make_fixnum((int64_t)header_info(obj(acc)[0]));
             continue;
         }
+        case MISER_OP_LD_TYPE:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_TYPEP_CLASS:
             acc = typep_class(acc, pc[0]) ? t : nil;
             pc += 1;
@@ -1824,6 +1851,9 @@ static int run(struct thread *th)
             acc = make_fixnum((int64_t)length);
             continue;
         }
+        case MISER_OP_LD_AREF1:
+            acc = fp[*pc++];
+            /* fall through */
         case MISER_OP_AREF1:
             f = fp[pc[0]];
             pc += 1;

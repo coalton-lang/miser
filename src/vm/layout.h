@@ -594,21 +594,21 @@
 #define MISER_TRAP_FLOATING_POINT_OVERFLOW 12
 /* A float operation was invalid. */
 #define MISER_TRAP_FLOATING_POINT_INVALID_OPERATION 13
-/* ADD or ADD-FIXNUM on operands that are not both fixnums or flonums. */
+/* Slow path for ADD and ADD-FIXNUM. */
 #define MISER_TRAP_GENERIC_ADD 14
-/* SUB on operands that are not both fixnums or flonums. */
+/* Slow path for SUB. */
 #define MISER_TRAP_GENERIC_SUB 15
-/* MUL on operands that are not both fixnums or flonums. */
+/* Slow path for MUL. */
 #define MISER_TRAP_GENERIC_MUL 16
-/* LESS on operands that are not both fixnums or flonums. */
+/* Slow path for LESS. */
 #define MISER_TRAP_GENERIC_LESS 17
-/* GREATER on operands that are not both fixnums or flonums. */
+/* Slow path for GREATER. */
 #define MISER_TRAP_GENERIC_GREATER 18
-/* LESS-EQ on operands that are not both fixnums or flonums. */
+/* Slow path for LESS-EQ. */
 #define MISER_TRAP_GENERIC_LESS_EQ 19
-/* GREATER-EQ on operands that are not both fixnums or flonums. */
+/* Slow path for GREATER-EQ. */
 #define MISER_TRAP_GENERIC_GREATER_EQ 20
-/* NUM-EQ on operands that are not both fixnums or flonums. */
+/* Slow path for NUM-EQ. */
 #define MISER_TRAP_GENERIC_NUM_EQ 21
 /* An interrupt is pending at a safepoint. CTRL-C is T if Ctrl-C was among its causes, and NIL if only INTERRUPT-THREAD was. */
 #define MISER_TRAP_INTERRUPT 22

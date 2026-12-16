@@ -133,8 +133,8 @@ and the templates in it."
 (deftest generated-code
   (let ((template (%compile "(lambda (n) (if (<= n 1) 1 (* n (fact (- n 1)))))")))
     (check (equal (mapcar 'second (%instructions template))
-                  '(:entry-exact :lda-fixnum :less-eq :jump-if-nil :lda-fixnum :return :lda
-                    :add-fixnum :sta :call-global :mul :return))
+                  '(:entry-exact :lda-fixnum :less-eq :jump-if-nil :lda-fixnum :return
+                    :ld-addi :sta :call-global :mul :return))
            "factorial: ~S" (%instructions template)))
   (let* ((template (%compile "(lambda (a &optional (b 1) (c (g))) (list a b c))"))
          (descriptor (aref (assemble:template-constants template)
@@ -167,14 +167,14 @@ and the templates in it."
          "a block reached only locally through a catch needs no exit point")
   (check (not (member ':jump (%opcodes (%compile "(lambda (x) (when x (f)) (g))"))))
          "a jump to the next instruction")
-  (check (not (member ':add-fixnum (%opcodes (%compile "(lambda (x) (- x 0))"))))
+  (check (not (intersection '(:add-fixnum :ld-addi) (%opcodes (%compile "(lambda (x) (- x 0))"))))
          "(- x 0) is compiled as an addition, which loses the sign of -0.0")
   (check (equal (%opcodes (%compile "(lambda (a b) (/= a b))"))
                 '(:entry-exact :lda :num-eq :not :return))
          "/= of two numbers is not open-coded")
   (check (equal (%opcodes (%compile "(lambda (a b c) (<= a b c))"))
-                '(:entry-exact :lda :less-eq :jump-if-nil :lda :less-eq :jump
-                  :lda :less-eq :lda-nil :return))
+                '(:entry-exact :ld-less-eq :jump-if-nil :ld-less-eq :jump
+                  :ld-less-eq :lda-nil :return))
          "<= of three numbers is not open-coded, or a failed pair skips checking A")
   (check (equal (%opcodes (%compile "(lambda (x) (plusp x))"))
                 '(:entry-exact :lda-fixnum :greater :return))
@@ -209,8 +209,10 @@ and the templates in it."
                 '(:entry-exact :lda :char-code :stld :char-code :greater :return))
          "CHAR< of two characters is not open-coded")
   (let ((opcodes (%opcodes (%compile "(lambda (v i x) (setf (aref v i) (aref v x)))"))))
-    (check (and (subsetp '(:aref1 :set-aref1) opcodes) (not (member ':call-global opcodes)))
+    (check (and (subsetp '(:ld-aref1 :set-aref1) opcodes) (not (member ':call-global opcodes)))
            "AREF of a vector and its SETF are not open-coded: ~S" opcodes))
+  (check (member ':car (%opcodes (%compile "(lambda (a b p) (car (if p a b)))")))
+         "a load was fused through a branch target")
   (check (member ':call-global (%opcodes (%compile "(lambda (a i j) (setf (aref a i j) (aref a j i)))")))
          "AREF with two subscripts is open-coded"))
 
@@ -267,10 +269,14 @@ or makes a closure."
                                      (loop :for i :below 300 :collect i)))))
     (check (> (assemble:template-frame-size template) 256) "300 live variables")
     (check (member ':sta-w (%opcodes template)) "no wide STA"))
-  (let ((template (%compile (%source "(lambda (x) (if x (progn ~{(g ~D)~^ ~}) (h)))"
+  (let ((template (%compile (%source "(lambda (x)
+                                       (tagbody top
+                                         (when x ~{(g ~D)~^ ~} (setq x (h)) (go top))))"
                                      (loop :for i :below 6000 :collect i)))))
     (check (> (length (assemble:template-bytecode template)) 32768) "a long function")
-    (check (member ':jump-w (%opcodes template)) "no 32-bit jump"))
+    (let ((ops (%opcodes template)))
+      (check (member ':jump-w ops) "no 32-bit jump")
+      (check (search '(:sta :jump-w) ops) "a distant STORE-JUMP was not split")))
   (check (member ':make-closure-w
                  (%opcodes (%compile (%source "(lambda () (let (~{(a~D ~:*~D)~^ ~}) (lambda () (list ~{a~D~^ ~}))))"
                                               (loop :for i :below 300 :collect i)
@@ -323,10 +329,10 @@ it call."
            "a binding and an assignment are checked")
     (check (zerop (count-op ':check-class "(lambda (x) (declare (optimize (safety 0)) (fixnum x)) x)"))
            "safety 0 trusts declarations")
-    (check (zerop (count-op ':car "(lambda (x) (declare (notinline car)) (car x))"))
-           "NOTINLINE prevents open-coding")
-    (check (zerop (count-op ':car "(lambda (x) (declare (notinline car)) (funcall 'car x))"))
-           "NOTINLINE prevents open-coding of (funcall 'name ...)"))
+    (dolist (source '("(lambda (x) (declare (notinline car)) (car x))"
+                      "(lambda (x) (declare (notinline car)) (funcall 'car x))"))
+      (check (not (intersection '(:car :ld-car) (%opcodes (%compile source))))
+             "NOTINLINE failed to prevent open-coding in ~A" source)))
   (check (member 'typep (%called (%compile "(lambda (x) (g (the (array t (*)) x)))")))
          "a type without an open-coded test is checked with TYPEP")
   (check (not (member 'typep (%called (%compile "(lambda (x) (g (the (integer 0 9) x)))"))))
