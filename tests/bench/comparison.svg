@@ -1,0 +1,647 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2080" height="1124" viewBox="0 0 2080 1124" font-family="DejaVu Sans, Arial, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">Time and resident memory across five Common Lisps</title>
+<desc id="desc">Four columns and three rows. Solid bars show idle RSS, pale bars peak RSS, and dots elapsed time on a shared logarithmic axis. Bold numbers mark each minimum. Startup is measured through the first REPL response. Medians of 3 samples, Linux x86-64 (WSL2). Miser e5dac25379e14041d75e0e36abe9e939bb62d603.</desc>
+<rect x="0.00" y="0.00" width="2080.00" height="1124" rx="0" fill="#eaf0f5"/>
+<text x="29.00" y="51.00" text-anchor="start" font-size="35" fill="#14283d" font-weight="700">Common Lisp: time and resident memory</text>
+<text x="30.00" y="85.00" text-anchor="start" font-size="19" fill="#496074" font-weight="400">Linux x86-64 (WSL2)    ·    Miser e5dac25    /    SBCL 2.6.0    /    CCL 1.14    /    CLISP 2.49.95+    /    ECL 24.5.10</text>
+<g transform="translate(27 109)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="#14283d"/>
+<text x="25.00" y="38.00" text-anchor="start" font-size="24" fill="white" font-weight="700">Legend</text>
+<rect x="25.00" y="61.00" width="443.00" height="22" rx="0" fill="#ffcbc1"/>
+<rect x="25.00" y="61.00" width="185.00" height="22" rx="0" fill="#ed6750"/>
+<circle cx="321.00" cy="72" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<circle cx="40.00" cy="119" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="71.00" y="125.00" text-anchor="start" font-size="19" fill="white" font-weight="700">Elapsed time</text>
+<text x="71.00" y="150.00" text-anchor="start" font-size="17" fill="#d9e4ef" font-weight="400">Top axis · logarithmic</text>
+<rect x="25.00" y="201.00" width="30.00" height="15" rx="0" fill="#ed6750"/>
+<text x="71.00" y="215.00" text-anchor="start" font-size="19" fill="white" font-weight="700">Idle memory after two full GCs</text>
+<rect x="25.00" y="236.00" width="30.00" height="15" rx="0" fill="#ffcbc1"/>
+<text x="71.00" y="250.00" text-anchor="start" font-size="19" fill="white" font-weight="700">Peak memory including load</text>
+<text x="71.00" y="278.00" text-anchor="start" font-size="17" fill="#d9e4ef" font-weight="400">Bottom axis · linear</text>
+</g>
+<g transform="translate(537 109)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Start REPL and Idle</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">10</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">20</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">30</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="idle-miser"><title>Miser: 4.68 MiB idle, 4.68 MiB peak, 0.00246319 seconds</title>
+<rect x="82.00" y="99.00" width="33.04" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="33.04" height="20" rx="0" fill="#d34e39"/>
+<circle cx="95.83" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">4.7</tspan> / <tspan font-weight="700">4.7</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">2 ms</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="idle-sbcl"><title>SBCL: 24.80 MiB idle, 24.80 MiB peak, 0.00559826 seconds</title>
+<rect x="82.00" y="137.00" width="175.26" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="175.26" height="20" rx="0" fill="#3077bc"/>
+<circle cx="108.43" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">24.8</tspan> / <tspan font-weight="400">24.8</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">6 ms</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="idle-ccl"><title>CCL: 21.75 MiB idle, 21.75 MiB peak, 0.160055 seconds</title>
+<rect x="82.00" y="175.00" width="153.70" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="153.70" height="20" rx="0" fill="#128570"/>
+<circle cx="159.88" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">21.8</tspan> / <tspan font-weight="400">21.8</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">160 ms</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<g id="idle-clisp"><title>CLISP: 9.67 MiB idle, 9.67 MiB peak, 0.0717581 seconds</title>
+<rect x="82.00" y="213.00" width="68.32" height="20" rx="0" fill="#efd9b6"/>
+<rect x="82.00" y="213.00" width="68.32" height="20" rx="0" fill="#ca8312"/>
+<circle cx="147.57" cy="223" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="228.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">9.7</tspan> / <tspan font-weight="400">9.7</tspan></text>
+<text x="478.00" y="228.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">72 ms</text>
+</g>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<g id="idle-ecl"><title>ECL: 12.45 MiB idle, 12.45 MiB peak, 0.113941 seconds</title>
+<rect x="82.00" y="251.00" width="87.97" height="20" rx="0" fill="#d8cce6"/>
+<rect x="82.00" y="251.00" width="87.97" height="20" rx="0" fill="#8259ae"/>
+<circle cx="154.67" cy="261" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="266.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">12.4</tspan> / <tspan font-weight="400">12.4</tspan></text>
+<text x="478.00" y="266.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">114 ms</text>
+</g>
+</g>
+<g transform="translate(1047 109)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Access log  /  CL-PPCRE</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">50</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">150</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="log-miser"><title>Miser: 10.10 MiB idle, 10.92 MiB peak, 1.28565 seconds</title>
+<rect x="82.00" y="99.00" width="15.43" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="14.28" height="20" rx="0" fill="#d34e39"/>
+<circle cx="191.86" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">10.1</tspan> / <tspan font-weight="700">10.9</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">1.29 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="log-sbcl"><title>SBCL: 34.42 MiB idle, 89.63 MiB peak, 0.0414433 seconds</title>
+<rect x="82.00" y="137.00" width="126.68" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="48.65" height="20" rx="0" fill="#3077bc"/>
+<circle cx="139.15" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">34.4</tspan> / <tspan font-weight="400">89.6</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">41 ms</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="log-ccl"><title>CCL: 33.61 MiB idle, 33.61 MiB peak, 0.198276 seconds</title>
+<rect x="82.00" y="175.00" width="47.50" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="47.50" height="20" rx="0" fill="#128570"/>
+<circle cx="163.17" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">33.6</tspan> / <tspan font-weight="400">33.6</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">198 ms</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<g id="log-clisp"><title>CLISP: 12.44 MiB idle, 14.99 MiB peak, 0.331185 seconds</title>
+<rect x="82.00" y="213.00" width="21.18" height="20" rx="0" fill="#efd9b6"/>
+<rect x="82.00" y="213.00" width="17.58" height="20" rx="0" fill="#ca8312"/>
+<circle cx="171.04" cy="223" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="228.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">12.4</tspan> / <tspan font-weight="400">15.0</tspan></text>
+<text x="478.00" y="228.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">331 ms</text>
+</g>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<g id="log-ecl"><title>ECL: 26.76 MiB idle, 26.76 MiB peak, 0.159369 seconds</title>
+<rect x="82.00" y="251.00" width="37.82" height="20" rx="0" fill="#d8cce6"/>
+<rect x="82.00" y="251.00" width="37.82" height="20" rx="0" fill="#8259ae"/>
+<circle cx="159.82" cy="261" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="266.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">26.8</tspan> / <tspan font-weight="400">26.8</tspan></text>
+<text x="478.00" y="266.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">159 ms</text>
+</g>
+</g>
+<g transform="translate(1557 109)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Compression  /  Gzip</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">50</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">150</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="compression-miser"><title>Miser: 10.24 MiB idle, 17.00 MiB peak, 6.36699 seconds</title>
+<rect x="82.00" y="99.00" width="24.03" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="14.47" height="20" rx="0" fill="#d34e39"/>
+<circle cx="216.41" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">10.2</tspan> / <tspan font-weight="700">17.0</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">6.37 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="compression-sbcl"><title>SBCL: 34.64 MiB idle, 89.10 MiB peak, 0.154699 seconds</title>
+<rect x="82.00" y="137.00" width="125.93" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="48.96" height="20" rx="0" fill="#3077bc"/>
+<circle cx="159.36" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">34.6</tspan> / <tspan font-weight="400">89.1</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">155 ms</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="compression-ccl"><title>CCL: 38.48 MiB idle, 38.48 MiB peak, 0.572343 seconds</title>
+<rect x="82.00" y="175.00" width="54.39" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="54.39" height="20" rx="0" fill="#128570"/>
+<circle cx="179.44" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">38.5</tspan> / <tspan font-weight="400">38.5</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">572 ms</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<g id="compression-clisp"><title>CLISP: 12.86 MiB idle, 18.97 MiB peak, 4.908 seconds</title>
+<rect x="82.00" y="213.00" width="26.81" height="20" rx="0" fill="#efd9b6"/>
+<rect x="82.00" y="213.00" width="18.17" height="20" rx="0" fill="#ca8312"/>
+<circle cx="212.41" cy="223" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="228.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">12.9</tspan> / <tspan font-weight="400">19.0</tspan></text>
+<text x="478.00" y="228.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">4.91 s</text>
+</g>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<g id="compression-ecl"><title>ECL: 39.88 MiB idle, 39.88 MiB peak, 2.21367 seconds</title>
+<rect x="82.00" y="251.00" width="56.36" height="20" rx="0" fill="#d8cce6"/>
+<rect x="82.00" y="251.00" width="56.36" height="20" rx="0" fill="#8259ae"/>
+<circle cx="200.19" cy="261" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="266.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">39.9</tspan> / <tspan font-weight="400">39.9</tspan></text>
+<text x="478.00" y="266.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">2.21 s</text>
+</g>
+</g>
+<g transform="translate(27 443)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Image filters  /  Imago</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">50</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">150</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="imago-miser"><title>Miser: 10.85 MiB idle, 18.50 MiB peak, 3.42489 seconds</title>
+<rect x="82.00" y="99.00" width="26.14" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="15.34" height="20" rx="0" fill="#d34e39"/>
+<circle cx="206.89" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">10.9</tspan> / <tspan font-weight="700">18.5</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">3.42 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="imago-sbcl"><title>SBCL: 34.82 MiB idle, 84.04 MiB peak, 0.030954 seconds</title>
+<rect x="82.00" y="137.00" width="118.77" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="49.21" height="20" rx="0" fill="#3077bc"/>
+<circle cx="134.67" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">34.8</tspan> / <tspan font-weight="400">84.0</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">31 ms</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="imago-ccl"><title>CCL: 36.34 MiB idle, 36.34 MiB peak, 0.0449334 seconds</title>
+<rect x="82.00" y="175.00" width="51.35" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="51.35" height="20" rx="0" fill="#128570"/>
+<circle cx="140.39" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">36.3</tspan> / <tspan font-weight="400">36.3</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">45 ms</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<g id="imago-clisp"><title>CLISP: 13.54 MiB idle, 19.32 MiB peak, 0.39431 seconds</title>
+<rect x="82.00" y="213.00" width="27.31" height="20" rx="0" fill="#efd9b6"/>
+<rect x="82.00" y="213.00" width="19.13" height="20" rx="0" fill="#ca8312"/>
+<circle cx="173.72" cy="223" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="228.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">13.5</tspan> / <tspan font-weight="400">19.3</tspan></text>
+<text x="478.00" y="228.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">394 ms</text>
+</g>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<g id="imago-ecl"><title>ECL: 31.34 MiB idle, 31.34 MiB peak, 0.227908 seconds</title>
+<rect x="82.00" y="251.00" width="44.29" height="20" rx="0" fill="#d8cce6"/>
+<rect x="82.00" y="251.00" width="44.29" height="20" rx="0" fill="#8259ae"/>
+<circle cx="165.31" cy="261" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="266.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">31.3</tspan> / <tspan font-weight="400">31.3</tspan></text>
+<text x="478.00" y="266.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">228 ms</text>
+</g>
+</g>
+<g transform="translate(537 443)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Audio  /  Bordeaux-FFT</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">50</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">150</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="fft-miser"><title>Miser: 10.64 MiB idle, 12.26 MiB peak, 4.63741 seconds</title>
+<rect x="82.00" y="99.00" width="17.33" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="15.04" height="20" rx="0" fill="#d34e39"/>
+<circle cx="211.54" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">10.6</tspan> / <tspan font-weight="700">12.3</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">4.64 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="fft-sbcl"><title>SBCL: 33.70 MiB idle, 84.03 MiB peak, 0.00242506 seconds</title>
+<rect x="82.00" y="137.00" width="118.76" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="47.62" height="20" rx="0" fill="#3077bc"/>
+<circle cx="95.59" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">33.7</tspan> / <tspan font-weight="400">84.0</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">2 ms</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="fft-ccl"><title>CCL: 33.43 MiB idle, 33.43 MiB peak, 0.0163786 seconds</title>
+<rect x="82.00" y="175.00" width="47.25" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="47.25" height="20" rx="0" fill="#128570"/>
+<circle cx="124.90" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">33.4</tspan> / <tspan font-weight="400">33.4</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">16 ms</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<g id="fft-clisp"><title>CLISP: 14.87 MiB idle, 20.87 MiB peak, 0.803539 seconds</title>
+<rect x="82.00" y="213.00" width="29.49" height="20" rx="0" fill="#efd9b6"/>
+<rect x="82.00" y="213.00" width="21.02" height="20" rx="0" fill="#ca8312"/>
+<circle cx="184.64" cy="223" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="228.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">14.9</tspan> / <tspan font-weight="400">20.9</tspan></text>
+<text x="478.00" y="228.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">804 ms</text>
+</g>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<g id="fft-ecl"><title>ECL: 26.07 MiB idle, 26.07 MiB peak, 0.109273 seconds</title>
+<rect x="82.00" y="251.00" width="36.85" height="20" rx="0" fill="#d8cce6"/>
+<rect x="82.00" y="251.00" width="36.85" height="20" rx="0" fill="#8259ae"/>
+<circle cx="154.03" cy="261" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="266.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">26.1</tspan> / <tspan font-weight="400">26.1</tspan></text>
+<text x="478.00" y="266.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">109 ms</text>
+</g>
+</g>
+<g transform="translate(1047 443)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Computable Reals</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">50</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">150</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="reals-miser"><title>Miser: 9.04 MiB idle, 10.57 MiB peak, 3.5617 seconds</title>
+<rect x="82.00" y="99.00" width="14.94" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="12.77" height="20" rx="0" fill="#d34e39"/>
+<circle cx="207.49" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">9.0</tspan> / <tspan font-weight="700">10.6</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">3.56 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="reals-sbcl"><title>SBCL: 32.84 MiB idle, 90.85 MiB peak, 1.57069 seconds</title>
+<rect x="82.00" y="137.00" width="128.40" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="46.41" height="20" rx="0" fill="#3077bc"/>
+<circle cx="194.93" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">32.8</tspan> / <tspan font-weight="400">90.9</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">1.57 s</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="reals-ccl"><title>CCL: 33.07 MiB idle, 33.07 MiB peak, 2.11845 seconds</title>
+<rect x="82.00" y="175.00" width="46.73" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="46.73" height="20" rx="0" fill="#128570"/>
+<circle cx="199.52" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">33.1</tspan> / <tspan font-weight="400">33.1</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">2.12 s</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<g id="reals-clisp"><title>CLISP: 11.90 MiB idle, 14.30 MiB peak, 8.86057 seconds</title>
+<rect x="82.00" y="213.00" width="20.21" height="20" rx="0" fill="#efd9b6"/>
+<rect x="82.00" y="213.00" width="16.82" height="20" rx="0" fill="#ca8312"/>
+<circle cx="221.48" cy="223" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="228.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">11.9</tspan> / <tspan font-weight="400">14.3</tspan></text>
+<text x="478.00" y="228.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">8.86 s</text>
+</g>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<g id="reals-ecl"><title>ECL: 30.98 MiB idle, 31.11 MiB peak, 0.867572 seconds</title>
+<rect x="82.00" y="251.00" width="43.97" height="20" rx="0" fill="#d8cce6"/>
+<rect x="82.00" y="251.00" width="43.79" height="20" rx="0" fill="#8259ae"/>
+<circle cx="185.82" cy="261" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="266.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">31.0</tspan> / <tspan font-weight="400">31.1</tspan></text>
+<text x="478.00" y="266.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">868 ms</text>
+</g>
+</g>
+<g transform="translate(1557 443)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Sudoku  /  Screamer</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">50</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">150</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="sudoku-miser"><title>Miser: 15.58 MiB idle, 52.05 MiB peak, 5.77089 seconds</title>
+<rect x="82.00" y="99.00" width="73.56" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="22.02" height="20" rx="0" fill="#d34e39"/>
+<circle cx="214.90" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">15.6</tspan> / <tspan font-weight="700">52.0</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">5.77 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="sudoku-sbcl"><title>SBCL: 36.41 MiB idle, 133.24 MiB peak, 0.518084 seconds</title>
+<rect x="82.00" y="137.00" width="188.31" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="51.46" height="20" rx="0" fill="#3077bc"/>
+<circle cx="177.91" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">36.4</tspan> / <tspan font-weight="400">133.2</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">518 ms</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="sudoku-ccl"><title>CCL: 66.57 MiB idle, 92.37 MiB peak, 1.52313 seconds</title>
+<rect x="82.00" y="175.00" width="130.55" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="94.08" height="20" rx="0" fill="#128570"/>
+<circle cx="194.46" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">66.6</tspan> / <tspan font-weight="400">92.4</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">1.52 s</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<g id="sudoku-clisp"><title>CLISP: 15.73 MiB idle, 92.57 MiB peak, 8.43663 seconds</title>
+<rect x="82.00" y="213.00" width="130.83" height="20" rx="0" fill="#efd9b6"/>
+<rect x="82.00" y="213.00" width="22.23" height="20" rx="0" fill="#ca8312"/>
+<circle cx="220.72" cy="223" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="228.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">15.7</tspan> / <tspan font-weight="400">92.6</tspan></text>
+<text x="478.00" y="228.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">8.44 s</text>
+</g>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<g id="sudoku-ecl"><title>ECL: 98.99 MiB idle, 98.99 MiB peak, 3.57625 seconds</title>
+<rect x="82.00" y="251.00" width="139.91" height="20" rx="0" fill="#d8cce6"/>
+<rect x="82.00" y="251.00" width="139.91" height="20" rx="0" fill="#8259ae"/>
+<circle cx="207.55" cy="261" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="266.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">99.0</tspan> / <tspan font-weight="400">99.0</tspan></text>
+<text x="478.00" y="266.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">3.58 s</text>
+</g>
+</g>
+<g transform="translate(27 777)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Lint Miser  /  Mallet</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">50</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">150</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="mallet-miser"><title>Miser: 47.59 MiB idle, 70.34 MiB peak, 97.5236 seconds</title>
+<rect x="82.00" y="99.00" width="99.41" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="67.26" height="20" rx="0" fill="#d34e39"/>
+<circle cx="258.28" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">47.6</tspan> / <tspan font-weight="700">70.3</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">97.5 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="mallet-sbcl"><title>SBCL: 57.61 MiB idle, 121.54 MiB peak, 6.20141 seconds</title>
+<rect x="82.00" y="137.00" width="171.78" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="81.42" height="20" rx="0" fill="#3077bc"/>
+<circle cx="216.00" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">57.6</tspan> / <tspan font-weight="400">121.5</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">6.20 s</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="mallet-ccl"><title>CCL: 84.83 MiB idle, 84.83 MiB peak, 19.7391 seconds</title>
+<rect x="82.00" y="175.00" width="119.90" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="119.90" height="20" rx="0" fill="#128570"/>
+<circle cx="233.77" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">84.8</tspan> / <tspan font-weight="400">84.8</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">19.7 s</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<rect x="82.00" y="212.00" width="212.00" height="22" rx="3" fill="#f0f3f6"/>
+<text x="188.00" y="228.00" text-anchor="middle" font-size="14.5" fill="#496074" font-weight="400">Unsupported</text>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<rect x="82.00" y="250.00" width="212.00" height="22" rx="3" fill="#f0f3f6"/>
+<text x="188.00" y="266.00" text-anchor="middle" font-size="14.5" fill="#496074" font-weight="400">Setup timeout: 300 s</text>
+</g>
+<g transform="translate(537 777)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Relativity  /  Maxima</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">50</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">150</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="maxima-miser"><title>Miser: 35.59 MiB idle, 44.89 MiB peak, 1.78458 seconds</title>
+<rect x="82.00" y="99.00" width="63.45" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="50.30" height="20" rx="0" fill="#d34e39"/>
+<circle cx="196.89" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">35.6</tspan> / <tspan font-weight="400">44.9</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">1.78 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="maxima-sbcl"><title>SBCL: 59.62 MiB idle, 117.98 MiB peak, 0.19928 seconds</title>
+<rect x="82.00" y="137.00" width="166.74" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="84.26" height="20" rx="0" fill="#3077bc"/>
+<circle cx="163.25" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">59.6</tspan> / <tspan font-weight="400">118.0</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">199 ms</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="maxima-ccl"><title>CCL: 70.26 MiB idle, 70.26 MiB peak, 0.214236 seconds</title>
+<rect x="82.00" y="175.00" width="99.30" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="99.30" height="20" rx="0" fill="#128570"/>
+<circle cx="164.36" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">70.3</tspan> / <tspan font-weight="400">70.3</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">214 ms</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<g id="maxima-clisp"><title>CLISP: 24.26 MiB idle, 32.89 MiB peak, 0.588999 seconds</title>
+<rect x="82.00" y="213.00" width="46.49" height="20" rx="0" fill="#efd9b6"/>
+<rect x="82.00" y="213.00" width="34.28" height="20" rx="0" fill="#ca8312"/>
+<circle cx="179.88" cy="223" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="228.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">24.3</tspan> / <tspan font-weight="700">32.9</tspan></text>
+<text x="478.00" y="228.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">589 ms</text>
+</g>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<rect x="82.00" y="250.00" width="212.00" height="22" rx="3" fill="#f0f3f6"/>
+<text x="188.00" y="266.00" text-anchor="middle" font-size="14.5" fill="#496074" font-weight="400">Setup timeout: 300 s</text>
+</g>
+<g transform="translate(1047 777)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Load Coalton to idle REPL</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">200</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">300</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="load-coalton-miser"><title>Miser: 70.89 MiB idle, 86.49 MiB peak, 19.8212 seconds</title>
+<rect x="82.00" y="99.00" width="61.12" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="50.10" height="20" rx="0" fill="#d34e39"/>
+<circle cx="233.83" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">70.9</tspan> / <tspan font-weight="700">86.5</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">19.8 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="load-coalton-sbcl"><title>SBCL: 65.38 MiB idle, 125.83 MiB peak, 4.48578 seconds</title>
+<rect x="82.00" y="137.00" width="88.92" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="46.20" height="20" rx="0" fill="#3077bc"/>
+<circle cx="211.03" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">65.4</tspan> / <tspan font-weight="400">125.8</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">4.49 s</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="load-coalton-ccl"><title>CCL: 88.22 MiB idle, 88.22 MiB peak, 7.43843 seconds</title>
+<rect x="82.00" y="175.00" width="62.34" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="62.34" height="20" rx="0" fill="#128570"/>
+<circle cx="218.79" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">88.2</tspan> / <tspan font-weight="400">88.2</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">7.44 s</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<rect x="82.00" y="212.00" width="212.00" height="22" rx="3" fill="#f0f3f6"/>
+<text x="188.00" y="228.00" text-anchor="middle" font-size="14.5" fill="#496074" font-weight="400">Unsupported</text>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<rect x="82.00" y="250.00" width="212.00" height="22" rx="3" fill="#f0f3f6"/>
+<text x="188.00" y="266.00" text-anchor="middle" font-size="14.5" fill="#496074" font-weight="400">Blocked</text>
+</g>
+<g transform="translate(1557 777)">
+<rect x="0.00" y="0.00" width="496.00" height="320" rx="13" fill="white"/>
+<text x="18.00" y="35.00" text-anchor="start" font-size="22" fill="#14283d" font-weight="700">Compile Coalton to idle REPL</text>
+<rect x="18.00" y="51.00" width="460.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="404.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Idle / peak</text>
+<text x="478.00" y="79.00" text-anchor="end" font-size="15" fill="#496074" font-weight="700">Time</text>
+<rect x="81.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="82.00" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">1 ms</text>
+<text x="82.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">0</text>
+<rect x="151.92" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="152.67" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">100 ms</text>
+<text x="152.67" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">100</text>
+<rect x="222.58" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="223.33" y="79.00" text-anchor="middle" font-size="13.5" fill="#496074" font-weight="400">10 s</text>
+<text x="223.33" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">200</text>
+<rect x="293.25" y="92.00" width="1.50" height="185" rx="0" fill="#dbe3ea"/>
+<text x="294.00" y="79.00" text-anchor="end" font-size="13.5" fill="#496074" font-weight="400">1000 s</text>
+<text x="294.00" y="300.00" text-anchor="middle" font-size="14" fill="#496074" font-weight="400">300</text>
+<text x="320.00" y="300.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">MiB</text>
+<text x="17.00" y="115.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">Miser</text>
+<g id="compile-coalton-miser"><title>Miser: 96.79 MiB idle, 139.49 MiB peak, 199.118 seconds</title>
+<rect x="82.00" y="99.00" width="98.57" height="20" rx="0" fill="#f1c8c2"/>
+<rect x="82.00" y="99.00" width="68.40" height="20" rx="0" fill="#d34e39"/>
+<circle cx="269.24" cy="109" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="114.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">96.8</tspan> / <tspan font-weight="400">139.5</tspan></text>
+<text x="478.00" y="114.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">199 s</text>
+</g>
+<text x="17.00" y="153.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">SBCL</text>
+<g id="compile-coalton-sbcl"><title>SBCL: 70.65 MiB idle, 286.12 MiB peak, 30.105 seconds</title>
+<rect x="82.00" y="137.00" width="202.19" height="20" rx="0" fill="#bfd5ea"/>
+<rect x="82.00" y="137.00" width="49.92" height="20" rx="0" fill="#3077bc"/>
+<circle cx="240.25" cy="147" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="152.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="700">70.6</tspan> / <tspan font-weight="400">286.1</tspan></text>
+<text x="478.00" y="152.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="700">30.1 s</text>
+</g>
+<text x="17.00" y="191.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CCL</text>
+<g id="compile-coalton-ccl"><title>CCL: 115.04 MiB idle, 126.50 MiB peak, 48.0846 seconds</title>
+<rect x="82.00" y="175.00" width="89.39" height="20" rx="0" fill="#b6d9d3"/>
+<rect x="82.00" y="175.00" width="81.29" height="20" rx="0" fill="#128570"/>
+<circle cx="247.43" cy="185" r="6.8" fill="#0c1b29" stroke="white" stroke-width="2.6"/>
+<text x="404" y="190.5" text-anchor="end" font-size="15" fill="#14283d"><tspan font-weight="400">115.0</tspan> / <tspan font-weight="700">126.5</tspan></text>
+<text x="478.00" y="190.50" text-anchor="end" font-size="15" fill="#14283d" font-weight="400">48.1 s</text>
+</g>
+<text x="17.00" y="229.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">CLISP</text>
+<rect x="82.00" y="212.00" width="212.00" height="22" rx="3" fill="#f0f3f6"/>
+<text x="188.00" y="228.00" text-anchor="middle" font-size="14.5" fill="#496074" font-weight="400">Unsupported</text>
+<text x="17.00" y="267.00" text-anchor="start" font-size="16" fill="#14283d" font-weight="400">ECL</text>
+<rect x="82.00" y="250.00" width="212.00" height="22" rx="3" fill="#f0f3f6"/>
+<text x="188.00" y="266.00" text-anchor="middle" font-size="14.5" fill="#496074" font-weight="400">Run timeout: 300 s</text>
+</g>
+</svg>

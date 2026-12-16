@@ -18,6 +18,8 @@ Each [workload](benchmarks) runs three times in fresh processes.
 leaves its measurements blank; the runner continues and exits nonzero.
 See `build/bench/LISP-NAME.log` for details.
 
+## Measurements
+
 - **Time** includes the workload and result checks. Only `idle` measures
   startup, through the REPL's first response. Setup, execution and the
   return to idle each have a 300-second limit (`--timeout`).
@@ -27,3 +29,15 @@ See `build/bench/LISP-NAME.log` for details.
 - **Compilation** of ASDF and the drivers is untimed. `compile-coalton`
   starts with an empty cache. `load-coalton` reuses the last build or
   prepares one if run alone. If the build times out, the load is blocked.
+
+## Chart
+
+```sh
+python3 tests/bench/chart.py                             # build/bench/results.tsv
+python3 tests/bench/chart.py tests/bench/comparison.tsv  # saved results
+```
+
+The [generator](chart.py) writes an SVG beside the TSV. It needs a row
+for each Lisp and workload, with the same timeout and sample count.
+The [saved results](comparison.tsv) include the versions and platform
+used for the [published chart](comparison.svg).
