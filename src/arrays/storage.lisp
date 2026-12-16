@@ -68,6 +68,9 @@ is never a Lisp value."
   (let ((code (%type-code object)))
     (and (<= +widetag-simple-vector+ code) (<= code +widetag-double-float-vector+))))
 
+;;; This, HEADER-DATA, HEADER-DISPLACEMENT, and HEADER-DIMENSION are inline, so
+;;; that AREF with two subscripts reads an array header without calling a function.
+(declaim (inline header-p))
 (defun header-p (object)
   "True if OBJECT is an array header."
   (= (%type-code object) +widetag-array-header+))
@@ -215,6 +218,8 @@ rank of HEADER, in HEADER, and return it."
 a list of the dimensions."
   (set-header (%allocate ':array-header (length dimensions))
               data fill-pointer displacement dimensions))
+
+(declaim (inline header-data header-displacement header-dimension))
 
 (defun header-data (header)
   "Return the data vector of HEADER, or the array it is displaced to."

@@ -10,6 +10,13 @@
     (dotimes (i (array-total-size array) (nreverse elements))
       (push (row-major-aref array i) elements))))
 
+(defun %type-error (function)
+  "Return the datum and expected type of the type error that calling FUNCTION
+signals, or NIL if it signals none."
+  (handler-case (progn (funcall function) nil)
+    (type-error (condition)
+      (list (type-error-datum condition) (type-error-expected-type condition)))))
+
 (deftest specialized-vectors
   (dolist (case (list (list 'bit '(0 1 1)) (list '(unsigned-byte 8) '(0 255 7))
                       (list '(signed-byte 16) '(-32768 5 32767))
@@ -98,6 +105,62 @@
     (adjust-array m '(3 3) :initial-element 0)
     (check (equal (%elements m) '(1 2 0 3 4 0 0 0 0)))
     (check (equal (%elements view) '(1 2 0 3)))))
+
+(deftest two-subscripts
+  (let* ((base (make-array 9 :fill-pointer 1 :initial-contents '(0 1 2 3 4 5 6 7 8)))
+         (m (make-array '(2 3) :adjustable t :displaced-to base :displaced-index-offset 2))
+         (view (make-array '(2 2) :displaced-to m :displaced-index-offset 1)))
+    (check (= (aref view 1 1) 6))
+    (setf (aref view 0 1) 'x)
+    (check (eq (aref base 4) 'x))
+    (adjust-array m '(3 2) :displaced-to base :displaced-index-offset 3)
+    (check (= (aref view 1 1) 7)))
+  ;; Each subform is evaluated once, in order, by SETF and by INCF.
+  (let ((m (make-array '(2 2) :initial-element 0))
+        (order '()))
+    (flet ((note (object)
+             (push object order)
+             object))
+      (check (= (setf (aref (note m) (note 1) (note 0)) (note 5)) 5))
+      (check (= (incf (aref (note m) (note 1) (note 0)) (note 2)) 7)))
+    (check (equal (nreverse order) (list m 1 0 5 m 1 0 2)))
+    (check (= (funcall #'(setf aref) 9 m 0 1) 9))
+    (check (= (apply #'(setf aref) 8 m 1 '(1)) 8))
+    (check (equal (list (apply #'aref m '(0 1)) (%elements m)) '(9 (0 9 7 8)))))
+  (let ((cube (make-array '(2 2 2) :initial-element 0)))
+    (setf (aref cube 1 0 1) 'x)
+    (check (eq (row-major-aref cube 5) 'x))
+    (check (eq (apply #'aref cube '(1 0 1)) 'x)))
+  (check (eq (aref (make-array '() :initial-element 'z)) 'z))
+  (let ((m (make-array '(4 4) :element-type '(unsigned-byte 32) :initial-element 1))
+        (before (miser-ext:get-bytes-consed)))
+    (dotimes (i 10000)
+      (setf (aref m (logand i 3) 0) (aref m 0 (logand i 3))))
+    ;; A list per access would allocate 640,000 bytes.
+    (check (< (- (miser-ext:get-bytes-consed) before) 64000))))
+
+(deftest two-subscript-errors
+  (let ((m (make-array '(2 3) :element-type '(unsigned-byte 8) :initial-element 7)))
+    (check (equal (%type-error (lambda () (aref m 2 0))) '(2 (integer 0 (2)))))
+    (check (equal (%type-error (lambda () (aref m 0 3))) '(3 (integer 0 (3)))))
+    (check (equal (%type-error (lambda () (aref m -1 'x))) '(-1 (integer 0 (2)))))
+    (check (equal (%type-error (lambda () (aref m 0 nil))) '(nil (integer 0 (3)))))
+    (check (equal (%type-error (lambda () (setf (aref m 1 1.0) 0))) '(1.0 (integer 0 (3)))))
+    (check (equal (%type-error (lambda () (setf (aref m 1 1) 256))) '(256 (unsigned-byte 8))))
+    (check (equal (%type-error (lambda () (aref 'not-an-array 0 0))) '(not-an-array array)))
+    ;; A wrong number of subscripts is not a type error of one of them.
+    (dolist (subscripts '((0) (0 0 0)))
+      (check (eq (handler-case (apply #'aref m subscripts)
+                   (type-error () 'type-error)
+                   (error () 'error))
+                 'error)))
+    (check (eq (handler-case (aref (vector 1 2) 0 0)
+                 (type-error () 'type-error)
+                 (error () 'error))
+               'error))
+    (check (equal (%elements m) '(7 7 7 7 7 7))))
+  (let ((empty (make-array '(1 1) :element-type nil)))
+    (check (equal (%type-error (lambda () (setf (aref empty 0 0) 'x))) '(x nil)))))
 
 (deftest bit-array-operations
   (let ((operations (list (cons 'bit-and boole-and) (cons 'bit-ior boole-ior)
