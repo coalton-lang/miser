@@ -1,0 +1,479 @@
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require "miser-thread"))
+
+(defpackage #:miser-prof
+  (:use #:cl)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive)
+  (:local-nicknames (#:mt #:miser-thread))
+  (:export
+   #:recording #:make-recording #:start #:stop #:result #:with-recording
+   #:recording-error #:recording-error-recording #:recording-error-operation
+   #:profile #:profile-function #:profile-interval #:profile-max-depth #:profile-max-samples
+   #:profile-elapsed #:profile-gc-time #:profile-snapshots #:profile-late #:profile-dropped
+   #:profile-truncated #:profile-full-p #:profile-sample-count #:profile-functions #:profile-threads
+   #:map-samples #:sample #:sample-time #:sample-snapshot #:sample-thread #:sample-state
+   #:sample-truncated-p #:sample-saved-function #:sample-delay-us #:sample-frames
+   #:frame #:frame-function #:frame-offset
+   #:function-info #:function-info-id #:function-info-name #:function-info-package
+   #:function-info-source-location)
+  (:documentation
+   "Statistical profiling of Lisp programs.
+
+Recording a run
+
+  (defparameter *run* (miser-prof:profile () (compile-file \"foo.lisp\")))
+  (miser-prof:profile-sample-count *run*)
+
+For a short operation, repeat it inside PROFILE to collect more samples.
+The sampler periodically stops the other threads. Each snapshot contributes
+one sample per thread with a Lisp stack. A profile of several threads can
+therefore have many more samples than snapshots.
+
+Sampling intervals are randomized. On Windows the sampler uses a
+high-resolution waitable timer (Windows 10 version 1803 or later).
+
+To record across REPL commands, call START and STOP on the same recording.
+STOP returns the profile. Use a fresh recording for each run. Overlapping
+recordings also sample each other's sampler threads. Stop all recordings
+before saving a world.
+
+Visiting samples
+
+Use :THREAD with an ID from PROFILE-THREADS to restrict a query to one
+thread. :START and :END select a time range in seconds from the start of
+the recording, including START and excluding END. MAP-SAMPLES visits
+individual samples in recording order and defaults to all thread states.
+For example, to find the longest delay between a request and a poll:
+
+  (let ((longest 0))
+    (miser-prof:map-samples
+     (lambda (s) (setq longest (max longest (miser-prof:sample-delay-us s))))
+     *run*)
+    longest)"))
+
+(in-package #:miser-prof)
+
+;;;; Profiles
+
+(defstruct (function-info (:constructor %function (id name package file position))
+                          (:conc-name %info-)
+                          (:copier nil) (:print-object %print-function))
+  "A function's profile-local identity, name and source location, if known."
+  (id 0 :read-only t)
+  (name nil :read-only t)
+  (package nil :read-only t)
+  (file nil :read-only t)
+  (position nil :read-only t))
+
+(defun function-info-id (info)
+  "Return the one-based ID unique to this function within its profile."
+  (%info-id info))
+
+(defun function-info-name (info)
+  "Return the qualified name as a string, or NIL for an anonymous function."
+  (when (%info-name info) (copy-seq (%info-name info))))
+
+(defun function-info-package (info)
+  "Return the package name as a string, or NIL if not known."
+  (when (%info-package info) (copy-seq (%info-package info))))
+
+(defun %print-function (info stream)
+  (print-unreadable-object (info stream :type t)
+    (format stream "~D ~A" (function-info-id info) (or (function-info-name info) "(lambda)"))))
+
+(defun function-info-source-location (info)
+  "Return the source file and top-level file position, or NILs if unknown."
+  (values (when (%info-file info) (copy-seq (%info-file info))) (%info-position info)))
+
+(defun %name (name)
+  "Use the same spelling regardless of the caller's package or printer settings."
+  (when name
+    (with-standard-io-syntax
+      (let ((*package* (find-package "KEYWORD"))
+            (*print-readably* nil))
+        (prin1-to-string name)))))
+
+(defun %describe-function (template id)
+  (let* ((name (nth-value 2 (function-lambda-expression template)))
+         (symbol (cond ((symbolp name) name)
+                       ((and (consp name) (eq (first name) 'setf)) (second name))))
+         (package (and symbol (symbolp symbol) (symbol-package symbol))))
+    (multiple-value-bind (file position) (miser-ext:definition-source template)
+      (%function id (%name name) (and package (copy-seq (package-name package)))
+                 (and file (copy-seq file)) position))))
+
+;; Stack links are triples (parent, function, byte offset), outermost first
+;; in construction order. Link and function IDs start at 1; 0 means absent.
+;; Sample records: snapshot, time in microseconds, thread, flags, innermost
+;; link, last saved function, delay in microseconds.
+(defconstant +sample-width+ 7)
+
+(defstruct (profile (:constructor %make-profile) (:copier nil) (:print-object %print-profile))
+  "The samples, function descriptions and statistics of a completed recording."
+  (interval-us 0 :read-only t)
+  (max-depth 0 :read-only t)
+  (max-samples 0 :read-only t)
+  (elapsed-us 0 :read-only t)
+  (gc-us 0 :read-only t)
+  (snapshots 0 :read-only t)
+  (late 0 :read-only t)
+  (dropped 0 :read-only t)
+  (truncated 0 :read-only t)
+  (infos #() :read-only t)
+  (links #() :read-only t)
+  (data #() :read-only t))
+
+(setf (documentation 'profile-max-depth 'function)
+      "Return the maximum number of innermost frames kept per stack."
+      (documentation 'profile-max-samples 'function)
+      "Return the recording's limit on the number of thread samples."
+      (documentation 'profile-snapshots 'function)
+      "Return the number of successful snapshots of the threads."
+      (documentation 'profile-late 'function)
+      "Count snapshots completed more than one interval after their scheduled time."
+      (documentation 'profile-dropped 'function)
+      "Count snapshots discarded because the sampler had to grow its buffer."
+      (documentation 'profile-truncated 'function)
+      "Count stacks cut short by the depth limit.")
+
+(defun profile-interval (profile)
+  "Return the requested mean sampling interval in seconds."
+  (/ (profile-interval-us profile) internal-time-units-per-second))
+
+(defun profile-elapsed (profile)
+  "Return elapsed seconds during collection."
+  (/ (profile-elapsed-us profile) internal-time-units-per-second))
+
+(defun profile-gc-time (profile)
+  "Return seconds spent collecting garbage during the run."
+  (/ (profile-gc-us profile) internal-time-units-per-second))
+
+(defun profile-sample-count (profile)
+  "Return the number of thread samples, not the number of snapshots."
+  (/ (length (profile-data profile)) +sample-width+))
+
+(defun profile-full-p (profile)
+  "True if collection reached its sample limit."
+  (= (profile-sample-count profile) (profile-max-samples profile)))
+
+(defun profile-functions (profile)
+  "Return a fresh vector of function descriptions in profile-local ID order."
+  (copy-seq (profile-infos profile)))
+
+(defun profile-threads (profile)
+  "Return a sorted vector of the thread IDs sampled."
+  (let ((data (profile-data profile))
+        (ids (make-hash-table)))
+    (loop :for i :from 2 :below (length data) :by +sample-width+ :do
+      (setf (gethash (aref data i) ids) t))
+    (coerce (sort (loop :for id :being :the :hash-keys :of ids :collect id) #'<) 'vector)))
+
+(defun %print-profile (profile stream)
+  (print-unreadable-object (profile stream :type t)
+    (format stream "~,3F s, ~D samples, ~D functions~:[~; (full)~]"
+            (profile-elapsed profile) (profile-sample-count profile)
+            (length (profile-infos profile)) (profile-full-p profile))))
+
+;;;; Collection
+
+(defstruct (recording (:constructor %make-recording (interval-us max-depth max-samples))
+                      (:copier nil) (:print-object %print-recording))
+  "A single run of the sampler, from MAKE-RECORDING through START and STOP."
+  interval-us max-depth max-samples
+  (lock (mt:make-mutex))
+  (done (list nil))
+  thread outcome)
+
+(defun %print-recording (recording stream)
+  (print-unreadable-object (recording stream :type t :identity t)
+    (write-string (cond ((recording-thread recording) "started")
+                        ((recording-outcome recording) "stopped")
+                        (t "new")) stream)))
+
+(define-condition recording-error (error)
+  ((recording :initarg :recording :reader recording-error-recording)
+   (operation :initarg :operation :reader recording-error-operation))
+  (:documentation "An operation was attempted on a recording in the wrong state.")
+  (:report (lambda (condition stream)
+             (format stream "Cannot perform ~A on ~S in its current state."
+                     (recording-error-operation condition) (recording-error-recording condition)))))
+
+(setf (documentation 'recording-error-recording 'function)
+      "Return the recording that signaled the error."
+      (documentation 'recording-error-operation 'function)
+      "Return the name of the operation that failed: START, STOP or RESULT.")
+
+(defun make-recording (&key (interval 0.01) (max-depth 64) (max-samples 100000))
+  "Make a single-use recording. Sample all other threads, waiting on average
+INTERVAL seconds between snapshots. INTERVAL must be at least one microsecond.
+Keep the innermost MAX-DEPTH frames per thread. At MAX-SAMPLES thread samples
+the sampler finishes, possibly partway through a snapshot. Call STOP to obtain
+the profile. Both limits must be positive fixnums."
+  (check-type interval (real (0) *))
+  (check-type max-depth (integer 1 #.most-positive-fixnum))
+  (check-type max-samples (integer 1 #.most-positive-fixnum))
+  (let ((us (* interval internal-time-units-per-second)))
+    (unless (<= 1 us (floor most-positive-fixnum 2))
+      (error "Sampling interval out of range: ~S seconds." interval))
+    (%make-recording (round us) max-depth max-samples)))
+
+(defun %words ()
+  (make-array 128 :element-type '(unsigned-byte 64) :adjustable t :fill-pointer 0))
+
+(defstruct (collector (:copier nil))
+  (functions (make-hash-table :test 'eq))
+  (paths (make-hash-table :test 'equal))
+  (links (%words))
+  (data (%words))
+  (snapshots 0) (late 0) (dropped 0) (truncated 0))
+
+(defun %function-id (collector template)
+  (let ((table (collector-functions collector)))
+    (cond ((null template) 0)
+          ((gethash template table))
+          (t (setf (gethash template table) (1+ (hash-table-count table)))))))
+
+(defun %link (collector parent id offset)
+  (let ((key (list parent id offset))
+        (paths (collector-paths collector))
+        (links (collector-links collector)))
+    (or (gethash key paths)
+        (progn
+          (dolist (word key)
+            (vector-push-extend word links))
+          (setf (gethash key paths) (1+ (hash-table-count paths)))))))
+
+(defun %record (collector buffer end time limit)
+  "Intern a snapshot and return true when the thread sample budget is full."
+  (let ((snapshot (incf (collector-snapshots collector)))
+        (data (collector-data collector))
+        (i 0))
+    (loop :while (< i end) :do
+      (let* ((count (svref buffer (+ i 2)))
+             (first (+ i 5))
+             (next (+ first (* 2 (abs count))))
+             (parent 0))
+        (loop :for j :downfrom (- next 2) :to first :by 2 :do
+          (setq parent (%link collector parent (%function-id collector (svref buffer j))
+                              (svref buffer (1+ j)))))
+        (when (minusp count)
+          (incf (collector-truncated collector)))
+        (vector-push-extend snapshot data)
+        (vector-push-extend time data)
+        (vector-push-extend (svref buffer i) data)
+        (vector-push-extend (+ (if (svref buffer (1+ i)) 1 0) (if (minusp count) 2 0)) data)
+        (vector-push-extend parent data)
+        (vector-push-extend (%function-id collector (svref buffer (+ i 3))) data)
+        (vector-push-extend (svref buffer (+ i 4)) data)
+        (when (= (length data) (* limit +sample-width+))
+          (return t))
+        (setq i next)))))
+
+(defun %finish (collector recording elapsed gc)
+  ;; Resolve names after sampling. Neither the template table nor the
+  ;; interning table is reachable from the resulting profile.
+  (let* ((table (collector-functions collector))
+         (infos (make-array (hash-table-count table))))
+    (maphash (lambda (template id)
+               (setf (svref infos (1- id)) (%describe-function template id)))
+             table)
+    (%make-profile :interval-us (recording-interval-us recording)
+                   :max-depth (recording-max-depth recording)
+                   :max-samples (recording-max-samples recording)
+                   :elapsed-us elapsed :gc-us gc
+                   :snapshots (collector-snapshots collector) :late (collector-late collector)
+                   :dropped (collector-dropped collector) :truncated (collector-truncated collector)
+                   :infos infos :links (copy-seq (collector-links collector))
+                   :data (copy-seq (collector-data collector)))))
+
+(defun %gc-time ()
+  (svref (%primitive 'heap-statistics) 4))
+
+(defun %wait-for-stop (done deadline)
+  "Wait until DONE is set or DEADLINE passes. Unrelated wakes in the
+same parking bucket must not trigger an early sample."
+  (loop
+    (when (car done)
+      (return t))
+    (let ((remaining (- deadline (get-internal-real-time))))
+      (unless (plusp remaining)
+        (return nil))
+      (let ((wake (%primitive 'park-precise done 0 nil remaining)))
+        (when (integerp wake)
+          (error "Cannot wait for a profiler sample: ~A" (%primitive 'os-error-message wake)))))))
+
+(defun %collect (recording)
+  (let ((collector (make-collector))
+        (buffer (make-array 512 :initial-element nil))
+        (state (make-random-state t))
+        (interval (recording-interval-us recording))
+        (start (get-internal-real-time))
+        (gc (%gc-time)))
+    (loop
+      (let* ((delay (* interval (+ 0.75d0 (random 0.5d0 state))))
+             (deadline (+ (get-internal-real-time) (round delay))))
+        (when (%wait-for-stop (recording-done recording) deadline)
+          (return))
+        (let* ((time (- (get-internal-real-time) start))
+               (end (%primitive 'thread-frames buffer (recording-max-depth recording))))
+          (cond (end
+                 (when (> (get-internal-real-time) (+ deadline interval))
+                   (incf (collector-late collector)))
+                 (when (%record collector buffer end time (recording-max-samples recording))
+                   (return)))
+                (t
+                 (incf (collector-dropped collector))
+                 (setq buffer (make-array (* 2 (length buffer)) :initial-element nil)))))))
+    (%finish collector recording (- (get-internal-real-time) start) (- (%gc-time) gc))))
+
+(defun start (recording)
+  "Start RECORDING and return it. Signal RECORDING-ERROR if it has already started."
+  (check-type recording recording)
+  (mt:without-interrupts
+    (mt:with-mutex ((recording-lock recording))
+      (unless (or (recording-thread recording) (recording-outcome recording))
+        (setf (recording-thread recording)
+              (mt:make-thread (lambda ()
+                                ;; Keep the profile out of the VM's list of
+                                ;; ended threads waiting to be reaped.
+                                (setf (recording-outcome recording)
+                                      (handler-case (%collect recording)
+                                        (error (condition) condition)))
+                                (values))
+                              :name "Profiler"))
+        (return-from start recording))))
+  (error 'recording-error :operation 'start :recording recording))
+
+(defun %outcome (recording operation)
+  (check-type recording recording)
+  (let ((outcome
+          (mt:without-interrupts
+            (mt:with-mutex ((recording-lock recording))
+              (when (and (eq operation 'stop) (recording-thread recording))
+                (setf (car (recording-done recording)) t)
+                (%primitive 'unpark (recording-done recording) 0)
+                (handler-case (mt:join-thread (recording-thread recording))
+                  (mt:join-thread-error (condition)
+                    (setf (recording-outcome recording) condition)))
+                (setf (recording-thread recording) nil))
+              (unless (recording-thread recording)
+                (recording-outcome recording))))))
+    (unless outcome
+      (error 'recording-error :operation operation :recording recording))
+    (when (typep outcome 'error)
+      (error outcome))
+    outcome))
+
+(defun stop (recording)
+  "End RECORDING and return its profile. Repeated calls return the same profile.
+Signal RECORDING-ERROR if RECORDING has never started. If the sampler failed,
+signal its error."
+  (%outcome recording 'stop))
+
+(defun result (recording)
+  "Return the profile of a stopped RECORDING or signal the sampler's error.
+Signal RECORDING-ERROR if STOP has not been called."
+  (%outcome recording 'result))
+
+(defmacro with-recording ((recording) &body body)
+  "Start RECORDING, evaluate BODY, and stop even on unwinding. Return BODY's values."
+  (let ((r (gensym "RECORDING")))
+    `(let ((,r ,recording))
+       (mt:without-interrupts
+         (start ,r)
+         (unwind-protect
+              (mt:with-local-interrupts (locally ,@body))
+           (stop ,r))))))
+
+(defun profile-function (function &rest options)
+  "Call FUNCTION with no arguments and return a profile. OPTIONS are as for MAKE-RECORDING."
+  (let ((recording (apply #'make-recording options)))
+    (with-recording (recording) (funcall function))
+    (result recording)))
+
+(defmacro profile ((&rest options) &body body)
+  "Profile BODY and return its profile without printing. OPTIONS are as for MAKE-RECORDING."
+  `(profile-function (lambda () ,@body) ,@options))
+
+;;;; Traversal
+
+(defstruct (frame (:constructor %frame (function offset)) (:copier nil))
+  "A function and bytecode offset on an observed Lisp stack."
+  (function nil :read-only t)
+  (offset 0 :read-only t))
+
+(defstruct (sample (:constructor %sample (snapshot time thread state truncated-p saved-function
+                                          delay-us frames)) (:copier nil))
+  "One thread's stack and the circumstances of its capture."
+  (snapshot 0 :read-only t)
+  (time 0 :read-only t)
+  (thread 0 :read-only t)
+  (state nil :read-only t)
+  (truncated-p nil :read-only t)
+  (saved-function nil :read-only t)
+  (delay-us 0 :read-only t)
+  (frames #() :read-only t))
+
+(setf (documentation 'frame-function 'function)
+      "Return the FUNCTION-INFO of the function running in this frame."
+      (documentation 'frame-offset 'function)
+      "Return the byte offset of the next instruction in the function's bytecode."
+      (documentation 'sample-snapshot 'function)
+      "Return the one-based snapshot number shared by threads sampled together."
+      (documentation 'sample-time 'function)
+      "Return the time of the snapshot request in seconds since recording began."
+      (documentation 'sample-thread 'function)
+      "Return the sampled thread's numeric ID."
+      (documentation 'sample-state 'function)
+      "Return :SYSTEM for a thread in the system or a foreign call, otherwise :ACTIVE."
+      (documentation 'sample-truncated-p 'function)
+      "True if the depth limit omitted outer frames."
+      (documentation 'sample-saved-function 'function)
+      "Return the FUNCTION-INFO last saved at the request, possibly stale, or NIL if unavailable."
+      (documentation 'sample-delay-us 'function)
+      "Return the microseconds from the request to the poll, or zero if unavailable."
+      (documentation 'sample-frames 'function)
+      "Return the vector of observed frames, innermost first.")
+
+(defun %frames (profile link)
+  (let ((links (profile-links profile))
+        (infos (profile-infos profile))
+        (frames '()))
+    (loop :until (zerop link) :do
+      (let ((i (* 3 (1- link))))
+        (push (%frame (aref infos (1- (aref links (+ i 1)))) (aref links (+ i 2))) frames)
+        (setq link (aref links i))))
+    (coerce (nreverse frames) 'vector)))
+
+(defun map-samples (function profile &key (state ':all) thread (start 0) end)
+  "Call FUNCTION on each matching sample in recording order. STATE is :ALL,
+:ACTIVE or :SYSTEM. THREAD is an ID or NIL for all. START (inclusive) and
+END (exclusive) are seconds from the start of the recording. SAMPLE-FRAMES
+is a fresh vector, innermost first. Return the number of matching samples."
+  (check-type state (member :active :system :all))
+  (check-type thread (or null (integer 1)))
+  (check-type start (real 0))
+  (check-type end (or null (real 0)))
+  (when (and end (< end start))
+    (error "The end of the sampling range precedes its start."))
+  (let ((data (profile-data profile))
+        (n 0))
+    (loop :for i :from 0 :below (length data) :by +sample-width+
+          :for time = (/ (aref data (+ i 1)) internal-time-units-per-second)
+          :for id = (aref data (+ i 2))
+          :for flags = (aref data (+ i 3))
+          :for kind = (if (logbitp 0 flags) ':system ':active)
+          :until (and end (>= time end)) :do
+      (when (and (>= time start) (or (null thread) (= thread id))
+                 (or (eq state ':all) (eq kind state)))
+        (let ((saved (aref data (+ i 5))))
+          (funcall function
+                   (%sample (aref data i) time id kind (logbitp 1 flags)
+                            (unless (zerop saved) (aref (profile-infos profile) (1- saved)))
+                            (aref data (+ i 6)) (%frames profile (aref data (+ i 4)))))
+          (incf n))))
+    n))
+
+(miser-ext:lock-package "MISER-PROF")
+(provide "miser-prof")
+(provide "MISER-PROF")
