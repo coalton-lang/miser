@@ -174,6 +174,24 @@ expressions in a function, compile it at `debug` 3. See
 For help setting breakpoints and examining the stack from Lisp, evaluate
 `(describe (find-package "MISER-DEBUG"))`.
 
+**SLIME.** From a source build, run `sbcl --script tools/libraries.lisp slime`
+to prepare [SLIME](https://github.com/slime/slime) with the Miser Swank
+backend. In a fresh Emacs session with the repository root as the current
+directory, evaluate:
+
+```elisp
+(add-to-list 'load-path (expand-file-name "build/libraries/miser-slime"))
+(require 'slime)
+(slime-setup '(slime-repl))
+(setq inferior-lisp-program (expand-file-name "build/miser"))
+```
+
+On Windows use `build/miser.exe`. Start Miser with `M-x slime`. In a Lisp
+buffer, use `C-u C-c C-c` to compile a definition at `debug` 3. In SLIME's
+debugger, `t` shows the frame's locals, `v` visits the source, and `e`
+evaluates a form in the frame. After fixing and recompiling a definition,
+use `r` to retry its call.
+
 ## Common Lisp on Miser
 
 Use `#+miser` for Miser-specific code. See [ANSI conformance](ansi.md)

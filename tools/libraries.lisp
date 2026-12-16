@@ -7,7 +7,8 @@
   build/miser tools/libraries.lisp [SYSTEM...]
 
 SBCL fetches pinned sources into build/libraries/ and applies the ports in
-tests/bench/deps/ to separate copies. Pass asdf to prepare only ASDF.
+tests/bench/deps/ to separate copies. Pass asdf to prepare only ASDF or
+slime to prepare just the Emacs client and its Swank server.
 Miser checks the ports against their patches and loads the named systems,
 or all of *SYSTEMS*, through ASDF. A stale port or failed load exits with
 status 1."))
@@ -33,6 +34,7 @@ status 1."))
     ("named-readtables" "BSD")
     ("trivial-garbage" "public domain")
     ("usocket" "MIT")
+    ("slime" "GPL-2.0-or-later (Emacs client), public domain (Swank)")
     ("computable-reals" "BSD")
     ("coalton" "MIT"))
   "The libraries to fetch into build/libraries/, as (directory licence) lists.
@@ -42,7 +44,7 @@ The source URLs and commits are shared with the benchmark suite.")
   '("alexandria" "split-sequence" "trivial-features" "trivial-gray-streams" "babel" "cffi"
     "cl-ppcre" "closer-mop" "acclimation" "concrete-syntax-tree" "eclector"
     "eclector-concrete-syntax-tree" "trivial-indent" "documentation-utils" "float-features"
-    "mgl-pax-bootstrap" "named-readtables" "trivial-garbage" "usocket" "coalton-compiler")
+    "mgl-pax-bootstrap" "named-readtables" "trivial-garbage" "usocket" "swank" "coalton-compiler")
   "The systems to load by default, in order: the de facto standard libraries
 first, then what Coalton's compiler needs.")
 
@@ -304,11 +306,15 @@ patch that it was made from."
              (write-string (%file-text patch) out))))
 
 (defun %prepare (names)
-  "Fetch the libraries, port ASDF, prepare the patched copies, and record each
-port's patch, or if NAMES is (\"asdf\"), only port ASDF and record its patch."
+  "Prepare and record the library ports, or just ASDF or SLIME if requested."
   (cond ((equal names '("asdf"))
          (%prepare-asdf)
          (%record-ports (list (first (%ports)))))
+        ((equal names '("slime"))
+         (let ((*repositories* (list (assoc "slime" *repositories* :test 'equal))))
+           (%fetch)
+           (%prepare-copies)
+           (%record-ports (rest (%ports)))))
         (t (%fetch)
            (%prepare-asdf)
            (%prepare-copies)
