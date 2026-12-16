@@ -5,12 +5,13 @@ name: Package
 # to Miser; then each platform's own runner builds its bare VM, makes miser
 # with it, compiles ASDF with that miser, since UIOP decides at compile time
 # which system it is on, and packages and checks its zip (tools/release.sh).
-# Each Linux architecture has two zips: linux-ARCH, whose VM is linked
+# Each Linux architecture has two zips: linux-ARCH-glibc, whose VM is linked
 # against glibc 2.17, the oldest that the manylinux2014 images hold, so that
 # it runs on any distribution with glibc 2.17 or later, and linux-ARCH-musl,
-# whose VM is linked statically against musl, so that it runs on any. The
-# world and every VM are built with MISER_VERSION set to the version, which
-# they report alike.
+# whose VM is linked statically against musl, so that it runs on any.
+# On Windows the windows-ARCH-static zip links the C runtime statically;
+# windows-ARCH-ucrt uses the system Universal CRT. Both embed VCRuntime.
+# The world and every VM report the same MISER_VERSION.
 
 on:
   workflow_call:
@@ -64,17 +65,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, platform: linux-x86_64, glibc: quay.io/pypa/manylinux2014_x86_64 }
-          - { os: ubuntu-latest, platform: linux-x86_64-musl }
-          - { os: ubuntu-24.04-arm, platform: linux-arm64, glibc: quay.io/pypa/manylinux2014_aarch64 }
+          - { os: ubuntu-latest, platform: linux-x64-glibc, glibc: quay.io/pypa/manylinux2014_x86_64 }
+          - { os: ubuntu-latest, platform: linux-x64-musl }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64-glibc, glibc: quay.io/pypa/manylinux2014_aarch64 }
           - { os: ubuntu-24.04-arm, platform: linux-arm64-musl }
           - { os: macos-latest, platform: macos-arm64 }
-          - { os: windows-latest, platform: windows-x86_64, triplet: x64-windows-static }
-          - { os: windows-11-arm, platform: windows-arm64, triplet: arm64-windows-static }
+          - { os: windows-latest, platform: windows-x64-static, triplet: x64-windows-static }
+          - { os: windows-latest, platform: windows-x64-ucrt, triplet: x64-windows-static }
+          - { os: windows-11-arm, platform: windows-arm64-static, triplet: arm64-windows-static }
+          - { os: windows-11-arm, platform: windows-arm64-ucrt, triplet: arm64-windows-static }
     env:
       PLATFORM: ${{ matrix.platform }}
       MISER_VERSION: ${{ inputs.version }}
       ASSET_VERSION: ${{ inputs.asset_version }}
+      WINDOWS_CRT: ${{ endsWith(matrix.platform, '-ucrt') && 'ucrt' || 'static' }}
       GLIBC_IMAGE: ${{ matrix.glibc }}
       # The newest glibc symbol version that the glibc VM may need.
       GLIBC_FLOOR: '2.17'
@@ -121,7 +125,7 @@ jobs:
         shell: cmd
         env:
           FFI: '1'
-        run: build.bat msvc
+        run: build.bat msvc %WINDOWS_CRT%
       - uses: actions/download-artifact@v7
         with:
           name: release-shared
@@ -132,6 +136,12 @@ jobs:
       - name: Check the zip
         shell: bash
         run: sh tools/release.sh check "build/miser-$PLATFORM-$ASSET_VERSION.zip" "$MISER_VERSION"
+      - name: Check Windows runtime imports in the zip and saved program
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\tools\check-windows-crt.ps1 -Runtime $env:WINDOWS_CRT -Files `
+            'build\check\miser\toolkit\miser-vm.exe', 'build\check\miser\miser.exe', 'build\check\hello.exe'
       # The checked zip's miser, and the executable that it saved, also run
       # in the oldest distribution each Linux zip is for: CentOS 7 with glibc
       # 2.17, or Alpine, which has musl and no glibc.

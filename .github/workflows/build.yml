@@ -2,7 +2,7 @@ name: Build
 
 # Every platform's zip, as a release would have it (package.yml), but a
 # development build of the commit, whose Miser reports the version dev+1a2b3c4,
-# named as miser-linux-x86_64-dev-1a2b3c4.zip; the zips are this run's
+# named as miser-linux-x64-glibc-dev-1a2b3c4.zip; the zips are this run's
 # artifacts.
 
 on:

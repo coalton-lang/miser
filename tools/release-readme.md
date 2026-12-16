@@ -5,8 +5,8 @@
 @comment @WORLD@ (the bare VM and the world, as a command names them), and
 @comment @VMFILE@ (the bare VM, as Lisp names it), and keeps the lines between
 @comment "@if NAME" and "@end" only on the system NAME (linux, macos, or
-@comment windows), or, on Linux, for the C library NAME (glibc or musl). These
-@comment lines are dropped.
+@comment windows) or for the C runtime NAME (glibc, musl, static-crt or
+@comment ucrt). These lines are dropped.
 # Miser @VERSION@ for @SYSTEM@
 
 Miser is an economical 64-bit implementation of ANSI Common Lisp. Its
@@ -76,10 +76,30 @@ Alpine or another distribution without glibc.
 @if musl
 linked statically against musl, so they need no C library of the system's
 and run on any Linux distribution, Alpine included. They cannot load shared
-libraries, and are a little slower than those of the zip without `-musl`,
+libraries, and are a little slower than those of the `-glibc` zip,
 which needs glibc 2.17 or later.
 @end
 @if linux
+
+@end
+@if windows
+## Windows C runtime
+
+@end
+@if static-crt
+This zip links the C runtime statically. Use it if you don't want to
+depend on the system Universal CRT. The smaller `-ucrt` zip uses the
+runtime supplied by Windows.
+@end
+@if ucrt
+This smaller zip uses the Universal C Runtime supplied with Windows 10
+and later and Windows Server 2016 and later. If the system UCRT is
+unavailable, use the `-static` zip, which links it statically.
+@end
+@if windows
+
+The choice applies to `miser.exe`, the bare VM, and every executable you
+save. Neither zip requires a separate Visual C++ Redistributable installation.
 
 @end
 ## Modules
