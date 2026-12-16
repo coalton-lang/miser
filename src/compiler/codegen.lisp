@@ -1074,30 +1074,42 @@ already known to be of the type."
   "Open-code a comparison of two or more numbers with OP, a binary instruction
 that compares a register with acc. Every argument is evaluated first. Then
 each number is compared with the next, from the last pair to the first,
-until a pair fails; the pairs before it are then compared only to check the
-types of their numbers, and the result is NIL."
+until a pair fails; the numbers before it are then compared only to check
+their types, and the result is NIL. A real constant needs no such check:
+the number after it is known to have the right type by then, and comparing
+numbers of the right type cannot signal."
   (lambda (arguments context)
-    (let ((registers (cond ((cddr arguments)
-                            (prog1 (reverse (mapcar '%register-of (butlast arguments)))
-                              (%gen (car (last arguments)) ':value)))
-                           (t (list (%binary-operands arguments))))))
+    (let* ((prefix (and (cddr arguments) (butlast arguments)))
+           (registers (cond (prefix
+                             (prog1 (nreverse (mapcar '%register-of prefix))
+                               (%gen (car (last arguments)) ':value)))
+                            (t (list (%binary-operands arguments))))))
       (%emit op (first registers))
       (when (rest registers)
         (let ((end (%label))
               (failures '()))
-          (do ((tail registers (rest tail)))
+          (do ((tail registers (rest tail))
+               (nodes (rest (nreverse prefix)) (rest nodes)))
               ((null (rest tail)))
-            (let ((failure (%label)))
+            (let ((failure (%label))
+                  (literal (%literal (first nodes))))
               (%emit ':jump-if-nil failure)
-              (push (cons failure tail) failures)
+              (push (cons failure
+                          (unless (and literal (realp (constant-node-value literal)))
+                            tail))
+                    failures)
               (%emit ':lda (first tail))
               (%emit op (second tail))))
-          (%emit ':jump end)
-          (dolist (failure (nreverse failures))
-            (%emit ':label (car failure))
-            (%emit ':lda (first (cdr failure)))
-            (%emit op (second (cdr failure))))
-          (%emit ':lda-nil)
+          (let ((checks (some 'cdr failures)))
+            (when checks
+              (%emit ':jump end))
+            (dolist (failure (nreverse failures))
+              (%emit ':label (car failure))
+              (when (cdr failure)
+                (%emit ':lda (first (cdr failure)))
+                (%emit op (second (cdr failure)))))
+            (when checks
+              (%emit ':lda-nil)))
           (%emit ':label end)))
       (%single-value-done context))))
 
@@ -1160,10 +1172,11 @@ they are characters."
     (%emit ':add-fixnum delta)
     (%single-value-done context)))
 
-(defun %small-constant-p (node)
-  (and (constant-node-p node)
-       (integerp (constant-node-value node))
-       (<= -128 (constant-node-value node) 127)))
+(defun %small-constant (node)
+  "Return the integer value of NODE if it and its negation fit an immediate."
+  (let* ((literal (%literal node))
+         (value (and literal (constant-node-value literal))))
+    (and (integerp value) (<= -127 value 127) value)))
 
 (defun %quiet-p (node)
   "True if evaluating NODE has no effect and gives the same value whenever it
@@ -1181,32 +1194,36 @@ argument is evaluated before the first operation, which can signal an error;
 the operations go along with the arguments only if those after the second
 are quiet, so that no one can tell."
   (lambda (arguments context)
-    (cond ((and (null (cddr arguments)) (member op '(:add :sub))
-                (%small-constant-p (second arguments))
-                (<= -127 (constant-node-value (second arguments)) 127)
-                ;; x - 0 is not x + 0 when x is -0.0.
-                (not (and (eq op ':sub) (zerop (constant-node-value (second arguments))))))
-           (%gen (first arguments) ':value)
-           (%emit ':add-fixnum (cond ((eq op ':add) (constant-node-value (second arguments)))
-                                     (t (- (constant-node-value (second arguments))))))
-           (%single-value-done context))
-          ((every '%quiet-p (cddr arguments))
-           (%emit op (%binary-operands arguments))
-           (dolist (argument (cddr arguments))
-             (let ((accumulated (%vreg)))
-               (%emit ':sta accumulated)
-               (%gen argument ':value)
-               (%emit op accumulated)))
-           (%single-value-done context))
-          (t (let ((registers (mapcar '%register-of arguments)))
-               (%emit ':lda (second registers))
-               (%emit op (first registers))
-               (dolist (register (cddr registers))
-                 (let ((accumulated (%vreg)))
-                   (%emit ':sta accumulated)
-                   (%emit ':lda register)
-                   (%emit op accumulated))))
-             (%single-value-done context)))))
+    (let* ((pair (and (null (cddr arguments)) (member op '(:add :sub))))
+           (left (and pair (%small-constant (first arguments))))
+           (right (and pair (%small-constant (second arguments)))))
+      (cond ((and left right)
+             (unless (eq context ':effect)
+               (%load-constant (if (eq op ':add) (+ left right) (- left right)))))
+            ;; A small integer is exact in every float format. Keep the
+            ;; addition even for zero: the other argument need not be an integer.
+            ((and (eq op ':add) (or left right))
+             (%gen (if left (second arguments) (first arguments)) ':value)
+             (%emit ':add-fixnum (or left right)))
+            ;; x - 0 is not x + 0 for -0.0. Don't extend this shortcut to
+            ;; propagated offsets: even x - 1 can have an imaginary -0.0.
+            ((and (eq op ':sub) right (constant-node-p (second arguments)) (not (zerop right)))
+             (%gen (first arguments) ':value)
+             (%emit ':add-fixnum (- right)))
+            ((every '%quiet-p (cddr arguments))
+             (%emit op (%binary-operands arguments))
+             (dolist (argument (cddr arguments))
+               (let ((accumulated (%acc-register)))
+                 (%gen argument ':value)
+                 (%emit op accumulated))))
+            (t (let ((registers (mapcar '%register-of arguments)))
+                 (%emit ':lda (second registers))
+                 (%emit op (first registers))
+                 (dolist (register (cddr registers))
+                   (let ((accumulated (%acc-register)))
+                     (%emit ':lda register)
+                     (%emit op accumulated))))))
+      (%single-value-done context))))
 
 (defun %gen-list (arguments context)
   (cond ((null arguments) (%gen (make-constant-node nil) context))

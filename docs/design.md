@@ -55,6 +55,9 @@ An `eql` test against a known symbol, character, or fixnum needs only
 an identity comparison.
 When the result of `cons`, `list`, `list*`, or `multiple-value-list` is
 discarded, the arguments still run in order but no list is built.
+The compiler folds binary sums and differences of known small integers.
+A failed comparison still checks the types of earlier operands, except
+where a real literal makes the check unnecessary.
 
 A single-variable `multiple-value-bind` needs only the primary value,
 as in `let`. `multiple-value-setq` captures the requested values in
