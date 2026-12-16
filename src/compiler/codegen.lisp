@@ -1048,7 +1048,8 @@ never assigned."
       (and (ref-node-p node) (not (var-assigned-p (ref-node-var node))))))
 
 (defun %gen-arithmetic (op)
-  "Open-code +, -, or * of two or more arguments as OP, a binary instruction.
+  "Open-code +, -, *, LOGAND, LOGIOR, or LOGXOR of two or more arguments as OP,
+a binary instruction.
 Calls with fewer arguments are full calls, because the instructions would turn
 (- 0d0) into 0d0 and (+ -0d0) into 0d0, losing the sign of the zero. Every
 argument is evaluated before the first operation, which can signal an error;
@@ -1247,8 +1248,8 @@ the value in acc."
         (list 'prim:%exit 1 (%gen-call-prim ':exit))
         (list 'prim:%gc 1 (%gen-call-prim ':gc))
         (list 'char-code 1 (%gen-unary ':char-code)) (list 'code-char 1 (%gen-unary ':code-char))
-        (list 'logand 2 (%gen-binary ':logand)) (list 'logior 2 (%gen-binary ':logior))
-        (list 'logxor 2 (%gen-binary ':logxor)) (list 'ash 2 (%gen-binary ':ash))
+        (list 'logand '(2) (%gen-arithmetic ':logand)) (list 'logior '(2) (%gen-arithmetic ':logior))
+        (list 'logxor '(2) (%gen-arithmetic ':logxor)) (list 'ash 2 (%gen-binary ':ash))
         (list 'rem 2 (%gen-binary ':remainder)) (list 'prim:%quotient 2 (%gen-binary ':quotient))
         (list 'prim:%byte-ref 2 (%gen-binary ':byte-ref))
         (list 'prim:%byte-set 3 (%gen-ternary ':byte-set))
