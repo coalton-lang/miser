@@ -1,0 +1,15 @@
+--- a/src/maxima.asd
++++ b/src/maxima.asd
+@@ -968,3 +968,3 @@
+                   (:file "max_ext")
+-                  (:file "../lisp-utils/defsystem") ;; some share packages use defsystem
++                  #-miser (:file "../lisp-utils/defsystem") ;; some share packages use defsystem
+                   (:file "init-cl"))))
+--- a/src/mforma.lisp
++++ b/src/mforma.lisp
+@@ -118,4 +118,3 @@
+   `(member ,x '(#\linefeed #\return #\space #\tab #\page
+-		#-(or clisp gcl openmcl abcl) #\vt
+-		#+clisp #\code11)
++                #-(or gcl openmcl abcl) #.(code-char 11))
+     :test #'char=))

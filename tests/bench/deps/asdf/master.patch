@@ -1,5 +1,5 @@
 Miser's port of ASDF and UIOP, as a patch against ASDF master at 29d098f9121c804af0d525f0f64318bc069591db
-(https://gitlab.common-lisp.net/asdf/asdf), for upstreaming. tools/asdf-3.3.7.patch makes
+(https://gitlab.common-lisp.net/asdf/asdf), for upstreaming. The adjacent miser.patch makes
 the same changes to the ASDF 3.3.7 release that tools/libraries.lisp loads.
 
 diff --git a/footer.lisp b/footer.lisp

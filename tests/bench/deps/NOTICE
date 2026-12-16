@@ -1,15 +1,55 @@
 Third-party notices for Miser's library patches
 
-The patches in this directory, tools/asdf-3.3.7.patch, and tools/asdf-master.patch
-port libraries to
-Miser. Each carries a few lines of its library's code as context for the
-changes. That code remains its authors' and is under the library's license,
-reproduced below. Miser's own changes in the patches are under Miser's
-license (LICENSE at the top of the repository).
+Each patch carries a few lines of its library's code as context for the
+changes. That code remains its authors' and is under the library's license.
+Source locations and pinned revisions are in each source.txt. The separate
+patch for ASDF master identifies its upstream revision in its header.
+Miser's changes to the ASDF, Closer MOP, Float Features and Trivial-* ports
+are under Miser's license (LICENSE at the top of the repository).
 
 ============================================================================
-ASDF 3.3.7
-Patches: tools/asdf-3.3.7.patch, tools/asdf-master.patch
+Maxima
+Patch: maxima/miser.patch
+License: GPLv2, see COPYING in the Maxima checkout
+============================================================================
+
+src/maxima.asd: Copyright 2007 by Luigi Panzeri.
+src/mforma.lisp: Copyright 1982 Massachusetts Institute of Technology;
+Copyright 1984, 1987 William Schelter, University of Texas.
+
+The port spells vertical tab portably and skips the optional MK:DEFSYSTEM
+loader on Miser. The upstream demo is GPL-2.0-or-later.
+
+============================================================================
+Screamer
+Patch: screamer/clisp+miser.patch
+License: MIT
+============================================================================
+
+Copyright 1991 Massachusetts Institute of Technology. All rights reserved.
+Copyright 1992, 1993 University of Pennsylvania. All rights reserved.
+Copyright 1993 University of Toronto. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+============================================================================
+ASDF 3.3.7 and master
+Patches: asdf/miser.patch, asdf/master.patch
 Source: https://gitlab.common-lisp.net/asdf/asdf
 License: MIT
 ============================================================================
@@ -37,7 +77,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ============================================================================
 closer-mop
-Patch: closer-mop.patch
+Patch: closer-mop/miser.patch
 Source: https://codeberg.org/pcostanza/closer-mop
 License: MIT
 ============================================================================
@@ -67,7 +107,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 ============================================================================
 float-features
-Patch: float-features.patch
+Patch: float-features/miser.patch
 Source: https://codeberg.org/shinmera/float-features
 License: zlib
 ============================================================================
@@ -92,7 +132,7 @@ freely, subject to the following restrictions:
 
 ============================================================================
 trivial-features
-Patch: trivial-features.patch
+Patch: trivial-features/miser.patch
 Source: https://github.com/trivial-features/trivial-features
 License: MIT
 ============================================================================
@@ -121,7 +161,7 @@ DEALINGS IN THE SOFTWARE.
 
 ============================================================================
 trivial-garbage
-Patch: trivial-garbage.patch
+Patch: trivial-garbage/miser.patch
 Source: https://github.com/trivial-garbage/trivial-garbage
 License: public domain
 ============================================================================
@@ -130,7 +170,7 @@ trivial-garbage "is placed in the public domain with absolutely no warranty."
 
 ============================================================================
 trivial-gray-streams
-Patch: trivial-gray-streams.patch
+Patch: trivial-gray-streams/miser.patch
 Source: https://github.com/trivial-gray-streams/trivial-gray-streams
 License: MIT
 ============================================================================

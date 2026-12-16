@@ -1,0 +1,2 @@
+https://github.com/s-expressionists/Eclector.git 1088a7998f0d205da12ff48de7238b1008a31792
+alexandria closer-mop acclimation
