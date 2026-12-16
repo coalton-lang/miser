@@ -4,8 +4,8 @@
 # or LIBS on the command line, for example:
 #
 #   make CC=clang
-#   make CC=musl-gcc LDFLAGS=-static      # fully static Linux build
-#   make FFI=1                            # with libffi
+#   make CC=musl-gcc LDFLAGS=-static      # fully static Linux build (FFI=0)
+#   make FFI=0                            # without libffi (fixed signature table)
 
 CC      ?= cc
 CFLAGS  ?= -O2
@@ -33,10 +33,27 @@ else
 LIBS    ?= -lm -lpthread
 endif
 
-# The FFI calls a fixed table of signatures unless FFI=1 links libffi.
+# The FFI links libffi by default on dynamic builds; pass FFI=0 to use the
+# built-in fixed signature table without libffi. Static builds default to FFI=0.
+ifeq ($(filter -static,$(LDFLAGS)),)
+FFI ?= 1
+else
+FFI ?= 0
+endif
+
 ifeq ($(FFI),1)
-STRICT  += $(shell pkg-config --cflags libffi 2>/dev/null)
-LIBS    += $(shell pkg-config --libs libffi 2>/dev/null || echo -lffi)
+ifeq ($(shell pkg-config --exists libffi 2>/dev/null && echo yes),yes)
+FFI_CFLAGS ?= $(shell pkg-config --cflags libffi)
+FFI_LIBS   ?= $(shell pkg-config --libs libffi)
+else ifeq ($(UNAME_S),Darwin)
+FFI_CFLAGS ?= -isystem $(shell xcrun --show-sdk-path)/usr/include/ffi
+FFI_LIBS   ?= -lffi
+else
+FFI_CFLAGS ?=
+FFI_LIBS   ?= -lffi
+endif
+STRICT  += $(FFI_CFLAGS)
+LIBS    += $(FFI_LIBS)
 else
 STRICT  += -DMISER_NO_FFI
 endif
