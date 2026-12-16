@@ -68,6 +68,15 @@
       (check (= (point-x point) 10)))))
 
 (deftest structure-inclusion
+  ;; Compile a child against the description left by loading its parent,
+  ;; not the one recorded while compiling this file.
+  (let ((*package* (find-package '#:miser-internal/tests/lisp/structures)))
+    (eval '(defstruct (late-child (:include point3)) tag))
+    (let ((child (read-from-string "#S(late-child :x 7 :tag 42)")))
+      (check (point3-p child))
+      (check (= (point-x child) 7))
+      (check (= (point-y child) 5))
+      (check (= (funcall 'late-child-tag child) 42))))
   (let ((point (make-point3 7 8)))
     (check (point-p point))
     (check (point3-p point))
