@@ -71,7 +71,7 @@ void world_yield(struct thread *th)
     }
 }
 
-void stop_world(struct thread *th)
+static void request_stop(struct thread *th, int flags)
 {
     struct thread *t;
 
@@ -79,11 +79,37 @@ void stop_world(struct thread *th)
     vm.stopping = 1;
     for (t = vm.threads; t; t = t->next) {
         if (t != th && t->state == THREAD_RUNNING) {
-            atomic_fetch_or(&t->pending, PENDING_STOP);
+            if (flags & PENDING_SAMPLE) {
+                /* No collection can intervene before start_world. Read only
+                 * the saved function, not the stack or the function's slots. */
+                t->sampled_fn = atomic_load_explicit(&t->fn, memory_order_relaxed);
+                t->sample_us = os_real_time();
+            }
+            atomic_fetch_or(&t->pending, flags);
         }
     }
     while (vm.running > 1) {
         os_cond_wait(vm.world_changed, vm.world, -1);
+    }
+}
+
+void stop_world(struct thread *th)
+{
+    request_stop(th, PENDING_STOP);
+}
+
+void sample_world(struct thread *th)
+{
+    struct thread *t;
+
+    request_stop(th, PENDING_STOP | PENDING_SAMPLE);
+    for (t = vm.threads; t; t = t->next) {
+        /* A thread can stop in the allocator or enter the system without
+         * reaching a poll. In that case there is no measured delay. */
+        if (atomic_load(&t->pending) & PENDING_SAMPLE) {
+            atomic_fetch_and(&t->pending, ~PENDING_SAMPLE);
+            t->sampled_fn = 0;
+        }
     }
 }
 
@@ -117,7 +143,11 @@ void leave_safe(struct thread *th)
 
 void safepoint_stop(struct thread *th)
 {
-    atomic_fetch_and(&th->pending, ~PENDING_STOP);
+    /* Measure before contending with other threads for the world lock.
+     * The pending word publishes the sampler's starting time. */
+    if (atomic_fetch_and(&th->pending, ~(PENDING_STOP | PENDING_SAMPLE)) & PENDING_SAMPLE) {
+        th->sample_us = os_real_time() - th->sample_us;
+    }
     world_lock();
     world_yield(th);
     world_unlock();
@@ -177,7 +207,6 @@ static int make_thread(struct thread *th, value function, value *result)
     }
     t->handles[0] = function;
     t->nhandles = 1;
-    t->acc = t->fn = vm.nil;
     /* Once it starts, the thread can end, and a joiner, who needs its
      * handle, can then free it: its id is read first, and its handle is
      * published under the world lock, under which joiners read it. */

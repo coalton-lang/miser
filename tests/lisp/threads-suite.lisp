@@ -21,6 +21,55 @@
 
 (defvar *atomic-count* 0)
 
+(defun %snapshot (buffer depth)
+  (miser-internal/kernel/primitives:%primitive 'thread-frames buffer depth))
+
+(defun %wait-for-snapshot (ready done)
+  (mt:without-interrupts
+    (mt:signal-semaphore ready)
+    (loop :until (mt:try-semaphore done))
+    (mt:wait-on-semaphore done)))
+
+(defun %check-thread-frames ()
+  (let ((buffer (make-array 512)))
+    (check (zerop (%snapshot buffer 1)))
+    (check (handler-case (progn (%snapshot buffer 0) nil) (type-error () t)))
+    (check (handler-case (progn (%snapshot "not a vector of objects" 1) nil) (type-error () t)))
+    (let* ((ready (mt:make-semaphore))
+           (done (mt:make-semaphore))
+           (thread (mt:make-thread (lambda () (%wait-for-snapshot ready done)))))
+      (unwind-protect
+           (progn
+             (mt:wait-on-semaphore ready)
+             ;; Check the saved function on the first stop after READY.
+             ;; A second stop can catch the worker before it resumes.
+             (check (= 7 (%snapshot buffer 1)))
+             (check (= (svref buffer 0) (miser-internal/threads/threads::thread-id thread)))
+             (check (null (svref buffer 1)))
+             (check (= -1 (svref buffer 2)))
+             (check (functionp (svref buffer 3)))
+             (check (typep (svref buffer 4) '(integer 0 *)))
+             (check (null (%snapshot (make-array 6) 1)))
+             ;; The same thread, first running with interrupts deferred, then parked.
+             (mt:signal-semaphore done)
+             (let ((limit (+ (get-internal-real-time) (* 5 internal-time-units-per-second))))
+               (loop :until (and (%snapshot buffer 64) (svref buffer 1))
+                     :do (when (> (get-internal-real-time) limit)
+                           (error "The worker did not park."))
+                         (mt:thread-yield)))
+             (check (plusp (svref buffer 2)))
+             (check (null (svref buffer 3)))
+             (check (zerop (svref buffer 4)))
+             (miser-ext:gc :full t)
+             (check (loop :for i :from 5 :by 2 :repeat (svref buffer 2)
+                          :thereis (eq (svref buffer i) #'%wait-for-snapshot)))
+             (check (loop :for i :from 5 :by 2 :repeat (svref buffer 2)
+                          :always (and (functionp (svref buffer i))
+                                       (plusp (svref buffer (1+ i)))))))
+        (mt:signal-semaphore done 2)
+        (mt:join-thread thread)))
+    (check (zerop (%snapshot buffer 1)))))
+
 (defun run-thread-suite ()
   ;; thread-basics
   (let ((thread (mt:make-thread (lambda (a b) (values (+ a b) mt:*current-thread*))
@@ -42,6 +91,8 @@
   (let ((thread (miser-internal/threads/threads::%make-thread "unstarted")))
     (check (null (miser-internal/threads/threads::%join thread)))
     (check (null (miser-internal/threads/threads::thread-joined thread))))
+
+  (%check-thread-frames)
 
   ;; synchronized-hash-tables
   (let* ((table (make-hash-table :synchronized t))

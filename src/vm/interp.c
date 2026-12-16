@@ -229,6 +229,7 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
 
     memset(th, 0, sizeof *th);
     atomic_init(&th->pending, 0);
+    atomic_init(&th->fn, vm.nil);
     th->mv_buf = malloc((MISER_MULTIPLE_VALUES_LIMIT - 1) * sizeof *th->mv_buf);
     th->tls = os_reserve(MISER_TLS_INDEX_LIMIT * WORD_BYTES, os_page_size());
     if (!th->mv_buf || !th->tls || stack_init(&th->regs, stack_bytes, REGISTER_RESERVE) != 0 ||
@@ -240,7 +241,7 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
     th->sp = th->regs.base;
     th->bsp = th->binds.base;
     th->csp = th->ctl.base;
-    th->acc = th->fn = vm.nil;
+    th->acc = vm.nil;
     th->float_traps = MISER_FLOAT_TRAP_OVERFLOW | MISER_FLOAT_TRAP_INVALID |
                       MISER_FLOAT_TRAP_DIVISION_BY_ZERO;
     /* Listed, the thread is a root of collections in other threads. */
@@ -311,7 +312,8 @@ void thread_reset(struct thread *th)
     th->nhandles = 0;
     th->mv_count = 0;
     th->cleanup_depth = 0;
-    th->acc = th->fn = vm.nil;
+    th->acc = vm.nil;
+    atomic_store_explicit(&th->fn, vm.nil, memory_order_relaxed);
     atomic_store(&th->pending, 0);
     stack_rearm(&th->regs, th->sp);
     stack_rearm(&th->binds, th->bsp);
@@ -745,7 +747,8 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
     } while (0)
 
 /* Store the interpreter's registers before anything that can collect. */
-#define SAVE() (th->acc = acc, th->fn = fn, th->fp = fp, th->pc = pc)
+#define SAVE() (th->acc = acc, atomic_store_explicit(&th->fn, fn, memory_order_relaxed), \
+                th->fp = fp, th->pc = pc)
 
 /* A safepoint: backward jumps and function entries. */
 #define POLL()                                                            \
@@ -2398,7 +2401,7 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
         *result = th->acc;
     }
     th->exit_floor = floor;
-    th->fn = saved[0];
+    atomic_store_explicit(&th->fn, saved[0], memory_order_relaxed);
     th->acc = saved[1];
     th->sp = saved;
     th->fp = fp;
@@ -2434,6 +2437,6 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args)
     th->fp = frame + MISER_FRAME_HEADER_WORDS;
     th->sp = th->fp + nargs;
     th->nargs = nargs;
-    th->fn = callee;
+    atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
     return run(th);
 }
