@@ -14,6 +14,7 @@
                 #:*cold-string-decoder*)
   (:import-from #:miser-internal/kernel/repl #:program-entry #:write-world-image)
   (:import-from #:miser-internal/kernel/hash-tables #:call-deferring-finalizers #:make-ephemeron)
+  #-miser-no-pretty-printer
   (:import-from #:miser-internal/pprint/pprint #:dispatch-table-p #:dispatch-table-entries)
   (:import-from #:miser-internal/types/ctype #:forget-type-caches)
   #+miser-no-clos
@@ -460,6 +461,7 @@ other than a built-in one, which their instances refer to."
              (and class (not (typep class 'built-in-class)))))
        t))
 
+#-miser-no-pretty-printer
 (defun %dispatch-table ()
   "Return the global dispatch table of the pretty printer, or NIL if there is none."
   (let ((table (%object-ref '*print-pprint-dispatch* ':symbol ':value)))
@@ -474,7 +476,7 @@ function, a variable's value, or a class, as (symbol . qualified-name)."
                                  (list-all-packages)))
         (dropped (make-hash-table :test 'eq))
         (defined '())
-        (table (%dispatch-table)))
+        #-miser-no-pretty-printer (table (%dispatch-table)))
     (dolist (package packages)
       (do-symbols (symbol package)
         (when (eq (symbol-package symbol) package)
@@ -487,6 +489,7 @@ function, a variable's value, or a class, as (symbol . qualified-name)."
                        defined))
                (%remove-definitions symbol))
              dropped)
+    #-miser-no-pretty-printer
     (when table
       (setf (dispatch-table-entries table)
             (remove-if (lambda (entry) (and (symbolp (first entry)) (gethash (first entry) dropped)))
@@ -495,6 +498,7 @@ function, a variable's value, or a class, as (symbol . qualified-name)."
       (mapc '%delete packages)
       (values names defined))))
 
+#-miser-no-pretty-printer
 (defun %weaken-dispatch-entries ()
   "Until %RESTORE-DISPATCH-ENTRIES, make the global dispatch table of the pretty
 printer hold each of its entries whose type names a class only while something
@@ -514,6 +518,7 @@ table with all its entries, or NIL and NIL if there is no table."
                                      entries))
                        (cons table entries)))))))
 
+#-miser-no-pretty-printer
 (defun %restore-dispatch-entries (holder table)
   "Give back to the dispatch table of TABLE, which %WEAKEN-DISPATCH-ENTRIES
 returned with HOLDER, the entries that the collection kept, in their order, or
@@ -559,7 +564,10 @@ that had definitions and that the program still refers to."
         (forget-type-caches)
         (call-deferring-finalizers
          (lambda ()
-           (multiple-value-bind (entries table) (%weaken-dispatch-entries)
+           (multiple-value-bind (entries table)
+               #+miser-no-pretty-printer (values nil nil)
+               #-miser-no-pretty-printer (%weaken-dispatch-entries)
+             #+miser-no-pretty-printer (declare (ignore table))
              (weaken-package-tables (lambda (symbol)
                                       (%keep-symbol-p symbol (getf options ':keep-symbols)
                                                       (getf options ':keep-functions)
@@ -583,7 +591,7 @@ that had definitions and that the program still refers to."
                #-miser-no-clos
                (when links
                  (restore-methods methods generics))
-               (%restore-dispatch-entries entries table)))))
+               #-miser-no-pretty-printer (%restore-dispatch-entries entries table)))))
         (values (- count (length (list-all-packages))) removed dropped
                 (let ((names '())
                       (index 0))

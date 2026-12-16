@@ -658,6 +658,7 @@ return OBJECT."
     (write-char #\Space stream)
     object))
 
+#-miser-no-pretty-printer
 (defun pprint (object &optional stream)
   "Print a newline and OBJECT readably with the pretty printer on STREAM, and
 return no values."

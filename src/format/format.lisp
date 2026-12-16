@@ -2,6 +2,8 @@
   (:use #:cl)
   #+miser-xc-host (:shadow #:format #:formatter)
   (:local-nicknames (#:digits #:miser-internal/format/digits)
+                    (#:columns #:miser-internal/pprint/columns)
+                    #-miser-no-pretty-printer
                     (#:pp #:miser-internal/pprint/pprint))
   #+miser-xc-host (:export #:format #:formatter)
   (:documentation
@@ -10,26 +12,30 @@
 Dynamic controls are interpreted from temporary parsed lists. FORMATTER
 and compiler macros parse literal controls once, compiling common directives
 to calls and retaining read-only nodes for the rest. There is no global cache.
-Directive nodes are (character parameters colon-p atsign-p data); group
-data contains (segments separators closing-directive). Argument cursors
-are dynamically scoped so recursive controls and iteration share the same
-interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
+Directive nodes are (character parameters colon-p atsign-p). Extended
+FORMAT adds a fifth field for a user directive's name or a group's
+(segments separators closing-directive), and dynamically scoped argument
+cursors for recursive controls. Both versions use the same field writers
+and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
 
 (in-package #:miser-internal/format/format)
 
 (defvar *stream*)
 (defvar *column*)
 (defvar *arguments*)
-(defvar *original*)
-(defvar *argument-index*)
-(defvar *escape*)
-(defvar *iteration-exit* nil)
-(defvar *sublist-iteration-p* nil)
-(defvar *outer-arguments* nil)
-(defvar *logical-state* nil)
-(defvar *logical-base-index* 0)
 (defvar *control*)
 (defvar *position*)
+
+#-miser-no-extended-format
+(progn
+  (defvar *original*)
+  (defvar *argument-index*)
+  (defvar *escape*)
+  (defvar *iteration-exit* nil)
+  (defvar *sublist-iteration-p* nil)
+  (defvar *outer-arguments* nil)
+  (defvar *logical-state* nil)
+  (defvar *logical-base-index* 0))
 
 ;;;; Parsing
 
@@ -86,18 +92,17 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
          (setq atsign-p t)
          (incf *position*))
         (otherwise (return))))
-    (let* ((character (char-upcase (%advance)))
-           (data (cond
-                   ((char= character #\/)
-                    (let ((start *position*))
-                      (loop :until (eql (%character) #\/)
-                            :do (%advance))
-                      (prog1 (subseq *control* start *position*) (incf *position*))))
-                   (t nil))))
+    (let ((character (char-upcase (%advance))))
       (when (and (char= character #\Newline) (not colon-p))
         (loop :while (%space-p (%character)) :do (incf *position*)))
-      (list character (nreverse parameters) colon-p atsign-p data))))
+      (list character (nreverse parameters) colon-p atsign-p
+            #-miser-no-extended-format
+            (when (char= character #\/)
+              (let ((start *position*))
+                (loop :until (eql (%character) #\/) :do (%advance))
+                (prog1 (subseq *control* start *position*) (incf *position*))))))))
 
+#-miser-no-extended-format
 (defun %closing-character (character)
   (case character
     ((#\() #\))
@@ -115,6 +120,9 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
       (cond
         ((eql (%character) #\~)
          (incf *position*)
+         #+miser-no-extended-format
+         (push (%check-directive (%directive)) nodes)
+         #-miser-no-extended-format
          (let* ((node (%directive))
                 (character (first node))
                 (end (%closing-character character)))
@@ -142,47 +150,68 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
            (push (subseq *control* start *position*) nodes)))))))
 
 (defun %parse (control)
-  (let ((*control* control) (*position* 0))
-    (let* ((nodes (%parse-sequence))
-           (features (%validate-sequence nodes nil)))
-      (when (= (logand features 3) 3)
-        (error "A line-prefix justification cannot be mixed with pretty directives."))
-      nodes)))
+  (let* ((*control* control) (*position* 0)
+         (nodes (%parse-sequence)))
+    #-miser-no-extended-format
+    (when (= (logand (%validate-sequence nodes nil) 3) 3)
+      (error "A line-prefix justification cannot be mixed with pretty directives."))
+    nodes))
 
 (defun %parameter-types (character)
   (case character
     ((#\A #\S) '(integer (integer 1 *) integer character))
     ((#\D #\B #\O #\X) '(integer character character (integer 1 *)))
-    ((#\R) '((integer 2 36) integer character character (integer 1 *)))
     ((#\F) '((integer 0 *) (integer 0 *) integer character character))
+    ((#\% #\& #\| #\~) '((integer 0 *)))
+    ((#\T) '((integer 0 *) (integer 0 *)))
+    ((#\C #\Newline) nil)
+    (otherwise
+     #+miser-no-extended-format (error "Unsupported FORMAT directive: ~C." character)
+     #-miser-no-extended-format (%extended-parameter-types character))))
+
+#-miser-no-extended-format
+(defun %extended-parameter-types (character)
+  (case character
+    ((#\R) '((integer 2 36) integer character character (integer 1 *)))
     ((#\E #\G) '((integer 0 *) (integer 0 *) (integer 0 *) integer
                 character character character))
     ((#\$) '((integer 0 *) (integer 0 *) (integer 0 *) character))
-    ((#\% #\& #\| #\~ #\* #\{) '((integer 0 *)))
-    ((#\T #\;) '((integer 0 *) (integer 0 *)))
+    ((#\* #\{) '((integer 0 *)))
+    ((#\;) '((integer 0 *) (integer 0 *)))
     ((#\<) '((integer 0 *) (integer 1 *) (integer 0 *) character))
     ((#\[) '(integer))
     ((#\^) '(t t t))
     ((#\I) '(real))
-    ((#\P #\C #\Newline #\? #\( #\) #\] #\} #\> #\W #\_) nil)
+    ((#\P #\? #\( #\) #\] #\} #\> #\W #\_) nil)
     ((#\/) ':user)
     (otherwise (error "Unknown FORMAT directive: ~C." character))))
 
+(defun %check-directive (node)
+  (let* ((character (first node))
+         (types (%parameter-types character)))
+    (unless (or (eq types ':user) (<= (length (second node)) (length types)))
+      (error "Too many parameters for FORMAT directive ~C." character))
+    #+miser-no-extended-format
+    (when (and (char= character #\T) (third node))
+      (error "Section tabs require extended FORMAT.")))
+  node)
+
+#-miser-no-extended-format
 (defun %validate-sequence (nodes within-justification-p)
   (let ((features 0))
     (dolist (node nodes features)
       (unless (stringp node)
+        (%check-directive node)
         (let* ((character (first node))
-               (types (%parameter-types character))
                (group-p (%closing-character character))
                (data (and group-p (fifth node)))
                (logical-p (and (char= character #\<) (third (third data))))
                (pretty-p (or (find character "W_I") logical-p
                              (and (char= character #\T) (third node))))
                (justify-p (and (char= character #\<) (not logical-p))))
-          (unless (or (eq types ':user) (<= (length (second node)) (length types)))
-            (error "Too many parameters for FORMAT directive ~C." character))
           (when pretty-p
+            #+miser-no-pretty-printer
+            (error "FORMAT directive ~C needs the pretty printer." character)
             (when within-justification-p
               (error "Pretty directives cannot be nested inside FORMAT justification."))
             (setq features (logior features 1)))
@@ -199,13 +228,31 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
 
 (defun %emit (string)
   (write-string string *stream*)
-  (setq *column* (pp:column-after-string *column* string)))
+  (setq *column* (columns:column-after-string *column* string)))
 
 (defun %repeat-character (character count)
   (dotimes (i (max 0 count))
     (%emit (string character))))
 
+(declaim (inline %stream-column))
+(defun %stream-column (stream)
+  #+miser-no-pretty-printer (miser-internal/streams/streams:stream-column stream)
+  #-miser-no-pretty-printer (pp:stream-column stream))
+
+#-miser-no-extended-format
 (defun %call-with-output (function)
+  #+miser-no-pretty-printer
+  (cond ((%stream-column *stream*)
+         (unwind-protect (funcall function *stream*)
+           (setq *column* (or (%stream-column *stream*) *column*))))
+        (t
+         ;; A Gray stream need not report a column. Nested FORMAT calls
+         ;; must see the outer column before the callback writes anything.
+         (let ((buffer (make-string-output-stream)))
+           (setf (miser-internal/streams/base:%stream-column buffer) *column*)
+           (unwind-protect (funcall function buffer)
+             (%emit (get-output-stream-string buffer))))))
+  #-miser-no-pretty-printer
   (pp:call-with-output-column
    *stream* *column*
    (lambda (stream)
@@ -214,16 +261,20 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
          (when column (setq *column* column)))))))
 
 (defun %argument ()
+  #-(or miser-no-extended-format miser-no-pretty-printer)
   (when *logical-state*
     (pp:block-check *logical-state*))
   (when (endp *arguments*)
     (error "Not enough arguments for FORMAT."))
   (prog1 (car *arguments*)
     (setq *arguments* (cdr *arguments*))
+    #-miser-no-extended-format
     (incf *argument-index*)
+    #-(or miser-no-extended-format miser-no-pretty-printer)
     (when *logical-state*
       (pp:block-consumed *logical-state* *arguments*))))
 
+#-miser-no-extended-format
 (defun %move (index)
   (unless (and (integerp index) (not (minusp index)))
     (error "FORMAT argument position is out of range: ~S." index))
@@ -236,6 +287,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
          (unless (consp tail) (error "FORMAT argument position is out of range: ~S." index))
          (setq tail (cdr tail)))
        (setq *arguments* tail *argument-index* index)
+       #-miser-no-pretty-printer
        (when *logical-state*
          (pp:block-consumed *logical-state* tail (+ *logical-base-index* index)))))))
 
@@ -259,6 +311,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
   (let ((value (nth index parameters)))
     (if (null value) default value)))
 
+#-miser-no-extended-format
 (defun %call-with-arguments (arguments function &optional logical-state (logical-base-index 0))
   (let ((*arguments* arguments)
         (*original* arguments)
@@ -274,14 +327,19 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
         (unused (list-length remaining)))
     (unless (and available unused (<= unused available))
       (error "A FORMAT function returned an invalid unused-arguments list."))
+    #+miser-no-extended-format (setq *arguments* remaining)
+    #-miser-no-extended-format
     (%move (+ *argument-index* (- available unused)))))
 
+#-miser-no-extended-format
 (defun %adopt-remaining (remaining consumed)
   (setq *arguments* remaining)
   (incf *argument-index* consumed)
+  #-miser-no-pretty-printer
   (when *logical-state*
     (pp:block-consumed *logical-state* remaining (+ *logical-base-index* *argument-index*))))
 
+#-miser-no-extended-format
 (defun %capture (nodes)
   (let* ((stream (make-string-output-stream))
          (*stream* stream)
@@ -311,7 +369,9 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
   (let ((*print-escape* escape-p)
         (*print-readably* (and escape-p *print-readably*)))
     (cond ((and colon-p (null object)) "()")
-          (t (with-output-to-string (stream) (pp:write-object object stream))))))
+          (t (with-output-to-string (stream)
+               #+miser-no-pretty-printer (write object :stream stream)
+               #-miser-no-pretty-printer (pp:write-object object stream))))))
 
 ;;;; Integers and English numbers
 
@@ -342,6 +402,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
       (%repeat-character (%p parameters 1 #\Space) (- (%p parameters 0 0) (length text))))
     (%emit text)))
 
+#-miser-no-extended-format
 (defun %small-english (number)
   (let ((ones '#("zero" "one" "two" "three" "four" "five" "six" "seven"
                  "eight" "nine" "ten" "eleven" "twelve" "thirteen" "fourteen"
@@ -360,6 +421,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
                       (if (zerop rest) ""
                           (concatenate 'string " " (%small-english rest)))))))))
 
+#-miser-no-extended-format
 (defun %scale-name (index)
   (let ((names '#("" "thousand" "million" "billion" "trillion" "quadrillion"
                   "quintillion" "sextillion" "septillion" "octillion"
@@ -371,6 +433,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
           (t (concatenate 'string (%scale-name (- index (1- (length names))))
                           " " (aref names (1- (length names))))))))
 
+#-miser-no-extended-format
 (defun %english (number ordinal-p)
   (unless (integerp number)
     (error 'type-error :datum number :expected-type 'integer))
@@ -415,6 +478,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
                                  (t (concatenate 'string word "th")))))
              (concatenate 'string (subseq text 0 start) ordinal))))))))
 
+#-miser-no-extended-format
 (defun %roman (number old-p)
   (unless (and (integerp number) (<= 1 number (if old-p 4999 3999)))
     (error "A Roman numeral is outside its supported positive range: ~S." number))
@@ -463,6 +527,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
      (when width (%repeat-character padchar (max 0 (- width (length text)))))
      (%emit text))))
 
+#-miser-no-extended-format
 (defun %omit-leading-zero (text width)
   (let ((start (if (find (char text 0) "+-") 1 0)))
     (cond ((and width (> (length text) width)
@@ -513,11 +578,13 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
             (text (%fixed-text number width places scale atsign-p)))
        (%float-field text width (fourth parameters) (%p parameters 4 #\Space))))))
 
+#-miser-no-extended-format
 (defun %exponent-marker (number)
   (cond ((typep number *read-default-float-format*) #\e)
         ((typep number 'single-float) #\f)
         (t #\d)))
 
+#-miser-no-extended-format
 (defun %exponential-text (number places exponent-digits scale marker atsign-p)
   (let ((value (%real (abs number))))
     (multiple-value-bind (short point) (digits:shortest-digits value)
@@ -553,6 +620,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
                (or bad-scale-p
                    (and exponent-digits (> (length exponent-text) exponent-digits)))))))))))
 
+#-miser-no-extended-format
 (defun %exponential (number parameters atsign-p)
   (cond
     ((not (realp number)) (%integer number 10 (list (first parameters)) nil atsign-p))
@@ -576,6 +644,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
                  (setq text (%omit-leading-zero new-text width) overflow-p new-overflow-p)))))
          (%float-field text width (fifth parameters) (%p parameters 5 #\Space) overflow-p))))))
 
+#-miser-no-extended-format
 (defun %general (number parameters atsign-p)
   (cond
     ((not (realp number)) (%integer number 10 (list (first parameters)) nil atsign-p))
@@ -592,6 +661,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
             (%repeat-character #\Space exponent-width))
            (t (%exponential number parameters atsign-p))))))))
 
+#-miser-no-extended-format
 (defun %monetary (number parameters colon-p atsign-p)
   (cond
     ((not (realp number)) (%integer number 10 (list (third parameters)) nil atsign-p))
@@ -615,9 +685,12 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
   (cond ((stringp control) (%execute (%parse control)))
         ((functionp control)
          (%consume-remaining
+          #+miser-no-extended-format (apply control *stream* *arguments*)
+          #-miser-no-extended-format
           (%call-with-output (lambda (stream) (apply control stream *arguments*)))))
         (t (error 'type-error :datum control :expected-type '(or string function)))))
 
+#-miser-no-extended-format
 (defun %conditional (node parameters)
   (let* ((data (fifth node))
          (segments (first data))
@@ -640,6 +713,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
                 (%execute (nth index segments)))
                (default-p (%execute (car (last segments))))))))))
 
+#-miser-no-extended-format
 (defun %iteration (node parameters)
   (let* ((body (first (first (fifth node))))
          (control (and (null body) (%argument)))
@@ -680,6 +754,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
         (setq remaining *arguments* consumed *argument-index*)))
     (when atsign-p (%adopt-remaining remaining consumed))))
 
+#-miser-no-extended-format
 (defun %escape (parameters colon-p atsign-p)
   (when atsign-p (error "An at-sign is not valid on FORMAT escape-upward."))
   (when (and colon-p (not *sublist-iteration-p*))
@@ -693,6 +768,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
             (t (null (if colon-p *outer-arguments* *arguments*))))))
     (when exit-p (throw (if colon-p *iteration-exit* *escape*) nil))))
 
+#-miser-no-extended-format
 (defun %case-conversion (node)
   (let* ((stream (make-string-output-stream))
          (destination *stream*))
@@ -712,6 +788,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
 
 ;;;; Layout and logical blocks
 
+#-miser-no-extended-format
 (defun %justification (node parameters)
   (let* ((data (fifth node))
          (segments (first data))
@@ -740,10 +817,10 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
            (width (+ mincol (* colinc (max 0 (ceiling (- required mincol) colinc)))))
            (padding (- width total))
            (padchar (%p parameters 3 #\Space))
-           (column (or (pp:stream-column *stream*) *column*)))
+           (column (or (%stream-column *stream*) *column*)))
       (when (and prefix-p (> (+ column width (%p prefix-parameters 0 0))
                                   (%p prefix-parameters 1
-                                      (or (pp:stream-line-length *stream*) 72))))
+                                      (or (columns:stream-line-length *stream*) 72))))
         (%emit prefix))
       (let ((gap 0))
         (flet ((pad ()
@@ -756,11 +833,13 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
                     (when (cdr tail) (pad)))
           (when right-p (pad)))))))
 
+#-(or miser-no-extended-format miser-no-pretty-printer)
 (defun %literal-segment (nodes)
   (unless (every 'stringp nodes)
     (error "A FORMAT logical block's prefix and suffix must be literal text."))
   (apply 'concatenate 'string nodes))
 
+#-(or miser-no-extended-format miser-no-pretty-printer)
 (defun %fill-literals (nodes)
   (let ((result '()) (after-newline-p nil))
     (dolist (node nodes)
@@ -788,6 +867,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
          (setq after-newline-p (char= (first node) #\Newline)))))
     (nreverse result)))
 
+#-(or miser-no-extended-format miser-no-pretty-printer)
 (defun %logical-block (node)
   (let* ((data (fifth node))
          (segments (first data))
@@ -820,10 +900,12 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
         (kind (cond (colon-p (if atsign-p ':section-relative ':section))
                     (atsign-p ':line-relative)
                     (t ':line))))
-    (cond ((or colon-p (pp:pretty-stream-p *stream*))
-           (pp:pprint-tab kind column increment *stream*))
-          (t (%repeat-character #\Space (pp:tab-width kind column increment *column* 0))))))
+    #-miser-no-pretty-printer
+    (when (or colon-p (pp:pretty-stream-p *stream*))
+      (return-from %tab (pp:pprint-tab kind column increment *stream*)))
+    (%repeat-character #\Space (columns:tab-width kind column increment *column* 0))))
 
+#-miser-no-extended-format
 (defun %user-function (name)
   (let* ((name (string-upcase name))
          (colon (position #\: name))
@@ -838,6 +920,7 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
       (error "Undefined FORMAT function ~S." name))
     symbol))
 
+#-(or miser-no-extended-format miser-no-pretty-printer)
 (defun %write-object (object colon-p atsign-p)
   (let ((*print-pretty* (or colon-p *print-pretty*))
         (*print-level* (if atsign-p nil *print-level*))
@@ -858,6 +941,38 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
        (%integer (%argument) (case character ((#\B) 2) ((#\O) 8) ((#\X) 16)
                                   (otherwise 10))
                  parameters colon-p atsign-p))
+      ((#\C)
+       (let ((character (%argument)))
+         (cond ((and atsign-p (not colon-p))
+                (%emit (let ((*print-escape* t) (*print-readably* nil))
+                         (write-to-string character))))
+               (colon-p
+                (%emit (if (and (graphic-char-p character) (not (char= character #\Space)))
+                           (string character)
+                           (or (char-name character) (string character)))))
+               (t (%emit (string character))))))
+      ((#\F) (%fixed (%argument) parameters atsign-p))
+      ((#\%) (%repeat-character #\Newline (%p parameters 0 1)))
+      ((#\&)
+       (let ((count (%p parameters 0 1)))
+         (when (plusp count)
+           (fresh-line *stream*)
+           (setq *column* 0)
+           (%repeat-character #\Newline (1- count)))))
+      ((#\|) (%repeat-character #\Page (%p parameters 0 1)))
+      ((#\~) (%repeat-character #\~ (%p parameters 0 1)))
+      ((#\Newline) (when atsign-p (%emit (string #\Newline))))
+      ((#\T) (%tab parameters colon-p atsign-p))
+      (otherwise
+       #+miser-no-extended-format (error "Unsupported FORMAT directive: ~C." character)
+       #-miser-no-extended-format (%execute-extended-directive node parameters)))))
+
+#-miser-no-extended-format
+(defun %execute-extended-directive (node parameters)
+  (let ((character (first node))
+        (colon-p (third node))
+        (atsign-p (fourth node)))
+    (case character
       ((#\R)
        (let ((number (%argument)))
          (cond ((first parameters)
@@ -870,31 +985,9 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
          (%emit (cond (atsign-p (if one-p "y" "ies"))
                       (one-p "")
                       (t "s")))))
-      ((#\C)
-       (let ((character (%argument)))
-         (cond ((and atsign-p (not colon-p))
-                (%emit (let ((*print-escape* t) (*print-readably* nil))
-                         (write-to-string character))))
-               (colon-p
-                (%emit (if (and (graphic-char-p character) (not (char= character #\Space)))
-                           (string character)
-                           (or (char-name character) (string character)))))
-               (t (%emit (string character))))))
-      ((#\F) (%fixed (%argument) parameters atsign-p))
       ((#\E) (%exponential (%argument) parameters atsign-p))
       ((#\G) (%general (%argument) parameters atsign-p))
       ((#\$) (%monetary (%argument) parameters colon-p atsign-p))
-      ((#\%) (%repeat-character #\Newline (%p parameters 0 1)))
-      ((#\&)
-       (let ((count (%p parameters 0 1)))
-         (when (plusp count)
-           (fresh-line *stream*)
-           (setq *column* 0)
-           (%repeat-character #\Newline (1- count)))))
-      ((#\|) (%repeat-character #\Page (%p parameters 0 1)))
-      ((#\~) (%repeat-character #\~ (%p parameters 0 1)))
-      ((#\Newline) (when atsign-p (%emit (string #\Newline))))
-      ((#\T) (%tab parameters colon-p atsign-p))
       ((#\*)
        (%move (cond (atsign-p (%p parameters 0 0))
                     (colon-p (- *argument-index* (%p parameters 0 1)))
@@ -911,7 +1004,8 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
       ((#\[) (%conditional node parameters))
       ((#\{) (%iteration node parameters))
       ((#\<)
-       (cond ((third (third (fifth node))) (%logical-block node))
+       (cond #-miser-no-pretty-printer
+             ((third (third (fifth node))) (%logical-block node))
              (t (%justification node parameters))))
       ((#\^) (%escape parameters colon-p atsign-p))
       ((#\/)
@@ -919,13 +1013,16 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
              (argument (%argument)))
          (%call-with-output
           (lambda (stream) (apply function stream argument colon-p atsign-p parameters)))))
+      #-miser-no-pretty-printer
       ((#\W) (%write-object (%argument) colon-p atsign-p))
+      #-miser-no-pretty-printer
       ((#\_)
        (pp:pprint-newline (cond ((and colon-p atsign-p) ':mandatory)
                                 (colon-p ':fill)
                                 (atsign-p ':miser)
                                 (t ':linear))
                           *stream*))
+      #-miser-no-pretty-printer
       ((#\I) (pp:pprint-indent (if colon-p ':current ':block) (%p parameters 0 0) *stream*))
       (otherwise (error "Unknown FORMAT directive: ~C." character)))))
 
@@ -936,11 +1033,16 @@ interpreter. Decimal conversion is in MISER-INTERNAL/FORMAT/DIGITS."))
 
 (defun %call-with-format (stream arguments function)
   (let ((*stream* stream)
-        (*column* (or (pp:stream-column stream) 0))
-        (*iteration-exit* nil)
-        (*sublist-iteration-p* nil)
-        (*outer-arguments* nil))
-    (%call-with-arguments arguments function)))
+        (*column* (or (%stream-column stream) 0)))
+    #+miser-no-extended-format
+    (let ((*arguments* arguments))
+      (funcall function)
+      *arguments*)
+    #-miser-no-extended-format
+    (let ((*iteration-exit* nil)
+          (*sublist-iteration-p* nil)
+          (*outer-arguments* nil))
+      (%call-with-arguments arguments function))))
 
 (defun %format (stream control arguments &optional formatter-p)
   (cond (formatter-p (apply control stream arguments))

@@ -205,8 +205,8 @@ or may not be set up yet."
                (format stream "~&~S = ~S~%" (getf local ':name) (getf local ':value)))))
           ((string= name "SOURCE")
            (multiple-value-bind (file position exact) (miser-debug:frame-source-location frame)
-             (cond (file (format stream "~&~A at ~D (~:[definition~;expression~])~%"
-                                 file position exact))
+             (cond (file (format stream "~&~A at ~D (~A)~%"
+                                 file position (if exact "expression" "definition")))
                    (t (format stream "~&No source file available.~%")))))
           ((string= name "EVAL") (%evaluate argument stream frame))
           ((string= name "RETURN") (miser-debug:return-from-frame frame (%read-form argument stream)))
