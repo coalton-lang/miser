@@ -2,10 +2,19 @@
   (:use #:cl)
   (:import-from #:miser-internal/kernel/primitives #:%primitive)
   (:documentation
-   "Run with Miser from the repository root. Pass the names of the workloads
-to run, or no arguments for all but SELF. Run SELF alone, followed by a
-build/name.mir output file, to time tools/self-host.lisp. All times are in
-microseconds; bytes are the VM's heap counters, not process memory."))
+   "Measure allocation and elapsed time. Run from the repository root:
+
+  build/miser tools/benchmark-allocation.lisp blocks source format
+  build/miser tools/benchmark-allocation.lisp self build/bench.mir
+
+Omit the names to run all small workloads. Each runs once before timing.
+SELF runs tools/self-host.lisp once and writes the named world.
+
+The CSV reports elapsed and GC time in microseconds, bytes allocated,
+collection count, live bytes before and after the workload, final committed
+heap size, and the result. Both live samples follow two full collections.
+These are VM heap counters, not process RSS. Compare runs in fresh
+processes with the same input files."))
 
 (in-package #:miser-internal/tools/benchmark-allocation)
 

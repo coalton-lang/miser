@@ -14,35 +14,30 @@ with no warranty.
 
 ## How it compares
 
-Linux x86-64, December 2026: Miser 0.0.1, SBCL 2.6.11, Clozure CL 1.14,
-CLISP 2.49.95, and ECL 24.5.10 (see [docs/testing.md](docs/testing.md#comparing-with-other-lisps)).
+Release builds on Linux x86-64, December 2026: Miser 0.0.1, SBCL 2.6.11,
+Clozure CL 1.14, CLISP 2.49.95, and ECL 24.5.10.
 
 |                                          | Miser  | SBCL    | CCL     | CLISP  | ECL             |
 |------------------------------------------|-------:|--------:|--------:|-------:|----------------:|
 | Size on disk (executable + image)        | 3.3 MB | 36.4 MB | 26.0 MB | 6.4 MB | 4.0 MB + shared libraries |
 | "Hello, world" executable                | 3.3 MB (1.2 MB stripped) | 36.5 MB (12.0 MB compressed) | 26.0 MB | 6.4 MB | 0.05 MB + 4.0 MB libecl |
-| Idle REPL memory (RSS)                   | 3.2 MB | 16.0 MB | 16.8 MB | 9.4 MB | 12.7 MB        |
-| Idle REPL memory after a small warm-up   | 5.0 MB | 30.3 MB | 25.1 MB | 9.8 MB | 12.8 MB        |
+| [Idle REPL (RSS)](tools/measure-rss.sh)  | 3.2 MB | 16.0 MB | 16.8 MB | 9.4 MB | 12.7 MB        |
+| After [warm-up](tools/warm-repl.lisp)    | 5.0 MB | 30.3 MB | 25.1 MB | 9.8 MB | 12.8 MB        |
 | Compiling Alexandria                     | 0.33 s | 0.32 s  | 0.22 s  | 0.23 s | 6.8 s (via C)   |
 | Compiling CL-PPCRE                       | 0.81 s | 0.78 s  | 0.40 s  | 0.51 s | 9.5 s (via C)   |
 
-Only Miser shakes out unused code: "stripped" is `miser-exe:save-executable` at level 3.
-All five link dynamically against the C library. Sizes leave out libc and the
-other shared system libraries; memory includes their resident pages. Miser's
-static `-musl` build is 3.5 MB on disk with its C library, saves a 1.3 MB
-stripped "hello, world", and idles in 1.1 MB.
-
-Resident memory of real programs, in MB: solid after a full collection at the
-end of the run, pale at the peak; for compiling Coalton, the peak.
+Disk sizes exclude shared system libraries; RSS includes their resident
+pages. "Stripped" means [level 3](docs/manual.md#stripping). Miser's static
+`-musl` build is 3.5 MB including libc, idles in 1.1 MB, and produces a
+1.3 MB stripped "hello, world".
 
 ![Resident memory of Miser, SBCL, CCL, ECL, and CLISP on six workloads](docs/memory.svg)
 
-Miser idles in about 3 MB, a fifth of SBCL or CCL, and small programs keep
-several times less memory resident than either. Large heaps such as Coalton's
-cost about as much as in SBCL. Compiling Coalton, Miser peaks at 127 MB, about
-the same as CCL and under half of SBCL, but takes 213 s to their 39 s and 26 s.
+Miser's idle REPL uses a fifth of the memory of SBCL or CCL. The advantage
+shrinks on large heaps. Compiling Coalton, Miser peaks at 127 MB, about the
+same as CCL and under half of SBCL, but takes 213 s to their 39 s and 26 s.
 
-Run times in milliseconds of `tools/benchmark.lisp`, compiled:
+[Compiled benchmarks](tools/benchmark.lisp), in milliseconds:
 
 | Workload                         | Miser | SBCL | CCL  | CLISP | ECL   |
 |----------------------------------|------:|-----:|-----:|------:|------:|
@@ -147,7 +142,23 @@ A build reports the version `dev` unless the environment variable
 `set MISER_VERSION=0.1.0` before `build.bat`; the VM and the world must be
 built with the same one.
 
-Testing is described in [docs/testing.md](docs/testing.md).
+### Testing
+
+`make test` runs the C VM tests. With SBCL installed, `make test-lisp`
+runs the Lisp tests, `make test-xc` the cross-compiler tests, and
+`make self-host` checks that Miser rebuilds itself byte for byte.
+
+On Windows, run the VM, Lisp, and cross-compiler tests with:
+
+```bat
+build.bat clang-cl test
+sbcl --script tests\lisp\build.lisp
+build\miser-vm.exe --control-stack-size 16 build\test.mir
+sbcl --script tests\xc\run.lisp
+```
+
+Run the [ANSI conformance suite](docs/ansi.md) with `make ansi-test` or
+`build.bat clang-cl ansi-test` on Windows.
 
 ### WebAssembly
 
