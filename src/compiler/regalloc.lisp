@@ -22,17 +22,20 @@ that fills it begins. (:label n) marks a jump target.
 ALLOCATE-REGISTERS computes the live range of every virtual register and
 assigns frame registers by a linear scan over the code. In a function with
 many virtual registers, only those that may be live on entry to a label
-or the function need bits in the liveness masks. An area is placed
-above every register in use where it starts, leaving GAP registers free below
-it, three for a call's frame header, so that no register live across a call
-is at or above its first argument less three."))
+or the function need bits in the liveness masks.
+
+An area takes the lowest registers that are free while its slots are live.
+An ordinary call writes the callee's frame header in the three registers
+below the area, above every range that reaches the call. A tail call keeps
+the current header and needs no gap, since no register outlasts it."))
 
 (in-package #:miser-internal/compiler/regalloc)
 
 (defstruct (area (:constructor make-area (slots gap)))
-  "A run of consecutive registers: the virtual registers SLOTS, placed at BASE,
-with GAP free registers below it."
-  slots gap (base nil))
+  "A run of consecutive registers: the virtual registers SLOTS, placed at BASE.
+If GAP is not zero, the instruction that uses it writes the GAP registers
+below it and those above it."
+  slots gap (base nil) (use nil))
 
 (defun %defining-index (op)
   "Return the position among the operands of an instruction with the opcode OP
@@ -42,9 +45,9 @@ of the register operand that it writes, or NIL."
     ((:move) 1)
     (otherwise nil)))
 
-(defun %roles (instruction)
+(defun %roles (instruction position)
   "Return lists of the virtual registers that INSTRUCTION uses and of those it
-defines."
+defines. Record where each area is used for frame allocation."
   (let ((op (first instruction))
         (uses '())
         (defs '()))
@@ -54,6 +57,7 @@ defines."
             (index 0))
         (dolist (operand (rest instruction))
           (cond ((area-p operand)
+                 (setf (area-use operand) position)
                  (cond ((eq op ':mv-bind) (setq defs (append (area-slots operand) defs)))
                        (t (setq uses (append (area-slots operand) uses))))
                  (setq kinds (cddr kinds)))
@@ -207,7 +211,7 @@ is live or written."
         (dolist (successor next)
           (when (<= successor i)
             (setq backward-p t)))
-        (multiple-value-bind (used defined) (%roles instruction)
+        (multiple-value-bind (used defined) (%roles instruction i)
           (setf (svref uses i) used
                 (svref defs i) defined
                 (svref successors i) next))))
@@ -250,14 +254,36 @@ one for each virtual register, and the gaps below its areas."
         (when (eq (first instruction) ':area-start)
           (incf limit (area-gap (second instruction))))))))
 
-(defun %area-base (area position active)
-  "Return the base of AREA, which starts at POSITION: above every register of the
-ACTIVE ranges, (end . register), that reach it, plus its gap."
-  (let ((highest -1))
+(defun %slots-fit-p (area base occupancy starts ends)
+  "True if each register from BASE is free while the slot of AREA that it would
+hold is live or written, which may be after the current position."
+  (do ((slots (area-slots area) (rest slots))
+       (register base (1+ register)))
+      ((null slots) t)
+    (let ((start (svref starts (first slots)))
+          (end (svref ends (first slots))))
+      ;; Unlike %FREE-P, do not drop ranges: START may be in the future.
+      (when start
+        (dolist (range (svref occupancy register))
+          (when (and (>= (car range) start) (<= (cdr range) end))
+            (return-from %slots-fit-p nil)))))))
+
+(defun %area-base (area active occupancy starts ends)
+  "Return the lowest base at which the slots of AREA fit. An ordinary call
+needs room for its header above every active range reaching the call.
+Above all active ranges the only reservations are slots of enclosing
+areas that will be filled after this one is used."
+  (let ((gap (area-gap area))
+        (use (area-use area))
+        (highest -1)
+        (lasting -1))
     (dolist (range active)
-      (when (and (>= (car range) position) (> (cdr range) highest))
-        (setq highest (cdr range))))
-    (+ highest 1 (area-gap area))))
+      (setq highest (max highest (cdr range)))
+      (when (and use (>= (car range) use))
+        (setq lasting (max lasting (cdr range)))))
+    (let ((top (+ highest 1 gap)))
+      (do ((base (if (zerop gap) 0 (+ lasting 1 gap)) (1+ base)))
+          ((or (= base top) (%slots-fit-p area base occupancy starts ends)) base)))))
 
 (defun %assign (code vreg-count parameter-count starts ends &optional fixed)
   "Assign a frame register to every virtual register with a live range, and to
@@ -285,7 +311,7 @@ Return the vector of assignments."
         (when (eq (first instruction) ':area-start)
           (setq active (%drop-ended active position))
           (let* ((area (second instruction))
-                 (register (%area-base area position active)))
+                 (register (%area-base area active occupancy starts ends)))
             (setf (area-base area) register)
             (dolist (slot (area-slots area))
               (setf (svref registers slot) register)

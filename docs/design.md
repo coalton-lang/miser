@@ -104,16 +104,18 @@ Each native thread has a register stack, a dynamic binding stack, and a
 control stack. The accumulator holds the primary value. Secondary values
 occupy a per-thread buffer.
 
-**Calling convention.** The caller places arguments above all registers
-live across the call, leaving room immediately below the arguments for
-the frame header. The callee's frame starts at the first argument, so
-ordinary calls require no argument copying. Every word on the register
-stack is tagged, including the frame headers. The collector needs no
-stack maps.
+**Calling convention.** The allocator places arguments in consecutive
+registers that are free while each argument is live. An ordinary call
+needs three registers immediately below the arguments for the frame
+header, above everything live across the call. The callee's frame starts
+at the first argument, so ordinary calls require no argument copying.
+Every word on the register stack is tagged, including the frame headers.
+The collector needs no stack maps.
 
-**Tail calls.** A tail call moves the arguments to the base of the
-current frame and retains its header. This works independently of the
-callee's identity or arity. A pending unbinding, `catch`, or
+**Tail calls.** A tail call retains the current header. The allocator can
+place arguments directly at the base of the frame; otherwise the VM
+moves them there. This works independently of the callee's identity or
+arity. A pending unbinding, `catch`, or
 `unwind-protect` cleanup precludes frame reuse. Neither ordinary nor
 tail calls recurse in C.
 

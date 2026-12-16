@@ -624,6 +624,12 @@ a symbol, or else the function cell of (setf symbol)."
   (cond ((function-node-p node) (%global-function-register (function-node-name node)))
         (t (%register-of node))))
 
+(defun %call-gap (context)
+  "Return the gap below the area of a call in CONTEXT: the three registers of
+the callee's frame header, or none for a tail call, which moves its arguments
+down to the first register under the frame's own header."
+  (if (eq context ':tail) 0 3))
+
 (defun %emit-call (context op tail-op &rest operands)
   "Emit a call with OP, or in CONTEXT :tail a tail call with TAIL-OP. A tail call
 is followed by RETURN-MV, which runs if a trap in the tail call returns."
@@ -644,11 +650,11 @@ is followed by RETURN-MV, which runs if a trap in the tail call returns."
           ((> count *count-limit*) (%gen-long-call function arguments context))
           (generator (funcall generator arguments context))
           ((not (node-p function))
-           (let ((area (%fill-area arguments 3)))
+           (let ((area (%fill-area arguments (%call-gap context))))
              (%emit-call context ':call-global ':tail-call-global
                          (%constant (%function-constant function)) area)))
           (t (let* ((register (%function-register function))
-                    (area (%fill-area arguments 3)))
+                    (area (%fill-area arguments (%call-gap context))))
                (%emit-call context ':call ':tail-call register area))))))
 
 (defun %gen-long-call (function arguments context)
@@ -683,7 +689,7 @@ evaluated first and a global function is found last."
     (%gen-spread-list arguments tail)
     (%emit ':sta list)
     (let* ((register (or early (%global-function-register function)))
-           (area (%area 1 3)))
+           (area (%area 1 (%call-gap context))))
       (%emit ':lda list)
       (%emit ':sta (first (regalloc:area-slots area)))
       (%emit-call context ':apply ':tail-apply register area))))
@@ -694,7 +700,7 @@ evaluated first and a global function is found last."
            (%gen-spread-call (apply-node-function node) (butlast arguments)
                              (car (last arguments)) context))
           (t (let* ((register (%function-register (apply-node-function node)))
-                    (area (%fill-area arguments 3)))
+                    (area (%fill-area arguments (%call-gap context))))
                (%emit-call context ':apply ':tail-apply register area))))))
 
 (defun %gen-mv-call (node context)
@@ -706,7 +712,8 @@ evaluated first and a global function is found last."
                     (%single-value-done context))))
           (t (let ((register (%function-register function)))
                (%gen (mv-call-node-form node) ':mv)
-               (%emit-call context ':mv-call ':tail-mv-call register (%area 0 3)))))))
+               (%emit-call context ':mv-call ':tail-mv-call register
+                           (%area 0 (%call-gap context))))))))
 
 (defun %call-preserving (context function)
   "Call FUNCTION, which generates code, and keep the values that CONTEXT needs,

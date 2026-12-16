@@ -279,9 +279,15 @@ its object-start table, and its cold section as octets."
 
 (defparameter *area-instructions*
   '(:call :call-global :tail-call :tail-call-global :apply :tail-apply :mv-call :tail-mv-call
-    :call-w :call-global-w :tail-call-w :tail-call-global-w :values :mv-bind :make-closure
-    :make-closure-w :call-prim)
+    :call-w :call-global-w :tail-call-w :tail-call-global-w :apply-w :tail-apply-w :mv-call-w
+    :tail-mv-call-w :values :values-w :mv-bind :mv-bind-w :make-closure :make-closure-w
+    :call-prim :call-prim-w)
   "Instructions whose last two operands are a first register and a count.")
+
+(defparameter *header-instructions*
+  '(:call :call-global :apply :mv-call :call-w :call-global-w :apply-w :mv-call-w)
+  "Calls that write the callee's frame header in the three registers below the
+first. A tail call keeps the frame's own header.")
 
 (defun %check-instruction (instruction where frame-size constants offsets)
   (destructuring-bind (offset name &rest operands) instruction
@@ -306,10 +312,7 @@ its object-start table, and its cold section as octets."
               (count (car (last operands))))
           (unless (<= (+ first count) frame-size)
             (%fail "~A: outgoing area beyond the frame at ~D" where offset))
-          (when (and (member name '(:call :call-global :tail-call :tail-call-global :apply
-                                    :tail-apply :mv-call :tail-mv-call :call-w :call-global-w
-                                    :tail-call-w :tail-call-global-w))
-                     (< first 3))
+          (when (and (member name *header-instructions*) (< first 3))
             (%fail "~A: call with first register ~D at ~D" where first offset)))))))
 
 (defun %check-debug-info (world word where)

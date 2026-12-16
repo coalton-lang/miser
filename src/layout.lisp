@@ -426,9 +426,9 @@ byte in order, little-endian.")
     (jump-if-unbound (reg jump16) "Jump if register holds the unbound marker.")
 
     ;; Calls. The second operand names the first argument register in the
-    ;; caller's outgoing area. The three registers just below it must be
-    ;; free for the callee's frame header. Everything live across the call
-    ;; must be below that header.
+    ;; caller's outgoing area. An ordinary call needs three registers just
+    ;; below it for the frame header, above everything live across the call.
+    ;; A tail call keeps its header and can pass arguments from register 0.
     (call (reg reg count) "Call the function in the first register.")
     (call-global (const reg count) "Call the global function of the symbol constant.")
     (tail-call (reg reg count) "Tail-call the function in the first register.")

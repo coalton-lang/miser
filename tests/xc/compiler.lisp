@@ -422,6 +422,18 @@ or makes a closure."
     (check (equal code '((0 :jump-if-nil 5) (3 :stld 15 2) (5 :return)))
            "The branch did not account for a compact fused transfer: ~S" code)))
 
+(deftest argument-placement
+  (let* ((template (%compile "(lambda (x y) (f x y))"))
+         (call (find ':tail-call-global (%instructions template) :key 'second)))
+    (check (and call (zerop (fourth call)) (= 2 (assemble:template-frame-size template)))
+           "A tail call can pass its arguments in place: ~S" (%instructions template)))
+  (let* ((template (%compile "(lambda (x) (f x (g x) (h x)))"))
+         (code (%instructions template))
+         (outer (find ':tail-call-global code :key 'second))
+         (inner (find ':call-global code :key 'second :from-end t)))
+    (check (and outer inner (>= (- (fourth inner) 3) (+ (fourth outer) 2)))
+           "The last nested call overlaps an earlier argument: ~S" code)))
+
 (deftest wide-forms
   (let ((template (%compile (%source "(lambda () ~{(g 'c~D)~^ ~})"
                                      (loop :for i :below 300 :collect i)))))
