@@ -94,16 +94,19 @@ jobs:
           retention-days: 3
 
   windows:
-    name: ${{ matrix.os }} ${{ matrix.tool }}
+    name: ${{ matrix.os }} ${{ matrix.tool }}${{ matrix.crt == 'ucrt' && ' system UCRT' || '' }}
     needs: world
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, tool: msvc, triplet: x64-windows-static, vm: windows-x86-64 }
-          - { os: windows-latest, tool: clang-cl, triplet: x64-windows-static }
-          - { os: windows-11-arm, tool: msvc, triplet: arm64-windows-static, vm: windows-arm64 }
+          - { os: windows-latest, tool: msvc, triplet: x64-windows-static, crt: static, vm: windows-x64-static }
+          - { os: windows-latest, tool: msvc, triplet: x64-windows-static, crt: ucrt }
+          - { os: windows-latest, tool: clang-cl, triplet: x64-windows-static, crt: static }
+          - { os: windows-latest, tool: clang-cl, triplet: x64-windows-static, crt: ucrt }
+          - { os: windows-11-arm, tool: msvc, triplet: arm64-windows-static, crt: static, vm: windows-arm64-static }
+          - { os: windows-11-arm, tool: msvc, triplet: arm64-windows-static, crt: ucrt }
     steps:
       - uses: actions/checkout@v4
       - name: Install static libffi
@@ -113,7 +116,7 @@ jobs:
         shell: cmd
         env:
           FFI: '1'
-        run: build.bat ${{ matrix.tool }} test
+        run: build.bat ${{ matrix.tool }} ${{ matrix.crt }} test
       - uses: actions/download-artifact@v4
         with:
           name: world
@@ -121,6 +124,11 @@ jobs:
       - name: The miser executable and a saved executable
         shell: bash
         run: sh tools/check-executables.sh
+      - name: Check Windows runtime imports
+        shell: pwsh
+        run: |
+          .\tools\check-windows-crt.ps1 -Runtime ${{ matrix.crt }} -Files `
+            'build\miser-vm.exe', 'build\miser.exe', 'build\hello.exe'
       - name: Authenticode signatures
         shell: pwsh
         run: |
@@ -184,8 +192,8 @@ jobs:
           - { os: ubuntu-latest, vm: linux-x86-64 }
           - { os: ubuntu-24.04-arm, vm: linux-arm64 }
           - { os: macos-latest, vm: macos-arm64 }
-          - { os: windows-latest, vm: windows-x86-64 }
-          - { os: windows-11-arm, vm: windows-arm64 }
+          - { os: windows-latest, vm: windows-x64-static }
+          - { os: windows-11-arm, vm: windows-arm64-static }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

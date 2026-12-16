@@ -1,8 +1,8 @@
 @echo off
 rem build.bat -- Build the Miser VM and its tests on Windows.
 rem
-rem   build.bat [msvc^|clang-cl] [test^|bench^|release-world^|release^|ansi-test] [ANSI prefixes...]
-rem   build.bat [msvc^|clang-cl] subset NAME-OR-FILE [--strip]
+rem   build.bat [msvc^|clang-cl] [static^|ucrt] [test^|bench^|release-world^|release^|ansi-test] [ANSI prefixes...]
+rem   build.bat [msvc^|clang-cl] [static^|ucrt] subset NAME-OR-FILE [--strip]
 rem
 rem build\miser-vm.exe is the bare VM; release-world also builds the release
 rem world, build\miser.mir, and release the miser executable, build\miser.exe,
@@ -91,7 +91,22 @@ if defined MISER_VERSION set FLAGS=!FLAGS! /DMISER_VERSION=\"!MISER_VERSION!\"
 rem A saved executable embeds this VM; do not stamp it with the link time.
 rem Reserve an 8 MB C stack to match POSIX defaults for deep FFI callbacks.
 set LINKFLAGS=/link /Brepro /STACK:8388608
+rem Keep the compiler support library static in both builds. /MD would
+rem also import VCRUNTIME140.dll, which isn't supplied by Windows.
+if /i "%~2"=="ucrt" (
+  set LINKFLAGS=!LINKFLAGS! /NODEFAULTLIB:libucrt.lib ucrt.lib
+  shift /2
+) else if /i "%~2"=="static" (
+  shift /2
+)
+rem Don't silently build a static VM for a misspelled linkage option.
+if not "%~2"=="" (
+  for %%t in (test bench release-world release ansi-test subset) do if /i "%~2"=="%%t" goto build
+  echo build.bat: unknown runtime or target "%~2" 1>&2
+  exit /b 1
+)
 
+:build
 if not exist build mkdir build
 
 set VM_SRC=
