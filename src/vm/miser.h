@@ -34,6 +34,7 @@ _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 #define PENDING_FINALIZERS 2
 #define PENDING_STOP 4          /* another thread is stopping the world */
 #define PENDING_CTRL_C 8        /* with PENDING_INTERRUPT: Ctrl-C is a cause */
+#define PENDING_SAMPLE 16       /* with PENDING_STOP: time the trip to the poll */
 
 /* A safe thread is blocked in the system with its registers saved and
  * touches no Lisp objects. A stopped thread is waiting at a safepoint
@@ -72,7 +73,7 @@ struct region {
  * stores them here before anything that can collect or trap. */
 struct thread {
     value acc;
-    value fn;
+    _Atomic value fn;    /* THREAD-FRAMES samples just this word before stopping */
     value *fp;
     value *sp;
     const unsigned char *pc;
@@ -113,6 +114,9 @@ struct thread {
     int id;
     int joining;
     void *os_thread;               /* to join it, or 0 for the main thread */
+    /* Scratch for a sampling stop, not GC roots. */
+    value sampled_fn;              /* last saved function at the request, or 0 if none */
+    int64_t sample_us;             /* request time, then delay to the poll */
 };
 
 /* Heap memory. */
@@ -593,10 +597,11 @@ void threads_free(void);
 void world_lock(void);
 void world_unlock(void);
 /* With the world lock held: wait while another thread stops the world;
- * stop every other thread at its next safepoint and wait until none runs
- * Lisp; and let them run again. */
+ * stop the other threads, optionally sampling their saved functions and
+ * timing their stops; and let them run again. */
 void world_yield(struct thread *th);
 void stop_world(struct thread *th);
+void sample_world(struct thread *th);
 void start_world(void);
 /* Around a call that can block, after which the thread runs Lisp again
  * once the world is not stopped. */

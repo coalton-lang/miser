@@ -1018,7 +1018,15 @@ for timeouts, bytes for buffer sizes), or a negative error code.")
      "Return the SOCKET-ERROR- kind of the negative OS error CODE.")
     (os-accept-nonblocking (fd)
      "Accept the next connection on listening socket FD without blocking, returning its descriptor,
-NIL if interrupted, or a negative error code (such as EAGAIN/WSAEWOULDBLOCK if none is waiting)."))
+NIL if interrupted, or a negative error code (such as EAGAIN/WSAEWOULDBLOCK if none is waiting).")
+    (thread-frames (buffer depth)
+     "Stop the world and write into the simple vector BUFFER, for each other thread with a Lisp
+stack, its id, T if in the system or NIL otherwise, a frame count, the template last saved
+at the time of the request (possibly stale), the microseconds from request to poll, and
+one template and byte offset pair per frame as in FRAMES, innermost first. A thread that
+did not stop at a poll gives NIL and 0 for the request. Negate the count if the positive
+fixnum DEPTH cut the stack short. Return the number of words written, or NIL if the buffer
+was too small, in which case discard its contents."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

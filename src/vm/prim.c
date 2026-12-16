@@ -625,6 +625,70 @@ static int frames(struct thread *th, value *args, value *result)
     return PRIM_OK;
 }
 
+/* THREAD-FRAMES: (buffer depth). As for a collection, stopped and safe
+ * threads have saved their registers. Don't allocate until they resume. */
+static int thread_frames(struct thread *th, value *args, value *result)
+{
+    struct thread *t;
+    value *buffer;
+    size_t capacity, depth, used = 0;
+
+    if (!is_type(args[0], MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return prim_type_error(th, args[0], MISER_CLASS_SIMPLE_VECTOR);
+    }
+    if (!is_fixnum(args[1]) || fixnum_value(args[1]) <= 0) {
+        return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
+    }
+    buffer = obj(args[0]) + 1;
+    capacity = header_info(obj(args[0])[0]);
+    depth = (size_t)fixnum_value(args[1]);
+    world_lock();
+    sample_world(th);
+    for (t = vm.threads; t; t = t->next) {
+        value fn, *fp;
+        int64_t pc;
+        size_t count, n;
+
+        if (t == th || t->state == THREAD_EXITED || t->sp == t->regs.base) {
+            continue;
+        }
+        if (capacity - used < 5) {
+            break;
+        }
+        buffer[used++] = make_fixnum(t->id);
+        store(&buffer[used++], t->state == THREAD_SAFE ? vm.t : vm.nil);
+        count = used++;
+        fn = t->sampled_fn;
+        if (fn && fn != vm.nil) {
+            store(&buffer[used++], tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG));
+            buffer[used++] = make_fixnum(t->sample_us);
+        } else {
+            store(&buffer[used++], vm.nil);
+            buffer[used++] = make_fixnum(0);
+        }
+        fn = t->fn;
+        fp = t->fp;
+        pc = t->pc - template_code(template_of(fn));
+        for (n = 0; n < depth && fn != vm.nil; n++) {
+            if (capacity - used < 2) {
+                goto done;
+            }
+            store(&buffer[used++], tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG));
+            buffer[used++] = make_fixnum(pc);
+            fp = caller(t, fp, &fn, &pc);
+        }
+        buffer[count] = make_fixnum(fn == vm.nil ? (int64_t)n : -(int64_t)n);
+    }
+done:
+    *result = t ? vm.nil : make_fixnum((int64_t)used);
+    for (t = vm.threads; t; t = t->next) {
+        t->sampled_fn = 0;
+    }
+    start_world();
+    world_unlock();
+    return PRIM_OK;
+}
+
 int prim_call(struct thread *th, unsigned prim, value *args, value *result)
 {
     if ((prim >= MISER_PRIM_FOREIGN_LIBRARY_OPEN && prim <= MISER_PRIM_FOREIGN_CALLBACK) ||
@@ -766,6 +830,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return bit_boole(th, args, result);
     case MISER_PRIM_FRAMES:
         return frames(th, args, result);
+    case MISER_PRIM_THREAD_FRAMES:
+        return thread_frames(th, args, result);
     default:
         return sys_prim(th, prim, args, result);
     }
