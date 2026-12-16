@@ -398,6 +398,15 @@ build/lisp-test-compiler/."))
   (check (%even-p 1000000))
   (check (not (%even-p 999999))))
 
+(deftest nested-call-arguments
+  (let ((f (compile nil
+                    '(lambda (f x y)
+                       (funcall f y x (funcall f (setq x y) y)
+                                (catch 'done (throw 'done (funcall f x))) x)))))
+    (check (equal '(2 1 (2 2) (2) 2) (funcall f #'list 1 2))))
+  (let ((f (compile nil '(lambda (f x y) (apply f y x (list x y))))))
+    (check (equal '(2 1 1 2) (funcall f #'list 1 2)))))
+
 (defun %entry-target (x)
   (values (1+ x) x))
 

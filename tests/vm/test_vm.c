@@ -1333,6 +1333,51 @@ int test_compact_transfers(void)
     return 0;
 }
 
+/* The handler returns the undefined name. Both calls must resume just
+ * past their operands; defining the cell makes the tail call skip CONS. */
+int test_global_call_frames(void)
+{
+    struct assembler a;
+    value f, cell, name, caller;
+    int kcell;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LD_RETURN, 0);
+    set_trap_handler(MISER_TRAP_UNDEFINED_FUNCTION, asm_end(&a, 1));
+    f = symbol();
+    name = keep(make_cons(th, f, vm.nil));
+    name = keep(make_cons(th, symbol(), name));
+    cell = keep(alloc_object(th, MISER_WIDETAG_FUNCTION_CELL, 0));
+    obj(cell)[MISER_FUNCTION_CELL_NAME] = name;
+    obj(cell)[MISER_FUNCTION_CELL_FUNCTION] = vm.roots[MISER_ROOT_UNDEFINED_FUNCTION];
+    asm_begin(&a);
+    kcell = K(cell);
+    I(ENTRY_EXACT, 0);
+    I(LDA_T); I(STA_4);
+    I(CALL_GLOBAL, K(f), 4, 1);
+    I(STA_0);
+    I(TAIL_CALL_GLOBAL, kcell, 0, 0);
+    I(CONS, 0); I(RETURN);
+    caller = asm_end(&a, 11);
+    CHECK(call(caller, 0) == VM_RETURNED && is_cons(th->acc));
+    CHECK(car(th->acc) == f && cdr(th->acc) == name);
+    obj(cell)[MISER_FUNCTION_CELL_FUNCTION] = returner(2);
+    CHECK_RESULT(call(caller, 0), FIX(10));
+    CHECK(th->mv_count == 2 && th->mv_buf[0] == FIX(11));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LD_RETURN, 0);
+    defun(f, asm_end(&a, 1));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(TAIL_CALL_GLOBAL, K(f), 0, 1); /* Forward R0 in place. */
+    I(RETURN_MV);
+    CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(42)), FIX(42));
+    end();
+    return 0;
+}
+
 /* The wide forms of VALUES, MV-BIND, APPLY, MV-CALL, their tail forms,
  * CALL-PRIM, and PROTECT reach registers above 255. The function g
  * returns its arguments as the digits of a decimal number. Register 0
