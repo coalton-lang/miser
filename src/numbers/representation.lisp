@@ -3,7 +3,8 @@
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:tags #:miser-internal/kernel/widetags))
   (:export
-   #:kind #:check-number #:check-real #:check-integer #:check-float
+   #:kind #:complex-kind-p #:complex-float-kind-p #:float-kind-p #:double-kind-p #:float-format
+   #:check-number #:check-real #:check-integer #:check-float
    #:i+ #:i- #:i* #:i-negate #:i-compare #:i-divide #:i-ash
    #:i-abs #:i-gcd #:make-ratio #:%make-reduced-ratio #:to-float #:coerce-float #:float-category #:float-negative-p)
   (:documentation
@@ -33,6 +34,31 @@ complex 4/5/6; -1 is not a number. Only this file inspects numeric widetags."))
   "Return the representation kind of X, or -1 for a non-number."
   (prim:%aref1 *kinds* (prim:%type-code x)))
 
+(declaim (inline complex-kind-p complex-float-kind-p float-kind-p double-kind-p))
+
+(defun complex-kind-p (kind)
+  "True if KIND represents a complex number."
+  (> kind 3))
+
+(defun complex-float-kind-p (kind)
+  "True if KIND represents a complex number with floating-point parts."
+  (> kind 4))
+
+(defun float-kind-p (kind)
+  "True if KIND represents a real floating-point number."
+  (or (eql kind 2) (eql kind 3)))
+
+(defun double-kind-p (kind)
+  "True if KIND represents a double-float or a complex of double-floats."
+  (or (eql kind 3) (eql kind 6)))
+
+(defun float-format (ak bk)
+  "Return the common float kind for operands of kinds AK and BK, or NIL
+when both have rational components."
+  (cond ((or (double-kind-p ak) (double-kind-p bk)) 3)
+        ((or (eql ak 2) (eql bk 2) (eql ak 5) (eql bk 5)) 2)
+        (t nil)))
+
 (defun %check (x maximum type)
   (let ((kind (kind x)))
     (when (or (eql kind -1) (> kind maximum))
@@ -53,7 +79,7 @@ complex 4/5/6; -1 is not a number. Only this file inspects numeric widetags."))
 
 (defun check-float (x)
   "Require a float and return X."
-  (unless (or (eql (kind x) 2) (eql (kind x) 3))
+  (unless (float-kind-p (kind x))
     (error 'type-error :datum x :expected-type 'float))
   x)
 
@@ -145,13 +171,11 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
 
 (defun floatp (x)
   "Return true if X is a single or double float."
-  (let ((kind (kind x)))
-    (or (eql kind 2) (eql kind 3))))
+  (float-kind-p (kind x)))
 
 (defun complexp (x)
   "Return true if X is any of the three complex representations."
-  (let ((kind (kind x)))
-    (or (eql kind 4) (eql kind 5) (eql kind 6))))
+  (complex-kind-p (kind x)))
 
 (defun numerator (x)
   "Return the numerator of the rational X."
@@ -252,14 +276,13 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
   "Construct a canonical complex, coercing float parts to a common format."
   (check-real real)
   (check-real imag)
-  (cond ((or (floatp real) (floatp imag))
-         (let ((format (if (or (eql (kind real) 3) (eql (kind imag) 3)) 3 2)))
-           (prim:%primitive 'float-complex (to-float real format) (to-float imag format))))
-        ((eql imag 0) real)
-        (t (let ((z (prim:%allocate ':complex-rational 0)))
-             (prim:%object-set z ':complex-rational ':real real)
-             (prim:%object-set z ':complex-rational ':imag imag)
-             z))))
+  (let ((format (float-format (kind real) (kind imag))))
+    (cond (format (prim:%primitive 'float-complex (to-float real format) (to-float imag format)))
+          ((eql imag 0) real)
+          (t (let ((z (prim:%allocate ':complex-rational 0)))
+               (prim:%object-set z ':complex-rational ':real real)
+               (prim:%object-set z ':complex-rational ':imag imag)
+               z)))))
 
 (defun realpart (x)
   "Return the real component of X."
