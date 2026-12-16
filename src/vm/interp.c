@@ -40,6 +40,10 @@ static void report_dispatches(void)
     };
     unsigned i, j, k;
 
+    if (!profiling) {
+        fputs("miser: worker exit interrupted dispatch profiling\n", stderr);
+        return;
+    }
     for (i = 0; i <= MISER_OP_COUNT; i++) {
         for (j = 0; j <= MISER_OP_COUNT; j++) {
             for (k = 0; k < MISER_OP_COUNT; k++) {
@@ -1034,9 +1038,9 @@ static inline unsigned indexed_widetag(value v, value index)
     return 0;
 }
 
-/* Run the function th->fn, whose frame is at th->fp, until it returns
- * to the base frame or the program exits. */
-static int run(struct thread *th)
+/* Pass fn rather than reloading it next to th->acc. Otherwise GCC can
+ * keep the pair in a vector and repack it on every trip to dispatch. */
+static int run(struct thread *th, value fn)
 {
     value *const base = th->regs.base;
     value *const ctl_base = th->ctl.base;
@@ -1045,7 +1049,6 @@ static int run(struct thread *th)
     const value t = vm.t;
     const value allow_other_keys = vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS];
     value acc = th->acc;
-    value fn = th->fn;
     value *fp = th->fp;
     value *tp = template_of(fn);
     const value *k = template_constants(tp);
@@ -1070,13 +1073,40 @@ static int run(struct thread *th)
         case MISER_OP_NOP:
             continue;
         case MISER_OP_LDA:
+        load_acc:
             acc = fp[pc[0]];
             pc += 1;
-            continue;
+            goto test_result;
         case MISER_OP_STA:
-        store_acc:
             fp[pc[0]] = acc;
             pc += 1;
+            continue;
+        case MISER_OP_STA_0:
+        case MISER_OP_STA_1:
+        case MISER_OP_STA_2:
+        case MISER_OP_STA_3:
+        case MISER_OP_STA_4:
+        case MISER_OP_STA_5:
+        case MISER_OP_STA_6:
+        case MISER_OP_STA_7:
+        case MISER_OP_STA_8:
+        case MISER_OP_STA_9:
+        case MISER_OP_STA_10:
+        case MISER_OP_STA_11:
+        case MISER_OP_STA_12:
+        case MISER_OP_STA_13:
+        case MISER_OP_STA_14:
+        case MISER_OP_STA_15:
+        short_store:
+            fp[pc[-1] - MISER_OP_STA_0] = acc;
+            FOLLOW(CALL_GLOBAL, call_global);
+            continue;
+        case MISER_OP_MOVE4:
+        move4:
+            fp[*pc >> 4] = fp[*pc & 15];
+            pc++;
+            FOLLOW(MOVE4, move4);
+            FOLLOW(CALL_GLOBAL, call_global);
             continue;
         case MISER_OP_MOVE:
             fp[pc[1]] = fp[pc[0]];
@@ -1087,11 +1117,14 @@ static int run(struct thread *th)
             pc += 1;
             continue;
         case MISER_OP_LDA_FIXNUM:
+        load_fixnum:
             acc = make_fixnum(S8(0));
             pc += 1;
+            FOLLOW(LESS, less);
             continue;
         case MISER_OP_LDA_NIL:
             acc = nil;
+            FOLLOW(RETURN, return_one);
             continue;
         case MISER_OP_LDA_T:
             acc = t;
@@ -1199,6 +1232,8 @@ static int run(struct thread *th)
             if (offset < 0) {
                 POLL();
                 FOLLOW(LD_LESS, ld_less);
+                FOLLOW(LDA, load_acc);
+                FOLLOW(LDA_FIXNUM, load_fixnum);
             }
             continue;
         }
@@ -1261,6 +1296,7 @@ static int run(struct thread *th)
             goto call;
         case MISER_OP_CALL_GLOBAL:
         case MISER_OP_TAIL_CALL_GLOBAL:
+        call_global:
             op = pc[-1];
             f = k[pc[0]];
             first = pc[1];
@@ -1269,7 +1305,7 @@ static int run(struct thread *th)
             tail = op == MISER_OP_TAIL_CALL_GLOBAL;
             /* Resolve the current binding, not the one at compile time.
              * A plain template needs neither indirection nor spreading. */
-            if (!tail && is_type(f, MISER_WIDETAG_SYMBOL)) {
+            if (is_type(f, MISER_WIDETAG_SYMBOL)) {
                 callee = word_load(&obj(f)[MISER_SYMBOL_FUNCTION]);
                 if (is_function(callee) && widetag_of(callee) == MISER_WIDETAG_TEMPLATE &&
                     obj(callee) != undefined) {
@@ -1306,6 +1342,7 @@ static int run(struct thread *th)
             acc = fp[*pc++];
             /* fall through */
         case MISER_OP_RETURN:
+        return_one:
             th->mv_count = 1;
             /* fall through */
         case MISER_OP_RETURN_MV:
@@ -1324,6 +1361,8 @@ static int run(struct thread *th)
             pc = code + fixnum_value(fp[MISER_FRAME_RETURN_PC]);
             fp = base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
             RAISE_SP(fp + template_frame_size(tp));
+            FOLLOW(JUMP_IF_NIL, conditional_jump);
+            FOLLOW(STLD4, stld4);
             continue;
 
         case MISER_OP_ENTRY_EXACT:
@@ -1354,6 +1393,9 @@ static int run(struct thread *th)
                 TRAP2(MISER_TRAP_WRONG_ARGUMENT_COUNT, fn, make_fixnum(nargs));
             }
             POLL();
+            FOLLOW(MOVE4, move4);
+            FOLLOW(LDA, load_acc);
+            FOLLOW(LDA_FIXNUM, load_fixnum);
             continue;
         }
         case MISER_OP_DEBUG_ENTRY:
@@ -1590,6 +1632,7 @@ static int run(struct thread *th)
             } else if (acc != nil) {
                 TYPE_ERROR(acc, MISER_CLASS_LIST);
             }
+            FOLLOW(STLD4, stld4);
             continue;
         case MISER_OP_LD_CDR:
             acc = fp[*pc++];
@@ -1600,6 +1643,8 @@ static int run(struct thread *th)
             } else if (acc != nil) {
                 TYPE_ERROR(acc, MISER_CLASS_LIST);
             }
+            FOLLOW(STORE_JUMP, store_jump);
+            FOLLOW(STLD4, stld4);
             continue;
         case MISER_OP_CONS:
             f = fp[pc[0]];
@@ -1628,7 +1673,7 @@ static int run(struct thread *th)
         case MISER_OP_EQL:
             acc = eql(fp[pc[0]], acc) ? t : nil;
             pc += 1;
-            continue;
+            goto test_result;
         case MISER_OP_NOT:
             acc = acc == nil ? t : nil;
             continue;
@@ -1717,14 +1762,18 @@ static int run(struct thread *th)
                 pc += 2;
             }
             FOLLOW(STORE_JUMP, store_jump);
-            FOLLOW(STLD, stld);
-            FOLLOW(STA, store_acc);
+            FOLLOW(STLD4, stld4);
+            if ((unsigned)(*pc - MISER_OP_STA_0) < 16) {
+                pc++;
+                goto short_store;
+            }
             continue;
         case MISER_OP_LD_LESS:
         ld_less:
             acc = fp[*pc++];
             /* fall through */
         case MISER_OP_LESS:
+        less:
             COMPARE(<, MISER_TRAP_GENERIC_LESS);
         case MISER_OP_GREATER:
             COMPARE(>, MISER_TRAP_GENERIC_GREATER);
@@ -1777,6 +1826,7 @@ static int run(struct thread *th)
             pc += 1;
         test_result:
             FOLLOW(JUMP_IF_NIL, conditional_jump);
+            FOLLOW(JUMP_IF_NOT_NIL, conditional_jump);
             continue;
         case MISER_OP_CHECK_CLASS:
             op = pc[0];
@@ -2019,8 +2069,14 @@ static int run(struct thread *th)
             acc = structure_of(acc, k[U16(0)], &first) ? t : nil;
             pc += 2;
             continue;
+        case MISER_OP_STLD4:
+        stld4:
+            fp[*pc & 15] = acc;
+            acc = fp[*pc >> 4];
+            pc++;
+            FOLLOW(ADD_FIXNUM, add_fixnum);
+            continue;
         case MISER_OP_STLD:
-        stld:
             fp[pc[0]] = acc;
             acc = fp[pc[1]];
             pc += 2;
@@ -2508,5 +2564,5 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args)
     th->sp = th->fp + nargs;
     th->nargs = nargs;
     atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
-    return run(th);
+    return run(th, callee);
 }

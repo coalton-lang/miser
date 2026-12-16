@@ -408,19 +408,34 @@ MOVE, unlike LDA followed by STA, leaves the old accumulator intact."
        ((:lda) ':stld)
        ((:jump) ':store-jump)))))
 
+(defun %compact (instruction)
+  "Choose the transfer encoding after fusion, while labels are still symbolic."
+  (let ((op (first instruction)))
+    (cond ((and (eq op ':sta) (< (second instruction) 16))
+           (list (target:opcode-name (+ target:+short-store-base+ (second instruction)))))
+          ((and (or (eq op ':move) (eq op ':stld))
+                (< (second instruction) 16) (< (third instruction) 16))
+           (list (if (eq op ':move) ':move4 ':stld4)
+                 (+ (second instruction) (ash (third instruction) 4))))
+          (t instruction))))
+
 (defun %fuse (instructions)
   "Fuse after operand widening and before jump relaxation. A label that
 could let control enter a pair in the middle keeps the instructions apart."
-  (let ((result '()))
-    (do ((tail instructions (rest tail)))
-        ((null tail) (nreverse result))
-      (let* ((first (first tail))
-             (second (second tail))
-             (op (%fused-op (first first) (first second) (cddr tail))))
-        (cond (op
-               (push (list* op (second first) (rest second)) result)
-               (setq tail (rest tail)))
-              (t (push first result)))))))
+  (do ((tail instructions (rest tail)))
+      ((null tail) instructions)
+    (let* ((first (first tail))
+           (second (second tail))
+           (op (%fused-op (first first) (first second) (cddr tail))))
+      ;; A one-byte store followed by a fused load can beat STLD when
+      ;; the loaded register does not fit in a packed pair.
+      (when (and (eq op ':stld) (< (second first) 16) (>= (second second) 16)
+                 (%fused-op ':lda (first (third tail)) (cdddr tail)))
+        (setq op nil))
+      (when op
+        (setf first (list* op (second first) (rest second))
+              (cdr tail) (cddr tail)))
+      (setf (first tail) (%compact first)))))
 
 (defun assemble (template instructions frame-size constants &key virtual-register-count)
   "Fill in TEMPLATE with the bytecode of INSTRUCTIONS and its constants.

@@ -326,6 +326,26 @@ or makes a closure."
 (defun %source (control &rest arguments)
   (apply 'format nil control arguments))
 
+(deftest compact-transfers
+  (let ((code (%instructions
+               (assemble:assemble (assemble:make-template)
+                                  '((:sta 15) (:lda 16) (:cdr) (:return)) 17 #()))))
+    (check (equal code '((0 :sta 15) (1 :ld-cdr 16) (3 :return)))
+           "STLD displaced a shorter store and fused load: ~S" code))
+  (let* ((forms '((:sta 0) (:sta 15) (:sta 16) (:move 15 0) (:move 0 16)
+                  (:stld 0 15) (:stld 16 0) (:return)))
+         (template (assemble:assemble (assemble:make-template) forms 17 #()))
+         (code (%instructions template)))
+    (check (equal forms (mapcar 'rest code)) "Transfers decoded as ~S" code)
+    (check (equal '(0 1 2 4 6 9 11 14) (mapcar 'first code))
+           "Transfers have the wrong sizes: ~S" code))
+  (let ((code (%instructions
+               (assemble:assemble (assemble:make-template)
+                                  '((:jump-if-nil 0) (:sta 15) (:lda 2) (:label 0) (:return))
+                                  16 #()))))
+    (check (equal code '((0 :jump-if-nil 5) (3 :stld 15 2) (5 :return)))
+           "The branch did not account for a compact fused transfer: ~S" code)))
+
 (deftest wide-forms
   (let ((template (%compile (%source "(lambda () ~{(g 'c~D)~^ ~})"
                                      (loop :for i :below 300 :collect i)))))

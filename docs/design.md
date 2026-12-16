@@ -43,7 +43,11 @@ on virtual registers.
 the entry point, including nonlocal exits and cleanup paths. Only reachable
 code needs frame slots and constants. After linear-scan register allocation
 the assembler drops branches to the next instruction and combines common
-instruction pairs within a basic block.
+instruction pairs within a basic block. For registers
+0 through 15, `STA` fits in the opcode byte and `MOVE` and `STLD` pack
+both register numbers into one operand byte, first register low. The
+assembler chooses these encodings before computing jump distances.
+The disassembler shows the explicit registers at the actual byte offsets.
 
 **Functions.** A code template contains bytecode, a constant pool, a
 frame size, and optional debug information. A template with no free

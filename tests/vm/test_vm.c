@@ -1313,6 +1313,26 @@ int test_cleanup_depth(void)
     return 0;
 }
 
+int test_compact_transfers(void)
+{
+    struct assembler a;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_FIXNUM, 12); I(STA_0);
+    I(ADD_FIXNUM, 1); I(STA_15);
+    I(MOVE4, 0x20);             /* Copy R0 to R2, leaving 13 in acc. */
+    I(STLD4, 0x21);             /* R1 := 13, acc := R2. */
+    I(ADD, 1); I(STLD4, 0xf0);  /* R0 := 25, acc := R15. */
+    I(ADD, 0); I(STLD4, 0x11);  /* Store before reading the same register. */
+    I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 16), 0), FIX(38));
+    end();
+    return 0;
+}
+
 /* The wide forms of VALUES, MV-BIND, APPLY, MV-CALL, their tail forms,
  * CALL-PRIM, and PROTECT reach registers above 255. The function g
  * returns its arguments as the digits of a decimal number. Register 0
