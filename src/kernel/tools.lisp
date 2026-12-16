@@ -3,24 +3,24 @@
   (:import-from #:miser-internal/conditions/frames #:%function-name)
   (:import-from #:miser-internal/streams/base #:output-designator)
   (:import-from #:miser-internal/kernel/symbols
-                #:encapsulate #:encapsulation #:unencapsulate #:function-defined-p)
+                #:encapsulate #:encapsulation #:unencapsulate)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-slots #:slot-description-name #:slot-description-index)
-  (:import-from #:miser-internal/compiler/load #:function-debug-info)
+  (:import-from #:miser-internal/compiler/load #:function-debug-info #:named-function)
   (:import-from #:miser-ext #:function-lambda-list #:definition-source)
   (:local-nicknames (#:disassembler #:miser-internal/compiler/disassemble)
                     (#:target #:miser-internal/compiler/target)
+                    #-miser-no-clos
                     (#:mop #:miser-mop))
   (:documentation
    "The programming tools of the environment (chapter 25 of the standard):
 APROPOS, DESCRIBE and INSPECT, TRACE, TIME and ROOM, DISASSEMBLE,
 DRIBBLE, and ED, and FUNCTION-LAMBDA-EXPRESSION; and MISER-EXT's
-FUNCTION-LAMBDA-LIST and DEFINITION-SOURCE, which read a function's debug info.
+FUNCTION-LAMBDA-LIST, which reads a function's debug info.
 
-The build loads this file after CLOS, so that it can give DESCRIBE-OBJECT a
-method for every object, and after the compiler, whose disassembler decodes
-the bytecode that DISASSEMBLE prints. TRACE encapsulates a function
-(src/kernel/symbols.lisp), so FDEFINITION still returns the traced definition
+With CLOS, the default DESCRIBE-OBJECT becomes a method on T. The compiler's
+disassembler decodes the bytecode that DISASSEMBLE prints. TRACE encapsulates
+a function (src/kernel/symbols.lisp), so FDEFINITION returns the traced definition
 and DEFMETHOD can add methods to a traced generic function. Miser keeps no
 source of functions and has no inspector or editor of its own: INSPECT
 describes its object, and ED signals an error."))
@@ -140,6 +140,7 @@ under it."
   (when (fboundp symbol)
     (format stream "  ~A~%" (cond ((special-operator-p symbol) "Special operator")
                                   ((macro-function symbol) "Macro")
+                                  #-miser-no-clos
                                   ((typep (fdefinition symbol) 'generic-function)
                                    "Generic function")
                                   (t "Function")))
@@ -179,7 +180,7 @@ under it."
           (setq column (+ column 1 (length name)))))
       (terpri stream))))
 
-(defmethod describe-object ((object t) stream)
+(defun #+miser-no-clos describe-object #-miser-no-clos %describe-object (object stream)
   (format stream "~S~%  Type: ~S~%" object (type-of object))
   (typecase object
     (symbol (%describe-symbol object stream))
@@ -208,6 +209,10 @@ under it."
          (dolist (slot (layout-slots layout))
            (format stream "  ~S: ~S~%" (slot-description-name slot)
                    (%object-ref-x object (+ (slot-description-index slot) 2)))))))))
+
+#-miser-no-clos
+(defmethod describe-object ((object t) stream)
+  (%describe-object object stream))
 
 ;;;; Trace
 
@@ -328,14 +333,6 @@ that has been allocated and the time spent collecting garbage."
 
 ;;;; Functions
 
-(defun %named-function (function)
-  "Return FUNCTION if it is a function, or else the global function or the macro
-function that the function name FUNCTION names, or NIL if it names neither."
-  (cond ((functionp function) function)
-        ((function-defined-p function) (fdefinition function))
-        ((symbolp function) (%global-macro function))
-        (t nil)))
-
 (defun function-lambda-list (function)
   "Return the lambda list of FUNCTION, a function or the name of a function or a
 macro, and true; or NIL and NIL if it is not known. The lambda list of a macro
@@ -344,25 +341,14 @@ that GENERIC-FUNCTION-LAMBDA-LIST returns. Other functions find theirs in their
 debug info, which a function compiled with a DEBUG quality of 0, or stripped
 without debug info, does not have; a parameter there whose symbol the running
 world lacks is an uninterned symbol of the same name."
-  (let ((function (%named-function function)))
+  (let ((function (named-function function)))
     (cond ((null function) (values nil nil))
+          #-miser-no-clos
           ((typep function 'generic-function)
            (values (mop:generic-function-lambda-list function) t))
           (t (let ((info (function-debug-info function)))
                (cond (info (values (fourth info) t))
                      (t (values nil nil))))))))
-
-(defun definition-source (function)
-  "Return the name of the file whose compilation defined FUNCTION, a function or
-the name of a function or a macro, as COMPILE-FILE was given it, and the file
-position of the top-level form that defines it; or NIL and NIL if they are not
-known, as for a function that COMPILE or EVAL made, a generic function, or a
-function without debug info. Miser's own files are named from the top of its
-source tree, as in src/kernel/tools.lisp."
-  (let* ((function (%named-function function))
-         (info (and function (function-debug-info function))))
-    (cond ((and info (second info)) (values (second info) (third info)))
-          (t (values nil nil)))))
 
 (defun function-lambda-expression (function)
   "Return NIL for the unavailable lambda expression, T because Miser does not

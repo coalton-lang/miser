@@ -16,6 +16,9 @@
   (:import-from #:miser-internal/kernel/hash-tables #:call-deferring-finalizers #:make-ephemeron)
   (:import-from #:miser-internal/pprint/pprint #:dispatch-table-p #:dispatch-table-entries)
   (:import-from #:miser-internal/types/ctype #:forget-type-caches)
+  #+miser-no-clos
+  (:import-from #:miser-internal/conditions/types #:condition-type-p #:*condition-class-names*)
+  #-miser-no-clos
   (:import-from #:miser-internal/clos/dispatch
                 #:weaken-class-links #:restore-class-links #:weaken-methods #:restore-methods
                 #:generics-needing-compiler)
@@ -107,7 +110,7 @@ signal an error. Return NAME."
 property list, which also drops its setf function."
   (let ((constant (%constant-p symbol)))
     (fmakunbound symbol)
-    (setf (find-class symbol) nil)
+    #-miser-no-clos (setf (find-class symbol) nil)
     (setf (symbol-plist symbol) '())
     (%primitive 'set-symbol-global symbol nil)
     (unless constant
@@ -325,6 +328,8 @@ or packages, or if its level is 3 or more."
 removes the compiler, and the world holds generic functions whose method
 combinations may need it to compute their effective methods, which they do for
 arguments that they have not met yet."
+  #+miser-no-clos (declare (ignore plan))
+  #-miser-no-clos
   (unless (plan-keeps-p plan ':compiler)
     (let ((names (mapcar 'miser-mop:generic-function-name (generics-needing-compiler))))
       (when names
@@ -333,7 +338,8 @@ arguments that they have not met yet."
                 :format-control "The generic function~A ~S may need the compiler ~
                                  to compute effective methods; save with ~S true."
                 :format-arguments (list (if (cdr names) "s" "")
-                                        (if (cdr names) names (car names)) ':keep-compiler))))))
+                                        (if (cdr names) names (car names)) ':keep-compiler)))))
+  nil)
 
 ;;;; Stripping
 
@@ -350,7 +356,10 @@ a class in KEEP-CLASSES; each is a list of names, or T for all of its kind."
                       (lambda (name)
                         (cond ((and (consp name) (eq (car name) 'setf)) (second name))
                               (t name))))
-             (named-p keep-classes (lambda (symbol) (find-class symbol nil)) 'identity))
+             (named-p keep-classes (lambda (symbol)
+                                     #+miser-no-clos (or (find-layout symbol) (condition-type-p symbol))
+                                     #-miser-no-clos (find-class symbol nil))
+                      'identity))
          t)))
 
 (defun %package-counts ()
@@ -408,6 +417,19 @@ each package keeps."
       (setf (weak-vector-ref vector index) object)
       (setq index (+ index 1)))))
 
+;; In the absence of CLOS only the condition registry needs weakening.
+#+miser-no-clos
+(defun weaken-class-links ()
+  (prog1 (%weak-vector *condition-class-names*)
+    (setq *condition-class-names* '())))
+
+#+miser-no-clos
+(defun restore-class-links (names)
+  (setq *condition-class-names*
+        (loop :for i :below (miser-ext:weak-vector-length names)
+              :for name := (weak-vector-ref names i)
+              :when (and name (condition-type-p name)) :collect name)))
+
 (defun %name-matches-p (pattern name)
   "True if NAME, a package's name, is PATTERN, a string designator, or starts
 with what precedes the * that ends PATTERN."
@@ -432,6 +454,8 @@ neither locked, as Miser's own packages are, nor KEYWORD or COMMON-LISP-USER."
 other than a built-in one, which their instances refer to."
   (and (symbolp type)
        (or (find-layout type)
+           #+miser-no-clos (condition-type-p type)
+           #-miser-no-clos
            (let ((class (find-class type nil)))
              (and class (not (typep class 'built-in-class)))))
        t))
@@ -543,7 +567,8 @@ that had definitions and that the program still refers to."
                                     (lambda (package) (member package packages)))
              (let ((links (and (not (getf options ':keep-all-methods)) (weaken-class-links)))
                    (methods nil)
-                   (generics nil))
+                   #-miser-no-clos (generics nil))
+               #-miser-no-clos
                (when links
                  (multiple-value-setq (methods generics) (weaken-methods)))
                ;; The writer will add MARKERS to *FEATURES* after the
@@ -555,6 +580,7 @@ that had definitions and that the program still refers to."
                (when links
                  (restore-class-links links))
                (setq removed (restore-package-tables))
+               #-miser-no-clos
                (when links
                  (restore-methods methods generics))
                (%restore-dispatch-entries entries table)))))

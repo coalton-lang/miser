@@ -3,7 +3,7 @@
   (:local-nicknames (#:target #:miser-internal/compiler/target)
                     (#:prim #:miser-internal/kernel/primitives))
   (:import-from #:miser-ext
-                #:concatenate-tapes #:invalid-tape #:abi-fingerprint #:defglobal
+                #:concatenate-tapes #:invalid-tape #:abi-fingerprint #:defglobal #:definition-source
                 #:*module-provider-functions* #:*module-directories*)
   (:export
    #:*tape-magic*
@@ -20,6 +20,7 @@
    #:bits-double-float
    #:decode-debug-info
    #:decode-cold-string
+   #:named-function
    #:function-debug-info)
   (:documentation
    "Reading tape files and debug info records, and LOAD, PROVIDE, and REQUIRE.
@@ -41,7 +42,8 @@ its version.
 
 FUNCTION-DEBUG-INFO reads the debug info record of a function, from its
 template or from the image's cold section, and DECODE-COLD-STRING reads a
-cold string record. They make the docstrings that DOCUMENTATION returns.
+cold string record. They supply DOCUMENTATION and the debugger's
+DEFINITION-SOURCE even in a world without the development tools.
 
 REQUIRE of a module without pathnames calls the functions of
 *MODULE-PROVIDER-FUNCTIONS* in turn until one loads it. The one there to
@@ -563,6 +565,28 @@ none or is a funcallable instance."
     (cond ((null info) nil)
           ((integerp info) (values (decode-debug-info (%cold-record info))))
           (t (values (decode-debug-info info))))))
+
+#-miser-xc-host
+(defun named-function (function)
+  "Return FUNCTION if it is a function, or else the global function or the macro
+function that the function name FUNCTION names, or NIL if it names neither."
+  (cond ((functionp function) function)
+        ((miser-internal/kernel/symbols:function-defined-p function) (fdefinition function))
+        ((symbolp function) (prim:%global-macro function))
+        (t nil)))
+
+#-miser-xc-host
+(defun definition-source (function)
+  "Return the name of the file whose compilation defined FUNCTION, a function or
+the name of a function or a macro, as COMPILE-FILE was given it, and the file
+position of the top-level form that defines it; or NIL and NIL if they are not
+known, as for a function that COMPILE or EVAL made, a generic function, or a
+function without debug info. Miser's own files are named from the top of its
+source tree, as in src/compiler/load.lisp."
+  (let* ((function (named-function function))
+         (info (and function (function-debug-info function))))
+    (cond ((and info (second info)) (values (second info) (third info)))
+          (t (values nil nil)))))
 
 #-miser-xc-host
 (defun %function-documentation (function)

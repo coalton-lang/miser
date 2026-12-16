@@ -4,6 +4,7 @@
   (:export
    #:parse-body
    #:destructure
+   #:section-parameters
    #:macro-expander
    #:debug-lambda-list
    #:*package-lock-hook*
@@ -503,6 +504,16 @@ value of EXPRESSION."
   (let ((value (gensym "VALUE")))
     `(let ((,value ,expression))
        ,(destructure lambda-list value body))))
+
+(defun section-parameters (lambda-list &optional section (collector #'identity))
+  "Collect parameters following SECTION, or the required parameters if NIL,
+up to the next lambda-list keyword."
+  (let ((parameters '()))
+    (dolist (parameter (if section (cdr (member section lambda-list)) lambda-list))
+      (when (member parameter lambda-list-keywords)
+        (return))
+      (setq parameters (cons (funcall collector parameter) parameters)))
+    (nreverse parameters)))
 
 ;;;; Assignment
 

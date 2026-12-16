@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/compiler/convert
   (:use #:cl #:miser-internal/compiler/ir #:miser-internal/compiler/env)
-  (:import-from #:miser-internal/kernel/early-macros #:macro-expander #:debug-lambda-list)
-  (:import-from #:miser-internal/clos/syntax #:required-args #:section-parameters)
+  (:import-from #:miser-internal/kernel/early-macros
+                #:macro-expander #:debug-lambda-list #:section-parameters)
   (:import-from #:miser-ext #:simple-program-error #:defglobal)
   (:import-from #:miser-internal/reader/reader #:*source-positions*)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
@@ -169,9 +169,12 @@ a call that a definition macro makes, with literal names: %DEFUN; DEFSTRUCT's
 functions; or DEFCLASS's and DEFINE-CONDITION's, which define slot readers and
 writers. Otherwise return NIL."
   (case (first form)
-    ((prim:%defun miser-internal/clos/syntax:define-generic miser-internal/clos/syntax:install-method)
+    ((prim:%defun
+      #-miser-no-clos miser-internal/clos/syntax:define-generic
+      #-miser-no-clos miser-internal/clos/syntax:install-method)
      (list (%quoted (second form))))
     ((defstruct::%define-structure) (%structure-functions (%quoted (second form))))
+    #-miser-no-clos
     ((miser-mop:ensure-class)
      ;; Each slot is made by (list :name 'name :readers 'readers :writers 'writers ...).
      (%slot-functions (%list-arguments (%keyword-argument ':direct-slots (cddr form)))
@@ -1339,7 +1342,7 @@ and calls that may signal an argument error to the ordinary function entry."
 inputs (parameter-name or temporary . argument node), and the sequential
 bindings (name value-node default-form), or NIL to make an ordinary call.
 Only keyword values can be reordered, repeated in &REST, or discarded."
-  (let* ((required (required-args lambda-list))
+  (let* ((required (section-parameters lambda-list))
          (optional (section-parameters lambda-list '&optional))
          (rest (second (or (member '&rest lambda-list) (member '&body lambda-list))))
          (key-p (member '&key lambda-list))

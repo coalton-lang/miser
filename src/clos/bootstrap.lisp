@@ -398,6 +398,7 @@
       (print-object structure stream)
       (miser-internal/kernel/printer:output-structure-default structure stream)))
 (setq miser-internal/kernel/printer:*structure-printer-function* '%print-structure)
+#-miser-no-development-tools
 (kernel-generic describe-object (object stream)
   ((standard-object t)
    (format stream "~&~S~%" object)

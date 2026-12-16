@@ -303,7 +303,7 @@ how long compiling took and the size of the tape."
                                        (t (namestring input-file))))
           (convert:*load-time-value-hook* '%load-time-value)
           (tape:*load-form-compiler* '%load-form-template)
-          #-miser-xc-host (miser-internal/clos/metaobjects:*compile-time-classes* '())
+          #-(or miser-xc-host miser-no-clos) (miser-internal/clos/metaobjects:*compile-time-classes* '())
           (environment (env:augment-environment nil)))
       (handler-bind ((warning (lambda (condition)
                                 (setf warnings-p t)
