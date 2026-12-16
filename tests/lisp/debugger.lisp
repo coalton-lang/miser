@@ -261,6 +261,22 @@
                      (eval '(step (progn (%squared 2) (+ 1 (%squared 3)) (values 5 6))))))))
     (check (equal '(progn %squared values + values) (reverse events)))))
 
+(deftest stepping-through-cleanup
+  (let ((events '()))
+    (handler-bind
+        ((debug-stop
+           (lambda (condition)
+             (when (eq ':expression (debug-stop-reason condition))
+               (push (frame-operator (first (compute-backtrace))) events))
+             (invoke-restart 'step-into))))
+      (check (equal '(4 5)
+                    (multiple-value-list
+                     (eval '(step (unwind-protect
+                                      (multiple-value-prog1 (values 4 5) (identity 6))
+                                    (identity 7))))))))
+    (check (equal '(unwind-protect multiple-value-prog1 values identity identity)
+                  (reverse events)))))
+
 (deftest stepping-through-returns
   ;; The outer call starts immediately after its argument returns, with no
   ;; expression event in the caller between the two invocations.

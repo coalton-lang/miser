@@ -44,6 +44,13 @@ that could intercept a `return` in the lambda.
 single value, multiple values, and tail position. It emits instructions
 on virtual registers.
 
+A single-variable `multiple-value-bind` needs only the primary value,
+as in `let`. `multiple-value-setq` captures the requested values in
+temporary bindings before assigning them. When `multiple-value-prog1`
+is the protected form of `unwind-protect`, one save suffices across both
+the trailing forms and the cleanup unless the debugger needs a separate
+stop for the protected form.
+
 **Assembly.** The assembler threads jumps as it follows transfers from
 the entry point, including nonlocal exits and cleanup paths. Only reachable
 code needs frame slots and constants. After linear-scan register allocation

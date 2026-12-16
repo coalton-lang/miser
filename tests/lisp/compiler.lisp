@@ -140,6 +140,55 @@ build/lisp-test-compiler/."))
   (check (handler-case (progn (multiple-value-call (lambda (&optional a) a) (values 1 2)) nil)
            (program-error () t))))
 
+(deftest single-value-binding
+  (let ((n 1))
+    (check (equal (multiple-value-list
+                   (multiple-value-bind (x)
+                       (block out
+                         (unwind-protect (return-from out (values n (incf n)))
+                           (incf n)))
+                     (values x n)))
+                  '(1 3))))
+  (check (null (multiple-value-bind (*a*) (values) (symbol-value '*a*))))
+  (check (eq *a* 'outer))
+  (check (%type-error-p (lambda (x)
+                          (multiple-value-bind (y) x
+                            (declare (ignore y) (fixnum y))
+                            nil))
+                        'not-a-fixnum)))
+
+(deftest multiple-value-assignment
+  (let ((x 1)
+        (cell (list nil)))
+    (symbol-macrolet ((y (car cell)))
+      (check (equal (multiple-value-list
+                     (multiple-value-setq (x y x) (values 2 x 3 4)))
+                    '(2)))
+      (check (equal (list x y) '(3 1)))
+      (check (equal (multiple-value-list (multiple-value-setq (x y) (values))) '(nil)))
+      (check (and (null x) (null y)))))
+  (check (equal (multiple-value-list (multiple-value-setq () (values 1 2))) '(1))))
+
+(deftest preserving-values-across-cleanup
+  (let ((events '()))
+    (check (equal (multiple-value-list
+                   (unwind-protect (multiple-value-prog1 (values 1 2)
+                                     (push 'post events))
+                     (push 'cleanup events)))
+                  '(1 2)))
+    (check (equal events '(cleanup post))))
+  (let ((seen nil))
+    (check (null (multiple-value-list
+                  (block out
+                    (progv '(*a*) '(inside)
+                      (unwind-protect
+                           (multiple-value-prog1 'lost
+                             (return-from out (multiple-value-prog1 (values)
+                                                (setq *a* 'changed))))
+                        (setq seen *a*)))))))
+    (check (eq seen 'changed))
+    (check (eq *a* 'outer))))
+
 (deftest inline-functions-defined-by-eval
   ;; A function declared inline and defined by EVAL, as at the REPL or by
   ;; LOAD of a source file, is inlined where it is later called: the caller

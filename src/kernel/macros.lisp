@@ -99,14 +99,17 @@ arguments of a call of NAME, or of (funcall #'name ...)."
 
 (defmacro multiple-value-setq (variables form)
   "Assign the values of FORM to VARIABLES, and return the first value."
-  (let ((values (gensym "VALUES")))
-    `(let ((,values (multiple-value-list ,form)))
-       ,@(let ((index -1))
-           (mapcar (lambda (variable)
-                     (setq index (+ index 1))
-                     `(setq ,variable (nth ,index ,values)))
-                   variables))
-       (car ,values))))
+  (let ((temporaries '())
+        (assignments '()))
+    (dolist (variable (reverse variables))
+      (let ((temporary (gensym "VALUE")))
+        (push temporary temporaries)
+        (push `(setq ,variable ,temporary) assignments)))
+    (if (null variables)
+        `(values ,form)
+        `(multiple-value-bind ,temporaries ,form
+           ,@assignments
+           ,(car temporaries)))))
 
 ;;;; Dispatch
 
