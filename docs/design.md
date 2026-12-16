@@ -76,6 +76,11 @@ both register numbers into one operand byte, first register low. The
 assembler chooses these encodings before computing jump distances.
 The disassembler shows the explicit registers at the actual byte offsets.
 
+**Compiler data.** The [target tables](../src/compiler/target.lisp)
+index the same opcode entries by name and number. Instructions with the
+same operand kinds share a size and operand list; each kind has one set
+of byte widths and bounds.
+
 **Functions.** A code template contains bytecode, a constant pool, a
 frame size, and optional debug information. A template with no free
 variables is directly callable. A closure pairs a template with a flat

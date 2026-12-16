@@ -58,32 +58,42 @@ the name of the symbol NAME, or signal an error about the unknown WHAT."
   (or (find (symbol-name name) entries :key '%entry-name :test 'string=)
       (error "Unknown ~A: ~S" what name)))
 
-(defglobal *operand-kinds*
-  '#.(mapcar (lambda (entry) (list (%keyword (first entry)) (second entry) (third entry)))
+(defglobal *operand-specs*
+  '#.(mapcar (lambda (entry)
+               (destructuring-bind (kind bytes signed-p doc) entry
+                 (declare (ignore doc))
+                 (let ((limit (ash 1 (- (* 8 bytes) (if signed-p 1 0)))))
+                   (list (%keyword kind) bytes (if signed-p (- limit) 0) (1- limit)))))
              layout:*operand-kinds*)
-  "The operand kinds, as (name bytes signedp).")
+  "One (kind bytes least greatest) specification per operand kind.")
+
+(defun %operand-spec (kind)
+  (named-entry kind *operand-specs* "operand kind"))
 
 (defun operand-size (kind)
   "Return the size in bytes of an operand of KIND."
-  (second (named-entry kind *operand-kinds* "operand kind")))
+  (second (%operand-spec kind)))
 
 (defun operand-signed-p (kind)
   "True if operands of KIND are signed."
-  (third (named-entry kind *operand-kinds* "operand kind")))
-
-(defun %operand-spec (kind)
-  "Return (KIND BYTES LEAST GREATEST) for operands of KIND."
-  (let* ((bytes (operand-size kind))
-         (bits (* 8 bytes)))
-    (cond ((operand-signed-p kind)
-           (list kind bytes (- (ash 1 (1- bits))) (1- (ash 1 (1- bits)))))
-          (t (list kind bytes 0 (1- (ash 1 bits)))))))
+  (minusp (third (%operand-spec kind))))
 
 (defglobal *opcode-table*
-  '#.(coerce (mapcar (lambda (entry) (mapcar '%keyword (cons (first entry) (second entry))))
-                     layout:*opcodes*)
-             'simple-vector)
-  "The opcodes by number, each as a list of its name and its operand kinds.")
+  (let ((encodings '())
+        (number -1))
+    (map 'simple-vector
+         (lambda (entry)
+           (let* ((kinds (rest entry))
+                  (encoding (find kinds encodings :key 'cddr :test 'equal)))
+             (unless encoding
+               (let ((specs (mapcar '%operand-spec kinds)))
+                 (setq encoding (list* (1+ (reduce '+ specs :key 'second)) specs kinds))
+                 (push encoding encodings)))
+             (list* (first entry) (incf number) encoding)))
+         '#.(mapcar (lambda (entry) (mapcar '%keyword (cons (first entry) (second entry))))
+                    layout:*opcodes*)))
+  "The opcodes by number, each (name number size specifications . kinds).
+Opcodes with the same operands share the entire tail after the number.")
 
 (defun symbol-hash (symbol)
   "Return a hash of SYMBOL that is cheap to compute, for tables that are made and
@@ -102,15 +112,10 @@ times, and in a host Lisp, its SXHASH."
           (unless (svref table index)
             (return))
           (setq index (logand (+ index 1) 255)))
-        (setf (svref table index)
-              (list* (first entry) number (1+ (reduce '+ (rest entry) :key 'operand-size))
-                     (mapcar '%operand-spec (rest entry))
-                     (rest entry))))))
-  "An open-addressed table of the opcodes, by the SYMBOL-HASH of their names,
-each as a list of its name, its number, the size of its instructions in
-bytes, the specifications of its operands that OPCODE-ENCODING returns, and
-its operand kinds. The assembler and the register allocator look opcodes up
-for every instruction, and this is faster than a hash table.")
+        (setf (svref table index) entry))))
+  "An open-addressed index of the entries of *OPCODE-TABLE*, by the
+SYMBOL-HASH of their names. The assembler and register allocator look
+opcodes up for every instruction, and this is faster than a hash table.")
 
 (defun %opcode (name)
   "Return the number, size, operand specifications, and operand kinds of the
