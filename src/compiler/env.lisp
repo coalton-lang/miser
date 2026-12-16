@@ -40,8 +40,8 @@ CONSTANTP over them and the global environment."))
 
 (defstruct (environment (:constructor %make-environment))
   "A lexical environment. Each list holds (name . binding) entries, innermost
-first, except INLINE, whose entries are (function-name . INLINE or NOTINLINE),
-and POLICY, whose entries are (quality . value)."
+first, except INLINE, keyed by global function name or local binding, and
+POLICY, whose entries are (quality . value)."
   (variables '())
   (functions '())
   (blocks '())
@@ -120,14 +120,11 @@ though it may have declarations."
       (and (null (environment-variables environment))
            (null (environment-functions environment)))))
 
-(defun inline-status (environment name)
-  "Return INLINE or NOTINLINE if the function NAME is declared so in ENVIRONMENT
-or, unless a local function shadows it, proclaimed so; else NIL."
-  (multiple-value-bind (status foundp)
-      (and environment (%lookup name (environment-inline environment)))
-    (cond (foundp status)
-          ((lookup-function environment name) nil)
-          (t (prim:%global-inline name)))))
+(defun inline-status (environment name &optional (binding (lookup-function environment name)))
+  "Return INLINE or NOTINLINE for the binding of NAME in ENVIRONMENT, or NIL.
+Pass NIL for BINDING for the global function, even where a local one shadows it."
+  (or (and environment (%lookup (or binding name) (environment-inline environment)))
+      (and (null binding) (prim:%global-inline name))))
 
 (defun policy (environment quality)
   "Return the value, from 0 to 3, of the optimize QUALITY in ENVIRONMENT."

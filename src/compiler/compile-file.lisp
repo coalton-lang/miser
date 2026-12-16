@@ -114,8 +114,8 @@ thunk."
         (t form)))
 
 (defun %simple-call-p (form environment)
-  "True if FORM is a call of a global function with arguments that are constants,
-literal cold strings, or lambda expressions."
+  "True if FORM can be emitted as a tape call without bypassing expansion,
+inlining, or open-coding."
   (and (consp form)
        (symbolp (first form))
        (not (special-operator-p (first form)))
@@ -123,6 +123,8 @@ literal cold strings, or lambda expressions."
        (not (env:lookup-function environment (first form)))
        (not (macro-function (first form) environment))
        (not (compiler-macro-function (first form) environment))
+       (not (and (eq (env:inline-status environment (first form)) 'inline)
+                 (prim:%global-inline-expansion (first form))))
        (not (codegen:primitive-function-p (first form) (length (rest form))))
        (every (lambda (argument)
                 (or (%function-form-p argument)

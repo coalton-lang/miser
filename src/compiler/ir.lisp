@@ -58,6 +58,7 @@
    #:cold-string #:make-cold-string #:cold-string-p #:cold-string-text
    #:map-children
    #:simple-style-warning
+   #:recursive-inlining-warning #:recursive-inlining-warning-names
    #:undefined-function-warning #:undefined-function-warning-name
    #:undefined-function-warning-user #:undefined-function-warning-file)
   (:documentation
@@ -71,15 +72,24 @@ variable is a VAR, which analysis annotates; blocks and tagbodies are
 described by BLOCK-INFO and TAGBODY-INFO. A CELL is the host object for a
 target value cell, used for load-time values, and a COLD-STRING is a
 constant string that the cold world keeps in its cold section.
-SIMPLE-STYLE-WARNING is the condition of the compiler's style warnings, and
-UNDEFINED-FUNCTION-WARNING that of a function still undefined at the end of a
-compilation unit."))
+The compiler's style warnings include RECURSIVE-INLINING-WARNING for a
+cycle of inline calls and UNDEFINED-FUNCTION-WARNING for a function still
+undefined at the end of a compilation unit."))
 
 (in-package #:miser-internal/compiler/ir)
 
 (define-condition simple-style-warning (style-warning simple-condition)
   ()
   (:documentation "A style warning described by a format control and its arguments."))
+
+(define-condition recursive-inlining-warning (style-warning)
+  ((names :initarg :names :reader recursive-inlining-warning-names))
+  (:report (lambda (condition stream)
+             (format stream "Not inlining ~{~S~^, ~} because of recursive calls."
+                     (recursive-inlining-warning-names condition))))
+  (:documentation
+   "The style warning that inlining the functions named by NAMES would
+encounter a cycle."))
 
 (define-condition undefined-function-warning (style-warning)
   ((name :initarg :name :reader undefined-function-warning-name)

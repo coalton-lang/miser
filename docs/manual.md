@@ -353,8 +353,6 @@ Miser compiles to bytecode, including code passed to `eval`.
   Miser also checks declared types on binding and assignment, and `the`
   outside tail position.
 - **Optimization declarations.** `speed` has no effect on code generation.
-- **Inlining.** Miser honors `inline` only for functions whose lambda lists
-  contain no lambda-list keywords.
 - **Numbers.** Fixnums are 62 bits. Single-floats and most ordinary
   double-floats are immediate.
 - **Strings.** UTF-8. Random access to long non-ASCII strings can be
