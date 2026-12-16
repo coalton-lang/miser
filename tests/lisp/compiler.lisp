@@ -198,6 +198,9 @@ build/lisp-test-compiler/."))
 
 (deftest evaluation-order
   (check (eql (%pass-assigned-parameter) 1))
+  (let ((x 1))
+    (check (= (logxor x (incf x) (ash 1 80) (incf x)) (ash 1 80))))
+  (check (eq (catch 'exit (logior nil 1 (throw 'exit ':done))) ':done))
   (check (eq (%add-then-throw most-positive-double-float) ':thrown))
   (check (eq (%add-then-throw 'not-a-number) ':thrown))
   (let ((x 2))

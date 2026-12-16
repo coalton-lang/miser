@@ -131,6 +131,9 @@ and the templates in it."
     (lacks "(lambda (h l) (let ((*s* 1)) (declare (special *s*)) (apply h l)))" ':tail-apply)))
 
 (deftest generated-code
+  (dolist (op '(:logand :logior :logxor))
+    (let ((ops (%opcodes (%compile (format nil "(lambda (x y z) (~A x y z))" op)))))
+      (check (= 2 (count op ops)) "Three-argument ~A should use two operations: ~S" op ops)))
   (let ((template (%compile "(lambda (n) (if (<= n 1) 1 (* n (fact (- n 1)))))")))
     (check (equal (mapcar 'second (%instructions template))
                   '(:entry-exact :lda-fixnum :less-eq :jump-if-nil :lda-fixnum :return
