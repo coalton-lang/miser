@@ -82,8 +82,8 @@ with the ARGUMENTs and exits; a script can start with `#!/usr/bin/env miser`.
 
 `-e` and `-l` run in order, before FILE. A session that runs the REPL loads
 the file that `MISER_PRELOAD` names first, and has the debugger; otherwise an
-unhandled error prints a backtrace and exits with status 1. The manual
-([docs/manual.md](docs/manual.md) section 1) has the details.
+unhandled error prints a backtrace and exits with status 1. See
+[Running Miser](docs/manual.md#running-miser) for details.
 
 `(miser-exe:save-the-world "app")` saves the running world as `app.mir`,
 which `miser app.mir` starts, and the program goes on; with `:exit t`, it
