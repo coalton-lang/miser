@@ -48,6 +48,11 @@ that could intercept a `return` in the lambda.
 **Code generation.** The compiler distinguishes four contexts: effect,
 single value, multiple values, and tail position. It emits instructions
 on virtual registers. Immutable lexical copies can share a location.
+On a branch that tests the accumulator for `nil`, the compiler can use
+the value already in the accumulator rather than load it again.
+The tests in an `and` can branch directly to a common alternative.
+An `eql` test against a known symbol, character, or fixnum needs only
+an identity comparison.
 
 A single-variable `multiple-value-bind` needs only the primary value,
 as in `let`. `multiple-value-setq` captures the requested values in

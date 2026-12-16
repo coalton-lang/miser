@@ -300,49 +300,92 @@ return from a nested argument expression."
 (defun %global-call-p (node name count)
   (and (call-node-p node)
        (eq (call-node-function node) name)
-       (= (length (call-node-args node)) count)))
+       (= (length (call-node-args node)) count)
+       (not (node-debug-site node))))
+
+(defun %tested-value-p (test then)
+  "True if THEN reads the same immutable lexical binding as TEST."
+  (and (ref-node-p test) (ref-node-p then)
+       (eq (ref-node-var test) (ref-node-var then))
+       (not (node-debug-site then))
+       (not (var-assigned-p (ref-node-var test)))))
+
+(defun %literal (node)
+  "Return the literal that can replace NODE without skipping a debug site."
+  (let ((value (if (ref-node-p node) (var-constant (ref-node-var node)) node)))
+    (and (constant-node-p value) (not (node-debug-site node)) value)))
 
 (defun %eq-constant-p (node)
   "True if EQL with NODE can compare words. Characters and target fixnums
 have a unique immediate representation; other numbers can be boxed."
-  (and (constant-node-p node)
-       (let ((value (constant-node-value node)))
-         (or (symbolp value) (characterp value) (typep value 'fixnum)))))
+  (let ((literal (%literal node)))
+    (and literal
+         (let ((value (constant-node-value literal)))
+           (or (symbolp value) (characterp value) (typep value 'fixnum))))))
 
-(defun %gen-test (node false-label)
-  "Generate code that jumps to FALSE-LABEL if NODE is false."
-  (cond ((node-debug-site node)
-         (%gen node ':value)
-         (%emit ':jump-if-nil false-label))
-        ((and (if-node-p node) (constant-node-p (if-node-else node))
-              (null (constant-node-value (if-node-else node))))
-         ;; AND in test position needs no intermediate boolean.
-         (%gen-test (if-node-test node) false-label)
-         (%gen-test (if-node-then node) false-label))
-        ((or (%global-call-p node 'not 1) (%global-call-p node 'null 1))
-         (%gen (first (call-node-args node)) ':value)
-         (%emit ':jump-if-not-nil false-label))
-        ((or (%global-call-p node 'eq 2)
-             (and (%global-call-p node 'eql 2)
-                  (some '%eq-constant-p (call-node-args node))))
-         (%emit ':jump-if-not-eq (%binary-operands (call-node-args node)) false-label))
-        ((constant-node-p node)
-         (unless (constant-node-value node)
-           (%emit ':jump false-label)))
-        (t (%gen node ':value)
-           (%emit ':jump-if-nil false-label))))
+(defun %nil-node-p (node)
+  (and (constant-node-p node) (null (constant-node-value node)) (not (node-debug-site node))))
+
+(defun %negation-p (node)
+  (or (%global-call-p node 'not 1) (%global-call-p node 'null 1)))
+
+(defun %gen-test (test failure)
+  "Branch to FAILURE if TEST is false. Return true if every such branch
+leaves NIL in acc. A failed negation leaves a true value, and an EQ
+branch leaves the second operand."
+  (let ((literal (%literal test)))
+    (cond (literal
+           (when (null (constant-node-value literal))
+             (%emit ':jump failure))
+           nil)
+          ((and (if-node-p test) (not (node-debug-site test)) (%nil-node-p (if-node-else test)))
+           ;; Generate both sides of AND, even if the first cannot promise NIL.
+           (let ((left (%gen-test (if-node-test test) failure))
+                 (right (%gen-test (if-node-then test) failure)))
+             (and left right)))
+          ((%negation-p test)
+           (%gen (first (call-node-args test)) ':value)
+           (%emit ':jump-if-not-nil failure)
+           nil)
+          ((or (%global-call-p test 'eq 2)
+               (and (%global-call-p test 'eql 2) (some '%eq-constant-p (call-node-args test))))
+           (%emit ':jump-if-not-eq (%binary-operands (call-node-args test)) failure)
+           nil)
+          (t (%gen test ':value)
+             (%emit ':jump-if-nil failure)
+             t))))
 
 (defun %gen-if (node context)
-  (let ((else (%label))
-        (end (%label)))
-    (%gen-test (if-node-test node) else)
-    (%gen (if-node-then node) context)
-    (unless (eq context ':tail)
-      (%emit ':jump end))
-    (%emit ':label else)
-    (%gen (if-node-else node) context)
-    (unless (eq context ':tail)
-      (%emit ':label end))))
+  (let* ((test (if-node-test node))
+         (literal (%literal test))
+         (then (if-node-then node))
+         (else (if-node-else node))
+         (atom-test (%global-call-p test 'atom 1))
+         (end (%label)))
+    (when literal
+      (return-from %gen-if (%gen (if (constant-node-value literal) then else) context)))
+    ;; Swapping the arms lets us test the positive predicate directly.
+    (when (or atom-test (%negation-p test))
+      (setq test (first (call-node-args test)))
+      (rotatef then else))
+    (let* ((failure (%label))
+           (nil-on-failure
+             (cond (atom-test
+                    (%gen test ':value)
+                    (%emit ':typep-class (target:type-class ':cons))
+                    (%emit ':jump-if-nil failure)
+                    t)
+                   (t (%gen-test test failure)))))
+      (cond ((and (not atom-test) (%tested-value-p test then))
+             (%single-value-done context))
+            (t (%gen then context)))
+      (unless (eq context ':tail)
+        (%emit ':jump end))
+      (%emit ':label failure)
+      (cond ((and nil-on-failure (%nil-node-p else)) (%single-value-done context))
+            (t (%gen else context)))
+      (unless (eq context ':tail)
+        (%emit ':label end)))))
 
 (defun %gen-body-with-bindings (count body context)
   "Generate BODY inside COUNT special bindings, which it then undoes."
