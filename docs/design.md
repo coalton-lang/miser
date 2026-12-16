@@ -31,9 +31,14 @@ There is no separate interpreter for Lisp forms.
 IR. [Contification](../src/compiler/contify.lisp) precedes closure
 analysis. A group of mutually tail-recursive local functions with a
 common continuation can compile to labels and jumps in the enclosing
-frame. Normally only references across frames count as captures. A `block` or
-`tagbody` needs a runtime exit point only if an exit crosses a frame
-boundary.
+frame. Normally only references across frames count as captures. A single-use
+lexical binding of an integer, character or symbol literal can be replaced
+by the literal if no assignment occurs, even in a nested function. Such a
+binding takes no slot in a closure. A template alone therefore cannot
+establish that a function was compiled in a null lexical environment;
+`function-lambda-expression` conservatively returns `t` as its second
+value. A `block` or `tagbody` needs a runtime exit point only if an exit
+crosses a frame boundary.
 
 **Mapping.** A call to `mapc` or `mapcar` on one list with a literal
 one-parameter lambda can become a loop with an immediate lambda call.
@@ -42,7 +47,7 @@ that could intercept a `return` in the lambda.
 
 **Code generation.** The compiler distinguishes four contexts: effect,
 single value, multiple values, and tail position. It emits instructions
-on virtual registers.
+on virtual registers. Immutable lexical copies can share a location.
 
 A single-variable `multiple-value-bind` needs only the primary value,
 as in `let`. `multiple-value-setq` captures the requested values in

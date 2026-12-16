@@ -482,6 +482,9 @@ build/lisp-test-compiler/."))
   (:documentation "Return OBJECT."))
 
 (deftest function-lambda-lists
+  (let ((x 7))
+    (flet ((read-x () x))
+      (check (nth-value 1 (function-lambda-expression #'read-x)))))
   (check (equal (multiple-value-list (miser-ext:function-lambda-list '%documented)) '((x) t)))
   (check (equal (miser-ext:function-lambda-list #'%documented) '(x)))
   (check (equal (miser-ext:function-lambda-list '%documented-macro)
@@ -897,9 +900,11 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
 (deftest many-closed-variables-and-constants
   ;; A closure can close over more than 255 variables.
   (let ((variables (mapcar (lambda (i) (make-symbol (format nil "V~D" i))) (%numbers 300))))
-    (check (equal (funcall (%run `(lambda ()
-                                    (let ,(mapcar 'list variables (%numbers 300))
-                                      (lambda () (list ,@variables))))))
+    (check (equal (funcall (%run `(lambda (v)
+                                    (let ,(mapcar (lambda (var i) `(,var (svref v ,i)))
+                                                   variables (%numbers 300))
+                                      (lambda () (list ,@variables))))
+                                 (coerce (%numbers 300) 'simple-vector)))
                   (%numbers 300))))
   ;; A function can name more than 256 special variables, global functions,
   ;; and structures.

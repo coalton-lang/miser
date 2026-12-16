@@ -143,14 +143,6 @@ body, when the construct is in CONTEXT."
       ((:register) (%emit ':lda (cdr location)))
       (otherwise (%emit ':lda-closed (cdr location))))))
 
-(defun %load-var (var)
-  "Load the value of the lexical variable VAR into acc."
-  (cond ((var-constant-function var)
-         (%emit ':lda-const (%constant (lambda-template (var-constant-function var)))))
-        (t (%load-location var)
-           (when (var-cell-p var)
-             (%emit ':cell-ref)))))
-
 (defun %bind-lexical (var)
   "Give the lexical variable VAR a new register, and store acc, its initial
 value, there, in a new cell if VAR needs one."
@@ -176,7 +168,6 @@ value, there, in a new cell if VAR needs one."
 new one unless its register stays current until use. NEXT, if given, is the
 only expression evaluated before the instruction reads the register."
   (let ((location (and (ref-node-p node)
-                       (not (var-constant-function (ref-node-var node)))
                        (gethash (ref-node-var node) (fstate-locations *fs*)))))
     (cond ((and (eq (car location) ':register)
                 (or (not (var-assigned-p (ref-node-var node)))
@@ -259,8 +250,13 @@ return from a nested argument expression."
        (%single-value-done context)))
     (ref-node
      (unless (eq context ':effect)
-       (%load-var (ref-node-var node))
-       (%single-value-done context)))
+       (let* ((var (ref-node-var node))
+              (constant (var-constant var)))
+         (cond (constant (%gen constant context))
+               (t (%load-location var)
+                  (when (var-cell-p var)
+                    (%emit ':cell-ref))
+                  (%single-value-done context))))))
     (set-node
      (%gen (set-node-value node) ':value)
      (%store-var (set-node-var node))
@@ -370,13 +366,13 @@ have a unique immediate representation; other numbers can be boxed."
   (cond ((let-node-recursive-p node) (%gen-labels node context))
         (t (let ((specials '()))
              (mapc (lambda (var value)
-                     (cond ((or (var-constant-function var) (var-local-function var)) nil)
+                     (cond ((or (var-constant var) (var-local-function var)) nil)
                            ;; A local function that nothing refers to needs no closure.
-                           ((and (let-node-functions-p node) (not (var-referenced-p var))) nil)
+                           ((and (let-node-functions-p node) (zerop (var-uses var))) nil)
                            ((var-special-p var)
                             (%gen value ':value)
                             (push (cons var (%acc-register)) specials))
-                           ((and (not (var-referenced-p var)) (not (var-cell-p var))
+                           ((and (zerop (var-uses var)) (not (var-cell-p var))
                                  (null (var-type var)))
                             ;; An unused inlined &REST needs only the effects
                             ;; of the arguments, not the list itself.
@@ -389,7 +385,7 @@ have a unique immediate representation; other numbers can be boxed."
                            ((and (ref-node-p value)
                                  (not (var-assigned-p var))
                                  (not (var-assigned-p (ref-node-var value)))
-                                 (not (var-constant-function (ref-node-var value))))
+                                 (not (var-constant (ref-node-var value))))
                             (setf (gethash var (fstate-locations *fs*))
                                   (%location (ref-node-var value))))
                            (t (%gen value ':value)
@@ -403,7 +399,7 @@ have a unique immediate representation; other numbers can be boxed."
 
 (defun %gen-labels (node context)
   (dolist (var (let-node-vars node))
-    (unless (or (var-constant-function var) (var-local-function var))
+    (unless (or (var-constant var) (var-local-function var))
       (let ((vreg (%vreg)))
         (setf (gethash var (fstate-locations *fs*)) (cons ':register vreg))
         (when (var-cell-p var)
@@ -411,7 +407,7 @@ have a unique immediate representation; other numbers can be boxed."
           (%emit ':make-cell)
           (%emit ':sta vreg)))))
   (mapc (lambda (var value)
-          (unless (or (var-constant-function var) (var-local-function var))
+          (unless (or (var-constant var) (var-local-function var))
             (%gen value ':value)
             (%store-var var)))
         (let-node-vars node) (let-node-values node))
@@ -587,10 +583,7 @@ a symbol, or else the function cell of (setf symbol)."
 
 (defun %function-register (node)
   "Return a register holding the function that NODE, a call's function, denotes."
-  (cond ((and (ref-node-p node) (var-constant-function (ref-node-var node)))
-         (%load-var (ref-node-var node))
-         (%acc-register))
-        ((function-node-p node) (%global-function-register (function-node-name node)))
+  (cond ((function-node-p node) (%global-function-register (function-node-name node)))
         (t (%register-of node))))
 
 (defun %emit-call (context op tail-op &rest operands)

@@ -191,6 +191,16 @@ and the templates in it."
                 '(:entry-exact :tail-call-global :return-mv))
          "An unused tag revived unreachable code, or a tail call lost RETURN-MV"))
 
+(deftest literal-bindings
+  (let* ((template (%compile "(lambda () (let ((x 7)) (flet ((f () x)) #'f)))"))
+         (inner (second (%templates template))))
+    (check (and inner (zerop (assemble:template-frame-size template))
+                (equal (%instructions inner) (%instructions (%compile "(lambda () 7)"))))
+           "A local function need not close over a literal: ~S" (%instructions template)))
+  (let ((template (%compile "(lambda () (let ((x 7)) (list x x x)))")))
+    (check (= 1 (assemble:template-frame-size template))
+           "Repeated operands did not share a register: ~S" (%instructions template))))
+
 (deftest generated-code
   (dolist (op '(:logand :logior :logxor))
     (let ((ops (%opcodes (%compile (format nil "(lambda (x y z) (~A x y z))" op)))))
@@ -360,7 +370,9 @@ or makes a closure."
                                      (loop :for i :below 300 :collect i)))))
     (check (> (length (assemble:template-constants template)) 256) "300 constants")
     (check (member ':lda-const-w (%opcodes template)) "no wide constant load"))
-  (let ((template (%compile (%source "(lambda () (let (~{(a~D ~:*~D)~^ ~}) ~{(g a~D)~^ ~}))"
+  (let ((template (%compile (%source "(lambda (v)
+                                        (let (~{(a~D (svref v ~:*~D))~^ ~})
+                                          ~{(g a~D)~^ ~}))"
                                      (loop :for i :below 300 :collect i)
                                      (loop :for i :below 300 :collect i)))))
     (check (> (assemble:template-frame-size template) 256) "300 live variables")
@@ -374,7 +386,9 @@ or makes a closure."
       (check (member ':jump-w ops) "no 32-bit jump")
       (check (search '(:sta :jump-w) ops) "a distant STORE-JUMP was not split")))
   (check (member ':make-closure-w
-                 (%opcodes (%compile (%source "(lambda () (let (~{(a~D ~:*~D)~^ ~}) (lambda () (list ~{a~D~^ ~}))))"
+                 (%opcodes (%compile (%source "(lambda (v)
+                                                 (let (~{(a~D (svref v ~:*~D))~^ ~})
+                                                   (lambda () (list ~{a~D~^ ~}))))"
                                               (loop :for i :below 300 :collect i)
                                               (loop :for i :below 300 :collect i)))))
          "no wide closure")
@@ -439,6 +453,9 @@ it call."
   (check (= 1 (length (%style-warnings "(lambda (x) 1)"))) "an unused variable")
   (check (= 1 (length (%style-warnings "(lambda (x) (declare (ignore x)) x)")))
          "an ignored variable that is used")
+  (check (= 1 (length (%style-warnings "(lambda ()
+                                          (let ((x nil)) (declare (ignore x)) (if x 1 2)))")))
+         "a propagated reference still uses an ignored variable")
   (check (null (%style-warnings "(lambda (x y) (declare (ignorable x) (ignore y)) 1)"))
          "ignorable and ignored variables")
   (check (null (%style-warnings "(lambda (x) (declare (fixnum x) (ignore x)) 1)"))
