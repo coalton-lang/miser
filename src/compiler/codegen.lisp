@@ -193,8 +193,49 @@ only expression evaluated before the instruction reads the register."
 
 ;;;; Nodes
 
+(defun %debug-tag (constructor)
+  "Call CONSTRUCTOR with the value in acc and establish a catch for its
+result. The normal unwinder removes the tag on every nonlocal exit."
+  (let ((area (%area 1 3))
+        (landing (%label)))
+    (%emit ':sta (first (regalloc:area-slots area)))
+    (%emit ':call-global (%constant constructor) area)
+    (%emit ':catch (%acc-register) landing)
+    (push (list ':catch) (fstate-contours *fs*))
+    landing))
+
+(defun %end-debug-tag (landing)
+  (pop (fstate-contours *fs*))
+  (%emit ':label landing)
+  (%emit ':uncatch))
+
+(defun %gen-debug-site (site)
+  "Build a source descriptor paired with the live cells of its lexicals.
+The innermost tag identifies the executing expression, including after
+return from a nested argument expression."
+  (destructuring-bind (position operator &rest vars) site
+    (%load-constant (list position operator (mapcar 'var-name vars)))
+    (let ((descriptor (%acc-register))
+          (cells '()))
+      (dolist (var vars)
+        (%load-location var)
+        (push (%acc-register) cells))
+      (%emit ':lda-nil)
+      (dolist (cell cells)
+        (%emit ':cons cell))
+      (%emit ':cons descriptor))
+    (%debug-tag 'prim:%debug-site)))
+
 (defun %gen (node context)
   "Generate code for NODE in CONTEXT."
+  (cond ((node-debug-site node)
+         (let ((landing (%gen-debug-site (node-debug-site node))))
+           (%gen-node node (%inner-context context))
+           (%end-debug-tag landing)
+           (%values-done context)))
+        (t (%gen-node node context))))
+
+(defun %gen-node (node context)
   (etypecase node
     (constant-node
      (unless (eq context ':effect)
@@ -258,7 +299,10 @@ have a unique immediate representation; other numbers can be boxed."
 
 (defun %gen-test (node false-label)
   "Generate code that jumps to FALSE-LABEL if NODE is false."
-  (cond ((and (if-node-p node) (constant-node-p (if-node-else node))
+  (cond ((node-debug-site node)
+         (%gen node ':value)
+         (%emit ':jump-if-nil false-label))
+        ((and (if-node-p node) (constant-node-p (if-node-else node))
               (null (constant-node-value (if-node-else node))))
          ;; AND in test position needs no intermediate boolean.
          (%gen-test (if-node-test node) false-label)
@@ -316,7 +360,8 @@ have a unique immediate representation; other numbers can be boxed."
                            ((var-special-p var)
                             (%gen value ':value)
                             (push (cons var (%acc-register)) specials))
-                           ((and (not (var-referenced-p var)) (null (var-type var)))
+                           ((and (not (var-referenced-p var)) (not (var-cell-p var))
+                                 (null (var-type var)))
                             ;; An unused inlined &REST needs only the effects
                             ;; of the arguments, not the list itself.
                             (cond ((and (call-node-p value) (eq (call-node-function value) 'list))
@@ -1403,6 +1448,7 @@ special bindings made."
          (parameters (append (lambda-node-required node) (mapcar 'first optional)
                              (and rest (list rest)) (mapcar 'second keys)))
          (specials 0)
+         (activation nil)
          (vreg 0))
     (dolist (var parameters)
       (setf (gethash var (fstate-locations *fs*)) (cons ':register vreg))
@@ -1412,7 +1458,11 @@ special bindings made."
       (dolist (var (lambda-node-free-vars node))
         (setf (gethash var (fstate-locations *fs*)) (cons ':closed index))
         (incf index)))
-    (cond ((and (null optional) (null rest) (not (lambda-node-key-p node))
+    (cond ((>= (lambda-node-debug node) 2)
+           (%emit ':debug-entry (%constant (%descriptor node)))
+           (%emit ':lda (%vreg))
+           (setf activation (%debug-tag 'prim:%debug-activation)))
+          ((and (null optional) (null rest) (not (lambda-node-key-p node))
                 (<= (length parameters) *count-limit*))
            (%emit ':entry-exact (length parameters)))
           (t (%emit ':entry (%constant (%descriptor node)))))
@@ -1429,13 +1479,16 @@ special bindings made."
         (declare (ignore keyword))
         (incf specials (%default var default supplied))
         (incf specials (%finish-parameter var))))
-    (values specials (length parameters))))
+    (values specials (+ (length parameters) (if activation 1 0)) activation)))
 
 (defun %compile-function (node template)
   "Compile the lambda-node NODE into TEMPLATE."
   (let ((*fs* (%make-fstate node)))
-    (multiple-value-bind (specials parameter-count) (%prologue node)
-      (%gen-body-with-bindings specials (lambda-node-body node) ':tail)
+    (multiple-value-bind (specials parameter-count activation) (%prologue node)
+      (%gen-body-with-bindings specials (lambda-node-body node) (if activation ':mv ':tail))
+      (when activation
+        (%end-debug-tag activation)
+        (%emit ':return-mv))
       (multiple-value-bind (code frame-size)
           (regalloc:allocate-registers (reverse (fstate-code *fs*)) (fstate-vregs *fs*)
                                        parameter-count)

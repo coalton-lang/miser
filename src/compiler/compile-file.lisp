@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/compiler/compile-file
   (:use #:cl)
+  (:import-from #:miser-internal/reader/reader #:*source-positions* #:*source-stream*)
   (:local-nicknames (#:ir #:miser-internal/compiler/ir)
                     (#:env #:miser-internal/compiler/env)
                     (#:convert #:miser-internal/compiler/convert)
@@ -314,7 +315,8 @@ how long compiling took and the size of the tape."
              (loop
                (peek-char t stream nil)
                (let* ((codegen:*source-position* (file-position stream))
-                      (form (read stream nil stream)))
+                      (*source-positions* (make-hash-table :test 'eq))
+                      (form (let ((*source-stream* stream)) (read stream nil stream))))
                  (when (eq form stream)
                    (return))
                  (%process form environment nil))))

@@ -601,7 +601,9 @@ layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")
     (ld-addi (reg imm8) "LDA then ADD-FIXNUM.")
     (ld-add (reg reg) "LDA then ADD.")
     (ld-aref1 (reg reg) "LDA of the index then AREF1 of the vector.")
-    (store-jump (reg jump16) "STA then JUMP, polling on a back edge."))
+    (store-jump (reg jump16) "STA then JUMP, polling on a back edge.")
+    (debug-entry (const)
+     "Like ENTRY, but store the original argument list just after the parameter registers."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
@@ -1029,7 +1031,10 @@ fixnum DEPTH cut the stack short. Return the number of words written, or NIL if 
 was too small, in which case discard its contents.")
     (park-precise (object index expected timeout)
      "Like PARK, but use a high-resolution timer for finite waits. Return a negative OS error
-code if the timer cannot be used. UNPARK wakes both kinds of waiters."))
+code if the timer cannot be used. UNPARK wakes both kinds of waiters.")
+    (frame-catches ()
+     "Return pairs of caller-relative frame index and active catch tag, innermost first,
+as a simple vector. Exclude catches beyond a foreign callback boundary."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

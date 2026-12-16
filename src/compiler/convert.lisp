@@ -3,6 +3,7 @@
   (:import-from #:miser-internal/kernel/early-macros #:macro-expander #:debug-lambda-list)
   (:import-from #:miser-internal/clos/syntax #:required-args #:section-parameters)
   (:import-from #:miser-ext #:simple-program-error)
+  (:import-from #:miser-internal/reader/reader #:*source-positions*)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:defstruct #:miser-internal/kernel/defstruct)
                     (#:target #:miser-internal/compiler/target))
@@ -454,8 +455,31 @@ only an out-of-line use needs VAR."
                            (local-binding-environment binding)))
         (make-call-node (%local-reference binding) values))))
 
+(defun %visible-lexicals (environment)
+  "Return the lexical variables not shadowed by another binding."
+  (when environment
+    (loop for (name . binding) in (environment-variables environment)
+          when (and (var-p binding) (eq binding (lookup-variable environment name)))
+            collect binding)))
+
 (defun convert (form environment)
   "Convert FORM, in the lexical ENVIRONMENT, to a node."
+  (let ((node (%convert form environment)))
+    (when (and *lambda* (= 3 (lambda-node-debug *lambda*))
+               (consp form) (not (member (car form) '(quote function)))
+               (not (lambda-node-p node))
+               ;; A single-form PROGN, LOCALLY, etc. returns its child's
+               ;; node. Keep the inner scope and the more precise position.
+               (not (node-debug-site node)))
+      (let ((position (and *source-positions* (gethash form *source-positions*))))
+        ;; Prefer the user's form over code introduced by its macro expansion.
+        (when (or position (not *source-positions*))
+          (setf (node-debug-site node)
+                (list* position (if (symbolp (car form)) (car form) 'lambda)
+                       (%visible-lexicals environment))))))
+    node))
+
+(defun %convert (form environment)
   (cond ((symbolp form)
          (cond ((or (keywordp form) (eq form t) (eq form nil)) (make-constant-node form))
                (t (%convert-symbol form environment))))
@@ -645,12 +669,15 @@ expanded, whichever call was seen first."
     (or group tail)))
 
 (defun %inline-local-lambda (binding)
-  "Return a fresh copy for a matching inline call of BINDING, unless it
-is recursive. Converting a forward LABELS reference may itself find a cycle."
+  "Copy BINDING for inlining unless it is recursive or needs a debug
+activation the caller does not establish. Converting a forward LABELS
+reference may itself find a cycle."
   (setf (local-binding-inline-call-p binding) t)
   (unless (%recursive-inline-p binding)
     (let ((definition (%local-function binding)))
-      (unless (%recursive-group binding)
+      (unless (or (%recursive-group binding)
+                  (and (>= (lambda-node-debug definition) 2)
+                       (< (lambda-node-debug *lambda*) 2)))
         (copy-inline-lambda definition *lambda*)))))
 
 (defun %inline-call (function expansion arguments environment)
@@ -1353,6 +1380,7 @@ for debug info unless BODY has a DEBUG-LAMBDA-LIST declaration."
          (*inlining* (if function (cons function *inlining*) *inlining*)))
     (%check-parameter-count lambda-list)
     (multiple-value-bind (declarations forms documentation) (parse-body body :documentation t)
+      (setf (lambda-node-debug node) (policy (add-declarations environment declarations) 'debug))
       (setf (lambda-node-lambda-list node)
             (let ((recorded (find-if (lambda (specifier)
                                        (and (consp specifier)

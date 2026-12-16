@@ -1305,6 +1305,7 @@ static int run(struct thread *th)
             POLL();
             continue;
         }
+        case MISER_OP_DEBUG_ENTRY:
         case MISER_OP_ENTRY:
             f = k[pc[0]];
             pc += 1;
@@ -2072,6 +2073,21 @@ static int run(struct thread *th)
                 scratch[0] = b;
             }
         }
+        /* DEBUG-ENTRY never forwards APPLY's tail. Keep a separate copy
+         * even for &rest, whose spine the function is free to change. */
+        if (code[0] == MISER_OP_DEBUG_ENTRY && trapno < 0) {
+            acc = nil;
+            for (i = nargs; i > 0; i--) {
+                SAVE();
+                b = make_cons(th, fp[i - 1], acc);
+                if (!b) {
+                    th->trap_args[0] = make_fixnum(2 * WORD_BYTES);
+                    trapno = MISER_TRAP_HEAP_EXHAUSTED;
+                    break;
+                }
+                acc = b;
+            }
+        }
         for (i = nargs > req ? nargs : req; i < req + opt; i++) {
             fp[i] = defaults[i - req];
         }
@@ -2083,6 +2099,9 @@ static int run(struct thread *th)
         }
         for (i = req + opt + rest + nkeys; i < nargs && i < size; i++) {
             fp[i] = nil;
+        }
+        if (code[0] == MISER_OP_DEBUG_ENTRY && trapno < 0) {
+            fp[req + opt + rest + nkeys] = acc;
         }
         th->sp = fp + size;
         if (trapno >= 0) {

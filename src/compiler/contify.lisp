@@ -279,6 +279,8 @@ as MODE and CONTINUATION say."
         (cond ((member (second call) lambdas) (push call inside))
               (t (push call outside)))))
     (when (and outside
+               (< (lambda-node-debug parent) 2)
+               (every (lambda (node) (< (lambda-node-debug node) 2)) lambdas)
                (every (lambda (candidate)
                         (eq (candidate-let-node candidate) (candidate-let-node (first component))))
                       component)

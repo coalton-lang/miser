@@ -3,6 +3,7 @@
   (:import-from #:miser-internal/kernel/defstruct #:structure-constructor)
   (:import-from #:miser-internal/kernel/character-names #:name-code)
   (:import-from #:miser-ext #:simple-reader-error)
+  (:export #:*source-positions* #:*source-stream*)
   (:documentation
    "The Lisp reader (CLHS chapter 2).
 
@@ -690,9 +691,18 @@ starts with a sign, a decimal point, or a digit."
 
 ;;;; Standard reader macros
 
+(defvar *source-positions* nil
+  "While compiling a file, the file position of each list in the current top-level form.")
+
+(defvar *source-stream* nil)
+
 (defun %read-list (stream char)
   (declare (ignore char))
-  (%read-delimited stream #\) t))
+  (let* ((position (and (eq stream *source-stream*) (file-position stream)))
+         (form (%read-delimited stream #\) t)))
+    (when (and position (consp form))
+      (setf (gethash form *source-positions*) (1- position)))
+    form))
 
 (defun %read-right-parenthesis (stream char)
   (declare (ignore char))

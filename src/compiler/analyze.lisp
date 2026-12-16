@@ -53,6 +53,13 @@ variable TOKEN, comes from code in another frame, which then refers to TOKEN."
            t)))
 
 (defun %walk (node)
+  ;; A debugger can read and assign even an otherwise unused lexical.
+  ;; Share its cell with closures, without counting debugging as a source use.
+  (dolist (var (cddr (node-debug-site node)))
+    (%note-reference var nil)
+    (setf (var-captured-p var) t
+          (var-assigned-p var) t)
+    (pushnew var *assigned*))
   (typecase node
     (ref-node (%note-reference (ref-node-var node)))
     (constant-node nil)

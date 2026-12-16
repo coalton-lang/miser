@@ -1082,7 +1082,9 @@
 #define MISER_PRIM_THREAD_FRAMES 153
 /* Like PARK, but use a high-resolution timer for finite waits. Return a negative OS error code if the timer cannot be used. UNPARK wakes both kinds of waiters. */
 #define MISER_PRIM_PARK_PRECISE 154
-#define MISER_PRIM_COUNT 155
+/* Return pairs of caller-relative frame index and active catch tag, innermost first, as a simple vector. Exclude catches beyond a foreign callback boundary. */
+#define MISER_PRIM_FRAME_CATCHES 155
+#define MISER_PRIM_COUNT 156
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1238,6 +1240,7 @@
 #define MISER_PRIM_OS_ACCEPT_NONBLOCKING_ARGS 1
 #define MISER_PRIM_THREAD_FRAMES_ARGS 2
 #define MISER_PRIM_PARK_PRECISE_ARGS 4
+#define MISER_PRIM_FRAME_CATCHES_ARGS 0
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1395,7 +1398,8 @@
     X(OS_SOCKET_ERROR_KIND, "os-socket-error-kind", 1) \
     X(OS_ACCEPT_NONBLOCKING, "os-accept-nonblocking", 1) \
     X(THREAD_FRAMES, "thread-frames", 2) \
-    X(PARK_PRECISE, "park-precise", 4)
+    X(PARK_PRECISE, "park-precise", 4) \
+    X(FRAME_CATCHES, "frame-catches", 0)
 
 /* Image roots. */
 /* The symbol NIL. */

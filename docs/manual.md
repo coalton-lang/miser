@@ -139,6 +139,8 @@ commands. Invoke a restart by number or by name, as in `:abort`. You can
 also enter Lisp forms to evaluate. An error in a command opens a nested
 debugger. Use `:abort` to return to the previous level.
 
+To see arguments in a backtrace, compile the function at `debug` 2 or 3.
+See [Compilation and optimization](#compilation-and-optimization).
 For help examining the stack from Lisp, evaluate
 `(describe (find-package "MISER-DEBUG"))`.
 
@@ -277,13 +279,24 @@ directly or building higher-level interfaces such as CFFI.
 
 Miser compiles to bytecode, including code passed to `eval`.
 
-- **Tail calls** reuse the caller's frame at every optimization setting,
-  even through `funcall` and `apply`. A special binding or `unwind-protect`
-  can prevent a tail call.
+- **Tail calls** reuse the caller's frame at `debug` 0 and 1, even through
+  `funcall` and `apply`. A special binding or `unwind-protect` can prevent
+  a tail call. At `debug` 2 and 3, recursive calls consume stack space.
 - **Safety.** Primitives always check their operands. At safety 1 and above,
   Miser also checks declared types on binding and assignment, and `the`
   outside tail position.
 - **Optimization declarations.** `speed` has no effect on code generation.
+
+Set `debug` in a function's `optimize` declaration to choose how much
+information the [debugger](#debugging) can show. Levels 2 and 3 cost
+time and space at run time.
+
+| `debug` | Information available |
+|---|---|
+| 0 | Function name and bytecode offset |
+| 1 (default) | Also the lambda list and, for files, the defining form's location |
+| 2 | Also the original arguments and a separate frame for tail calls |
+| 3 | Also the current expression and its visible lexical variables |
 
 ### Data representation
 
