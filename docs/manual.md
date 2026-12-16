@@ -136,7 +136,11 @@ ASDF uses this for `compile-bundle-op` and `monolithic-compile-bundle-op`.
 Run `miser -i script.lisp` to enter the debugger on an unhandled error.
 Type `:bt 10` to see the ten innermost stack frames, or `:help` to list
 commands. Invoke a restart by number or by name, as in `:abort`. You can
-also enter Lisp forms to evaluate.
+also enter Lisp forms to evaluate. An error in a command opens a nested
+debugger. Use `:abort` to return to the previous level.
+
+For help examining the stack from Lisp, evaluate
+`(describe (find-package "MISER-DEBUG"))`.
 
 ## Common Lisp on Miser
 
@@ -150,6 +154,7 @@ for deviations from the standard and known issues.
 | `MISER-EXE` | Built in | Saving, stripping, and running worlds and executables |
 | `MISER-SYS` | Built in | Processes, arguments, environment, native file names, interrupts, and hooks |
 | `MISER-EXT` | Built in | Package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
+| `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | `(require "miser-gray")` | User-defined streams |
 | `MISER-THREAD` | `(require "miser-thread")` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |

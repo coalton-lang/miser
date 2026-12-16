@@ -215,7 +215,7 @@ and a stub for it that names OPTION."
   :packages '("MISER-INTERNAL/CONDITIONS/DEBUGGER")
   :keep '(("MISER-INTERNAL/CONDITIONS/DEBUGGER" "*NESTING*" "*FIRST-CONDITION*" "%GIVE-UP" "%WRITE-RAW"
            "%WRITE-RAW-NAME" "%WRITE-RAW-CONDITION" "%RAW-REPORT" "%REPORT-AND-QUIT"
-           "%PRINC-SAFELY" "%FRAMES" "%FUNCTION-NAME")))
+           "%PRINC-SAFELY" "%FRAMES")))
 
 ;;; The cold section holds the debug info of compiled functions, and the
 ;;; docstrings of the functions and variables of the cold world, so the saved

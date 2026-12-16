@@ -48,6 +48,7 @@ or else dev, a development build.")
     ("kernel/primitives.lisp" :host t :target t)
     ("kernel/common-lisp.lisp" :host nil :target t)
     ("ext/miser-ext.lisp" :host t :target t)
+    ("ext/miser-debug.lisp" :host t :target t)
     ("ext/miser-sys.lisp" :host t :target t)
     ("ext/miser-mop.lisp" :host t :target t)
     ("ext/miser-exe.lisp" :host t :target t)
@@ -95,8 +96,8 @@ or else dev, a development build.")
     ("ext/processes.lisp" :host nil :target t))
   "The build stages, in order, as (path :host host-p :target target-p).
 
-The public packages of src/ext/ in the base world, MISER-EXT, MISER-SYS,
-MISER-MOP, and MISER-EXE, come first, so that they own the symbols they
+The public packages of src/ext/ in the base world, MISER-EXT, MISER-DEBUG,
+MISER-SYS, MISER-MOP, and MISER-EXE, come first, so that they own the symbols they
 export; the files that define those symbols import them. MISER-GRAY and
 MISER-THREAD are compiled into on-demand modules (modules/miser-gray.tape and
 modules/miser-thread.tape). The host loads the base public packages too, since

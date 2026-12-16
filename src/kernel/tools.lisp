@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/kernel/tools
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
-  (:import-from #:miser-internal/conditions/debugger #:%function-name)
+  (:import-from #:miser-internal/conditions/frames #:%function-name)
   (:import-from #:miser-internal/streams/base #:output-designator)
   (:import-from #:miser-internal/kernel/symbols
                 #:encapsulate #:encapsulation #:unencapsulate #:function-defined-p)
