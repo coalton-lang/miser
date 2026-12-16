@@ -147,7 +147,8 @@ endif
 # default world, written as SAVE-EXECUTABLE writes an executable, plus the
 # on-demand modules in build/modules/.
 SOCKET_SRC := src/ext/miser-socket.lisp src/sockets/conditions.lisp src/sockets/addresses.lisp src/sockets/sockets.lisp
-MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape build/modules/miser-ffi.tape build/modules/miser-socket.tape
+MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape \
+           build/modules/miser-ffi.tape build/modules/miser-socket.tape build/modules/miser-prof.tape
 
 release: build/miser $(MODULES)
 
@@ -165,6 +166,9 @@ build/modules/miser-ffi.tape: build/miser-vm build/miser.mir src/ext/miser-ffi.l
 
 build/modules/miser-socket.tape: build/miser-vm build/miser.mir $(SOCKET_SRC) tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ $(SOCKET_SRC)
+
+build/modules/miser-prof.tape: build/miser-vm build/miser.mir build/modules/miser-thread.tape modules/miser-prof.lisp tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ modules/miser-prof.lisp
 
 # The same original Lisp workloads, with reading and compilation untimed.
 bench-lisp: release
