@@ -249,12 +249,26 @@ only expression evaluated before the instruction reads the register."
        (eq (call-node-function node) name)
        (= (length (call-node-args node)) count)))
 
+(defun %eq-constant-p (node)
+  "True if EQL with NODE can compare words. Characters and target fixnums
+have a unique immediate representation; other numbers can be boxed."
+  (and (constant-node-p node)
+       (let ((value (constant-node-value node)))
+         (or (symbolp value) (characterp value) (typep value 'fixnum)))))
+
 (defun %gen-test (node false-label)
   "Generate code that jumps to FALSE-LABEL if NODE is false."
-  (cond ((or (%global-call-p node 'not 1) (%global-call-p node 'null 1))
+  (cond ((and (if-node-p node) (constant-node-p (if-node-else node))
+              (null (constant-node-value (if-node-else node))))
+         ;; AND in test position needs no intermediate boolean.
+         (%gen-test (if-node-test node) false-label)
+         (%gen-test (if-node-then node) false-label))
+        ((or (%global-call-p node 'not 1) (%global-call-p node 'null 1))
          (%gen (first (call-node-args node)) ':value)
          (%emit ':jump-if-not-nil false-label))
-        ((%global-call-p node 'eq 2)
+        ((or (%global-call-p node 'eq 2)
+             (and (%global-call-p node 'eql 2)
+                  (some '%eq-constant-p (call-node-args node))))
          (%emit ':jump-if-not-eq (%binary-operands (call-node-args node)) false-label))
         ((constant-node-p node)
          (unless (constant-node-value node)
