@@ -190,6 +190,8 @@ the image to the trailer.")
     (foreign-type-double 9 "Foreign type: a double-float.")
     (foreign-type-pointer 10 "Foreign type: an address, a foreign pointer in Lisp.")
     (foreign-type-void 11 "Foreign type: no value, as what a function returns.")
+    (ffi-cap-libffi 1 "FFI-INFO capability bit: the VM is linked with libffi.")
+    (ffi-cap-dynamic-loading 2 "FFI-INFO capability bit: the VM can load shared libraries.")
 
     ;; Float traps.
     (float-trap-overflow 1 "FLOAT-TRAPS bit: a float result too large traps FLOATING-POINT-OVERFLOW.")
@@ -946,7 +948,26 @@ no symbol that only the program that saves it refers to.")
 and its owner where the process can; and return 0.")
     (bit-boole (table result a b count)
      "Store in the first COUNT bits of the bit vector RESULT the bits that the fixnum TABLE makes
-of those of the bit vectors A and B: bit 2a+b of TABLE for bits a and b. Return RESULT."))
+of those of the bit vectors A and B: bit 2a+b of TABLE for bits a and b. Return RESULT.")
+    (ffi-info ()
+     "Return a simple vector of four fixnums describing this VM's FFI: capability bits
+(FFI-CAP-LIBFFI, FFI-CAP-DYNAMIC-LOADING), sizeof(long), sizeof(wchar_t), and 1 if C char is
+signed or 0 otherwise.")
+    (foreign-call-var (function signature fixed-count arguments)
+     "Call the variadic foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a
+u8-vector of the FOREIGN-TYPE- result type and argument types, says, with FIXED-COUNT fixed
+arguments and the rest variadic, and return its result, NIL for VOID.")
+    (foreign-last-error (value)
+     "Return the current thread's OS error code (errno on POSIX, GetLastError on Windows) saved by
+the most recent FOREIGN-CALL or FOREIGN-CALL-VAR. If VALUE is not NIL, set both the saved code and
+the thread's OS error code to the fixnum VALUE first.")
+    (foreign-call-struct (function signature fixed-count arguments result-buffer)
+     "Call the foreign FUNCTION using a SIGNATURE simple vector of foreign type descriptors (each a
+FOREIGN-TYPE- fixnum or a non-empty simple vector of field descriptors for a C struct), optional
+FIXED-COUNT fixnum for variadic calls or NIL, simple vector ARGUMENTS (Lisp values for scalars,
+non-null foreign pointers for structs), and RESULT-BUFFER (a non-null foreign pointer if the return
+type is a struct, or NIL otherwise). Return the result, NIL for VOID, or RESULT-BUFFER for a struct
+return. Requires libffi."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

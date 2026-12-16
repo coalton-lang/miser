@@ -617,6 +617,54 @@ static value kept(value p)
     return p;
 }
 
+struct test_tiny {
+    uint8_t a, b;
+};
+
+struct test_pair {
+    int32_t x;
+    double y;
+};
+
+struct test_rect {
+    struct test_pair a, b;
+};
+
+static struct test_tiny test_tiny_swap(struct test_tiny t)
+{
+    struct test_tiny out;
+
+    out.a = t.b;
+    out.b = t.a;
+    return out;
+}
+
+static struct test_pair test_pair_add(struct test_pair a, struct test_pair b, int32_t scale)
+{
+    struct test_pair out;
+
+    out.x = (a.x + b.x) * scale;
+    out.y = (a.y + b.y) * (double)scale;
+    return out;
+}
+
+static double test_rect_sum(struct test_rect r)
+{
+    return (double)(r.a.x + r.b.x) + r.a.y + r.b.y;
+}
+
+static value fn_pointer(void (*f)(void))
+{
+    uint64_t addr = 0;
+    value n;
+
+    memcpy(&addr, &f, sizeof addr);
+    if (integer_from_u64(&th, addr, &n) != PRIM_OK) {
+        return vm.nil;
+    }
+    return kept(P(MISER_PRIM_MAKE_FOREIGN_POINTER, 1, n));
+}
+
 #ifdef MISER_NO_FFI
 /* Whether every signature of five or six integer arguments with doubles
  * among them, which the table does not have, traps instead of calling f
@@ -694,8 +742,162 @@ int test_foreign(void)
 #else
         CHECK(q == make_single_float(2.0f));
 #endif
+        {
+            value fmt = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, S("%s:%d")));
+            value word = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, S("hi")));
+            value out = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 32);
+#ifdef _WIN32
+            value varlib = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("msvcrt.dll")));
+            value fn_sn = is_type(varlib, MISER_WIDETAG_FOREIGN_POINTER)
+                              ? kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, varlib, S("_snprintf")))
+                              : vm.nil;
+#else
+            value fn_sn = FUNCTION("snprintf");
+#endif
+
+            handle_push(&th, out);
+            p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, out));
+            CHECK(is_type(fn_sn, MISER_WIDETAG_FOREIGN_POINTER));
+            q = P(MISER_PRIM_FOREIGN_CALL_VAR, 4, fn_sn,
+                  TYPES(6, F(S32), F(POINTER), F(U64), F(POINTER), F(POINTER), F(S32)), FIX(3),
+                  VALUES(5, p, FIX(32), fmt, word, FIX(7)));
+#ifdef MISER_NO_FFI
+            CHECK(!q && trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+#else
+            CHECK(q == FIX(4));
+            CHECK(memcmp(obj(out) + 1, "hi:7\0", 5) == 0);
+            CHECK(!P(MISER_PRIM_FOREIGN_CALL_VAR, 4, fn_sn,
+                     TYPES(6, F(S32), F(POINTER), F(U64), F(POINTER), F(POINTER), F(S32)), FIX(0),
+                     VALUES(5, p, FIX(32), fmt, word, FIX(7))) &&
+                  trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+            CHECK(!P(MISER_PRIM_FOREIGN_CALL_VAR, 4, fn_sn,
+                     TYPES(6, F(S32), F(POINTER), F(U64), F(POINTER), F(POINTER), F(S32)), FIX(6),
+                     VALUES(5, p, FIX(32), fmt, word, FIX(7))) &&
+                  trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+#endif
+#ifdef _WIN32
+            if (is_type(varlib, MISER_WIDETAG_FOREIGN_POINTER)) {
+                CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, varlib) == vm.t);
+            }
+#endif
+        }
+#ifdef _WIN32
+        {
+            value k32 = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("kernel32.dll")));
+
+            CHECK(is_type(k32, MISER_WIDETAG_FOREIGN_POINTER));
+            if (is_type(k32, MISER_WIDETAG_FOREIGN_POINTER)) {
+                value set_err = kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, k32, S("SetLastError")));
+
+                CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, FIX(0)) == FIX(0));
+                CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, set_err, TYPES(2, F(VOID), F(U32)),
+                        VALUES(1, FIX(12345))) == vm.nil);
+                CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, vm.nil) == FIX(12345));
+                CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, k32) == vm.t);
+            }
+        }
+#else
+        {
+            value fn_close = FUNCTION("close");
+
+            if (is_type(fn_close, MISER_WIDETAG_FOREIGN_POINTER)) {
+                CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, FIX(0)) == FIX(0));
+                CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, fn_close, TYPES(2, F(S32), F(S32)),
+                        VALUES(1, FIX(-1))) == FIX(-1));
+                CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, vm.nil) != FIX(0));
+            }
+        }
+#endif
 #undef FUNCTION
         CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, lib) == vm.t);
+    }
+    q = kept(P(MISER_PRIM_FFI_INFO, 0));
+    CHECK(is_type(q, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(q)[0]) == 4);
+#ifdef MISER_NO_FFI
+    CHECK((fixnum_value(obj(q)[1]) & MISER_FFI_CAP_LIBFFI) == 0);
+#else
+    CHECK((fixnum_value(obj(q)[1]) & MISER_FFI_CAP_LIBFFI) != 0);
+#endif
+#if defined(__GLIBC__) || defined(__APPLE__) || defined(_WIN32)
+    CHECK((fixnum_value(obj(q)[1]) & MISER_FFI_CAP_DYNAMIC_LOADING) != 0);
+#endif
+    CHECK(obj(q)[2] == FIX((int64_t)sizeof(long)));
+    CHECK(obj(q)[3] == FIX((int64_t)sizeof(wchar_t)));
+    CHECK(obj(q)[4] == FIX(CHAR_MIN < 0 ? 1 : 0));
+    CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, FIX(42)) == FIX(42));
+    CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, vm.nil) == FIX(42));
+    CHECK(!P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, S("bad")) && trap == MISER_TRAP_TYPE_ERROR);
+    {
+        value tiny_t = VALUES(2, F(U8), F(U8));
+        value pair_t = VALUES(2, F(S32), F(DOUBLE));
+        value rect_t = VALUES(2, pair_t, pair_t);
+        value tiny_in = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(2)));
+        value tiny_out = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(2)));
+        value fn_tiny = fn_pointer((void (*)(void))test_tiny_swap);
+        value sig_tiny = VALUES(2, tiny_t, tiny_t);
+
+        CHECK(P(MISER_PRIM_FOREIGN_SET, 4, tiny_in, FIX(0), F(U8), FIX(0x12)) == FIX(0x12));
+        CHECK(P(MISER_PRIM_FOREIGN_SET, 4, tiny_in, FIX(1), F(U8), FIX(0x34)) == FIX(0x34));
+        q = P(MISER_PRIM_FOREIGN_CALL_STRUCT, 5, fn_tiny, sig_tiny, vm.nil, VALUES(1, tiny_in),
+              tiny_out);
+#ifdef MISER_NO_FFI
+        CHECK(!q && trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+        (void)rect_t;
+        (void)test_pair_add;
+        (void)test_rect_sum;
+#else
+        CHECK(q == tiny_out);
+        CHECK(P(MISER_PRIM_FOREIGN_REF, 3, tiny_out, FIX(0), F(U8)) == FIX(0x34));
+        CHECK(P(MISER_PRIM_FOREIGN_REF, 3, tiny_out, FIX(1), F(U8)) == FIX(0x12));
+        /* Missing result buffer for struct return traps foreign-value-error. */
+        CHECK(!P(MISER_PRIM_FOREIGN_CALL_STRUCT, 5, fn_tiny, sig_tiny, vm.nil, VALUES(1, tiny_in),
+                 vm.nil) &&
+              trap == MISER_TRAP_FOREIGN_VALUE_ERROR);
+        {
+            value pa = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(sizeof(struct test_pair))));
+            value pb = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(sizeof(struct test_pair))));
+            value po = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(sizeof(struct test_pair))));
+            value rect = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(sizeof(struct test_rect))));
+            value fn_pair = fn_pointer((void (*)(void))test_pair_add);
+            value fn_rect = fn_pointer((void (*)(void))test_rect_sum);
+            value sig_pair = VALUES(4, pair_t, pair_t, pair_t, F(S32));
+            value sig_rect = VALUES(2, F(DOUBLE), rect_t);
+            size_t yoff = offsetof(struct test_pair, y);
+            size_t boff = offsetof(struct test_rect, b);
+
+            CHECK(P(MISER_PRIM_FOREIGN_SET, 4, pa, FIX(0), F(S32), FIX(3)) == FIX(3));
+            CHECK(P(MISER_PRIM_FOREIGN_SET, 4, pa, FIX((int64_t)yoff), F(DOUBLE),
+                    make_double(&th, 1.5)));
+            CHECK(P(MISER_PRIM_FOREIGN_SET, 4, pb, FIX(0), F(S32), FIX(4)) == FIX(4));
+            CHECK(P(MISER_PRIM_FOREIGN_SET, 4, pb, FIX((int64_t)yoff), F(DOUBLE),
+                    make_double(&th, 2.25)));
+            CHECK(P(MISER_PRIM_FOREIGN_CALL_STRUCT, 5, fn_pair, sig_pair, vm.nil,
+                    VALUES(3, pa, pb, FIX(2)), po) == po);
+            CHECK(P(MISER_PRIM_FOREIGN_REF, 3, po, FIX(0), F(S32)) == FIX(14));
+            CHECK(number(P(MISER_PRIM_FOREIGN_REF, 3, po, FIX((int64_t)yoff), F(DOUBLE))) == 7.5);
+
+            CHECK(P(MISER_PRIM_FOREIGN_SET, 4, rect, FIX(0), F(S32), FIX(10)) == FIX(10));
+            CHECK(P(MISER_PRIM_FOREIGN_SET, 4, rect, FIX((int64_t)yoff), F(DOUBLE),
+                    make_double(&th, 0.5)));
+            CHECK(P(MISER_PRIM_FOREIGN_SET, 4, rect, FIX((int64_t)boff), F(S32), FIX(20)) ==
+                  FIX(20));
+            CHECK(P(MISER_PRIM_FOREIGN_SET, 4, rect, FIX((int64_t)(boff + yoff)), F(DOUBLE),
+                    make_double(&th, 1.25)));
+            q = P(MISER_PRIM_FOREIGN_CALL_STRUCT, 5, fn_rect, sig_rect, vm.nil, VALUES(1, rect),
+                  vm.nil);
+            CHECK(number(q) == 31.75);
+            /* Empty struct descriptor traps unsupported-foreign-type. */
+            CHECK(!P(MISER_PRIM_FOREIGN_CALL_STRUCT, 5, fn_rect,
+                     VALUES(2, F(DOUBLE), VALUES(0)), vm.nil, VALUES(1, rect), vm.nil) &&
+                  trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+            CHECK(P(MISER_PRIM_FOREIGN_FREE, 1, pa) == vm.nil);
+            CHECK(P(MISER_PRIM_FOREIGN_FREE, 1, pb) == vm.nil);
+            CHECK(P(MISER_PRIM_FOREIGN_FREE, 1, po) == vm.nil);
+            CHECK(P(MISER_PRIM_FOREIGN_FREE, 1, rect) == vm.nil);
+        }
+#endif
+        CHECK(P(MISER_PRIM_FOREIGN_FREE, 1, tiny_in) == vm.nil);
+        CHECK(P(MISER_PRIM_FOREIGN_FREE, 1, tiny_out) == vm.nil);
     }
     p = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(16)));
     CHECK(is_type(p, MISER_WIDETAG_FOREIGN_POINTER));

@@ -1223,6 +1223,33 @@ int os_library_close(void *library)
     return dlclose(library) == 0 ? 0 : -1;
 }
 
+int os_library_supported(void)
+{
+    static atomic_int state;
+    int s = atomic_load(&state);
+
+    if (!s) {
+        void *library = dlopen(0, RTLD_LAZY);
+
+        s = library ? 2 : 1;
+        if (library) {
+            dlclose(library);
+        }
+        atomic_store(&state, s);
+    }
+    return s == 2;
+}
+
+int64_t os_last_error(void)
+{
+    return (int64_t)errno;
+}
+
+void os_set_last_error(int64_t code)
+{
+    errno = (int)code;
+}
+
 void os_machine(char *os, char *arch, char *host, size_t size)
 {
     struct utsname u;

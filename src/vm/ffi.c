@@ -12,6 +12,8 @@
  * integer, so those share the table's entries.
  */
 
+#include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +26,13 @@
 
 _Static_assert(sizeof(void (*)(void)) == sizeof(uint64_t), "function pointers are 64 bits");
 
-#define MAX_ARGUMENTS 16
+#define MAX_ARGUMENTS 32
+
+#if CHAR_MIN < 0
+#define CHAR_SIGNED 1
+#else
+#define CHAR_SIGNED 0
+#endif
 
 /* A value of a foreign type, as a call passes or returns it. */
 union slot {
@@ -186,12 +194,12 @@ typedef double f64;
 
 /* Call f, of the signature t with n arguments, with the arguments a, and
  * put its result in *r. Return 0 if the table has no such signature. */
-static int call(void (*f)(void), const unsigned char *t, unsigned n, const union slot *a,
-                union slot *r)
+static int call(void (*f)(void), const unsigned char *t, unsigned n, int fixed,
+                const union slot *a, union slot *r)
 {
     unsigned mask = 0, i;
 
-    if (t[0] == MISER_FOREIGN_TYPE_FLOAT || n > 6) {
+    if (fixed >= 0 || t[0] == MISER_FOREIGN_TYPE_FLOAT || n > 6) {
         return 0;
     }
     for (i = 0; i < n; i++) {
@@ -228,18 +236,24 @@ static ffi_type *const ffi_types[] = {
     &ffi_type_float, &ffi_type_double, &ffi_type_pointer, &ffi_type_void,
 };
 
-static int call(void (*f)(void), const unsigned char *t, unsigned n, union slot *a, union slot *r)
+static int call(void (*f)(void), const unsigned char *t, unsigned n, int fixed, union slot *a,
+                union slot *r)
 {
     ffi_cif cif;
     ffi_type *types[MAX_ARGUMENTS];
     void *values[MAX_ARGUMENTS];
+    ffi_status status;
     unsigned i;
 
     for (i = 0; i < n; i++) {
         types[i] = ffi_types[t[1 + i]];
         values[i] = &a[i];
     }
-    if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, n, ffi_types[t[0]], types) != FFI_OK) {
+    status = fixed >= 0
+                 ? ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)fixed, n, ffi_types[t[0]],
+                                    types)
+                 : ffi_prep_cif(&cif, FFI_DEFAULT_ABI, n, ffi_types[t[0]], types);
+    if (status != FFI_OK) {
         return 0;
     }
     ffi_call(&cif, f, r, values);
@@ -280,12 +294,14 @@ static void enter_callback(ffi_cif *cif, void *ret, void **args, void *data)
     struct call c;
     union slot s;
     value f, result;
+    int64_t saved_os_errno = os_last_error(), saved_foreign_errno;
     int status;
 
     if (!th || th->state != THREAD_SAFE) {
         vm_fatal("a foreign function called Lisp outside a foreign call");
     }
     leave_safe(th);
+    saved_foreign_errno = th->foreign_errno;
     world_lock();
     f = vm.callbacks[cb->root];
     world_unlock();
@@ -308,7 +324,9 @@ static void enter_callback(ffi_cif *cif, void *ret, void **args, void *data)
     } else if (type != MISER_FOREIGN_TYPE_VOID) {
         memcpy(ret, s.bytes, type == MISER_FOREIGN_TYPE_FLOAT ? sizeof(float) : 8);
     }
+    th->foreign_errno = saved_foreign_errno;
     enter_safe(th);
+    os_set_last_error(saved_os_errno);
 }
 
 /* FOREIGN-CALLBACK: (function signature). The callback and the Lisp
@@ -377,11 +395,12 @@ static int make_callback(struct thread *th, value function, value signature, val
 
 #endif
 
-/* FOREIGN-CALL: (function signature arguments). */
-static int foreign_call(struct thread *th, value *args, value *result)
+/* FOREIGN-CALL: (function signature arguments) and
+ * FOREIGN-CALL-VAR: (function signature fixed-count arguments). */
+static int invoke_foreign(struct thread *th, value fn, value signature, int fixed,
+                          value arguments, value *result)
 {
-    void *address = address_of(args[0]);
-    value signature = args[1], arguments = args[2];
+    void *address = address_of(fn);
     unsigned char t[1 + MAX_ARGUMENTS];
     int n = read_signature(signature, t);
     union slot a[MAX_ARGUMENTS], r;
@@ -389,9 +408,9 @@ static int foreign_call(struct thread *th, value *args, value *result)
     int called, i;
 
     if (!address) {
-        return value_error(th, args[0], MISER_FOREIGN_TYPE_POINTER);
+        return value_error(th, fn, MISER_FOREIGN_TYPE_POINTER);
     }
-    if (n < 0) {
+    if (n < 0 || (fixed >= 0 && (fixed < 1 || fixed > n))) {
         return unsupported(th, signature);
     }
     if (!is_type(arguments, MISER_WIDETAG_SIMPLE_VECTOR) ||
@@ -413,7 +432,11 @@ static int foreign_call(struct thread *th, value *args, value *result)
     memcpy(&f, &address, sizeof f);
     memset(&r, 0, sizeof r);
     enter_safe(th);
-    called = call(f, t, (unsigned)n, a, &r);
+    os_set_last_error(th->foreign_errno);
+    called = call(f, t, (unsigned)n, fixed, a, &r);
+    if (called) {
+        th->foreign_errno = os_last_error();
+    }
     leave_safe(th);
     if (!called) {
         return unsupported(th, signature);
@@ -423,6 +446,269 @@ static int foreign_call(struct thread *th, value *args, value *result)
         return PRIM_OK;
     }
     return load(th, t[0], r.bytes, result);
+}
+
+static int foreign_call(struct thread *th, value *args, value *result)
+{
+    return invoke_foreign(th, args[0], args[1], -1, args[2], result);
+}
+
+static int foreign_call_var(struct thread *th, value *args, value *result)
+{
+    int64_t fixed;
+
+    if (!is_fixnum(args[2])) {
+        return prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
+    }
+    fixed = fixnum_value(args[2]);
+    if (fixed < 1 || fixed > MAX_ARGUMENTS) {
+        return unsupported(th, args[1]);
+    }
+    return invoke_foreign(th, args[0], args[1], (int)fixed, args[3], result);
+}
+
+#ifndef MISER_NO_FFI
+
+#define MAX_STRUCT_TYPES 64
+#define MAX_STRUCT_ELEMENTS 512
+#define MAX_STRUCT_DEPTH 16
+
+struct type_arena {
+    ffi_type structs[MAX_STRUCT_TYPES];
+    ffi_type *elements[MAX_STRUCT_ELEMENTS];
+    ffi_type *atypes[MAX_ARGUMENTS];
+    void *values[MAX_ARGUMENTS];
+    union slot a[MAX_ARGUMENTS];
+    unsigned nstructs;
+    unsigned nelements;
+};
+
+/* Parse a foreign type descriptor: either a FOREIGN-TYPE- fixnum or a
+ * non-empty simple vector of field descriptors for a C struct. */
+static ffi_type *parse_type_desc(struct type_arena *arena, value desc, int allow_void,
+                                 unsigned depth)
+{
+    if (is_fixnum(desc)) {
+        int64_t code = fixnum_value(desc);
+        int64_t limit = allow_void ? MISER_FOREIGN_TYPE_VOID : MISER_FOREIGN_TYPE_POINTER;
+
+        return code >= 0 && code <= limit ? ffi_types[code] : 0;
+    }
+    if (is_type(desc, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        size_t count = header_info(obj(desc)[0]);
+        ffi_type *st, **elems;
+        size_t i;
+
+        if (depth >= MAX_STRUCT_DEPTH || count < 1 || arena->nstructs >= MAX_STRUCT_TYPES ||
+            count + 1 > (size_t)(MAX_STRUCT_ELEMENTS - arena->nelements)) {
+            return 0;
+        }
+        st = &arena->structs[arena->nstructs++];
+        elems = &arena->elements[arena->nelements];
+        arena->nelements += (unsigned)(count + 1);
+        for (i = 0; i < count; i++) {
+            elems[i] = parse_type_desc(arena, obj(desc)[1 + i], 0, depth + 1);
+            if (!elems[i]) {
+                return 0;
+            }
+        }
+        elems[count] = 0;
+        st->size = 0;
+        st->alignment = 0;
+        st->type = FFI_TYPE_STRUCT;
+        st->elements = elems;
+        return st;
+    }
+    return 0;
+}
+
+#endif
+
+/* FOREIGN-CALL-STRUCT: (function signature fixed-count arguments result-buffer). */
+static int foreign_call_struct(struct thread *th, value *args, value *result)
+{
+    void *address = address_of(args[0]);
+    value signature = args[1];
+
+    if (!address) {
+        return value_error(th, args[0], MISER_FOREIGN_TYPE_POINTER);
+    }
+#ifdef MISER_NO_FFI
+    (void)result;
+    return unsupported(th, signature);
+#else
+    {
+        struct type_arena *arena;
+        ffi_cif cif;
+        ffi_type *rtype;
+        union slot r;
+        uint64_t scratch[2];
+        void *result_buf = 0;
+        void (*f)(void);
+        size_t len, n, i;
+        int fixed = -1;
+        ffi_status status;
+
+        if (!is_type(signature, MISER_WIDETAG_SIMPLE_VECTOR)) {
+            return unsupported(th, signature);
+        }
+        len = header_info(obj(signature)[0]);
+        if (len < 1 || len > 1 + MAX_ARGUMENTS) {
+            return unsupported(th, signature);
+        }
+        n = len - 1;
+        if (args[2] != vm.nil) {
+            int64_t fc;
+
+            if (!is_fixnum(args[2])) {
+                return prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
+            }
+            fc = fixnum_value(args[2]);
+            if (fc < 1 || (uint64_t)fc > n) {
+                return unsupported(th, signature);
+            }
+            fixed = (int)fc;
+        }
+        if (!is_type(args[3], MISER_WIDETAG_SIMPLE_VECTOR) ||
+            header_info(obj(args[3])[0]) != n) {
+            return prim_type_error(th, args[3], MISER_CLASS_SIMPLE_VECTOR);
+        }
+        arena = calloc(1, sizeof *arena);
+        if (!arena) {
+            return prim_heap_error(th, sizeof *arena);
+        }
+        rtype = parse_type_desc(arena, obj(signature)[1], 1, 0);
+        if (!rtype) {
+            free(arena);
+            return unsupported(th, signature);
+        }
+        for (i = 0; i < n; i++) {
+            arena->atypes[i] = parse_type_desc(arena, obj(signature)[2 + i], 0, 0);
+            if (!arena->atypes[i]) {
+                free(arena);
+                return unsupported(th, signature);
+            }
+        }
+        if (rtype->type == FFI_TYPE_STRUCT) {
+            result_buf = address_of(args[4]);
+            if (!result_buf) {
+                free(arena);
+                return value_error(th, args[4], MISER_FOREIGN_TYPE_POINTER);
+            }
+        } else if (args[4] != vm.nil) {
+            free(arena);
+            return value_error(th, args[4], MISER_FOREIGN_TYPE_POINTER);
+        }
+        for (i = 0; i < n; i++) {
+            value x = obj(args[3])[1 + i];
+
+            if (arena->atypes[i]->type == FFI_TYPE_STRUCT) {
+                void *p = address_of(x);
+
+                if (!p) {
+                    free(arena);
+                    return value_error(th, x, MISER_FOREIGN_TYPE_POINTER);
+                }
+                arena->values[i] = p;
+            } else {
+                unsigned code = (unsigned)fixnum_value(obj(signature)[2 + i]);
+
+                if (!store_value(code, arena->a[i].bytes, x)) {
+                    free(arena);
+                    return value_error(th, x, code);
+                }
+                if (code < MISER_FOREIGN_TYPE_FLOAT) {
+                    arena->a[i].i = extended(code, &arena->a[i]);
+                }
+                arena->values[i] = &arena->a[i];
+            }
+        }
+        status = fixed >= 0
+                     ? ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)fixed, (unsigned)n, rtype,
+                                        arena->atypes)
+                     : ffi_prep_cif(&cif, FFI_DEFAULT_ABI, (unsigned)n, rtype, arena->atypes);
+        if (status != FFI_OK) {
+            free(arena);
+            return unsupported(th, signature);
+        }
+        memcpy(&f, &address, sizeof f);
+        memset(&r, 0, sizeof r);
+        memset(scratch, 0, sizeof scratch);
+        if (rtype->type == FFI_TYPE_STRUCT) {
+            /* libffi may write at least sizeof(ffi_arg) (or two registers) for
+             * small struct returns, so stage small structs through scratch. */
+            size_t struct_size = rtype->size;
+            void *rptr = struct_size < sizeof scratch ? (void *)scratch : result_buf;
+
+            enter_safe(th);
+            os_set_last_error(th->foreign_errno);
+            ffi_call(&cif, f, rptr, arena->values);
+            th->foreign_errno = os_last_error();
+            leave_safe(th);
+            free(arena);
+            if (rptr != result_buf) {
+                memcpy(result_buf, scratch, struct_size);
+            }
+            *result = args[4];
+            return PRIM_OK;
+        }
+        {
+            unsigned ret_code = (unsigned)fixnum_value(obj(signature)[1]);
+
+            enter_safe(th);
+            os_set_last_error(th->foreign_errno);
+            ffi_call(&cif, f, &r, arena->values);
+            th->foreign_errno = os_last_error();
+            leave_safe(th);
+            free(arena);
+            if (ret_code == MISER_FOREIGN_TYPE_VOID) {
+                *result = vm.nil;
+                return PRIM_OK;
+            }
+            return load(th, ret_code, r.bytes, result);
+        }
+    }
+#endif
+}
+
+/* FFI-INFO: (). */
+static int ffi_info(struct thread *th, value *result)
+{
+    value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4);
+    int64_t caps = os_library_supported() ? MISER_FFI_CAP_DYNAMIC_LOADING : 0;
+
+    if (!v) {
+        return prim_heap_error(th, layout_words(MISER_WIDETAG_SIMPLE_VECTOR, 4) * WORD_BYTES);
+    }
+#ifndef MISER_NO_FFI
+    caps |= MISER_FFI_CAP_LIBFFI;
+#endif
+    obj(v)[1] = make_fixnum(caps);
+    obj(v)[2] = make_fixnum((int64_t)sizeof(long));
+    obj(v)[3] = make_fixnum((int64_t)sizeof(wchar_t));
+    obj(v)[4] = make_fixnum(CHAR_SIGNED);
+    *result = v;
+    return PRIM_OK;
+}
+
+/* FOREIGN-LAST-ERROR: (value). */
+static int foreign_last_error(struct thread *th, value arg, value *result)
+{
+    if (arg != vm.nil) {
+        int64_t code;
+
+        if (!is_fixnum(arg)) {
+            return prim_type_error(th, arg, MISER_CLASS_FIXNUM);
+        }
+        code = fixnum_value(arg);
+        if (code < INT32_MIN || code > (int64_t)UINT32_MAX) {
+            return value_error(th, arg, MISER_FOREIGN_TYPE_S64);
+        }
+        th->foreign_errno = code;
+        os_set_last_error(code);
+    }
+    *result = make_fixnum(th->foreign_errno);
+    return PRIM_OK;
 }
 
 /* Pin the heap object v. Nothing moves objects yet, but a collector that
@@ -606,7 +892,15 @@ int ffi_prim(struct thread *th, unsigned prim, value *args, value *result)
         return data_pointer(th, args[0], result);
     case MISER_PRIM_FOREIGN_CALL:
         return foreign_call(th, args, result);
-    default:
+    case MISER_PRIM_FOREIGN_CALL_VAR:
+        return foreign_call_var(th, args, result);
+    case MISER_PRIM_FOREIGN_CALL_STRUCT:
+        return foreign_call_struct(th, args, result);
+    case MISER_PRIM_FFI_INFO:
+        return ffi_info(th, result);
+    case MISER_PRIM_FOREIGN_LAST_ERROR:
+        return foreign_last_error(th, args[0], result);
+    case MISER_PRIM_FOREIGN_CALLBACK:
 #ifdef MISER_NO_FFI
         if (!is_function(args[0])) {
             return prim_type_error(th, args[0], MISER_CLASS_FUNCTION);
@@ -616,5 +910,7 @@ int ffi_prim(struct thread *th, unsigned prim, value *args, value *result)
 #else
         return make_callback(th, args[0], args[1], result);
 #endif
+    default:
+        return prim_type_error(th, make_fixnum(prim), MISER_CLASS_FIXNUM);
     }
 }
