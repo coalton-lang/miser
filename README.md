@@ -130,6 +130,13 @@ keep the `build/modules` directory next to it. The build also produces the
 bare VM, `build/miser-vm`, for running a world directly:
 `miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]`.
 
+The normal release is **Miser Complete**. For **Miser MicroCL**, the
+smallest [implementation subset](docs/manual.md#implementation-subsets)
+with a REPL and source compiler, run `make subset SUBSET=microcl`
+(Windows: `build.bat clang-cl subset microcl`). Run the result with
+`build/miser-vm build/subsets/microcl.mir`. You can also choose the
+features you need and strip either implementation independently.
+
 A build reports the version `dev` unless the environment variable
 `MISER_VERSION` gives it one, as in `make MISER_VERSION=0.1.0 release` or
 `set MISER_VERSION=0.1.0` before `build.bat`; the VM and the world must be
@@ -139,15 +146,17 @@ built with the same one.
 
 `make test` runs the C VM tests. With SBCL installed, `make test-lisp`
 runs the Lisp tests, `make test-xc` the cross-compiler tests, and
+`make test-subsets` the subset builds and delivery checks.
 `make self-host` checks that Miser rebuilds itself byte for byte.
 
-On Windows, run the VM, Lisp, and cross-compiler tests with:
+On Windows, run the VM, Lisp, cross-compiler, and subset tests with:
 
 ```bat
 build.bat clang-cl test
 sbcl --script tests\lisp\build.lisp
 build\miser-vm.exe --control-stack-size 16 build\test.mir
 sbcl --script tests\xc\run.lisp
+sbcl --script tests\subsets\run.lisp
 ```
 
 Run the [ANSI conformance suite](docs/ansi.md) with `make ansi-test` or

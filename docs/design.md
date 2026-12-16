@@ -208,6 +208,19 @@ Lisp sources follow the [Common Lisp and Coalton style guide](https://github.com
 Stages marked `:target t` compile to tapes for the new world. The reader
 and compiler belong to both sets.
 
+**[Implementation subsets](manual.md#implementation-subsets).** Resolve the target's
+omissions before loading the complete cross-compiler. The target reader
+and the running Lisp get the same feature list. A stage's `:feature`
+can exclude it from the target without removing it from the host. A
+`:bootstrap` stage still runs for its compile-time effects: Miser can
+use extended `loop` in its own implementation even when only simple
+`loop` is installed in the new world.
+
+All subsets share the VM's image ABI. The tape ABI additionally encodes
+which optional features were omitted, since macro expansions can refer to
+private runtime helpers. The bit positions in `*optional-features*` are
+append-only. Subset names and save-time stripping do not affect them.
+
 Shared source cannot refer directly to a target-only package. The early
 definition macros check package locks through a hook, for instance.
 The target's package system installs the hook during cold initialization.

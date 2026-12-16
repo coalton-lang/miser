@@ -126,12 +126,20 @@ headers:
 check-headers: headers
 	git diff --exit-code -- src/vm/layout.h src/vm/opcodes.h src/vm/abi.h
 
-.PHONY: world release-world release bench-lisp test-xc test-lisp test-stripping test-libraries test-host test-loop test-format test-pprint ansi-test self-host
+.PHONY: world subset release-world release bench-lisp test-xc test-lisp test-stripping test-subsets test-libraries test-host test-loop test-format test-pprint ansi-test self-host
 
 # Build the cold world, build/cold.mir, with the cross-compiler.
 # The cross-compiled tapes go to build/xc/.
 world:
 	$(SBCL) --script tools/build-world.lisp
+
+SUBSET ?= microcl
+ifeq ($(UNAME_S),Linux)
+subset: build/miser-profile-vm
+SUBSET_LAYOUT := --relayout
+endif
+subset: build/miser-vm
+	$(SBCL) --script tools/build-world.lisp --implementation-subset "$(SUBSET)" $(SUBSET_FLAGS) $(SUBSET_LAYOUT)
 
 LISP_SRC := $(wildcard src/*.lisp src/*/*.lisp)
 
@@ -142,15 +150,11 @@ LISP_SRC := $(wildcard src/*.lisp src/*/*.lisp)
 # that an idle REPL has few pages of the world resident.
 release-world: build/miser.mir
 
-build/miser.mir: build/miser-vm build/miser-profile-vm build/version $(LISP_SRC) tools/build-world.lisp tools/warm-repl.lisp tools/measure-rss.sh
+build/miser.mir: build/miser-vm build/miser-profile-vm build/version $(LISP_SRC) tools/build-world.lisp tools/warm-repl.lisp tools/measure-rss.sh tools/relayout.sh
 	$(SBCL) --script tools/build-world.lisp --release
 	./build/miser-vm build/cold.mir
 ifeq ($(UNAME_S),Linux)
-	if command -v script > /dev/null; then \
-	  MISER_PROFILE_IMAGE=build/miser.profile sh tools/measure-rss.sh \
-	    --warmup tools/warm-repl.lisp build/miser-profile-vm build/miser.mir > /dev/null && \
-	  ./build/miser-vm --relayout build/miser.profile build/miser.mir build/miser.mir; \
-	fi
+	sh tools/relayout.sh build/miser.mir
 endif
 
 # The miser executable: the bare VM with the release world in it, as its
@@ -213,6 +217,9 @@ test-stripping: build/miser-vm build/miser
 	./build/miser-vm build/stripped-2.mir x --y
 	./build/miser tests/stripping.lisp 3 build/stripped-3 executable
 	./build/stripped-3 x --y
+
+test-subsets: build/miser-vm
+	$(SBCL) --script tests/subsets/run.lisp
 
 # The cross-compiler builds stage 1, which builds stage 2, which builds
 # stage 3. All three worlds must be identical. Each stage's tapes go to

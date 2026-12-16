@@ -68,7 +68,7 @@ to exit immediately.
 
 ### Looking things up
 
-Every symbol exported by Miser's extension packages has a docstring.
+In the full release, every symbol exported by Miser's extension packages has a docstring.
 `describe` prints it at the REPL; `documentation` returns it as a string:
 
 ```lisp
@@ -552,11 +552,164 @@ the listed packages and their definitions.
 - Locked packages, `KEYWORD`, and `COMMON-LISP-USER` are exempt.
 - Check the `:report` file for references to dropped definitions.
 
+## Implementation subsets
+
+**Miser Complete** (`complete`) is the normal release. **Miser MicroCL**
+(`microcl`) is the smallest subset that can develop and run Lisp programs.
+You can build either or specify a set of features in between. All run on
+the same VM. Choosing a subset determines which definitions go into the
+world; [stripping](#stripping) determines what to discard when saving it.
+
+MicroCL keeps the reader, REPL, interactive debugger, evaluator, compiler,
+and source and tape loaders. It supports closures, macros, dynamic binding,
+nonlocal exits, multiple values, structures, conditions, handlers, restarts
+and type reasoning. It keeps packages, collections, sequences, arrays, hash
+tables, pathnames, built-in streams, ordinary printing, and
+[Reduced FORMAT](#reduced-format). Numbers include bignums, ratios,
+floats and complex numbers.
+The [optional features](#optional-features) below are all absent in MicroCL.
+
+From the source root, with the usual build prerequisites:
+
+```sh
+make subset SUBSET=microcl
+build/miser-vm build/subsets/microcl.mir
+make subset SUBSET=microcl SUBSET_FLAGS=--strip
+build/miser-vm build/subsets/microcl.stripped.mir
+```
+
+On Windows:
+
+```bat
+build.bat clang-cl subset microcl
+build\miser-vm.exe build\subsets\microcl.mir
+build.bat clang-cl subset microcl --strip
+build\miser-vm.exe build\subsets\microcl.stripped.mir
+```
+
+With the bare VM already built you can also run
+`sbcl --script tools/build-world.lisp --implementation-subset microcl`.
+Only the bare VM and the chosen `.mir` are needed to run it. The build
+leaves the ordinary release alone.
+
+**Stripping is opt-in.** `--strip` drops documentation, debug records
+and `MISER-EXE`, **not** the compiler or interactive debugger. It uses
+`:keep-documentation nil :keep-debug-info nil :keep-exe nil`, not a
+numbered application stripping level. Omit `--strip` if you want to save
+another world, produce an executable or switch worlds. For example, run
+this in unstripped MicroCL:
+
+```lisp
+(defun main () (write-line "Hello!"))
+(miser-exe:save-executable "hello" :toplevel 'main :level 3)
+```
+
+This produces a fixed application, not a smaller development Lisp.
+[Level 2](#stripping) retains the tape loader without a source compiler.
+Levels 3 and 4 may also remove the package identities that compiled code
+needs, even with `:keep-compiler t`. Use a subset, not level 3, for a
+reusable compiler.
+
+### Custom subsets
+
+Pass a **subset specification** instead of a preset. It contains one
+property list, not executable code. For example, [worker.sexp](../tools/worker.sexp)
+adds subprocesses and development tools without requiring CLOS:
+
+```lisp
+(:name "worker"
+ :base :microcl
+ :enable (:processes :loop :pretty-printer :development-tools :transcendentals))
+```
+
+`make subset SUBSET=tools/worker.sexp` or `build.bat clang-cl subset tools\worker.sexp`
+writes `build/subsets/worker.mir`. The name must consist of lowercase ASCII
+letters, digits or hyphens and must not be a preset name. `:base` defaults
+to `:complete`. `:enable` adds features to the base and `:disable` removes
+them. A feature cannot appear in both lists. This specification selects
+Reduced FORMAT and keeps every other feature of Miser Complete:
+`(:name "simple-io" :disable (:extended-format))`.
+
+### Optional features
+
+In a development build, Complete took 2.916 MiB unstripped and 1.953 MiB
+stripped; MicroCL took 2.273 MiB and 1.472 MiB, respectively. These are
+`.mir` file sizes, excluding the VM and on-demand modules. The table shows
+**savings in KiB** from disabling one feature in Complete with the same
+stripping option. The savings overlap, so don't add the rows.
+
+| Feature | Unstripped | Stripped | What disabling it removes |
+|---|---:|---:|---|
+| `:clos` | 462.5 | 352.2 | Classes, generic functions (including `print-object`), methods and the MOP. Structures and conditions still work. |
+| `:pretty-printer` | 54.0 | 37.9 | Pretty printing, dispatch tables, logical blocks and pretty `format` directives. |
+| `:development-tools` | 48.5 | 33.8 | `describe`, `inspect`, `apropos`, tracing, disassembly, `time`, `room`, `function-lambda-expression` and related introspection. |
+| `:processes` | 30.3 | 18.7 | Running and managing subprocesses, not file access or program arguments. |
+| `:loop` | 29.2 | 23.5 | Extended `loop`. Simple `(loop ... (return ...))` remains. |
+| `:extended-format` | 26.3 | 21.4 | Directives not supported by [Reduced FORMAT](#reduced-format). |
+| `:transcendentals` | 13.7 | 9.7 | Trigonometric, hyperbolic, exponential and logarithmic functions, `phase`, `cis` and noninteger powers. `sqrt` and integer `expt` remain. |
+
+Development tools work without CLOS; in this case `describe-object` is an
+ordinary function. Debugger frame inspection and stepping do not require
+the development tools. You cannot select individual symbols or arbitrary
+source files.
+
+### Reduced FORMAT
+
+In MicroCL and other subsets without `:extended-format`, `format` and
+`formatter` accept `~A`, `~S`, `~C`, `~D`, `~B`, `~O`, `~X`, `~F`, `~T`,
+`~%`, `~&`, `~|` and `~~`.
+Widths, padding, `v` and `#` parameters, line continuations and ordinary
+modifiers work. For example:
+
+```lisp
+(format nil "~A: ~4,'0X (~,2F)" "sample" 42 1.25d0)
+;; => "sample: 002A (1.25)"
+```
+
+Other directives, including groups, iteration, indirection and user
+directives, signal `simple-error`. `formatter` rejects them at macro
+expansion; `format` rejects them when called. Pretty directives (`~W`,
+`~_`, `~I`, section tabs `~:T` and `~<...~:>`) require **both**
+`:extended-format` and `:pretty-printer`. You can use `pprint` with
+Reduced FORMAT or use iteration in `format` without a pretty printer.
+
+### Compatibility between subsets
+
+**Detecting capabilities.** A language subset has `:miser-subset` instead of
+`:ansi-cl` in `*features*`, and a `:miser-no-` entry for each omission, for
+example `:miser-no-clos`. Use `#-miser-no-clos` to guard a class definition.
+Standard symbol names are still readable; this does not imply that their
+definitions are installed. Stripping can additionally record
+`:miser-no-documentation`, `:miser-no-debug-info`, `:miser-no-exe`,
+`:miser-no-compiler` and `:miser-no-debugger`. A removed facility may have
+an error-signaling stub, so `fboundp` is not a stripping test.
+
+**Compiled code.** Compile libraries with the language selection that will
+load them. Tapes work across equivalent selections, including stripped and
+unstripped variants, regardless of the subset's name. For example, a tape
+from `microcl.mir` loads in `microcl.stripped.mir`, but not in Complete.
+The release's module tapes, including `asdf.tape`, are for Complete.
+
+**On-demand modules.** Threads and Gray streams are modules, not world
+switches. The subset build writes a matching `miser-thread.tape` and,
+when CLOS is present, `miser-gray.tape` under `build/subsets/NAME/modules/`.
+Use the world filename without `.mir` for `NAME`, including `.stripped`
+if present. Put that `modules` directory next to the VM or add it to the
+[module search path](#loading-libraries) before calling `require`:
+
+```lisp
+(push (merge-pathnames "build/subsets/worker/modules/") miser-ext:*module-directories*)
+(require "miser-thread")
+```
+
+`run-program` loads `miser-thread` on demand when copying data between a
+subprocess and a Lisp stream that isn't a file stream.
+
 ## Compatibility
 
 ### Upgrading
 
-- **Tapes:** recompile. The Miser version and VM fingerprint must match.
+- **Tapes:** recompile. The Miser version, VM fingerprint and selected language features must match.
 - **Worlds:** rebuild for the new VM.
 - **Executables:** no action needed. Each carries its own VM.
 
@@ -575,7 +728,8 @@ and `(lisp-implementation-version)` report the build version:
 
 | Platform | Entries in `*features*` |
 |---|---|
-| All | `:miser`, `:ansi-cl`, `:common-lisp`, `:64-bit`, `:little-endian`, `:ieee-floating-point`, `:package-local-nicknames`, `:unicode` |
+| All | `:miser`, `:common-lisp`, `:64-bit`, `:little-endian`, `:ieee-floating-point`, `:package-local-nicknames`, `:unicode` |
+| Miser Complete | `:ansi-cl` (see [implementation subsets](#implementation-subsets) for subset flags) |
 | Architecture | `:x86-64` or `:arm64` |
 | Windows | `:win32`, `:windows` |
 | Linux | `:unix`, `:linux` |
