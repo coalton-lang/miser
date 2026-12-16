@@ -774,8 +774,8 @@ before entering the expansion, so (f (f x)) is not recursion."
         (let* ((pending (and function (list nil)))
                (node (let ((*inlining* (if function (cons function *inlining*) *inlining*))
                            (*inline-actions* (or pending *inline-actions*)))
-                       (cond (simple (%let-node lambda-list arguments (%lambda-body body)
-                                                environment))
+                       (cond (simple (%binding-node lambda-list arguments (%lambda-body body)
+                                                    environment))
                              (t (%inline-parameter-body inputs bindings
                                                         (section-parameters lambda-list '&aux)
                                                         body environment))))))
@@ -914,9 +914,10 @@ it works without the compiler."
   (cond ((consp binding) (second binding))
         (t nil)))
 
-(defun %let-node (names values body environment)
-  "Return a let-node that binds NAMES, in parallel, to the nodes VALUES around
-BODY, a body that may start with declarations, converted in ENVIRONMENT."
+(defun %binding-node (names values body environment)
+  "Bind NAMES in parallel around BODY, converted in ENVIRONMENT. VALUES is
+a list of initializer nodes for LET or one node for MULTIPLE-VALUE-BIND.
+Binding just one variable needs only the primary value, as in LET."
   (multiple-value-bind (declarations forms) (parse-body body)
     (let ((vars '())
           (entries '()))
@@ -925,15 +926,17 @@ BODY, a body that may start with declarations, converted in ENVIRONMENT."
           (push var vars)
           (push entry entries)))
       (setf vars (nreverse vars))
-      (make-let-node vars values
-                     (%body vars forms (add-declarations
-                                        (augment-environment environment :variables entries)
-                                        declarations names))))))
+      (let ((body (%body vars forms (add-declarations
+                                     (augment-environment environment :variables entries)
+                                     declarations names))))
+        (cond ((listp values) (make-let-node vars values body))
+              ((rest vars) (make-mv-bind-node vars values body))
+              (t (make-let-node vars (list values) body)))))))
 
 (defun %convert-let (bindings body environment)
-  (%let-node (mapcar '%binding-name bindings)
-             (mapcar (lambda (binding) (convert (%binding-value binding) environment)) bindings)
-             body environment))
+  (%binding-node (mapcar '%binding-name bindings)
+                 (mapcar (lambda (binding) (convert (%binding-value binding) environment)) bindings)
+                 body environment))
 
 (defun %convert-let-form (form environment)
   (%convert-let (second form) (cddr form) environment))
@@ -1239,7 +1242,7 @@ MULTIPLE-VALUE-BIND makes and which accepts and ignores extra values, else NIL."
                          (t nil)))
            (variables (and lambda (= (length forms) 1) (%bind-variables lambda))))
       (cond (variables
-             (%convert-mv-bind variables (first forms) (cdddr lambda) environment))
+             (%binding-node variables (convert (first forms) environment) (cdddr lambda) environment))
             ((null forms) (make-call-node (convert function environment) '()))
             ((null (rest forms))
              (make-mv-call-node (convert function environment) (convert (first forms) environment)))
@@ -1248,21 +1251,6 @@ MULTIPLE-VALUE-BIND makes and which accepts and ignores extra values, else NIL."
                 (list (make-call-node 'append (mapcar (lambda (form)
                                                         (%values-list-node form environment))
                                                       forms)))))))))
-
-(defun %convert-mv-bind (names form body environment)
-  (let ((value (convert form environment)))
-    (multiple-value-bind (declarations forms) (parse-body body)
-      (let ((vars '())
-            (entries '()))
-        (dolist (name names)
-          (multiple-value-bind (var entry) (%bind name declarations)
-            (push var vars)
-            (push entry entries)))
-        (setf vars (nreverse vars))
-        (make-mv-bind-node vars value
-                           (%body vars forms (add-declarations
-                                              (augment-environment environment :variables entries)
-                                              declarations names)))))))
 
 ;;;; Lambda lists
 

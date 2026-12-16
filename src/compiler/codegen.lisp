@@ -285,7 +285,7 @@ return from a nested argument expression."
     (call-node (%gen-call node context))
     (apply-node (%gen-apply node context))
     (mv-call-node (%gen-mv-call node context))
-    (mv-prog1-node (%gen-mv-prog1 node context))
+    (mv-prog1-node (%gen-preserving node context nil))
     (mv-bind-node (%gen-mv-bind node context))
     (block-node (%gen-block node context))
     (return-node (%gen-return node))
@@ -685,13 +685,21 @@ current before that code, current after it."
       ((:mv) (%emit ':lda saved) (%emit ':values-list))
       ((:value) (%emit ':lda saved)))))
 
-(defun %gen-mv-prog1 (node context)
-  (let ((inner (%inner-context context)))
-    (%gen (mv-prog1-node-first node) inner)
-    (%call-preserving inner (lambda ()
-                              (dolist (form (mv-prog1-node-forms node))
-                                (%gen form ':effect))))
-    (%values-done context)))
+(defun %gen-preserving (node context after)
+  "Generate NODE in CONTEXT, then call AFTER to generate code for effect.
+If NODE is a MULTIPLE-VALUE-PROG1, save its values just once across its
+remaining forms and AFTER. A nested debug site must go through %GEN first.
+When AFTER is NIL, %GEN has already entered the site for NODE."
+  (cond ((and (mv-prog1-node-p node) (or (null after) (not (node-debug-site node))))
+         (%gen-preserving (mv-prog1-node-first node) context
+                          (lambda ()
+                            (dolist (form (mv-prog1-node-forms node))
+                              (%gen form ':effect))
+                            (when after (funcall after)))))
+        (t (let ((inner (%inner-context context)))
+             (%gen node inner)
+             (%call-preserving inner after)
+             (%values-done context)))))
 
 (defun %spread-values (count)
   "Store the first COUNT current values, padded with NIL, in COUNT new registers
@@ -809,21 +817,22 @@ current function, or NIL if the exit must go through an exit point."
 
 (defun %gen-return (node)
   (let* ((info (return-node-block node))
+         (value (return-node-value node))
          (state (%local-exit-state info)))
     (cond ((null state)
            (let ((token (%token-register (block-info-token info))))
-             (%gen (return-node-value node) ':mv)
+             (%gen value ':mv)
              (%emit ':exit-to token)))
           (t (destructuring-bind (context label contours) state
-               (let ((inner (%inner-context context)))
-                 (cond ((and (eq context ':tail) (eq contours (fstate-contours *fs*)))
-                        (%gen (return-node-value node) ':tail))
-                       (t (%gen (return-node-value node) inner)
-                          (cond ((%unwind-clobbers-values-p contours)
-                                 (%call-preserving inner (lambda () (%unwind contours))))
-                                (t (%unwind contours)))
-                          (cond ((eq context ':tail) (%emit ':return-mv))
-                                (t (%emit ':jump label)))))))))))
+               (cond ((eq contours (fstate-contours *fs*))
+                      (%gen value context))
+                     ((%unwind-clobbers-values-p contours)
+                      (%gen-preserving value context (lambda () (%unwind contours))))
+                     (t (%gen value (%inner-context context))
+                        (%unwind contours)
+                        (%values-done context)))
+               (unless (eq context ':tail)
+                 (%emit ':jump label)))))))
 
 (defun %gen-tagbody (node context)
   (let* ((info (tagbody-node-info node))
@@ -884,20 +893,18 @@ current function, or NIL if the exit must go through an exit point."
 
 (defun %gen-protect (node context)
   (let ((pending (%vreg))
-        (cleanup (%label))
-        (inner (%inner-context context)))
+        (cleanup (%label)))
     (%emit ':protect pending cleanup)
     (push (list ':protect (protect-node-cleanup node) pending) (fstate-contours *fs*))
-    (%gen (protect-node-form node) inner)
-    (pop (fstate-contours *fs*))
-    (%call-preserving inner (lambda ()
-                              (%emit ':unprotect)
-                              (%emit ':lda-nil)
-                              (%emit ':sta pending)
-                              (%emit ':label cleanup)
-                              (%gen-cleanup (protect-node-cleanup node) pending)
-                              (%emit ':cleanup-end pending)))
-    (%values-done context)))
+    (%gen-preserving (protect-node-form node) context
+                     (lambda ()
+                       (pop (fstate-contours *fs*))
+                       (%emit ':unprotect)
+                       (%emit ':lda-nil)
+                       (%emit ':sta pending)
+                       (%emit ':label cleanup)
+                       (%gen-cleanup (protect-node-cleanup node) pending)
+                       (%emit ':cleanup-end pending)))))
 
 (defun %unbind-dynamic (count)
   "Undo as many special bindings as the register COUNT says, counting it down."
@@ -924,8 +931,7 @@ out, counting the bindings, then run the body and undo them."
         (top (%label))
         (unbound (%label))
         (bind (%label))
-        (body (%label))
-        (inner (%inner-context context)))
+        (body (%label)))
     (%gen (progv-node-symbols node) ':value)
     (%emit ':sta symbols)
     (%gen (progv-node-values node) ':value)
@@ -961,10 +967,10 @@ out, counting the bindings, then run the body and undo them."
     (%emit ':jump top)
     (%emit ':label body)
     (push (list ':progv count) (fstate-contours *fs*))
-    (%gen (progv-node-body node) inner)
-    (pop (fstate-contours *fs*))
-    (%call-preserving inner (lambda () (%unbind-dynamic count)))
-    (%values-done context)))
+    (%gen-preserving (progv-node-body node) context
+                     (lambda ()
+                       (pop (fstate-contours *fs*))
+                       (%unbind-dynamic count)))))
 
 ;;;; Type checks
 
