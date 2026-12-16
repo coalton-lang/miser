@@ -689,6 +689,43 @@ done:
     return PRIM_OK;
 }
 
+/* Walk the two stacks in lockstep. The caller of the primitive's frame
+ * is frame zero, as in (FRAMES 1 ...). Only export reachable tags. */
+static int frame_catches(struct thread *th, value *result)
+{
+    value *floor = th->ctl.base + th->exit_floor * ENTRY_WORDS;
+    value *entry, *fp = th->fp, v;
+    size_t n = 0, depth = 0, i = 1;
+
+    for (entry = th->csp; entry > floor;) {
+        entry -= ENTRY_WORDS;
+        if (entry[ENTRY_KIND] == make_fixnum(KIND_CATCH) &&
+            fixnum_value(entry[ENTRY_FP]) < fp - th->regs.base) {
+            n++;
+        }
+    }
+    v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2 * n);
+    if (!v) {
+        return heap_exhausted(th, layout_words(MISER_WIDETAG_SIMPLE_VECTOR, 2 * n));
+    }
+    for (entry = th->csp; entry > floor;) {
+        entry -= ENTRY_WORDS;
+        if (entry[ENTRY_KIND] != make_fixnum(KIND_CATCH)) {
+            continue;
+        }
+        while (fp - th->regs.base > fixnum_value(entry[ENTRY_FP])) {
+            fp = th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+            depth++;
+        }
+        if (depth) {
+            obj(v)[i++] = make_fixnum((int64_t)depth - 1);
+            obj(v)[i++] = entry[ENTRY_DATUM];
+        }
+    }
+    *result = v;
+    return PRIM_OK;
+}
+
 int prim_call(struct thread *th, unsigned prim, value *args, value *result)
 {
     if ((prim >= MISER_PRIM_FOREIGN_LIBRARY_OPEN && prim <= MISER_PRIM_FOREIGN_CALLBACK) ||
@@ -833,6 +870,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return frames(th, args, result);
     case MISER_PRIM_THREAD_FRAMES:
         return thread_frames(th, args, result);
+    case MISER_PRIM_FRAME_CATCHES:
+        return frame_catches(th, result);
     default:
         return sys_prim(th, prim, args, result);
     }

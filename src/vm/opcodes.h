@@ -274,7 +274,9 @@
 #define MISER_OP_LD_AREF1 133
 /* STA then JUMP, polling on a back edge. */
 #define MISER_OP_STORE_JUMP 134
-#define MISER_OP_COUNT 135
+/* Like ENTRY, but store the original argument list just after the parameter registers. */
+#define MISER_OP_DEBUG_ENTRY 135
+#define MISER_OP_COUNT 136
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -412,6 +414,7 @@
     X(LD_ADDI, 131, "ri", 3) \
     X(LD_ADD, 132, "rr", 3) \
     X(LD_AREF1, 133, "rr", 3) \
-    X(STORE_JUMP, 134, "rj", 4)
+    X(STORE_JUMP, 134, "rj", 4) \
+    X(DEBUG_ENTRY, 135, "k", 2)
 
 #endif

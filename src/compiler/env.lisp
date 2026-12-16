@@ -4,6 +4,7 @@
   (:export
    #:environment
    #:environment-p
+   #:environment-variables
    #:augment-environment
    #:lookup-variable
    #:lookup-function

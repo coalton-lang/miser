@@ -3,7 +3,8 @@
   (:import-from #:miser-debug
                 #:call-with-debugging-environment #:compute-backtrace
                 #:frame #:frame-p #:frame-function #:frame-name #:frame-pc
-                #:frame-source-location #:print-frame)
+                #:frame-source-location #:frame-operator #:frame-arguments
+                #:frame-locals #:frame-local-value #:frame-catch-tags #:print-frame)
   (:import-from #:miser-ext #:definition-source #:simple-control-error)
   (:export #:%function-name #:stack-start)
   (:documentation
@@ -13,10 +14,20 @@ as the debugger asks for it, so even a deep stack needs few frame objects."))
 
 (in-package #:miser-internal/conditions/frames)
 
-(defstruct (frame (:constructor %make-frame (function pc)) (:copier nil))
+(defstruct (activation (:constructor %debug-activation (arguments)))
+  "A private catch around a function compiled with DEBUG >= 2."
+  arguments)
+
+(defstruct (site (:constructor %debug-site (bindings)))
+  "An expression's (position operator names) descriptor and its lexical cells."
+  bindings)
+
+(defstruct (frame (:constructor %make-frame (function pc tags)) (:copier nil)
+                  (:print-object %print-frame-object))
   "One invocation on the stack of a debugging environment."
   (function nil :read-only t)
-  (pc nil :read-only t))
+  (pc nil :read-only t)
+  (tags nil :read-only t))
 
 (%set-documentation 'frame-p 'function (%cold-string "True if OBJECT is a stack frame."))
 (%set-documentation 'frame-function 'function
@@ -36,18 +47,76 @@ as the debugger asks for it, so even a deep stack needs few frame objects."))
   "Return the name of FRAME's function, or NIL for an anonymous function."
   (%function-name (frame-function frame)))
 
+(defun %site (frame)
+  (let ((site (find-if 'site-p (frame-tags frame))))
+    (and site (site-bindings site))))
+
 (defun frame-source-location (frame)
-  "Return the source file and file position of the top-level form defining
-FRAME's function, or NIL and NIL when unknown."
-  (definition-source (frame-function frame)))
+  "Return the source file and position of the current expression at DEBUG 3,
+otherwise of the defining form, or NIL and NIL if unknown. The third value
+is true for an expression position."
+  (multiple-value-bind (file position) (definition-source (frame-function frame))
+    (let ((expression (and file (first (car (%site frame))))))
+      (values file (or expression position) (not (null expression))))))
+
+(defun frame-operator (frame)
+  "Return the operator of the current expression at DEBUG 3, or NIL."
+  (second (car (%site frame))))
+
+(defun frame-arguments (frame)
+  "Return the original argument list and true, or NIL and NIL when unavailable.
+DEBUG 2 and 3 preserve the actual arguments, before defaulting or assignment."
+  (let ((activation (find-if 'activation-p (frame-tags frame))))
+    (cond (activation (values (copy-list (activation-arguments activation)) t))
+          (t (values nil nil)))))
+
+(defun frame-catch-tags (frame)
+  "Return the active catch tags in FRAME, innermost first, excluding the
+debugger's own tags and any across a foreign callback boundary."
+  (loop for tag in (frame-tags frame)
+        unless (or (activation-p tag) (site-p tag)) collect tag))
+
+(defun %local-value (cell)
+  (%object-ref cell ':value-cell ':value))
+
+(defun frame-locals (frame)
+  "Return the visible lexical variables at the current DEBUG 3 expression as
+property lists of :NAME, :ID and :VALUE. IDs are relative to FRAME."
+  (let ((site (%site frame)))
+    (loop for name in (third (car site))
+          for cell in (cdr site)
+          for id from 0
+          collect (list ':name name ':id id ':value (%local-value cell)))))
+
+(defun frame-local-value (frame id)
+  "Return the value of local ID in FRAME, as numbered by FRAME-LOCALS."
+  (%local-value (elt (cdr (%site frame)) id)))
 
 (defun print-frame (frame &optional (stream *debug-io*))
   "Print FRAME on STREAM without its index or a newline. Return no values."
-  (prin1 (or (frame-name frame) '(lambda)) stream)
+  (multiple-value-bind (arguments known) (frame-arguments frame)
+    (let ((name (or (frame-name frame) '(lambda)))
+          (*print-circle* t)
+          (*print-length* (or *print-length* 8))
+          (*print-level* (or *print-level* 4)))
+      (prin1 (if known (cons name arguments) name) stream)))
   (values))
+
+(defun %print-frame-object (frame stream)
+  (when *print-readably*
+    (error 'print-not-readable :object frame))
+  (format stream "#<FRAME ~S ~X>" (frame-name frame) (%primitive 'address frame)))
 
 (defvar *stack* nil)
 (defvar *start* 0)
+(defvar *tags* nil)
+
+(defun %index-tags (tags)
+  "Group the VM's pairs of frame indices and catch tags, keeping stack order."
+  (let ((index (make-array (ash (length *stack*) -1) :initial-element nil)))
+    (do ((i (- (length tags) 2) (- i 2)))
+        ((minusp i) index)
+      (push (svref tags (1+ i)) (svref index (svref tags i))))))
 
 (defun stack-start (stack)
   "Return the index of the first frame below INVOKE-DEBUGGER, or zero."
@@ -64,6 +133,7 @@ An explicit SKIP instead skips that many frames starting with the latter
 caller, useful for a debugger entered directly by an interrupt."
   (check-type skip (or null (integer 0 *)))
   (let* ((*stack* (%primitive 'frames 1 most-positive-fixnum))
+         (*tags* (%index-tags (%primitive 'frame-catches)))
          (*start* (or skip (stack-start *stack*))))
     (funcall function)))
 
@@ -81,4 +151,5 @@ Successive queries in one debugging environment return the same frame objects."
           for entry = (svref *stack* index)
           collect (cond ((frame-p entry) entry)
                         (t (setf (svref *stack* index)
-                                 (%make-frame entry (svref *stack* (1+ index)))))))))
+                                 (%make-frame entry (svref *stack* (1+ index))
+                                              (svref *tags* (+ *start* i)))))))))

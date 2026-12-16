@@ -191,7 +191,7 @@ each instruction."
 places early, and its rank: 0 for ENTRY's, which has no wide form, and 1 for
 the others that instructions name often, whose narrow forms are shorter."
   (case (first instruction)
-    ((:entry) (values (second instruction) 0))
+    ((:entry :debug-entry) (values (second instruction) 0))
     ((:lda-special :sta-special :lda-function :bind :struct-ref :struct-typep)
      (values (second instruction) 1))
     ((:struct-set) (values (third instruction) 1))

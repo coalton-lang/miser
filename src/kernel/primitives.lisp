@@ -47,6 +47,9 @@
    #:%cold-string
    ;; The check of the symbols that PROGV binds.
    #:%check-progv-symbols
+   ;; Debug tags emitted by the compiler.
+   #:%debug-activation
+   #:%debug-site
    ;; Queries of the global environment, which the compiler makes.
    #:%global-macro
    #:%global-compiler-macro

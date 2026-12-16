@@ -4,7 +4,7 @@
    #:var #:make-var #:var-p #:var-name #:var-special-p #:var-lambda #:var-captured-p
    #:var-assigned-p #:var-constant-function #:var-cell-p #:var-type #:var-type-verified-p
    #:var-ignore #:var-referenced-p #:var-local-function
-   #:node #:node-p
+   #:node #:node-p #:node-debug-site
    #:constant-node #:make-constant-node #:constant-node-p #:constant-node-value
    #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var
    #:set-node #:make-set-node #:set-node-p #:set-node-var #:set-node-value
@@ -136,7 +136,9 @@ if they are known."))
   (and (var-captured-p var) (var-assigned-p var)))
 
 (defstruct node
-  "A node of the intermediate representation.")
+  "A node of the intermediate representation."
+  ;; At DEBUG 3, (file-position operator . visible-lexicals).
+  (debug-site nil))
 
 (defstruct (constant-node (:include node) (:constructor make-constant-node (value)))
   "A constant."
@@ -376,6 +378,17 @@ and load-time values alone. CALLER owns the outermost bindings."
                                (tagbody-info-tags info)))
                  (make-tagbody-node copy (mapcar #'walk (tagbody-node-items node)))))
              (walk (node)
+               (let ((copy (copy-child node))
+                     (site (and (node-p node) (node-debug-site node))))
+                 (when site
+                   ;; Leaves with no references in the program can still refer
+                   ;; to the old bindings through their debugging environment.
+                   (when (eq copy node)
+                     (setq copy (copy-structure node)))
+                   (setf (node-debug-site copy)
+                         (list* (first site) (second site) (mapcar #'resolve (cddr site)))))
+                 copy))
+             (copy-child (node)
                (etypecase node
                  ((or constant-node ltv-node global-ref-node function-node) node)
                  (ref-node (make-ref-node (resolve (ref-node-var node))))
