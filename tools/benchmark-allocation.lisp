@@ -2,9 +2,10 @@
   (:use #:cl)
   (:import-from #:miser-internal/kernel/primitives #:%primitive)
   (:documentation
-   "Measure allocation and elapsed time. Run from the repository root:
+   "Measure allocation and elapsed time. Run from the repository root
+after make release:
 
-  build/miser tools/benchmark-allocation.lisp blocks source format
+  build/miser tools/benchmark-allocation.lisp blocks source format tree expand
   build/miser tools/benchmark-allocation.lisp self build/bench.mir
 
 Omit the names to run all small workloads. Each runs once before timing.
@@ -164,6 +165,13 @@ processes with the same input files."))
       (let ((result (mapcar (lambda (branch) (subst 'z 'e branch)) tree)))
         (when (find 'z (second result)) (incf sum))))))
 
+(defun %expand ()
+  (let ((clauses '(for x in xs when (oddp x) collect (* x 2)))
+        (count 0))
+    (dotimes (i 10000 count)
+      (when (eq 'block (car (miser-internal/loop/loop:expand-loop clauses)))
+        (incf count)))))
+
 (defun %index ()
   (let ((table (make-hash-table :test 'equal))
         (keys (make-array 1000))
@@ -182,7 +190,8 @@ processes with the same input files."))
       (workloads '((blocks %blocks) (elements %elements) (octets %octets) (binary %binary)
                    (append %append) (long %append-long) (spread %append-apply)
                    (lines %lines) (source %read-source)
-                   (format %format) (concat %concat) (wide %wide) (tree %tree) (index %index))))
+                   (format %format) (concat %concat) (wide %wide) (tree %tree) (index %index)
+                   (expand %expand))))
   (format t "~&record,name,us,bytes,gcs,gc_us,live_before,live_after,heap_after,result~%")
   (cond ((and (= 2 (length arguments)) (string-equal "self" (first arguments)))
          (%measure 'self '%self))

@@ -96,6 +96,16 @@ build/miser-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
 build/miser-profile-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
 	$(CC) $(STRICT) $(CFLAGS) -DMISER_PROFILE_IMAGE -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
 
+# Count dispatches separately from timings. After make release:
+#   make build/miser-dispatch-vm
+#   build/miser-dispatch-vm build/miser.mir tools/benchmark-allocation.lisp expand 2>dispatch.csv
+# Each dispatch,older,previous,current,count row counts three consecutive
+# visits to the interpreter switch on the main thread, including startup.
+# START fills missing history. Direct branches bypass the switch and do
+# not count as dispatches. Use the ordinary VM for timings.
+build/miser-dispatch-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
+	$(CC) $(STRICT) $(CFLAGS) -DMISER_PROFILE_DISPATCH -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
+
 build/miser-test: $(LIB_SRC) $(VM_HDR) $(TEST_SRC) $(TEST_HDR) | build
 	$(CC) $(STRICT) $(CFLAGS) -o $@ $(LIB_SRC) $(TEST_SRC) $(LDFLAGS) $(LIBS)
 
