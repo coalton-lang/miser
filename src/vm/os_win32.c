@@ -7,6 +7,7 @@
 
 #ifdef _WIN32
 
+#define _CRT_RAND_S
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -2469,6 +2470,26 @@ long os_setenv(const char *name, const char *value)
 long os_process_id(void)
 {
     return (long)GetCurrentProcessId();
+}
+
+long os_random_bytes(void *buf, size_t bytes)
+{
+    unsigned char *p = buf;
+
+    while (bytes > 0) {
+        unsigned int word = 0;
+        size_t take = bytes < sizeof word ? bytes : sizeof word;
+
+        if (rand_s(&word) != 0) {
+            DWORD err = GetLastError();
+
+            return -(long)(err ? err : ERROR_GEN_FAILURE);
+        }
+        memcpy(p, &word, take);
+        p += take;
+        bytes -= take;
+    }
+    return 0;
 }
 
 void os_machine(char *os, char *arch, char *host, size_t size)

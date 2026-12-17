@@ -260,6 +260,9 @@ char *os_getenv(const char *name);
 long os_setenv(const char *name, const char *value);
 /* The id of this process. */
 long os_process_id(void);
+/* Fill bytes of buf with cryptographically strong random bytes from the
+ * operating system; return 0 on success, or a negative error code. */
+long os_random_bytes(void *buf, size_t bytes);
 /* The operating system, architecture, and host name, such as "linux",
  * "x86-64", and the host's name. */
 void os_machine(char *os, char *arch, char *host, size_t size);

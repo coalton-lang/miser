@@ -1094,7 +1094,9 @@
 #define MISER_PRIM_SYMBOL_GLOBAL_P 156
 /* Set SYMBOL's global flag if FLAG is true and SYMBOL has no thread-local index, returning T if set or NIL if SYMBOL already has a thread-local index; or clear the global flag and return NIL if FLAG is NIL. */
 #define MISER_PRIM_SET_SYMBOL_GLOBAL 157
-#define MISER_PRIM_COUNT 158
+/* Fill bytes START to END of the u8-vector OBJECT with cryptographically strong random bytes from the operating system, and return 0, or a negative error code. */
+#define MISER_PRIM_OS_RANDOM_BYTES 158
+#define MISER_PRIM_COUNT 159
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1253,6 +1255,7 @@
 #define MISER_PRIM_FRAME_CATCHES_ARGS 0
 #define MISER_PRIM_SYMBOL_GLOBAL_P_ARGS 1
 #define MISER_PRIM_SET_SYMBOL_GLOBAL_ARGS 2
+#define MISER_PRIM_OS_RANDOM_BYTES_ARGS 3
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1413,7 +1416,8 @@
     X(PARK_PRECISE, "park-precise", 4) \
     X(FRAME_CATCHES, "frame-catches", 0) \
     X(SYMBOL_GLOBAL_P, "symbol-global-p", 1) \
-    X(SET_SYMBOL_GLOBAL, "set-symbol-global", 2)
+    X(SET_SYMBOL_GLOBAL, "set-symbol-global", 2) \
+    X(OS_RANDOM_BYTES, "os-random-bytes", 3)
 
 /* Image roots. */
 /* The symbol NIL. */

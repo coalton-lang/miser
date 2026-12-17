@@ -1072,7 +1072,10 @@ as a simple vector. Exclude catches beyond a foreign callback boundary.")
     (set-symbol-global (symbol flag)
      "Set SYMBOL's global flag if FLAG is true and SYMBOL has no thread-local index, returning T if
 set or NIL if SYMBOL already has a thread-local index; or clear the global flag and return NIL if
-FLAG is NIL."))
+FLAG is NIL.")
+    (os-random-bytes (object start end)
+     "Fill bytes START to END of the u8-vector OBJECT with cryptographically strong random bytes
+from the operating system, and return 0, or a negative error code."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
