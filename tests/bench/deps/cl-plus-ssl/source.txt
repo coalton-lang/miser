@@ -1,0 +1,2 @@
+https://github.com/cl-plus-ssl/cl-plus-ssl.git 6f2054573e91fc786baa1284722014cf6e792524
+alexandria bordeaux-threads cffi flexi-streams trivial-features trivial-garbage trivial-gray-streams usocket

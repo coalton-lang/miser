@@ -1,0 +1,2 @@
+https://github.com/guicho271828/type-i.git 4407a6852e76e795f697180dfb01749b49cc7b0c
+alexandria introspect-environment trivia

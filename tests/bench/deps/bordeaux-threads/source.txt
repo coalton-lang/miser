@@ -1,0 +1,2 @@
+https://github.com/sionescu/bordeaux-threads.git a44d59ee2452b360369750a675d673abb2175e0f
+alexandria global-vars trivial-features trivial-garbage

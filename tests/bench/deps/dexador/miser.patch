@@ -1,0 +1,17 @@
+diff --git a/src/backend/usocket.lisp b/src/backend/usocket.lisp
+index dc2edec..e6730bb 100644
+--- a/src/backend/usocket.lisp
++++ b/src/backend/usocket.lisp
+@@ -309,9 +309,11 @@ one that cl+ssl's Lisp BIO caught and reported as an SSL error (its message
+ names the Lisp condition)."
+   (or (typep condition 'usocket:timeout-error)
+       #+sbcl (typep condition 'sb-sys:io-timeout)
++      #+miser (typep condition 'miser-socket:socket-timeout-error)
+       (let ((text (ignore-errors (princ-to-string condition))))
+         (and text
+-             (search "TIMEOUT in the Lisp BIO" text :test #'char-equal)
++             (or (search "TIMEOUT in the Lisp BIO" text :test #'char-equal)
++                 #+miser (search "SOCKET-TIMEOUT-ERROR in the Lisp BIO" text :test #'char-equal))
+              t))))
+ 
+ (defun make-connect-stream (uri version stream &optional proxy-auth)

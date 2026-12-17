@@ -1,0 +1,62 @@
+diff --git a/dev/backtrace.lisp b/dev/backtrace.lisp
+index a96e2d8..09ba16c 100644
+--- a/dev/backtrace.lisp
++++ b/dev/backtrace.lisp
+@@ -118,6 +118,17 @@ string. Otherwise, returns nil.
+ (defun print-backtrace-to-stream (stream)
+   (clasp-debug:print-backtrace :stream stream))
+ 
++#+miser
++(defun print-backtrace-to-stream (stream)
++  (miser-debug:call-with-debugging-environment
++   (lambda ()
++     (let ((index 0))
++       (dolist (frame (miser-debug:compute-backtrace))
++         (format stream "~&~4D: " index)
++         (miser-debug:print-frame frame stream)
++         (terpri stream)
++         (incf index))))))
++
+ ;; must be after the defun above or the docstring may be wiped out
+ (setf (documentation 'print-backtrace-to-stream 'function)
+   "Send a backtrace of the current error to stream. 
+diff --git a/dev/map-backtrace.lisp b/dev/map-backtrace.lisp
+index d60e17a..d1d2f9b 100644
+--- a/dev/map-backtrace.lisp
++++ b/dev/map-backtrace.lisp
+@@ -119,7 +119,34 @@
+        
+        stack)))
+ 
+-#-(or ccl sbcl clasp)
++#+miser
++(defun impl-map-backtrace (func)
++  (miser-debug:call-with-debugging-environment
++   (lambda ()
++     (dolist (f (miser-debug:compute-backtrace))
++       (multiple-value-bind (file pos)
++           (miser-debug:frame-source-location f)
++         (let* ((locals (miser-debug:frame-locals f))
++                (vars (cond (locals
++                             (loop for local in locals
++                                   collect (make-var :name (getf local ':name)
++                                                     :value (getf local ':value))))
++                            (t
++                             (multiple-value-bind (args known)
++                                 (miser-debug:frame-arguments f)
++                               (when known
++                                 (loop for arg in args
++                                       for index from 0
++                                       collect (make-var :name (format nil "Arg-~D" index)
++                                                         :value arg))))))))
++           (funcall func
++                    (make-frame :func (or (miser-debug:frame-name f)
++                                          (miser-debug:frame-function f))
++                                :source-filename file
++                                :source-pos pos
++                                :vars vars))))))))
++
++#-(or ccl sbcl clasp miser)
+ (defun impl-map-backtrace (func)
+   (declare (ignore func))
+   (warn "unable to map backtrace for ~a" (lisp-implementation-type)))

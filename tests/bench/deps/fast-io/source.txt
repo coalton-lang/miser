@@ -1,0 +1,2 @@
+https://github.com/rpav/fast-io.git a4c5ad600425842e8b6233b1fa22610ffcd874c3
+alexandria trivial-gray-streams static-vectors

@@ -1,0 +1,14 @@
+diff --git a/main.lisp b/main.lisp
+index 7f187f7..003273d 100644
+--- a/main.lisp
++++ b/main.lisp
+@@ -9,7 +9,8 @@
+      #+clisp system::simple-interrupt-condition
+      #+ecl ext:interactive-interrupt
+      #+allegro excl:interrupt-signal
+-     #+lispworks conditions:keyboard-break)))
++     #+lispworks conditions:keyboard-break
++     #+miser miser-sys:interactive-interrupt)))
+ 
+ (define-condition user-abort (#.(get-implementation-condition))
+   ()

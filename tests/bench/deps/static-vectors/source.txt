@@ -1,0 +1,2 @@
+https://github.com/sionescu/static-vectors.git 3d9d89b4950b72e0e5bdacfcdfd366bde72386d2
+alexandria cffi

@@ -1,0 +1,2 @@
+https://github.com/fukamachi/quri.git 903c8a317bbdd66536a5bf25133e738efd9c7eaf
+babel alexandria split-sequence cl-utilities idna

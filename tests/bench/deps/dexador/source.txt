@@ -1,0 +1,2 @@
+https://github.com/fukamachi/dexador.git 87b03f5b8625611874cc1506b0abf1462142232f
+fast-http quri fast-io babel trivial-gray-streams trivial-garbage chunga cl-ppcre cl-cookie trivial-mimes chipz cl-base64 usocket winhttp flexi-streams cl-plus-ssl bordeaux-threads alexandria trivial-features
