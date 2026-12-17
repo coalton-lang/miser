@@ -171,7 +171,7 @@ new file mode 100644
 index 0000000..4cbb716
 --- /dev/null
 +++ b/src/cffi-miser.lisp
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,306 @@
 +;;;; -*- Mode: lisp; indent-tabs-mode: nil -*-
 +;;;
 +;;; cffi-miser.lisp --- CFFI-SYS implementation for Miser.
@@ -449,24 +449,33 @@ index 0000000..4cbb716
 +  `(%register-callback ',name ',rettype ',arg-types
 +                       (lambda ,arg-names ,body)))
 +
++(defun %revive-callback-entry (entry)
++  (let* ((sig-key (second entry))
++         (cell    (third entry))
++         (wrapper (lambda (&rest args) (apply (car cell) args)))
++         (sig     (%cached-signature (car sig-key) (cdr sig-key)))
++         (pointer (miser-ffi:make-foreign-callback wrapper sig)))
++    (setf (first entry) pointer)
++    pointer))
++
 +(defun %callback (name)
-+  (let ((entry (miser-ext:with-locked-hash-table (*callbacks*)
-+                 (gethash name *callbacks*))))
-+    (unless (and entry (not (miser-ffi:null-pointer-p (first entry))))
-+      (error "Undefined callback: ~S." name))
-+    (first entry)))
++  (miser-ext:with-locked-hash-table (*callbacks*)
++    (let ((entry (gethash name *callbacks*)))
++      (unless entry
++        (error "Undefined callback: ~S." name))
++      (if (miser-ffi:null-pointer-p (first entry))
++          (%revive-callback-entry entry)
++          (first entry)))))
 +
 +(defun %reset-cffi-caches ()
 +  (miser-ext:with-locked-hash-table (*signature-cache*)
 +    (clrhash *signature-cache*))
 +  (miser-ext:with-locked-hash-table (*callbacks*)
-+    (let ((dead '()))
-+      (maphash (lambda (name entry)
-+                 (when (miser-ffi:null-pointer-p (first entry))
-+                   (push name dead)))
-+               *callbacks*)
-+      (dolist (name dead)
-+        (remhash name *callbacks*)))))
++    (maphash (lambda (name entry)
++               (declare (ignore name))
++               (when (miser-ffi:null-pointer-p (first entry))
++                 (%revive-callback-entry entry)))
++             *callbacks*)))
 +
 +(pushnew '%reset-cffi-caches miser-sys:*init-hooks*)
 diff --git a/tests/compile.bat b/tests/compile.bat
