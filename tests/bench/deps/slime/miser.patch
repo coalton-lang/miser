@@ -1,3 +1,16 @@
+diff --git a/slime.el b/slime.el
+index 6136475f..0d120fdf 100644
+--- a/slime.el
++++ b/slime.el
+@@ -3712,7 +3712,7 @@ more than one space."
+                  (let ((slime-completion-at-point-functions*
+                          (cl-remove-if-not #'fboundp slime-completion-at-point-functions)))
+                    (run-hook-with-args-until-success
+-                    'slime-completion-at-point-functions))))))
++                    'slime-completion-at-point-functions*))))))
+     (if (and fun
+              (symbolp fun)
+              (or slime-fuzzy-default-completion-ui
 diff --git a/swank-loader.lisp b/swank-loader.lisp
 index 66207e4..260e880 100644
 --- a/swank-loader.lisp
@@ -29,6 +42,44 @@ index 980201f..b8ae53e 100644
                               (:file "mezzano" :if-feature :mezzano)
 +                             (:file "miser" :if-feature :miser)
                               (:file "dotcl" :if-feature :dotcl)
+diff --git a/swank.lisp b/swank.lisp
+index a70f084e..5157bac1 100644
+--- a/swank.lisp
++++ b/swank.lisp
+@@ -739,19 +739,20 @@ first."
+                    *main-thread-used* nil))
+            (serve-requests (setf connection (make-connection socket client style))))
+       (unless dont-close
+-        (%stop-server :socket socket)
+-        (when (and connection
+-                   (eq style :spawn))
+-          (with-connection (connection)
+-            (loop
+-             (dcase (wait-for-event `(:run-on-main-thread _))
+-               ((:run-on-main-thread function)
+-                (setf *main-thread-used* (current-thread))
+-                (catch 'exit-to-main-thread
+-                  (funcall function))
+-                (setf *main-thread-used* nil)
+-                (unless *main-thread*
+-                  (return)))))))))))
++        (%stop-server :socket socket)))
++    (when (and (not dont-close)
++               connection
++               (eq style :spawn))
++      (with-connection (connection)
++        (loop
++         (dcase (wait-for-event `(:run-on-main-thread _))
++           ((:run-on-main-thread function)
++            (setf *main-thread-used* (current-thread))
++            (catch 'exit-to-main-thread
++              (funcall function))
++            (setf *main-thread-used* nil)
++            (unless *main-thread*
++              (return)))))))))
+ 
+ (defun authenticate-client (stream)
+   (let ((secret (slime-secret)))
 diff --git a/swank/miser.lisp b/swank/miser.lisp
 new file mode 100644
 index 0000000..af4ff14
