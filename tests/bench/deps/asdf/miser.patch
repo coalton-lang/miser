@@ -318,14 +318,23 @@
 +                        (perform (make-operation 'compile-op) c)
 +                        (load* fasl)))))
    (defmethod perform ((o load-op) (c cl-source-file))
-@@ -14037,4 +14113,4 @@ system or its dependencies if it has already been loaded."
+@@ -13383,5 +13459,8 @@
+       #+(or clasp ecl sbcl) (:tree ,(resolve-symlinks* (lisp-implementation-directory)))
+       :inherit-configuration
++      #+miser
++      ,@(mapcar (lambda (directory) (list ':directory directory))
++                miser-ext:*module-directories*)
+       #+mkcl (:tree ,(translate-logical-pathname "SYS:"))
+       #+cmucl (:tree #p"modules:")
+       #+scl (:tree #p"file://modules/")))
+@@ -14037,4 +14116,4 @@ system or its dependencies if it has already been loaded."
    ;; Happily, all those implementations all have the same module-provider hook interface.
 -  #+(or abcl clasp cmucl clozure ecl mezzano mkcl sbcl)
 -  (:import-from #+abcl :sys #+(or clasp cmucl ecl) :ext #+clozure :ccl #+mkcl :mk-ext #+sbcl sb-ext #+mezzano :sys.int
 +  #+(or abcl clasp cmucl clozure ecl mezzano miser mkcl sbcl)
 +  (:import-from #+abcl :sys #+(or clasp cmucl ecl) :ext #+clozure :ccl #+mkcl :mk-ext #+sbcl sb-ext #+mezzano :sys.int #+miser :miser-ext
                  #:*module-provider-functions*
-@@ -14069,3 +14145,3 @@ system or its dependencies if it has already been loaded."
+@@ -14069,3 +14148,3 @@ system or its dependencies if it has already been loaded."
  ;;;; Hook ASDF into the implementation's REQUIRE and other entry points.
 -#+(or abcl clasp clisp clozure cmucl ecl mezzano mkcl sbcl)
 +#+(or abcl clasp clisp clozure cmucl ecl mezzano miser mkcl sbcl)

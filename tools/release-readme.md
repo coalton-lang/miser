@@ -22,8 +22,7 @@ license, comes with no warranty, and lives at
 |---|---|
 | `@MISER@` | Miser: the REPL, the compiler, and the runtime, with its world inside. It is the only file you need. |
 | `modules/asdf.tape` | ASDF 3.3.7, ported to Miser and compiled. |
-| `modules/miser-socket.tape` | Miser's networking library (`MISER-SOCKET`), loaded with `(require :miser-socket)`. |
-| `modules/miser-prof.tape` | Statistical profiler. `(require "miser-prof")` also loads `miser-thread`. |
+| `modules/miser-*.tape`, `modules/miser-*.asd` | Miser's on-demand extensions and their ASDF system definitions. |
 | `@VMFILE@` | The bare virtual machine, which runs the world that its command line names. |
 | `toolkit/cl.mir` | The world inside `@MISER@`, as a file of its own. |
 | `LICENSE` | Miser's license, MIT. |
@@ -84,19 +83,19 @@ which needs glibc 2.17 or later.
 @end
 ## Modules
 
-Keep `modules/` next to `@MISER@` if you move it. Load the modules
-you need with `require`:
+Keep `modules/` next to `@MISER@` if you move it. Load ASDF once;
+it finds the shipped extension systems automatically:
 
 ```lisp
 (require "asdf")
+(asdf:load-system "miser-socket")
 (asdf:load-system "my-system")
-
-(require "miser-gray")
-(require "miser-thread")
-(require "miser-ffi")
-(require "miser-socket")
-(require "miser-prof")
 ```
+
+The extension systems are `miser-gray`, `miser-thread`, `miser-ffi`,
+`miser-socket`, and `miser-prof`. Name them in `:depends-on` in your own
+system definitions. Loading `miser-prof` also loads `miser-thread`.
+Without ASDF, you can still load an extension with `require`.
 
 ## The toolkit
 
