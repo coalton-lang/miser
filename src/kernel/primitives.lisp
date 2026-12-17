@@ -69,7 +69,10 @@
    #:%global-ftype
    #:%set-global-ftype
    #:%global-policy
-   #:%set-global-policy)
+   #:%set-global-policy
+   ;; The variable of the proclaimed optimize qualities, which COMPILE-FILE
+   ;; and LOAD bind.
+   #:*policy*)
   (:documentation
    "Names that the compiler, the kernel, and the bootstrap agree on.
 
@@ -149,6 +152,10 @@ Miser on its own (src/kernel/environment.lisp):
                                             symbol's property SETF-FUNCTION-CELL,
                                             or the symbol itself for a symbol.
 
-Each definition function returns NAME."))
+Each definition function returns NAME.
+
+The special variable *POLICY* holds the qualities that %GLOBAL-POLICY returns.
+COMPILE-FILE and LOAD bind it, so that the optimize proclamations of a file
+end with the file."))
 
 (in-package #:miser-internal/kernel/primitives)

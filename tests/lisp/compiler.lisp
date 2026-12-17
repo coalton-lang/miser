@@ -1316,15 +1316,57 @@ undefined."
                                            (compile-file second))))))
     (check (equal (%undefined-functions (lambda () (compile-file first))) '(%cf-second)))))
 
+(defmacro %frame-locals ()
+  "Return the lexical variables that the frame of the function around the form
+shows, which only code compiled at DEBUG 3 records."
+  '(miser-debug:call-with-debugging-environment
+    (lambda () (miser-debug:frame-locals (first (miser-debug:compute-backtrace))))
+    :skip 0))
+
+(deftest file-policies
+  ;; An optimize proclamation in a file applies to the rest of the file and
+  ;; ends with it, when the file is compiled and when it is loaded. The other
+  ;; proclamations of the same DECLAIM stay in effect.
+  (let ((policy (miser-internal/kernel/primitives:%global-policy))
+        (source (%write-source "policy.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(defun %policy-before (x) (list x (%frame-locals)))
+(declaim (special *%policy-special*) (optimize (debug 3)) (inline %policy-inline))
+(defun %policy-after (x) (list x (%frame-locals)))
+(defun %policy-inline (x) (list x))")))
+    (let ((tape (compile-file source)))
+      (check (equal (miser-internal/kernel/primitives:%global-policy) policy))
+      ;; Forget what compiling proclaimed, so that only loading proclaims it.
+      (setf (symbol-plist '*%policy-special*) '()
+            (symbol-plist '%policy-inline) '())
+      (check (load tape)))
+    (check (equal (miser-internal/kernel/primitives:%global-policy) policy))
+    (check (equal (%policy-before 5) '(5 nil)))
+    (check (equal (%policy-after 5) '(5 ((:name x :id 0 :value 5)))))
+    (check (miser-internal/kernel/primitives:%global-special-p '*%policy-special*))
+    (check (eq (miser-internal/kernel/primitives:%global-inline '%policy-inline) 'inline))
+    (check (load source))
+    (check (equal (miser-internal/kernel/primitives:%global-policy) policy))
+    (check (equal (%policy-after 5) '(5 ((:name x :id 0 :value 5)))))
+    ;; Outside a file, PROCLAIM and DECLAIM change the global policy.
+    (unwind-protect
+         (progn
+           (proclaim '(optimize (debug 3)))
+           (check (eql (miser-internal/compiler/env:policy nil 'debug) 3))
+           (eval '(declaim (optimize (debug 0))))
+           (check (eql (miser-internal/compiler/env:policy nil 'debug) 0)))
+      (miser-internal/kernel/primitives:%set-global-policy policy))))
+
 (defvar *%concatenated* '()
   "What the concatenated tapes of CONCATENATED-TAPES record, latest first.")
 
 (deftest concatenated-tapes
   (let* ((first (compile-file (%write-source "cat-first.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(declaim (optimize (debug 3)))
 (push (list :first (package-name *package*)) *%concatenated*)
 (in-package #:cl-user)")))
          (second (compile-file (%write-source "cat-second.lisp"
-                                              "(push (list :second (package-name *package*))
+                                              "(push (list :second (package-name *package*)
+            (miser-internal/compiler/env:policy nil 'debug))
       miser-internal/tests/lisp/compiler::*%concatenated*)")))
          (both (miser-ext:concatenate-tapes (merge-pathnames "cat-both" *directory*)
                                             (list first second) :if-exists :supersede))
@@ -1332,9 +1374,10 @@ undefined."
     (check (equal (pathname-type both) "tape"))
     (setq *%concatenated* '())
     (load both)
-    ;; Each tape starts in the package that LOAD bound, as if loaded alone.
+    ;; Each tape starts in the package and with the policy that LOAD bound, as
+    ;; if loaded alone.
     (check (equal (reverse *%concatenated*)
-                  '((:first "MISER-INTERNAL/TESTS/LISP/COMPILER") (:second "KEYWORD"))))
+                  '((:first "MISER-INTERNAL/TESTS/LISP/COMPILER") (:second "KEYWORD" 1))))
     (check (eq *package* (find-package '#:keyword)))
     ;; A concatenation can be concatenated again.
     (let ((three (miser-ext:concatenate-tapes (merge-pathnames "cat-three.tape" *directory*)

@@ -331,8 +331,9 @@ value cells, function cells, unbound markers, and cold strings, as described
 above: by default, Miser's own, which the cross-compiler cannot make.
 
 The file may hold several tapes one after another, as CONCATENATE-TAPES
-writes them. Each starts with *PACKAGE* and *READTABLE* as the first did, so
-that reading them is reading each tape's file in turn."
+writes them. Each starts with *PACKAGE*, *READTABLE*, and the proclaimed
+optimize qualities as the first did, so that reading them is reading each
+tape's file in turn."
   (let* ((bytes (%file-octets path))
          (operations (coerce *tape-operations* 'simple-vector))
          (operation-count (length operations))
@@ -341,7 +342,8 @@ that reading them is reading each tape's file in turn."
          (table (make-array 64))
          (saved 0)
          (package *package*)
-         (readtable *readtable*))
+         (readtable *readtable*)
+         (policy prim:*policy*))
     (labels ((uint ()
                (multiple-value-bind (value next) (%read-uint bytes position)
                  (setf position next)
@@ -443,7 +445,8 @@ that reading them is reading each tape's file in turn."
         (setf saved 0
               stack '()
               *package* package
-              *readtable* readtable)))
+              *readtable* readtable
+              prim:*policy* policy)))
     path))
 
 #-miser-xc-host
@@ -657,11 +660,14 @@ either a tape, which is known by its first bytes, or a source file. A file of
 type tape must be a tape. Return T, or NIL if the file does not exist and
 IF-DOES-NOT-EXIST is NIL. For a stream, *LOAD-PATHNAME* and *LOAD-TRUENAME*
 are those of its file, or NIL unless it is a file stream with a pathname,
-which a file stream over a descriptor need not have. VERBOSE prints the name
-of a file before loading it. PRINT prints the value of each source form, and
-after loading a file, how long it took."
+which a file stream over a descriptor need not have. An optimize proclamation
+that loading makes applies to the rest of the file or stream, and ends when
+LOAD returns. VERBOSE prints the name of a file before loading it. PRINT
+prints the value of each source form, and after loading a file, how long it
+took."
   (let ((*package* *package*)
-        (*readtable* *readtable*))
+        (*readtable* *readtable*)
+        (prim:*policy* prim:*policy*))
     (cond ((streamp filespec)
            (let* ((pathname (and (typep filespec 'file-stream)
                                  (miser-internal/streams/streams:file-stream-pathname filespec)))

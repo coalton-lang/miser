@@ -930,6 +930,18 @@ operations of its tape."
                 (%compile "(lambda () (declare (optimize (debug 0))) 1)")))
          "debug 0 keeps debug info"))
 
+(deftest file-policies
+  (let* ((policy (miser-internal/kernel/primitives:%global-policy))
+         (operations (%compile-source "policy" "(defun before-policy () 1)
+(declaim (optimize (debug 0)))
+(defun after-policy () 2)"))
+         (before (fourth (find (%target-symbol "BEFORE-POLICY") operations :key 'third)))
+         (after (fourth (find (%target-symbol "AFTER-POLICY") operations :key 'third))))
+    (check (and (assemble:template-debug-info before) (null (assemble:template-debug-info after)))
+           "the optimize proclamation did not apply to the rest of the file")
+    (check (equal (miser-internal/kernel/primitives:%global-policy) policy)
+           "the optimize proclamation outlived the file")))
+
 (defstruct (point (:constructor make-point (x)))
   "An object that MAKE-LOAD-FORM writes to tapes."
   x)

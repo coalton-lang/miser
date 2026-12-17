@@ -341,6 +341,12 @@ Miser compiles to bytecode, including code passed to `eval`.
   Miser also checks declared types on binding and assignment, and `the`
   outside tail position.
 - **Optimization declarations.** `speed` has no effect on code generation.
+- **Proclamations in files.** `compile-file` and `load` restore the
+  `optimize` policy when they return, as they restore `*package*`. A
+  `(declaim (optimize ...))` in a file applies to the rest of that file
+  only. The other proclamations of a file, such as `special` and `inline`,
+  stay in effect. To change the policy of a session, evaluate `declaim` or
+  `proclaim` at the REPL or with `-e`.
 
 Set `debug` in a function's `optimize` declaration to choose how much
 information the [debugger](#debugging) can show. Levels 2 and 3 cost

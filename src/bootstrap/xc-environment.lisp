@@ -46,8 +46,9 @@ it at compile time."))
 (defvar *ftypes* (make-hash-table :test 'equal)
   "The types that FTYPE proclamations give functions, by function name.")
 
-(defvar *policy* '()
-  "The proclaimed optimize qualities, as (quality . value) entries.")
+(defvar prim:*policy* '()
+  "The proclaimed optimize qualities, as (quality . value) entries. COMPILE-FILE
+binds it, so that the optimize proclamations of a file end with the file.")
 
 (defun target-cl-symbol-p (symbol)
   "True if SYMBOL is one of Miser's COMMON-LISP symbols in the host: a symbol of
@@ -115,10 +116,10 @@ the host's COMMON-LISP or of MISER-XC."
   name)
 
 (defun prim:%global-policy ()
-  *policy*)
+  prim:*policy*)
 
 (defun prim:%set-global-policy (policy)
-  (setf *policy* policy))
+  (setf prim:*policy* policy))
 
 ;;;; Definitions
 
