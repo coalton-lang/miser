@@ -88,18 +88,19 @@ Common Lisp don't yet have upstream support for Miser.
 
 ```lisp
 (require "asdf")
+(asdf:load-system "miser-socket")
 (asdf:load-system "my-system")
 ```
 
-Use `require` to load an [on-demand extension](#extensions) before
-reading forms that refer to its package. For example:
+ASDF finds the shipped [extension systems](#extensions) automatically.
+In an `.asd` file, name them in `:depends-on`, for example
+`:depends-on ("miser-socket")`. The `miser-prof` system also loads
+`miser-thread`. Without ASDF, `(require "miser-socket")` still works.
+Load an extension before reading forms that refer to its package.
 
-```lisp
-(require "miser-socket")
-```
-
-If you move `miser`, keep the `modules` directory next to it. Source
-builds write the Miser modules under `build/modules/`, but don't include ASDF.
+If you move `miser`, keep the `modules` directory next to it. Release
+builds from source put the extension tapes and `.asd` files in
+`build/modules/`, but do not build ASDF itself.
 
 **Module search.** Without explicit pathnames, `require` tries the
 functions in `miser-ext:*module-provider-functions*` in order.
@@ -206,11 +207,11 @@ for deviations from the standard and known issues.
 | `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
 | `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
-| `MISER-GRAY` | `(require "miser-gray")` | User-defined streams |
-| `MISER-THREAD` | `(require "miser-thread")` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
-| `MISER-SOCKET` | `(require "miser-socket")` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
-| `MISER-FFI` | `(require "miser-ffi")` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
-| `MISER-PROF` | `(require "miser-prof")` | [Statistical profiling](#statistical-profiling) |
+| `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
+| `MISER-THREAD` | ASDF system `miser-thread` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
+| `MISER-SOCKET` | ASDF system `miser-socket` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
+| `MISER-FFI` | ASDF system `miser-ffi` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
+| `MISER-PROF` | ASDF system `miser-prof` | [Statistical profiling](#statistical-profiling) |
 
 These packages and `COMMON-LISP` are locked.
 

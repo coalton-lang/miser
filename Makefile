@@ -164,10 +164,14 @@ SOCKET_SRC := src/ext/miser-socket.lisp src/sockets/conditions.lisp src/sockets/
 MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape \
            build/modules/miser-ffi.tape build/modules/miser-socket.tape build/modules/miser-prof.tape
 
-release: build/miser $(MODULES)
+release: build/miser $(MODULES) $(MODULES:.tape=.asd)
 
 build/miser: build/miser-vm build/miser.mir tools/build-executable.lisp
 	./build/miser-vm build/miser.mir tools/build-executable.lisp build/miser build/miser.mir build/miser-vm
+
+build/modules/%.asd: modules/%.asd
+	mkdir -p $(@D)
+	cp $< $@
 
 build/modules/miser-gray.tape: build/miser-vm build/miser.mir src/ext/miser-gray.lisp src/gray/streams.lisp tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-gray.lisp src/gray/streams.lisp

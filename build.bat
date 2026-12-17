@@ -151,5 +151,6 @@ if /i "%2"=="release" (
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-ffi.tape src\ext\miser-ffi.lisp src\ext\ffi.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-socket.tape src\ext\miser-socket.lisp src\sockets\conditions.lisp src\sockets\addresses.lisp src\sockets\sockets.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-prof.tape modules\miser-prof.lisp || exit /b 1
+  copy /y modules\miser-*.asd build\modules\ >nul || exit /b 1
 )
 exit /b 0

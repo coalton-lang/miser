@@ -165,6 +165,7 @@ package() {
     cp build/miser-vm$exe "$directory/toolkit/miser-vm$exe"
     cp build/miser.mir "$directory/toolkit/cl.mir"
     cp LICENSE "$directory/LICENSE"
+    cp modules/miser-*.asd "$directory/modules/"
     # The license of ASDF, as its source states it.
     sed -n '/^;;; -- LICENSE START/,/^;;; -- LICENSE END/p' build/libraries/miser-asdf/asdf.lisp \
         | sed -e '1d' -e '$d' -e 's/^;;; \{0,1\}//' > "$directory/modules/asdf-LICENSE"
@@ -245,7 +246,11 @@ check() {
     rm -rf build/check
     mkdir -p build/check
     miser=build/check/miser
-    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape modules/miser-ffi.tape modules/miser-gray.tape modules/miser-prof.tape modules/miser-socket.tape modules/miser-thread.tape toolkit/cl.mir toolkit/miser-vm$exe "
+    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape "
+    for module in miser-ffi miser-gray miser-prof miser-socket miser-thread; do
+        expected="${expected}modules/$module.asd modules/$module.tape "
+    done
+    expected="${expected}toolkit/cl.mir toolkit/miser-vm$exe "
     entries=$(zip_entries "$zip")
     case "$entries" in
         *\\*) die "$zip separates names with backslashes: $entries" ;;
@@ -274,21 +279,33 @@ check() {
     "./$miser/miser$exe" tests/profiler.lisp
 
     # (require "asdf") loads modules/asdf.tape, next to the executable, and
-    # ASDF builds and loads a system.
+    # ASDF builds a system that depends on shipped modules, from another directory.
     mkdir -p build/check/system
     cat > build/check/system/hello.asd <<'EOF'
-(asdf:defsystem "hello" :components ((:file "hello")))
+(asdf:defsystem "hello"
+  :depends-on ("miser-ffi" "miser-gray" "miser-prof" "miser-socket")
+  :components ((:file "hello")))
 EOF
     cat > build/check/system/hello.lisp <<'EOF'
 (defpackage #:hello (:use #:cl) (:export #:greet))
 (in-package #:hello)
 (defun greet ()
+  (assert (= 4 (miser-ffi:foreign-type-size ':int32)))
+  (assert (typep (make-instance 'miser-gray:fundamental-stream) 'stream))
+  (assert (fboundp 'miser-prof:make-recording))
+  (assert (= 42 (miser-thread:join-thread (miser-thread:make-thread (lambda () 42)))))
+  (assert (string= "127.0.0.1" (miser-socket:format-address
+                                (miser-socket:parse-address "127.0.0.1"))))
   (format t "~&Hello from ASDF ~A!~%" (asdf:asdf-version)))
 EOF
     if ! transcript=$(cd build/check/system \
                           && output ../miser/miser$exe -e '(require "asdf")' \
+                                    -e '(asdf:initialize-source-registry (quote (:source-registry :ignore-inherited-configuration)))' \
                                     -e '(asdf:load-asd (truename "hello.asd"))' \
-                                    -e '(asdf:load-system "hello")' -e '(hello:greet)' 2>&1) \
+                                    -e '(asdf:load-system "hello")' \
+                                    -e '(assert (asdf:component-loaded-p "miser-thread"))' \
+                                    -e '(assert (null (require "miser-socket")))' \
+                                    -e '(hello:greet)' 2>&1) \
        || [ "$(echo "$transcript" | tail -n 1)" != "Hello from ASDF 3.3.7!" ]; then
         echo "$transcript" >&2
         die "(require \"asdf\") and ASDF did not load the system hello"
