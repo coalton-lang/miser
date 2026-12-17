@@ -52,6 +52,12 @@ These go beyond what the standard requires, without contradicting it.
 - **MAKE-INSTANCE makes conditions.** `(make-instance 'some-condition :initarg value)` calls MAKE-CONDITION when the class is a condition class. The standard leaves this undefined; Coalton's DEFINE-EXCEPTION depends on it.
 - **SUBTYPEP accepts undefined types.** When an argument names no type, as when a macro asks about a type that its own file defines later, SUBTYPEP returns `NIL, NIL` unless the answer does not depend on that type, as for `(subtypep 'x 'x)` or `(subtypep 'x t)`. The standard leaves this undefined, since the arguments must be type specifiers; Coalton's match compiler depends on it. TYPEP still signals an error for an undefined type.
 
+## Implementation choices
+
+The standard leaves these behaviors to the implementation, or implementations differ on them. Miser makes the following choices.
+
+- **An optimize proclamation in a file ends with the file.** COMPILE-FILE and LOAD restore the optimize policy when they return, as they restore `*package*` and `*readtable*`. A top-level `(declaim (optimize ...))` applies to the rest of its file, both when COMPILE-FILE compiles the file and when LOAD loads its tape or source. A library that proclaims `(optimize (debug 3))` therefore does not change how later files compile. CLHS leaves unspecified whether the compile-time side effects of DECLAIM persist after the file has been compiled. PROCLAIM establishes a declaration in the global environment. Restoring the policy after LOAD departs from a literal reading of that text, and SBCL makes the same choice. The other proclamations of a file, such as SPECIAL, INLINE, NOTINLINE and FTYPE, stay in effect after COMPILE-FILE and LOAD return. Outside a file, as at the REPL or with `-e`, PROCLAIM and DECLAIM change the global policy.
+
 ## Known issues
 
 All 50 failures, grouped by cause. Where the test asks for more than the standard requires, the item says so.

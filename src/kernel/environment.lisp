@@ -191,7 +191,9 @@ with DEFGLOBAL and package locks."
   symbol)
 
 (defvar *policy* '()
-  "The proclaimed optimize qualities, as (quality . value) entries.")
+  "The proclaimed optimize qualities, as (quality . value) entries. COMPILE-FILE
+and LOAD bind it, so that the optimize proclamations of a file end with the
+file.")
 
 (defun %global-policy ()
   *policy*)
@@ -207,8 +209,10 @@ with DEFGLOBAL and package locks."
 (defun proclaim (specification)
   "Proclaim SPECIFICATION, a declaration specifier. Special, inline, notinline,
 and optimize proclamations have effects, and an ftype proclamation declares
-that its functions exist, though their types are not checked. Signal an error
-if SPECIFICATION is not a proper list with at least one element."
+that its functions exist, though their types are not checked. An optimize
+proclamation that a file makes as COMPILE-FILE or LOAD processes it lasts
+until the end of the file. Signal an error if SPECIFICATION is not a proper
+list with at least one element."
   (let ((tail specification))
     (loop
       (cond ((consp tail) (setq tail (cdr tail)))

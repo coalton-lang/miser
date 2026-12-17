@@ -285,8 +285,10 @@ unless OVERRIDE is true."
 with the type tape. Return the tape's truename, whether there were warnings,
 and whether there were warnings other than style warnings. The debug info of
 the functions records INPUT-FILE as given, and the file position of each
-top-level form. VERBOSE prints the file's name before compiling; PRINT prints
-how long compiling took and the size of the tape."
+top-level form. An optimize proclamation that the file makes at compile time
+applies to the rest of the file, and ends when COMPILE-FILE returns. VERBOSE
+prints the file's name before compiling; PRINT prints how long compiling took
+and the size of the tape."
   (let ((output (%output-pathname input-file output-file))
         (warnings-p nil)
         (failure-p nil)
@@ -296,6 +298,7 @@ how long compiling took and the size of the tape."
       (format t "~&; compiling ~A~%" (namestring input-file)))
     (let ((*package* *package*)
           (*readtable* *readtable*)
+          (prim:*policy* prim:*policy*)
           (*gensym-counter* 0)
           (*compile-file-pathname* (pathname input-file))
           (*compile-file-truename* (truename input-file))
