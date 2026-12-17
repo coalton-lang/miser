@@ -134,9 +134,11 @@ their tests again. The command exits unsuccessfully when conformance is incomple
               :do (visit form default))))
     (nreverse results)))
 
+;; A fresh package lets the cross-compiler resolve CL to MISER-XC rather
+;; than inheriting the host's definitions from the harness package.
 (defparameter *driver-forms*
-  '((defpackage #:miser-internal/tools/ansi-test (:use #:cl))
-    (in-package #:miser-internal/tools/ansi-test)
+  '((defpackage #:miser-internal/tools/ansi-driver (:use #:cl))
+    (in-package #:miser-internal/tools/ansi-driver)
     (defvar *ansi-ready* nil)
     (defvar *ansi-root* nil)
     (defvar *ansi-fixture-errors* '())
