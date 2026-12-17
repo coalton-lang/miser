@@ -48,8 +48,7 @@ def build_miser(directory):
     revision = subprocess.check_output([git, "rev-parse", "--verify", "HEAD"], cwd=root,
                                        text=True).strip()
     print(f"Building Miser {revision[:7]} from committed sources", flush=True)
-    archive = subprocess.check_output([git, "archive", revision, "Makefile", "src", "tools"],
-                                      cwd=root)
+    archive = subprocess.check_output([git, "archive", revision], cwd=root)
     subprocess.run(["tar", "-xf", "-"], cwd=directory, input=archive, check=True)
     subprocess.run(["make", "-s", "release", f"MISER_VERSION={revision}"],
                    cwd=directory, check=True)

@@ -9,14 +9,20 @@ python3 tests/bench/run.py --lisp all             # full comparison
 ```
 
 The [runner](run.py) builds Miser from `HEAD`, not local edits, using
-SBCL, a C11 compiler and `tar`. It finds `sbcl`, `ccl` (or `lx86cl64`),
-`clisp` and `ecl` on `PATH`. ECL needs its C toolchain. The first run
-fetches [pinned sources](deps) into `build/bench/`.
+SBCL, a C11 compiler, the libffi development files and `tar`. It finds
+`sbcl`, `ccl` (or `lx86cl64`), `clisp` and `ecl` on `PATH`. ECL needs
+its C toolchain. The first run fetches [pinned sources](deps) into
+`build/bench/`.
 
 Each [workload](benchmarks) runs three times in fresh processes.
 `build/bench/results.tsv` reports medians. A failed or unsupported workload
 leaves its measurements blank; the runner continues and exits nonzero.
 See `build/bench/LISP-NAME.log` for details.
+
+To compare with Miser 0.0.1, copy this `tests/bench/` directory into a
+fresh checkout of `v0.0.1`. Use `deps/trivial-gray-streams/miser.patch`
+from `cc64877` there: 0.0.1 has Gray streams built in, so the port must
+not try to load them as a module. Run the same command in both checkouts.
 
 ## Measurements
 
