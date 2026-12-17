@@ -1,0 +1,671 @@
+diff --git a/apiv1/bordeaux-threads.lisp b/apiv1/bordeaux-threads.lisp
+index 1a96d8b..a5026d6 100644
+--- a/apiv1/bordeaux-threads.lisp
++++ b/apiv1/bordeaux-threads.lisp
+@@ -35,7 +35,7 @@ Distributed under the MIT license (see LICENSE file)
+ 
+ ;;; Timeouts
+ 
+-#-sbcl
++#-(or miser sbcl)
+ (define-condition timeout (serious-condition)
+   ((length :initform nil
+              :initarg :length
+@@ -46,11 +46,11 @@ Distributed under the MIT license (see LICENSE file)
+                          (timeout-length c))
+                  (format s "A timeout occurred.")))))
+ 
+-#-sbcl
++#-(or miser sbcl)
+ (define-condition interrupt ()
+   ((tag :initarg :tag :reader interrupt-tag)))
+ 
+-#-(or sbcl genera)
++#-(or genera miser sbcl)
+ (defmacro with-timeout ((timeout) &body body)
+   "Execute `BODY' and signal a condition of type TIMEOUT if the execution of
+ BODY does not complete within `TIMEOUT' seconds. On implementations which do not
+@@ -97,7 +97,7 @@ support WITH-TIMEOUT natively and don't support threads either it has no effect.
+   condition-variable
+   counter)
+ 
+-#-(or ccl sbcl)
++#-(or ccl miser sbcl)
+ (deftype semaphore ()
+   '%semaphore)
+ 
+diff --git a/apiv1/impl-miser.lisp b/apiv1/impl-miser.lisp
+new file mode 100644
+index 0000000..7ff00c8
+--- /dev/null
++++ b/apiv1/impl-miser.lisp
+@@ -0,0 +1,171 @@
++;;;; -*- indent-tabs-mode: nil -*-
++
++#|
++Copyright 2006, 2007 Greg Pfeil
++Copyright 2026 Miser contributors
++
++Distributed under the MIT license (see LICENSE file)
++|#
++
++(in-package #:bordeaux-threads)
++
++;; Load MISER-THREAD at compile and load time so standalone compiled bundles
++;; work even without evaluating bordeaux-threads.asd.
++(eval-when (:compile-toplevel :load-toplevel :execute)
++  (require "miser-thread"))
++
++;;; Thread Creation
++
++(deftype thread ()
++  'miser-thread:thread)
++
++(defun %make-thread (function name)
++  (miser-thread:make-thread function :name name))
++
++(defun current-thread ()
++  miser-thread:*current-thread*)
++
++(defun threadp (object)
++  (miser-thread:threadp object))
++
++(defun thread-name (thread)
++  (miser-thread:thread-name thread))
++
++;;; Resource contention: locks and recursive locks
++
++(deftype lock () 'miser-thread:mutex)
++
++(defun lock-p (object)
++  (miser-thread:mutexp object))
++
++(defun make-lock (&optional name)
++  (miser-thread:make-mutex :name (or name "Anonymous lock")))
++
++(defun acquire-lock (lock &optional (wait-p t))
++  (miser-thread:grab-mutex lock :waitp wait-p))
++
++(defun release-lock (lock)
++  (miser-thread:release-mutex lock :if-not-owner ':error))
++
++(defmacro with-lock-held ((place) &body body)
++  `(miser-thread:with-mutex (,place) ,@body))
++
++(defstruct (recursive-lock
++            (:constructor %make-recursive-lock (mutex))
++            (:predicate recursive-lock-p)
++            (:copier nil))
++  (mutex nil :read-only t)
++  (depth 0 :type fixnum))
++
++(defun make-recursive-lock (&optional name)
++  (%make-recursive-lock
++   (miser-thread:make-mutex :name (or name "Anonymous recursive lock"))))
++
++(defun %grab-recursive-lock (lock wait-p timeout)
++  (let ((mutex (recursive-lock-mutex lock)))
++    (cond ((miser-thread:holding-mutex-p mutex)
++           (incf (recursive-lock-depth lock))
++           t)
++          ((miser-thread:grab-mutex mutex :waitp wait-p :timeout timeout)
++           (setf (recursive-lock-depth lock) 1)
++           t)
++          (t nil))))
++
++(defun acquire-recursive-lock (lock &optional (wait-p t))
++  (check-type lock recursive-lock)
++  (miser-thread:without-interrupts
++    (miser-thread:allow-with-interrupts
++      (%grab-recursive-lock lock wait-p nil))))
++
++(defun release-recursive-lock (lock)
++  (check-type lock recursive-lock)
++  (let ((mutex (recursive-lock-mutex lock)))
++    (miser-thread:without-interrupts
++      (unless (miser-thread:holding-mutex-p mutex)
++        (miser-thread:release-mutex mutex :if-not-owner ':error))
++      (when (zerop (decf (recursive-lock-depth lock)))
++        (miser-thread:release-mutex mutex :if-not-owner ':error))))
++  (values))
++
++(defun %call-with-recursive-lock-held (function lock timeout)
++  (check-type lock recursive-lock)
++  (check-type timeout (or null (real 0)))
++  (let ((taken nil))
++    (miser-thread:without-interrupts
++      (unwind-protect
++           (when (setq taken (miser-thread:allow-with-interrupts
++                               (%grab-recursive-lock lock t timeout)))
++             (miser-thread:with-local-interrupts (funcall function)))
++        (when taken
++          (release-recursive-lock lock))))))
++
++(defmacro with-recursive-lock-held ((place &key timeout) &body body)
++  `(%call-with-recursive-lock-held (lambda () ,@body) ,place ,timeout))
++
++;;; Resource contention: condition variables
++
++(defun make-condition-variable (&key name)
++  (miser-thread:make-waitqueue :name (or name "Anonymous condition variable")))
++
++(defun condition-wait (condition-variable lock &key timeout)
++  (let ((success (miser-thread:condition-wait condition-variable lock :timeout timeout)))
++    (unless success
++      (miser-thread:without-interrupts
++        (miser-thread:grab-mutex lock :waitp t)))
++    success))
++
++(defun condition-notify (condition-variable)
++  (miser-thread:condition-notify condition-variable))
++
++(defun thread-yield ()
++  (miser-thread:thread-yield))
++
++;;; Timeouts
++
++(deftype timeout ()
++  'miser-thread:timeout)
++
++(defmacro with-timeout ((timeout) &body body)
++  `(miser-thread:with-timeout ,timeout
++     ,@body))
++
++;;; Semaphores
++
++(deftype semaphore ()
++  'miser-thread:semaphore)
++
++(defun make-semaphore (&key name (count 0))
++  (miser-thread:make-semaphore :name name :count count))
++
++(defun signal-semaphore (semaphore &key (count 1))
++  (miser-thread:signal-semaphore semaphore count))
++
++(defun wait-on-semaphore (semaphore &key timeout)
++  (cond ((and timeout (zerop timeout))
++         (and (miser-thread:try-semaphore semaphore) t))
++        (t (and (miser-thread:wait-on-semaphore semaphore :timeout timeout) t))))
++
++;;; Introspection/debugging
++
++(defun all-threads ()
++  (miser-thread:list-all-threads))
++
++(defun interrupt-thread (thread function &rest args)
++  (flet ((apply-function ()
++           (cond (args (named-lambda %interrupt-thread-wrapper ()
++                         (apply function args)))
++                 (t function))))
++    (declare (dynamic-extent #'apply-function))
++    (miser-thread:interrupt-thread thread (apply-function))))
++
++(defun destroy-thread (thread)
++  (signal-error-if-current-thread thread)
++  (miser-thread:terminate-thread thread))
++
++(defun thread-alive-p (thread)
++  (miser-thread:thread-alive-p thread))
++
++(defun join-thread (thread)
++  (miser-thread:join-thread thread))
++
++(mark-supported)
+diff --git a/apiv2/api-semaphores.lisp b/apiv2/api-semaphores.lisp
+index e9a8d16..0e6f1bc 100644
+--- a/apiv2/api-semaphores.lisp
++++ b/apiv2/api-semaphores.lisp
+@@ -3,14 +3,14 @@
+ 
+ (in-package :bordeaux-threads-2)
+ 
+-#-(or abcl allegro ccl ecl lispworks mezzano sbcl)
++#-(or abcl allegro ccl ecl lispworks mezzano miser sbcl)
+ (defstruct (%semaphore
+             (:constructor %make-semaphore (name counter)))
+   name counter
+   (lock               (make-lock))
+   (condition-variable (%make-condition-variable nil)))
+ 
+-#-(or abcl allegro ccl ecl lispworks mezzano sbcl)
++#-(or abcl allegro ccl ecl lispworks mezzano miser sbcl)
+ (deftype semaphore () '%semaphore)
+ 
+ (defun make-semaphore (&key name (count 0))
+@@ -18,7 +18,7 @@
+   (check-type name (or null string))
+   (%make-semaphore name count))
+ 
+-#-(or abcl allegro ccl ecl lispworks mezzano sbcl)
++#-(or abcl allegro ccl ecl lispworks mezzano miser sbcl)
+ (defun %signal-semaphore (semaphore count)
+   (with-lock-held ((%semaphore-lock semaphore))
+     (incf (%semaphore-counter semaphore) count)
+@@ -31,7 +31,7 @@ semaphore, then COUNT of them are woken up."
+   (%signal-semaphore semaphore count)
+   t)
+ 
+-#-(or abcl allegro ccl ecl lispworks mezzano sbcl)
++#-(or abcl allegro ccl ecl lispworks mezzano miser sbcl)
+ (defun %wait-on-semaphore (semaphore timeout)
+   (with-lock-held ((%semaphore-lock semaphore))
+     (if (plusp (%semaphore-counter semaphore))
+diff --git a/apiv2/atomics.lisp b/apiv2/atomics.lisp
+index 0328b17..97f554e 100644
+--- a/apiv2/atomics.lisp
++++ b/apiv2/atomics.lisp
+@@ -22,10 +22,24 @@
+              (eql ,tmp (mp:compare-and-swap ,place ,tmp ,new))))
+   #+genera `(sys:store-conditional (scl:locf ,place) ,old ,new)
+   #+lispworks `(system:compare-and-swap ,place ,old ,new)
++  #+miser (with-gensyms (tmp-old tmp-new cur)
++            `(let ((,tmp-old ,old)
++                   (,tmp-new ,new))
++               (cond ((and (typep ,tmp-old 'fixnum) (typep ,tmp-new 'fixnum))
++                      (eq ,tmp-old
++                          (miser-thread:compare-and-swap ,place ,tmp-old ,tmp-new)))
++                     (t
++                      (loop
++                        (let ((,cur ,place))
++                          (unless (= ,cur ,tmp-old)
++                            (return nil))
++                          (when (eq (miser-thread:compare-and-swap ,place ,cur ,tmp-new)
++                                    ,cur)
++                            (return t))))))))
+   #+sbcl (with-gensyms (tmp)
+            `(let ((,tmp ,old))
+               (eql ,tmp (sb-ext:compare-and-swap ,place ,old ,new))))
+-  #-(or allegro ccl clasp cmu ecl genera lispworks sbcl)
++  #-(or allegro ccl clasp cmu ecl genera lispworks miser sbcl)
+   (signal-not-implemented 'atomic-cas))
+ 
+ (defmacro atomic-decf (place &optional (delta 1))
+@@ -37,8 +51,17 @@
+   #+ecl `(- (mp:atomic-decf ,place ,delta) ,delta)
+   #+genera `(process:atomic-decf ,place ,delta)
+   #+lispworks `(system:atomic-decf ,place ,delta)
++  #+miser (with-gensyms (tmp-delta old diff new)
++            `(let ((,tmp-delta ,delta))
++               (loop
++                 (let* ((,old ,place)
++                        (,diff (- ,old ,tmp-delta))
++                        (,new (cond ((and (typep ,diff 'fixnum) (>= ,diff 0)) ,diff)
++                                    (t (logand ,diff #xFFFFFFFFFFFFFFFF)))))
++                   (when (eq (miser-thread:compare-and-swap ,place ,old ,new) ,old)
++                     (return ,new))))))
+   #+sbcl `(- (sb-ext:atomic-decf ,place ,delta) ,delta)
+-  #-(or allegro ccl clasp cmu ecl genera lispworks sbcl)
++  #-(or allegro ccl clasp cmu ecl genera lispworks miser sbcl)
+   (signal-not-implemented 'atomic-decf))
+ 
+ (defmacro atomic-incf (place &optional (delta 1))
+@@ -50,8 +73,17 @@
+   #+ecl `(+ (mp:atomic-incf ,place ,delta) ,delta)
+   #+genera `(process:atomic-incf ,place ,delta)
+   #+lispworks `(system:atomic-incf ,place ,delta)
++  #+miser (with-gensyms (tmp-delta old sum new)
++            `(let ((,tmp-delta ,delta))
++               (loop
++                 (let* ((,old ,place)
++                        (,sum (+ ,old ,tmp-delta))
++                        (,new (cond ((and (typep ,sum 'fixnum) (>= ,sum 0)) ,sum)
++                                    (t (logand ,sum #xFFFFFFFFFFFFFFFF)))))
++                   (when (eq (miser-thread:compare-and-swap ,place ,old ,new) ,old)
++                     (return ,new))))))
+   #+sbcl `(+ (sb-ext:atomic-incf ,place ,delta) ,delta)
+-  #-(or allegro ccl clasp cmu ecl genera lispworks sbcl)
++  #-(or allegro ccl clasp cmu ecl genera lispworks miser sbcl)
+   (signal-not-implemented 'atomic-incf))
+ 
+ (deftype %atomic-integer-value ()
+@@ -65,7 +97,7 @@
+ increment, decrement and swap.
+ The counter is a machine word: 32/64 bits depending on CPU."
+ 
+-  #+(or allegro ccl clasp ecl genera lispworks)
++  #+(or allegro ccl clasp ecl genera lispworks miser)
+   (cell (make-array 1 :element-type t))
+   #+(or amilisp clisp cmu sbcl)
+   (cell 0 :type %atomic-integer-value)
+@@ -76,16 +108,16 @@ The counter is a machine word: 32/64 bits depending on CPU."
+   (print-unreadable-object (aint stream :type t :identity t)
+     (format stream "~S" (atomic-integer-value aint))))
+ 
+-#-(or allegro ccl clasp cmu amilisp clisp ecl genera lispworks sbcl)
++#-(or allegro ccl clasp cmu amilisp clisp ecl genera lispworks miser sbcl)
+ (mark-not-implemented 'make-atomic-integer)
+ (defun make-atomic-integer (&key (value 0))
+   "Create an `ATOMIC-INTEGER` with initial value `VALUE`"
+   (check-type value %atomic-integer-value)
+-  #+(or allegro ccl clasp amilisp clisp cmu ecl genera lispworks sbcl)
++  #+(or allegro ccl clasp amilisp clisp cmu ecl genera lispworks miser sbcl)
+   (let ((aint (%make-atomic-integer)))
+     (setf (atomic-integer-value aint) value)
+     aint)
+-  #-(or allegro ccl clasp amilisp clisp cmu ecl genera lispworks sbcl)
++  #-(or allegro ccl clasp amilisp clisp cmu ecl genera lispworks miser sbcl)
+   (signal-not-implemented 'make-atomic-integer))
+ 
+ (defun atomic-integer-compare-and-swap (atomic-integer old new)
+diff --git a/apiv2/bordeaux-threads.lisp b/apiv2/bordeaux-threads.lisp
+index 994f1fc..3f219bd 100644
+--- a/apiv2/bordeaux-threads.lisp
++++ b/apiv2/bordeaux-threads.lisp
+@@ -80,7 +80,7 @@
+       '(:and)
+       '(:or)))
+ 
+-#-sbcl
++#-(or miser sbcl)
+ (define-condition timeout (serious-condition)
+   ((length :initform nil
+              :initarg :length
+diff --git a/apiv2/impl-miser.lisp b/apiv2/impl-miser.lisp
+new file mode 100644
+index 0000000..30718a6
+--- /dev/null
++++ b/apiv2/impl-miser.lisp
+@@ -0,0 +1,193 @@
++;;;; -*- indent-tabs-mode: nil -*-
++
++(in-package :bordeaux-threads-2)
++
++;; Load MISER-THREAD at compile and load time so standalone compiled bundles
++;; work even without evaluating bordeaux-threads.asd.
++(eval-when (:compile-toplevel :load-toplevel :execute)
++  (require "miser-thread"))
++
++;;;
++;;; Threads
++;;;
++
++(deftype native-thread ()
++  'miser-thread:thread)
++
++(defun %make-thread (function name)
++  (miser-thread:make-thread function :name name))
++
++(defun %current-thread ()
++  miser-thread:*current-thread*)
++
++(defun %thread-name (thread)
++  (let ((name (miser-thread:thread-name thread)))
++    (cond ((stringp name) name)
++          (name (princ-to-string name))
++          (t "Anonymous thread"))))
++
++(defun %join-thread (thread)
++  (miser-thread:join-thread thread :default nil))
++
++(defun %thread-yield ()
++  (miser-thread:thread-yield))
++
++;;;
++;;; Introspection/debugging
++;;;
++
++(defun %all-threads ()
++  (miser-thread:list-all-threads))
++
++(defun %interrupt-thread (thread function)
++  (miser-thread:interrupt-thread thread function))
++
++(defun %destroy-thread (thread)
++  (handler-case (miser-thread:terminate-thread thread)
++    (miser-thread:interrupt-thread-error ()
++      (bt-error "Cannot destroy thread because it already exited: ~S."
++                thread))))
++
++(defun %thread-alive-p (thread)
++  (miser-thread:thread-alive-p thread))
++
++
++;;;
++;;; Non-recursive locks
++;;;
++
++(deftype native-lock ()
++  'miser-thread:mutex)
++
++(defun %make-lock (name)
++  (miser-thread:make-mutex :name name))
++
++(defun %acquire-lock (lock waitp timeout)
++  (check-type lock miser-thread:mutex)
++  (miser-thread:without-interrupts
++    (miser-thread:allow-with-interrupts
++      (miser-thread:grab-mutex lock :waitp waitp :timeout timeout))))
++
++(defun %release-lock (lock)
++  (check-type lock miser-thread:mutex)
++  (miser-thread:without-interrupts
++    (miser-thread:release-mutex lock :if-not-owner ':error)))
++
++(defun %call-with-lock (function lock timeout)
++  (check-type lock miser-thread:mutex)
++  (check-type timeout (or null (real 0)))
++  (miser-thread:with-mutex (lock :timeout timeout)
++    (funcall function)))
++
++(defmacro %with-lock ((place timeout) &body body)
++  `(%call-with-lock (lambda () ,@body) ,place ,timeout))
++
++;;;
++;;; Recursive locks
++;;;
++
++(defstruct (%recursive-lock
++            (:constructor %make-recursive-lock-internal (mutex))
++            (:copier nil))
++  (mutex nil :read-only t)
++  (depth 0 :type fixnum))
++
++(deftype native-recursive-lock ()
++  '%recursive-lock)
++
++(defun %make-recursive-lock (name)
++  (%make-recursive-lock-internal (miser-thread:make-mutex :name name)))
++
++(defun %grab-recursive-lock (lock waitp timeout)
++  (let ((mutex (%recursive-lock-mutex lock)))
++    (cond ((miser-thread:holding-mutex-p mutex)
++           (incf (%recursive-lock-depth lock))
++           t)
++          ((miser-thread:grab-mutex mutex :waitp waitp :timeout timeout)
++           (setf (%recursive-lock-depth lock) 1)
++           t)
++          (t nil))))
++
++(defun %acquire-recursive-lock (lock waitp timeout)
++  (check-type lock %recursive-lock)
++  (miser-thread:without-interrupts
++    (miser-thread:allow-with-interrupts
++      (%grab-recursive-lock lock waitp timeout))))
++
++(defun %release-recursive-lock (lock)
++  (check-type lock %recursive-lock)
++  (let ((mutex (%recursive-lock-mutex lock)))
++    (miser-thread:without-interrupts
++      (unless (miser-thread:holding-mutex-p mutex)
++        (miser-thread:release-mutex mutex :if-not-owner ':error))
++      (when (zerop (decf (%recursive-lock-depth lock)))
++        (miser-thread:release-mutex mutex :if-not-owner ':error)))))
++
++(defun %call-with-recursive-lock (function lock timeout)
++  (check-type lock %recursive-lock)
++  (check-type timeout (or null (real 0)))
++  (let ((taken nil))
++    (miser-thread:without-interrupts
++      (unwind-protect
++           (when (setq taken (miser-thread:allow-with-interrupts
++                               (%grab-recursive-lock lock t timeout)))
++             (miser-thread:with-local-interrupts (funcall function)))
++        (when taken
++          (%release-recursive-lock lock))))))
++
++(defmacro %with-recursive-lock ((place timeout) &body body)
++  `(%call-with-recursive-lock (lambda () ,@body) ,place ,timeout))
++
++
++;;;
++;;; Semaphores
++;;;
++
++(deftype semaphore ()
++  'miser-thread:semaphore)
++
++(defun %make-semaphore (name count)
++  (miser-thread:make-semaphore :name name :count count))
++
++(defun %signal-semaphore (semaphore count)
++  (miser-thread:signal-semaphore semaphore count))
++
++(defun %wait-on-semaphore (semaphore timeout)
++  (check-type timeout (or null (real 0)))
++  (cond ((and timeout (zerop timeout))
++         (and (miser-thread:try-semaphore semaphore) t))
++        (t (and (miser-thread:wait-on-semaphore semaphore :timeout timeout) t))))
++
++
++;;;
++;;; Condition variables
++;;;
++
++(deftype condition-variable ()
++  'miser-thread:waitqueue)
++
++(defun %make-condition-variable (name)
++  (miser-thread:make-waitqueue :name name))
++
++(defun %condition-wait (cv lock timeout)
++  (check-type lock miser-thread:mutex)
++  (let ((success (miser-thread:condition-wait cv lock :timeout timeout)))
++    (unless success
++      (miser-thread:without-interrupts
++        (miser-thread:grab-mutex lock :waitp t)))
++    success))
++
++(defun %condition-notify (cv)
++  (miser-thread:condition-notify cv))
++
++(defun %condition-broadcast (cv)
++  (miser-thread:condition-broadcast cv))
++
++
++;;;
++;;; Timeouts
++;;;
++
++(defmacro with-timeout ((timeout) &body body)
++  `(miser-thread:with-timeout ,timeout
++     ,@body))
+diff --git a/apiv2/pkgdcl.lisp b/apiv2/pkgdcl.lisp
+index 730f6ff..ce2ca25 100644
+--- a/apiv2/pkgdcl.lisp
++++ b/apiv2/pkgdcl.lisp
+@@ -6,6 +6,8 @@
+   (:use :common-lisp :alexandria :global-vars)
+   #+abcl
+   (:import-from :java #:jnew #:jcall #:jclass #:jmethod)
++  #+miser
++  (:import-from :miser-thread #:timeout)
+   #+sbcl
+   (:import-from :sb-ext #:timeout)
+ 
+diff --git a/apiv2/timeout-interrupt.lisp b/apiv2/timeout-interrupt.lisp
+index 1c5f95f..b7c1e84 100644
+--- a/apiv2/timeout-interrupt.lisp
++++ b/apiv2/timeout-interrupt.lisp
+@@ -3,11 +3,11 @@
+ 
+ (in-package :bordeaux-threads-2)
+ 
+-#-(or allegro clisp cmu genera sbcl)
++#-(or allegro clisp cmu genera miser sbcl)
+ (define-condition interrupt ()
+   ((tag :initarg :tag :reader interrupt-tag)))
+ 
+-#-(or allegro clisp cmu genera sbcl)
++#-(or allegro clisp cmu genera miser sbcl)
+ (defmacro with-timeout ((timeout) &body body)
+   "Execute `BODY' and signal a condition of type TIMEOUT if the execution of
+ BODY does not complete within `TIMEOUT' seconds. On implementations which do not
+diff --git a/bordeaux-threads.asd b/bordeaux-threads.asd
+index 38ea1dd..42123f7 100644
+--- a/bordeaux-threads.asd
++++ b/bordeaux-threads.asd
+@@ -16,6 +16,7 @@
+         (and ecl threads)
+         genera
+         mezzano
++        miser
+         mkcl
+         lispworks
+         (and digitool ccl-5.1)
+@@ -26,6 +27,10 @@
+ #-thread-support
+ (error "This implementation is unsupported.")
+ 
++#+miser
++(eval-when (:compile-toplevel :load-toplevel :execute)
++  (require "miser-thread"))
++
+ (defsystem :bordeaux-threads
+   :author "Stelian Ionescu <sionescu@cddr.org>"
+   :licence "MIT"
+@@ -53,6 +58,7 @@
+                          (:file "impl-ecl" :if-feature :ecl)
+                          (:file "impl-genera" :if-feature :genera)
+                          (:file "impl-mezzano" :if-feature :mezzano)
++                         (:file "impl-miser" :if-feature :miser)
+                          (:file "impl-mkcl" :if-feature :mkcl)
+                          (:file "impl-lispworks" :if-feature :lispworks)
+                          (:file "impl-mcl" :if-feature :digitool)
+@@ -81,6 +87,7 @@
+                          (:file "impl-ecl" :if-feature :ecl)
+                          (:file "impl-genera" :if-feature :genera)
+                          (:file "impl-mezzano" :if-feature :mezzano)
++                         (:file "impl-miser" :if-feature :miser)
+                          (:file "impl-mkcl" :if-feature :mkcl)
+                          (:file "impl-lispworks" :if-feature :lispworks)
+                          (:file "impl-mcl" :if-feature :digitool)
+diff --git a/test/tests-v1.lisp b/test/tests-v1.lisp
+index 6cc1bac..fcf027c 100644
+--- a/test/tests-v1.lisp
++++ b/test/tests-v1.lisp
+@@ -208,7 +208,7 @@ Distributed under the MIT license (see LICENSE file)
+     (print "Note:  In the case of any failures, assume there are outstanding waiting threads")
+     (values)))
+ 
+-#+(or abcl allegro clisp clozure ecl genera lispworks6 mezzano sbcl scl)
++#+(or abcl allegro clisp clozure ecl genera lispworks6 mezzano miser sbcl scl)
+ (test condition-wait-timeout
+   (let ((lock (make-lock))
+         (cvar (make-condition-variable))
+diff --git a/test/tests-v2.lisp b/test/tests-v2.lisp
+index 0c24e40..b92cbc8 100644
+--- a/test/tests-v2.lisp
++++ b/test/tests-v2.lisp
+@@ -492,19 +492,19 @@ are threads waiting."
+ ;;; Atomics
+ ;;;
+ 
+-#+(or abcl allegro ccl clisp cmu ecl lispworks sbcl)
++#+(or abcl allegro ccl clisp cmu ecl lispworks miser sbcl)
+ (test atomic-integer-incf-decf.return-value
+   (let ((aint (make-atomic-integer :value 0)))
+     (is (= 5 (atomic-integer-incf aint 5)))
+     (is (= 4 (atomic-integer-decf aint 1)))))
+ 
+-#+(or abcl allegro ccl clisp cmu ecl lispworks sbcl)
++#+(or abcl allegro ccl clisp cmu ecl lispworks miser sbcl)
+ (test atomic-integer-compare-and-swap.return-value
+   (let ((aint (make-atomic-integer :value 4)))
+     (is (null (atomic-integer-compare-and-swap aint 0 100)))
+     (is (eql t (atomic-integer-compare-and-swap aint 4 7)))))
+ 
+-#+(or abcl allegro ccl clisp cmu ecl lispworks sbcl)
++#+(or abcl allegro ccl clisp cmu ecl lispworks miser sbcl)
+ (test atomic-integer.concurrency
+   (let* ((aint (make-atomic-integer :value 1000000))
+          (thread-inc

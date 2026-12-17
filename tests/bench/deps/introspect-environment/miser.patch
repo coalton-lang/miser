@@ -1,0 +1,39 @@
+diff --git a/default.lisp b/default.lisp
+index 9d5fd86..13f15ed 100644
+--- a/default.lisp
++++ b/default.lisp
+@@ -54,7 +54,7 @@
+ ;; NOTE: Also the second return value is pretty unreliable
+ ;; for these.
+ 
+-#+(or abcl allegro clisp ecl lispworks)
++#+(or abcl allegro clisp ecl lispworks miser)
+ (progn
+ #+(or abcl ecl)
+ (defun expand-deftype-1 (type)
+@@ -81,7 +81,9 @@
+   #+clisp
+   (ext:type-expand type t)
+   #+lispworks
+-  (type::expand-user-type-1 type))
++  (type::expand-user-type-1 type)
++  #+miser
++  (miser-internal/types/deftype:type-expand-1 type env))
+ 
+ (defun typexpand (type &optional env)
+   (declare (type (or symbol cons class) type)
+@@ -97,10 +99,12 @@
+   #+ecl
+   (si::expand-deftype type)
+   #+lispworks
+-  (type::expand-user-type type))
++  (type::expand-user-type type)
++  #+miser
++  (miser-internal/types/deftype:type-expand type env))
+ )
+ 
+-#-(or abcl allegro clisp ecl lispworks)
++#-(or abcl allegro clisp ecl lispworks miser)
+ (progn
+ (defun typexpand (type &optional env)
+   "This implementation is not supported; no types are expanded."

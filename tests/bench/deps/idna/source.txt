@@ -1,0 +1,2 @@
+https://github.com/antifuchs/idna.git a9ca49fb9a9c75dc27e431c052d5ef0dde44586e
+split-sequence

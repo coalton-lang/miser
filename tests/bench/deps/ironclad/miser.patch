@@ -1,0 +1,232 @@
+diff --git a/ironclad.asd b/ironclad.asd
+index e048991..f372427 100644
+--- a/ironclad.asd
++++ b/ironclad.asd
+@@ -5,6 +5,10 @@
+ 
+ (cl:in-package #:ironclad-system)
+ 
++#+miser
++(eval-when (:compile-toplevel :load-toplevel :execute)
++  (require "miser-gray"))
++
+ (defclass ironclad-source-file (cl-source-file) ())
+ 
+ (defclass ironclad-system (system)
+@@ -84,7 +88,7 @@
+                               :components ((:file "prng")
+                                            (:file "os-prng")))
+                              (:file "math")
+-                             #+(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++                             #+(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+                              (:file "octet-stream")
+                              (:module "aead"
+                               :serial t
+diff --git a/src/octet-stream.lisp b/src/octet-stream.lisp
+index b0f2c07..65ff060 100644
+--- a/src/octet-stream.lisp
++++ b/src/octet-stream.lisp
+@@ -23,6 +23,10 @@
+ (eval-when (:compile-toplevel :load-toplevel :execute)
+   (gray::redefine-cl-functions))
+ 
++#+miser
++(eval-when (:compile-toplevel :load-toplevel :execute)
++  (require "miser-gray"))
++
+ (eval-when (:compile-toplevel :load-toplevel :execute)
+ (defvar *binary-input-stream-class*
+   (quote
+@@ -33,7 +37,8 @@
+    #+allegro excl:fundamental-binary-input-stream
+    #+abcl gray-streams:fundamental-binary-input-stream
+    #+(or ecl clisp) gray:fundamental-binary-input-stream
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:fundamental-binary-input-stream
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ (defvar *binary-output-stream-class*
+@@ -45,7 +50,8 @@
+    #+allegro excl:fundamental-binary-output-stream
+    #+abcl gray-streams:fundamental-binary-output-stream
+    #+(or ecl clisp) gray:fundamental-binary-output-stream
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:fundamental-binary-output-stream
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ ;;; FIXME: how to do CMUCL support for this?
+@@ -58,7 +64,8 @@
+    #+allegro cl:stream-element-type
+    #+abcl cl:stream-element-type
+    #+(or ecl clisp) cl:stream-element-type
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser cl:stream-element-type
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ (defvar *stream-read-byte-function*
+@@ -70,7 +77,8 @@
+    #+allegro excl:stream-read-byte
+    #+abcl gray-streams:stream-read-byte
+    #+(or ecl clisp) gray:stream-read-byte
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:stream-read-byte
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ (defvar *stream-write-byte-function*
+@@ -82,7 +90,8 @@
+    #+allegro excl:stream-write-byte
+    #+abcl gray-streams:stream-write-byte
+    #+(or ecl clisp) gray:stream-write-byte
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:stream-write-byte
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ (defvar *stream-read-sequence-function*
+@@ -94,7 +103,8 @@
+    #+allegro excl:stream-read-sequence
+    #+abcl gray-streams:stream-read-sequence
+    #+(or ecl clisp) gray:stream-read-sequence
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:stream-read-sequence
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ (defvar *stream-write-sequence-function*
+@@ -106,7 +116,8 @@
+    #+allegro excl:stream-write-sequence
+    #+abcl gray-streams:stream-write-sequence
+    #+(or ecl clisp) gray:stream-write-sequence
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:stream-write-sequence
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ (defvar *stream-finish-output-function*
+@@ -118,7 +129,8 @@
+    #+allegro excl:stream-finish-output
+    #+abcl gray-streams:stream-finish-output
+    #+(or ecl clisp) gray:stream-finish-output
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:stream-finish-output
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ (defvar *stream-force-output-function*
+@@ -130,7 +142,8 @@
+    #+allegro excl:stream-force-output
+    #+abcl gray-streams:stream-force-output
+    #+(or ecl clisp) gray:stream-force-output
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:stream-force-output
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ 
+ (defvar *stream-clear-output-function*
+@@ -142,7 +155,8 @@
+    #+allegro excl:stream-clear-output
+    #+abcl gray-streams:stream-clear-output
+    #+(or ecl clisp) gray:stream-clear-output
+-   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp)
++   #+miser miser-gray:stream-clear-output
++   #-(or lispworks sbcl openmcl cmu allegro abcl ecl clisp miser)
+    (error 'ironclad-error :format-control "octet streams not supported in this implementation")))
+ )
+ 
+@@ -215,6 +229,14 @@
+         (call-next-method))))
+   #+clisp
+   `(defmethod gray:stream-read-sequence ((stream ,specializer) seq &key (start 0) end)
++     (typecase seq
++       (,type
++        (let ((end (or end (length seq))))
++          ,@body))
++       (t
++        (call-next-method))))
++  #+miser
++  `(defmethod miser-gray:stream-read-sequence ((stream ,specializer) seq &optional (start 0) end)
+      (typecase seq
+        (,type
+         (let ((end (or end (length seq))))
+@@ -287,6 +309,14 @@
+         (call-next-method))))
+   #+clisp
+   `(defmethod gray:stream-write-sequence ((stream ,specializer) seq &key (start 0) end)
++     (typecase seq
++       (,type
++        (let ((end (or end (length seq))))
++          ,@body))
++       (t
++        (call-next-method))))
++  #+miser
++  `(defmethod miser-gray:stream-write-sequence ((stream ,specializer) seq &optional (start 0) end)
+      (typecase seq
+        (,type
+         (let ((end (or end (length seq))))
+diff --git a/src/prng/os-prng.lisp b/src/prng/os-prng.lisp
+index df80d3d..4786364 100644
+--- a/src/prng/os-prng.lisp
++++ b/src/prng/os-prng.lisp
+@@ -3,16 +3,19 @@
+ 
+ (in-package :crypto)
+ 
+-#+unix
++#+(and unix (not miser))
+ (defparameter *os-prng-stream* nil)
+-#+unix
++#+(and unix (not miser))
+ (defparameter *os-prng-stream-lock* (bt2:make-lock))
+ 
+ (defclass os-prng ()
+   ())
+ 
+ (defmethod prng-random-data (num-bytes (prng os-prng))
+-  #+unix
++  #+miser
++  (miser-sys:os-random-bytes num-bytes)
++
++  #+(and unix (not miser))
+   (let* ((seq (make-array num-bytes :element-type '(unsigned-byte 8)))
+          (n (bt2:with-lock-held (*os-prng-stream-lock*)
+               (unless (and *os-prng-stream* (open-stream-p *os-prng-stream*))
+@@ -53,7 +56,8 @@
+       (error 'ironclad-error :format-control "RtlGenRandom failed"))
+     (copy-seq buff))
+ 
+-  #-(or unix
++  #-(or miser
++        unix
+         (and win32 sbcl)
+         (and os-windows ccl)
+         (and os-windows allegro)
+diff --git a/src/prng/prng.lisp b/src/prng/prng.lisp
+index dbb4cf7..61d1c1c 100644
+--- a/src/prng/prng.lisp
++++ b/src/prng/prng.lisp
+@@ -63,7 +63,11 @@ replacement for COMMON-LISP:RANDOM."
+ #+(and mswindows lispworks)(fli:define-foreign-function (rtl-gen-random "SystemFunction036") ((buff :pointer) (num-bytes (:unsigned :long))) :result-type :boolean)
+ 
+ (defun os-random-seed (source num-bytes)
+-  #+unix(let ((path (cond
++  #+miser (progn
++            (unless (member source '(:random :urandom))
++              (error 'ironclad-error :format-control "Source must be either :random or :urandom"))
++            (miser-sys:os-random-bytes num-bytes))
++  #+(and unix (not miser))(let ((path (cond
+                       ((eq source :random) #P"/dev/random")
+                       ((eq source :urandom) #P"/dev/urandom")
+                       (t (error 'ironclad-error :format-control "Source must be either :random or :urandom"))))
+@@ -87,7 +91,7 @@ replacement for COMMON-LISP:RANDOM."
+   #+(and mswindows lispworks)(let ((buff (sys:in-static-area (make-array num-bytes :element-type '(unsigned-byte 8)))))
+                                 (unless (fli:with-dynamic-lisp-array-pointer (buff buff) (rtl-gen-random buff num-bytes)) (error 'ironclad-error :format-control "RtlGenRandom failed"))
+                                 (copy-seq buff))
+-  #-(or unix (and win32 sbcl) (and os-windows ccl) (and os-windows allegro) (and mswindows lispworks))(error 'ironclad-error :format-control "OS-RANDOM-SEED is not supported on your platform."))
++  #-(or miser unix (and win32 sbcl) (and os-windows ccl) (and os-windows allegro) (and mswindows lispworks))(error 'ironclad-error :format-control "OS-RANDOM-SEED is not supported on your platform."))
+ 
+ (defun read-seed (path &optional (prng *prng*))
+   "Reseed PRNG from PATH.  If PATH doesn't

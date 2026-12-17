@@ -1,0 +1,1 @@
+https://gitlab.common-lisp.net/cl-utilities/cl-utilities.git dce2d2f6387091ea90357a130fa6d13a6776884b

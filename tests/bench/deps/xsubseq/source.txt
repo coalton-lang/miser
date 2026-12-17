@@ -1,0 +1,1 @@
+https://github.com/fukamachi/xsubseq.git 5ce430b3da5cda3a73b9cf5cee4df2843034422b

@@ -1,0 +1,13 @@
+diff --git a/fast-io.asd b/fast-io.asd
+index 36da193..c526ff2 100644
+--- a/fast-io.asd
++++ b/fast-io.asd
+@@ -1,7 +1,7 @@
+ (eval-when (:compile-toplevel :load-toplevel :execute)
+   (pushnew :fast-io *features*))
+ 
+-#+(or sbcl ccl cmucl ecl lispworks allegro)
++#+(or sbcl ccl cmucl ecl lispworks allegro miser)
+ (eval-when (:compile-toplevel :load-toplevel :execute)
+   (pushnew :fast-io-sv *features*))
+ 

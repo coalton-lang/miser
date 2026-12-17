@@ -1,0 +1,2 @@
+https://github.com/guicho271828/lisp-namespace.git 699fccb6727027343bb5fca69162a3113996edfc
+alexandria

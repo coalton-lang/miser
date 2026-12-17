@@ -1,0 +1,1 @@
+https://github.com/ruricolist/trivial-file-size.git 60fd1bf8c573c733a775580cb96abdaaa7413ba8

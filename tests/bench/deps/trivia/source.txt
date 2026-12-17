@@ -1,0 +1,2 @@
+https://github.com/guicho271828/trivia.git 4383dd894f7c9861673aad78d8f09e5587bc9616
+alexandria closer-mop iterate lisp-namespace trivial-cltl2 type-i

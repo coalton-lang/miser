@@ -1,0 +1,1 @@
+https://github.com/lmj/global-vars.git c749f32c9b606a1457daa47d59630708ac0c266e

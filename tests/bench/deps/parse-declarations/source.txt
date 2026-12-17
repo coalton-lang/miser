@@ -1,0 +1,1 @@
+https://gitlab.common-lisp.net/parse-declarations/parse-declarations.git 549aebbfb9403a7fe948654126b9c814f443f4f2

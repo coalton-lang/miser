@@ -1,0 +1,132 @@
+diff --git a/src/impl-miser.lisp b/src/impl-miser.lisp
+new file mode 100644
+index 0000000..8a9ca36
+--- /dev/null
++++ b/src/impl-miser.lisp
+@@ -0,0 +1,105 @@
++;;;; -*- Mode: Lisp; indent-tabs-mode: nil -*-
++;;;
++;;; --- Miser implementation
++;;;
++
++(in-package :static-vectors)
++
++;; Load MISER-FFI at compile and load time so standalone compiled bundles
++;; work even without evaluating cffi.asd.
++(eval-when (:compile-toplevel :load-toplevel :execute)
++  (require "miser-ffi"))
++
++(defvar *static-vectors* (make-hash-table :test 'eq :synchronized t)
++  "Pinned static vectors kept alive until FREE-STATIC-VECTOR releases them.")
++
++(defun fill-foreign-memory (pointer length value)
++  "Fill LENGTH octets in foreign memory area POINTER with VALUE."
++  (check-type length (integer 0 *))
++  (let* ((byte (logand value #xFF))
++         (word (* byte #x0101010101010101))
++         (words (ash length -3))
++         (offset 0))
++    (dotimes (i words)
++      (setf (miser-ffi:foreign-ref pointer ':uint64 offset) word)
++      (incf offset 8))
++    (loop :while (< offset length)
++          :do (setf (miser-ffi:foreign-ref pointer ':uint8 offset) byte)
++              (incf offset)))
++  pointer)
++
++(defun replace-foreign-memory (dst-ptr src-ptr length)
++  "Copy LENGTH octets from foreign memory area SRC-PTR to DST-PTR."
++  (check-type length (integer 0 *))
++  (let ((dst-addr (miser-ffi:foreign-pointer-address dst-ptr))
++        (src-addr (miser-ffi:foreign-pointer-address src-ptr)))
++    (cond ((or (zerop length) (= dst-addr src-addr))
++           dst-ptr)
++          ((and (> dst-addr src-addr) (< dst-addr (+ src-addr length)))
++           ;; Overlapping backward copy.
++           (let ((offset length))
++             (loop :while (>= offset 8)
++                   :do (decf offset 8)
++                       (setf (miser-ffi:foreign-ref dst-ptr ':uint64 offset)
++                             (miser-ffi:foreign-ref src-ptr ':uint64 offset)))
++             (loop :while (> offset 0)
++                   :do (decf offset)
++                       (setf (miser-ffi:foreign-ref dst-ptr ':uint8 offset)
++                             (miser-ffi:foreign-ref src-ptr ':uint8 offset)))))
++          (t
++           ;; Non-overlapping or forward copy.
++           (let ((words (ash length -3))
++                 (offset 0))
++             (dotimes (i words)
++               (setf (miser-ffi:foreign-ref dst-ptr ':uint64 offset)
++                     (miser-ffi:foreign-ref src-ptr ':uint64 offset))
++               (incf offset 8))
++             (loop :while (< offset length)
++                   :do (setf (miser-ffi:foreign-ref dst-ptr ':uint8 offset)
++                             (miser-ffi:foreign-ref src-ptr ':uint8 offset))
++                       (incf offset))))))
++  dst-ptr)
++
++(defun %allocate-static-vector (length element-type)
++  (let ((upgraded (upgraded-array-element-type element-type)))
++    (when (member upgraded '(nil t))
++      (error "~S is not a specializable array element type." element-type))
++    (let ((vector (make-array length :element-type upgraded)))
++      ;; Pin immediately and keep a reference until FREE-STATIC-VECTOR.
++      (miser-ffi:with-vector-data-pointer (ptr vector)
++        (declare (ignore ptr))
++        (setf (gethash vector *static-vectors*) t))
++      vector)))
++
++(declaim (inline static-vector-pointer))
++(defun static-vector-pointer (vector &key (offset 0))
++  "Return a foreign pointer to the beginning of VECTOR + OFFSET octets.
++VECTOR must be a vector created by MAKE-STATIC-VECTOR."
++  (check-type offset unsigned-byte)
++  (miser-ffi:with-vector-data-pointer (ptr vector)
++    (cond ((zerop offset) ptr)
++          (t (miser-ffi:inc-pointer ptr offset)))))
++
++(declaim (inline free-static-vector))
++(defun free-static-vector (vector)
++  "Free VECTOR, which must be a vector created by MAKE-STATIC-VECTOR."
++  (remhash vector *static-vectors*)
++  (values))
++
++(defmacro with-static-vector ((var length &rest args
++                               &key (element-type ''(unsigned-byte 8))
++                                 initial-contents initial-element)
++                              &body body &environment env)
++  "Bind PTR-VAR to a static vector of length LENGTH and execute BODY
++within its dynamic extent. The vector is freed upon exit."
++  (declare (ignorable element-type initial-contents initial-element))
++  (multiple-value-bind (real-element-type length type-spec)
++      (canonicalize-args env element-type length)
++    (let ((args (copy-list args)))
++      (remf args :element-type)
++      `(let ((,var (make-static-vector ,length ,@args
++                                       :element-type ,real-element-type)))
++         (declare (type ,type-spec ,var))
++         (unwind-protect
++              (locally ,@body)
++           (when ,var (free-static-vector ,var)))))))
+diff --git a/static-vectors.asd b/static-vectors.asd
+index 7442b28..c9f0286 100644
+--- a/static-vectors.asd
++++ b/static-vectors.asd
+@@ -3,7 +3,7 @@
+ #.(unless (or #+asdf3.1 (version<= "3.1" (asdf-version)))
+     (error "You need ASDF >= 3.1 to load this system correctly."))
+ 
+-#-(or abcl allegro clasp ccl cmu ecl lispworks sbcl)
++#-(or abcl allegro clasp ccl cmu ecl lispworks miser sbcl)
+ (error "static-vectors does not support this Common Lisp implementation!")
+ 
+ (defsystem :static-vectors
+@@ -23,6 +23,7 @@
+                (:file "impl-cmucl" :if-feature :cmu)
+                (:file "impl-ecl" :if-feature :ecl)
+                (:file "impl-lispworks" :if-feature :lispworks)
++               (:file "impl-miser" :if-feature :miser)
+                (:file "impl-sbcl" :if-feature :sbcl)
+                (:file "constructor")
+                (:file "cffi-type-translator"))
