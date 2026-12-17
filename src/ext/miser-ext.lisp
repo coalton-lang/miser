@@ -57,6 +57,7 @@
    #:cancel-finalization
    #:gc
    #:get-bytes-consed
+   #:dynamic-usage
    #:define-hash-table-test
    #:hash-table-weakness
    #:hash-table-synchronized-p
@@ -65,7 +66,8 @@
    #:definition-source
    #:*module-provider-functions*
    #:*module-directories*
-   #:defglobal)
+   #:defglobal
+   #:symbol-global-value)
   (:documentation
    "Miser's general extensions: global variables (DEFGLOBAL), concatenating
 tapes, the debugger hook and switches, backtraces, the SIMPLE- condition types

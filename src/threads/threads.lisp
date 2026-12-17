@@ -6,6 +6,11 @@
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-parent #:layout-slots
                 #:slot-description-index #:slot-description-read-only #:slot-description-accessor)
+  #-miser-no-clos
+  (:import-from #:miser-internal/clos/storage #:instance-kind #:raw-slots)
+  #-miser-no-clos
+  (:import-from #:miser-internal/clos/metaobjects
+                #:current-wrapper #:wrapper-slots #:s-name #:s-allocation #:s-location)
   (:import-from #:miser-internal/kernel/hash-tables #:run-pending-finalizers #:published)
   (:import-from #:miser-sys #:exit)
   (:import-from #:miser-thread
@@ -800,6 +805,22 @@ symbol, reads, which must not be read-only."
           (error "The slot that ~S reads is read-only." accessor))
         (return (values instance (+ (slot-description-index slot) 2)))))))
 
+#-miser-no-clos
+(defun %clos-slot-word (instance slot-name)
+  "Return the storage object and word index for slot SLOT-NAME of CLOS INSTANCE."
+  (unless (instance-kind instance)
+    (error 'type-error :datum instance :expected-type 'standard-object))
+  (let* ((wrapper (current-wrapper instance))
+         (slot (find slot-name (wrapper-slots wrapper) :key #'s-name)))
+    (unless slot
+      (error "No slot named ~S in ~S." slot-name instance))
+    (let ((loc (s-location slot)))
+      (cond ((eq (s-allocation slot) ':instance)
+             (values (raw-slots instance) (+ loc 1)))
+            ((and (eq (s-allocation slot) ':class) (consp loc))
+             (values loc 0))
+            (t (error "Slot ~S of ~S does not support atomic access." slot-name instance))))))
+
 (defun %check-variable (symbol)
   (unless (symbolp symbol)
     (error 'type-error :datum symbol :expected-type 'symbol))
@@ -844,6 +865,9 @@ and word of PLACE, or NIL for (SYMBOL-VALUE form), and that form's subform."
             ((member head '(cdr rest)) (values `(%cons-word ,object 1) nil))
             ((and (eq head 'svref) (= (length more) 1))
              (values `(%svref-word ,object ,(car more)) nil))
+            #-miser-no-clos
+            ((and (eq head 'slot-value) (= (length more) 1))
+             (values `(%clos-slot-word ,object ,(car more)) nil))
             ((and (eq head 'symbol-value) (null more)) (values nil object))
             ((null more) (values `(%slot-word ',head ,object) nil))
             (t (error "~S is not a place that ~S supports." place operation)))))
