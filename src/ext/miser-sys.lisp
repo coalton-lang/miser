@@ -4,9 +4,13 @@
    #:*command-line*
    #:program-arguments
    #:getenv
+   #:environment
+   #:get-time-of-day
    #:getpid
    #:os-random-bytes
    #:fill-random-bytes
+   #:make-fd-stream
+   #:fd-stream-fd
    #:executable-pathname
    #:current-directory
    #:native-namestring

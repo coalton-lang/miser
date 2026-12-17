@@ -1229,6 +1229,16 @@ int64_t os_unix_time(void)
     return filetime_seconds(now);
 }
 
+int64_t os_unix_time_microseconds(void)
+{
+    FILETIME now;
+    uint64_t ticks;
+
+    GetSystemTimeAsFileTime(&now);
+    ticks = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    return (int64_t)(ticks / 10) - FILETIME_UNIX_SECONDS * INT64_C(1000000);
+}
+
 long os_time_zone(int64_t time, int64_t *seconds_west, int *dst)
 {
     /* A FILETIME counts 100 ns from 1601 to about the year 30000. */
@@ -2465,6 +2475,36 @@ long os_setenv(const char *name, const char *value)
     free(n);
     free(v);
     return code;
+}
+
+long os_environ(char ***list, size_t *count)
+{
+    LPWCH block = GetEnvironmentStringsW();
+    const wchar_t *p;
+    char **out = 0;
+    size_t n = 0, room = 0;
+    long code = 0;
+
+    if (!block) {
+        return fail();
+    }
+    for (p = block; *p; p += wcslen(p) + 1) {
+        if (p[0] == L'=') {
+            continue;
+        }
+        if (os_add_string(&out, &n, &room, narrow(p)) != 0) {
+            code = -(long)ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+    }
+    FreeEnvironmentStringsW(block);
+    if (code < 0) {
+        os_free_strings(out, n);
+        return code;
+    }
+    *list = out;
+    *count = n;
+    return 0;
 }
 
 long os_process_id(void)

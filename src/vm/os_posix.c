@@ -50,6 +50,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
 
 #include "layout.h"
 #include "os.h"
@@ -649,6 +652,11 @@ static int64_t clock_microseconds(clockid_t clock)
 int64_t os_unix_time(void)
 {
     return clock_microseconds(CLOCK_REALTIME) / 1000000;
+}
+
+int64_t os_unix_time_microseconds(void)
+{
+    return clock_microseconds(CLOCK_REALTIME);
 }
 
 int64_t os_real_time(void)
@@ -1588,6 +1596,38 @@ long os_setenv(const char *name, const char *value)
     code = (value ? setenv(name, value, 1) : unsetenv(name)) == 0 ? 0 : fail();
     pthread_mutex_unlock(&process_lock);
     return code;
+}
+
+long os_environ(char ***list, size_t *count)
+{
+    char **out = 0;
+    size_t n = 0, room = 0;
+    long code = 0;
+    char **env;
+
+    pthread_mutex_lock(&process_lock);
+#ifdef __APPLE__
+    env = *_NSGetEnviron();
+#else
+    {
+        extern char **environ;
+        env = environ;
+    }
+#endif
+    for (; env && *env; env++) {
+        if (os_add_string(&out, &n, &room, strdup(*env)) != 0) {
+            code = -ENOMEM;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&process_lock);
+    if (code < 0) {
+        os_free_strings(out, n);
+        return code;
+    }
+    *list = out;
+    *count = n;
+    return 0;
 }
 
 long os_process_id(void)

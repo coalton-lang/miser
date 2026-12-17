@@ -210,6 +210,20 @@ int test_os_environment(void)
     /* Setting and removing a variable, and names that cannot be set. */
     CHECK(P(MISER_PRIM_OS_SETENV, 2, S("MISER_TEST_VARIABLE"), S("a \xc3\xa9")) == FIX(0));
     CHECK(text_is(P(MISER_PRIM_OS_GETENV, 1, S("MISER_TEST_VARIABLE")), "a \xc3\xa9"));
+    v = P(MISER_PRIM_OS_ENVIRON, 0);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(v)[0]) >= 1);
+    {
+        size_t j, found = 0;
+
+        for (j = 1; j <= header_info(obj(v)[0]); j++) {
+            CHECK(is_type(obj(v)[j], MISER_WIDETAG_STRING));
+            if (text_is(obj(v)[j], "MISER_TEST_VARIABLE=a \xc3\xa9")) {
+                found = 1;
+            }
+        }
+        CHECK(found);
+    }
+    CHECK(fixnum_value(P(MISER_PRIM_OS_UNIX_TIME_MICROSECONDS, 0)) > INT64_C(1700000000000000));
     CHECK(P(MISER_PRIM_OS_SETENV, 2, S("MISER_TEST_VARIABLE"), vm.nil) == FIX(0));
     CHECK(P(MISER_PRIM_OS_GETENV, 1, S("MISER_TEST_VARIABLE")) == vm.nil);
     CHECK(P(MISER_PRIM_OS_SETENV, 2, S("MISER_TEST_VARIABLE"), vm.nil) == FIX(0));

@@ -79,9 +79,11 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_LOCAL_TIME_ZONE:
         return "f";
     case MISER_PRIM_OS_UNIVERSAL_TIME:
+    case MISER_PRIM_OS_UNIX_TIME_MICROSECONDS:
     case MISER_PRIM_OS_REAL_TIME:
     case MISER_PRIM_OS_RUN_TIME:
     case MISER_PRIM_OS_COMMAND_LINE:
+    case MISER_PRIM_OS_ENVIRON:
     case MISER_PRIM_OS_MACHINE_INFO:
     case MISER_PRIM_OS_SPAWN:
     case MISER_PRIM_OS_EXECUTABLE_PATH:
@@ -707,6 +709,9 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_OS_UNIVERSAL_TIME:
         *result = make_fixnum(os_unix_time() + UNIX_EPOCH);
         break;
+    case MISER_PRIM_OS_UNIX_TIME_MICROSECONDS:
+        *result = make_fixnum(os_unix_time_microseconds());
+        break;
     case MISER_PRIM_OS_REAL_TIME:
         *result = make_fixnum(os_real_time());
         break;
@@ -724,6 +729,15 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         *result = vm.nil;
         if (text) {
             status = string_result(th, text, result);
+        }
+        break;
+    case MISER_PRIM_OS_ENVIRON:
+        code = os_environ(&names, &count);
+        if (code < 0) {
+            *result = make_fixnum(code);
+        } else {
+            status = strings_result(th, names, count, result);
+            os_free_strings(names, count);
         }
         break;
     case MISER_PRIM_OS_COMMAND_LINE:

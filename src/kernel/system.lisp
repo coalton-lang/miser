@@ -1,14 +1,16 @@
 (defpackage #:miser-internal/kernel/system
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/streams/streams #:reset-standard-streams #:flush-standard-streams)
+  (:import-from #:miser-internal/streams/fd #:file-stream-p #:file-stream-fd)
   (:import-from #:miser-sys #:parse-native-namestring #:native-namestring)
   (:import-from #:miser-ext #:simple-file-error)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-u8-vector+)
   (:import-from #:miser-exe #:*save-hooks*)
-  (:import-from #:miser-sys #:*command-line* #:program-arguments #:getenv #:getpid
-                #:os-random-bytes #:fill-random-bytes
+  (:import-from #:miser-sys #:*command-line* #:program-arguments #:getenv #:environment
+                #:get-time-of-day #:getpid #:os-random-bytes #:fill-random-bytes
+                #:make-fd-stream #:fd-stream-fd
                 #:executable-pathname #:current-directory #:exit #:*init-hooks* #:*exit-hooks*)
   (:export
    #:*platform-features*
@@ -44,6 +46,11 @@ Local time is the system's, which it reports for each universal time."))
 (defun get-universal-time ()
   "Return the current time as a universal time: seconds since 1900 began, GMT."
   (%primitive 'os-universal-time))
+
+(defun get-time-of-day ()
+  "Return the current Unix time as two values: whole seconds since 1970 began,
+GMT, and remaining microseconds (0 to 999999)."
+  (floor (%primitive 'os-unix-time-microseconds) 1000000))
 
 (defun get-internal-real-time ()
   "Return the real time in internal time units, from an arbitrary start."
@@ -267,6 +274,38 @@ cryptographically strong random bytes from the operating system."
   (unless (and (integerp count) (<= 0 count) (< count array-dimension-limit))
     (error 'type-error :datum count :expected-type `(integer 0 (,array-dimension-limit))))
   (fill-random-bytes (%allocate-vector ':u8-vector count)))
+
+(defun environment ()
+  "Return the process environment as a list of \"NAME=VALUE\" strings."
+  (let ((entries (%primitive 'os-environ)))
+    (when (integerp entries)
+      (error "Can't read the process environment: ~A" (%primitive 'os-error-message entries)))
+    (%vector-list entries)))
+
+(defun fd-stream-fd (stream)
+  "Return the underlying OS descriptor of file STREAM, or NIL if it is closed.
+Signal TYPE-ERROR if STREAM is not a file stream."
+  (unless (file-stream-p stream)
+    (error 'type-error :datum stream :expected-type 'file-stream))
+  (file-stream-fd stream))
+
+(defun make-fd-stream (fd &key (direction ':input direction-p) input output
+                            (element-type 'character) pathname (buffering ':full)
+                            (external-format ':default) (auto-close t) duplex)
+  "Return a file stream over the descriptor FD. DIRECTION may be :INPUT, :OUTPUT,
+or :IO, or omitted in favor of INPUT and OUTPUT booleans. When AUTO-CLOSE is
+false, CLOSE does not close FD."
+  (unless (and (integerp fd) (>= fd 0))
+    (error 'type-error :datum fd :expected-type '(integer 0)))
+  (let ((effective-direction
+          (cond (direction-p direction)
+                ((and input output) ':io)
+                (output ':output)
+                (t ':input))))
+    (miser-internal/streams/fd:make-fd-stream
+     fd :direction effective-direction :element-type element-type :pathname pathname
+        :buffering buffering :external-format external-format :close-fd auto-close
+        :duplex duplex)))
 
 (defun executable-pathname ()
   "Return the pathname of the file the process runs: the miser executable, the
