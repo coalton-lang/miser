@@ -135,9 +135,11 @@ long os_current_directory(char **name);
 long os_set_current_directory(const char *path);
 long os_truename(const char *path, char **name);
 
-/* Time, in seconds since 1970, in microseconds from an arbitrary start
- * that never decreases, and in microseconds of processor time. */
+/* Time, in seconds since 1970, in microseconds since 1970, in microseconds
+ * from an arbitrary start that never decreases, and in microseconds of
+ * processor time. */
 int64_t os_unix_time(void);
+int64_t os_unix_time_microseconds(void);
 int64_t os_real_time(void);
 int64_t os_run_time(void);
 /* Find how many seconds local time was behind UTC at the time, in
@@ -258,6 +260,9 @@ long os_executable_path(char **path);
 char *os_getenv(const char *name);
 /* Set the environment variable to value, or remove it if value is 0. */
 long os_setenv(const char *name, const char *value);
+/* Set *list to a new array of *count NAME=VALUE environment strings; the
+ * caller frees them all with os_free_strings. */
+long os_environ(char ***list, size_t *count);
 /* The id of this process. */
 long os_process_id(void);
 /* Fill bytes of buf with cryptographically strong random bytes from the

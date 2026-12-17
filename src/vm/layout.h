@@ -1096,7 +1096,11 @@
 #define MISER_PRIM_SET_SYMBOL_GLOBAL 157
 /* Fill bytes START to END of the u8-vector OBJECT with cryptographically strong random bytes from the operating system, and return 0, or a negative error code. */
 #define MISER_PRIM_OS_RANDOM_BYTES 158
-#define MISER_PRIM_COUNT 159
+/* Return a simple vector of NAME=VALUE strings of the process environment, or a negative error code. */
+#define MISER_PRIM_OS_ENVIRON 159
+/* Return the current Unix time in microseconds since 1970 began, GMT. */
+#define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS 160
+#define MISER_PRIM_COUNT 161
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1256,6 +1260,8 @@
 #define MISER_PRIM_SYMBOL_GLOBAL_P_ARGS 1
 #define MISER_PRIM_SET_SYMBOL_GLOBAL_ARGS 2
 #define MISER_PRIM_OS_RANDOM_BYTES_ARGS 3
+#define MISER_PRIM_OS_ENVIRON_ARGS 0
+#define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS_ARGS 0
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1417,7 +1423,9 @@
     X(FRAME_CATCHES, "frame-catches", 0) \
     X(SYMBOL_GLOBAL_P, "symbol-global-p", 1) \
     X(SET_SYMBOL_GLOBAL, "set-symbol-global", 2) \
-    X(OS_RANDOM_BYTES, "os-random-bytes", 3)
+    X(OS_RANDOM_BYTES, "os-random-bytes", 3) \
+    X(OS_ENVIRON, "os-environ", 0) \
+    X(OS_UNIX_TIME_MICROSECONDS, "os-unix-time-microseconds", 0)
 
 /* Image roots. */
 /* The symbol NIL. */
