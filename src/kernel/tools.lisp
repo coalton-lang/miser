@@ -7,7 +7,7 @@
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-slots #:slot-description-name #:slot-description-index)
   (:import-from #:miser-internal/compiler/load #:function-debug-info #:named-function)
-  (:import-from #:miser-ext #:function-lambda-list #:definition-source)
+  (:import-from #:miser-ext #:function-lambda-list #:definition-source #:dynamic-usage)
   (:local-nicknames (#:disassembler #:miser-internal/compiler/disassemble)
                     (#:target #:miser-internal/compiler/target)
                     #-miser-no-clos
@@ -317,6 +317,12 @@ allocated to *TRACE-OUTPUT*, and return its values."
               (- (svref after 1) (svref before 1))
               collections (if (= collections 1) "" "s"))
       (values-list values))))
+
+(defun dynamic-usage ()
+  "Return an approximation of the bytes of dynamic heap currently in use: the
+bytes live after the last collection plus the bytes allocated since."
+  (let ((statistics (%primitive 'heap-statistics)))
+    (+ (svref statistics 2) (svref statistics 0))))
 
 (defun room (&optional (x ':default))
   "Print how much memory is in use: the heap after the last collection and what

@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/kernel/symbols
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf)
   (:import-from #:miser-internal/kernel/environment #:%name-symbol #:%property)
+  (:import-from #:miser-ext #:symbol-global-value)
   (:import-from #:miser-internal/kernel/early-macros #:check-package-lock)
   (:import-from #:miser-internal/kernel/setf #:%get-setf-expansion)
   (:import-from #:miser-internal/kernel/strings
@@ -105,6 +106,22 @@ special variable nor a global variable."
   value)
 
 (defsetf symbol-value set)
+
+(defun symbol-global-value (symbol)
+  "Return the global value of SYMBOL, ignoring dynamic bindings in the current
+thread. Signal UNBOUND-VARIABLE if SYMBOL has no global value."
+  (check-type symbol symbol)
+  (let ((value (%object-ref symbol ':symbol ':value)))
+    (cond ((%unboundp value)
+           (funcall (svref (vm-root trap-vector) (layout-number :traps unbound-variable)) symbol))
+          (t value))))
+
+(defun %set-symbol-global-value (symbol value)
+  (%check-variable symbol "Setting the global value of")
+  (%object-set symbol ':symbol ':value value)
+  value)
+
+(defsetf symbol-global-value %set-symbol-global-value)
 
 (defun %check-progv-symbols (symbols)
   "Return the list SYMBOLS, which PROGV binds, once it is checked that they are
