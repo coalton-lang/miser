@@ -183,7 +183,7 @@ directory, evaluate:
 ```elisp
 (add-to-list 'load-path (expand-file-name "build/libraries/miser-slime"))
 (require 'slime)
-(slime-setup '(slime-repl))
+(slime-setup '(slime-fancy))
 (setq inferior-lisp-program (expand-file-name "build/miser"))
 ```
 
