@@ -42,6 +42,9 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -1590,6 +1593,81 @@ long os_setenv(const char *name, const char *value)
 long os_process_id(void)
 {
     return (long)getpid();
+}
+
+long os_random_bytes(void *buf, size_t bytes)
+{
+    if (bytes == 0) {
+        return 0;
+    }
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
+    defined(__DragonFly__)
+    arc4random_buf(buf, bytes);
+    return 0;
+#elif defined(__EMSCRIPTEN__)
+    {
+        unsigned char *p = buf;
+
+        while (bytes > 0) {
+            size_t chunk = bytes > 256 ? 256 : bytes;
+
+            if (getentropy(p, chunk) != 0) {
+                return fail();
+            }
+            p += chunk;
+            bytes -= chunk;
+        }
+        return 0;
+    }
+#else
+    {
+        unsigned char *p = buf;
+        int fd;
+
+#if defined(__linux__) && defined(SYS_getrandom)
+        while (bytes > 0) {
+            long n = syscall(SYS_getrandom, p, bytes, 0);
+
+            if (n > 0) {
+                p += (size_t)n;
+                bytes -= (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && errno == ENOSYS) {
+                break;
+            } else {
+                return n == 0 ? -EIO : fail();
+            }
+        }
+        if (bytes == 0) {
+            return 0;
+        }
+#endif
+        do {
+            fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            return fail();
+        }
+        while (bytes > 0) {
+            ssize_t n = read(fd, p, bytes);
+
+            if (n > 0) {
+                p += (size_t)n;
+                bytes -= (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                long code = n == 0 ? -EIO : fail();
+
+                close(fd);
+                return code;
+            }
+        }
+        close(fd);
+        return 0;
+    }
+#endif
 }
 
 void *os_library_open(const char *path, char **why)

@@ -5,6 +5,8 @@
    #:program-arguments
    #:getenv
    #:getpid
+   #:os-random-bytes
+   #:fill-random-bytes
    #:executable-pathname
    #:current-directory
    #:native-namestring
@@ -33,5 +35,5 @@
    "Miser's interface to the operating system: the command line and the
 program's arguments, environment variables, the process and its current
 directory, native file names, deleting directories, running other programs,
-exiting, the hooks of starting and exiting, and the conditions of an interrupt
-and of exhausting the control stack."))
+cryptographic random bytes, exiting, the hooks of starting and exiting, and
+the conditions of an interrupt and of exhausting the control stack."))

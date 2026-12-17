@@ -48,6 +48,8 @@ static const char *signature(unsigned prim)
         return "ff.";
     case MISER_PRIM_OS_POLL:
         return "..";
+    case MISER_PRIM_OS_RANDOM_BYTES:
+        return "...";
     case MISER_PRIM_OS_RENAME_FILE:
     case MISER_PRIM_OS_REPLACE_FILE:
         return "ss";
@@ -739,6 +741,23 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_OS_PROCESS_ID:
         *result = make_fixnum(os_process_id());
         break;
+    case MISER_PRIM_OS_RANDOM_BYTES: {
+        unsigned char *bytes;
+        size_t length;
+        value holder;
+
+        status = byte_range(th, args[0], args[1], args[2], 1, &bytes, &length, &holder);
+        if (status == PRIM_OK) {
+            status = enter_safe_holding(th, holder);
+        }
+        if (status != PRIM_OK) {
+            break;
+        }
+        code = os_random_bytes(bytes, length);
+        leave_safe_holding(th);
+        *result = make_fixnum(code);
+        break;
+    }
     case MISER_PRIM_OS_EXECUTABLE_PATH:
         code = os_executable_path(&text);
         *result = make_fixnum(code);

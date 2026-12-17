@@ -5,8 +5,10 @@
   (:import-from #:miser-ext #:simple-file-error)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
+  (:import-from #:miser-internal/kernel/widetags #:+widetag-u8-vector+)
   (:import-from #:miser-exe #:*save-hooks*)
   (:import-from #:miser-sys #:*command-line* #:program-arguments #:getenv #:getpid
+                #:os-random-bytes #:fill-random-bytes
                 #:executable-pathname #:current-directory #:exit #:*init-hooks* #:*exit-hooks*)
   (:export
    #:*platform-features*
@@ -240,6 +242,31 @@ the change. A NAME that is empty or holds = cannot be set."
 (defun getpid ()
   "Return the id of the process."
   (%primitive 'os-process-id))
+
+(defun fill-random-bytes (vector &key (start 0) end)
+  "Fill elements START to END of VECTOR, a (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (*)),
+with cryptographically strong random bytes from the operating system, and return
+VECTOR."
+  (unless (= (%type-code vector) +widetag-u8-vector+)
+    (error 'type-error :datum vector :expected-type '(simple-array (unsigned-byte 8) (*))))
+  (let* ((length (%header-info vector))
+         (end (or end length)))
+    (unless (and (integerp start) (<= 0 start length))
+      (error 'type-error :datum start :expected-type `(integer 0 ,length)))
+    (unless (and (integerp end) (<= start end length))
+      (error 'type-error :datum end :expected-type `(integer ,start ,length)))
+    (let ((code (%primitive 'os-random-bytes vector start end)))
+      (when (< code 0)
+        (error "Can't read random bytes from the operating system: ~A"
+               (%primitive 'os-error-message code)))))
+  vector)
+
+(defun os-random-bytes (count)
+  "Return a new (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (COUNT)) filled with
+cryptographically strong random bytes from the operating system."
+  (unless (and (integerp count) (<= 0 count) (< count array-dimension-limit))
+    (error 'type-error :datum count :expected-type `(integer 0 (,array-dimension-limit))))
+  (fill-random-bytes (%allocate-vector ':u8-vector count)))
 
 (defun executable-pathname ()
   "Return the pathname of the file the process runs: the miser executable, the

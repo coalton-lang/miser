@@ -993,3 +993,40 @@ int test_foreign(void)
     test_vm_free(&th);
     return 0;
 }
+
+/* Cryptographic random bytes: zero-length, subrange preservation,
+ * distinct draws, and type/range trapping. */
+int test_os_random_bytes(void)
+{
+    value a, b;
+    unsigned char zeros[32] = {0};
+    unsigned char *pa, *pb;
+
+    test_vm_init(&th, 1 << 20);
+    a = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 36);
+    handle_push(&th, a);
+    b = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 32);
+    handle_push(&th, b);
+    pa = (unsigned char *)(obj(a) + 1);
+    pb = (unsigned char *)(obj(b) + 1);
+    memset(pa, 0xA5, 36);
+    CHECK(P(MISER_PRIM_OS_RANDOM_BYTES, 3, a, FIX(2), FIX(2)) == FIX(0));
+    CHECK(pa[0] == 0xA5 && pa[1] == 0xA5 && pa[2] == 0xA5 && pa[35] == 0xA5);
+    CHECK(P(MISER_PRIM_OS_RANDOM_BYTES, 3, a, FIX(2), FIX(34)) == FIX(0));
+    CHECK(pa[0] == 0xA5 && pa[1] == 0xA5 && pa[34] == 0xA5 && pa[35] == 0xA5);
+    CHECK(memcmp(pa + 2, zeros, 32) != 0);
+    CHECK(P(MISER_PRIM_OS_RANDOM_BYTES, 3, b, FIX(0), FIX(32)) == FIX(0));
+    CHECK(memcmp(pb, zeros, 32) != 0);
+    CHECK(memcmp(pa + 2, pb, 32) != 0);
+    CHECK(!P(MISER_PRIM_OS_RANDOM_BYTES, 3, S("not-bytes"), FIX(0), FIX(4)) &&
+          trap == MISER_TRAP_TYPE_ERROR);
+    CHECK(!P(MISER_PRIM_OS_RANDOM_BYTES, 3, b, FIX(-1), FIX(4)) &&
+          trap == MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(!P(MISER_PRIM_OS_RANDOM_BYTES, 3, b, FIX(5), FIX(4)) &&
+          trap == MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(!P(MISER_PRIM_OS_RANDOM_BYTES, 3, b, FIX(0), FIX(33)) &&
+          trap == MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    test_vm_free(&th);
+    return 0;
+}
+
