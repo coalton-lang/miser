@@ -204,7 +204,7 @@ for deviations from the standard and known issues.
 |---|---|---|
 | `MISER-EXE` | Built in | Saving, stripping, and running worlds and executables |
 | `MISER-SYS` | Built in | Processes, arguments, environment, native file names, cryptographic random bytes, interrupts, and hooks |
-| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
+| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, weak objects, finalizers, hash tables, string/octet encoding, readtable iteration, float modes, compiler source locations, debugging, GC, tapes, and modules |
 | `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
