@@ -8,7 +8,7 @@
                 #:parse-native-namestring #:native-namestring #:wild-component-p)
   (:import-from #:miser-internal/pathnames/wild #:component-match-p)
   (:import-from #:miser-ext #:simple-file-error #:finalize #:cancel-finalization)
-  (:import-from #:miser-sys #:delete-directory)
+  (:import-from #:miser-sys #:delete-directory #:replace-file)
   (:documentation
    "Files (chapter 20 of the standard) and OPEN, on the system interface.
 
@@ -105,7 +105,7 @@ replaces it for :SUPERSEDE."
     ((:supersede)
      (let ((result (cond (abort 0)
                          (t (%primitive 'os-replace-file other name)))))
-       (when (or abort (< result 0))
+       (when (or abort (and (< result 0) (%primitive 'os-stat name)))
          (%primitive 'os-delete-file other))
        (%check result pathname "replace")))))
 
@@ -321,6 +321,30 @@ never what it points to, and the directory itself must not be a link."
                   (t (%primitive 'os-delete-directory name)))
             directory "delete the directory")
     t))
+
+(defun replace-file (source target &key (if-exists ':supersede))
+  "Atomically install the regular file SOURCE at TARGET and return TARGET's
+truename, signaling a FILE-ERROR on failure. Never falls back to truncating
+TARGET.
+
+IF-EXISTS must be :SUPERSEDE (the default) or :ERROR:
+  :SUPERSEDE -- atomically replace TARGET with SOURCE, preserving TARGET's
+                mode and owner on POSIX (where permitted) and ACLs and
+                attributes on Windows if TARGET exists.
+  :ERROR     -- atomically install SOURCE at TARGET only if TARGET does not
+                already exist; signal a FILE-ERROR without modifying TARGET or
+                SOURCE if TARGET exists."
+  (unless (member if-exists '(:supersede :error))
+    (error 'type-error :datum if-exists :expected-type '(member :supersede :error)))
+  (multiple-value-bind (src-name src-path) (%native source)
+    (declare (ignore src-path))
+    (multiple-value-bind (dst-name dst-path) (%native target)
+      (case if-exists
+        ((:supersede)
+         (%check (%primitive 'os-replace-file src-name dst-name) dst-path "replace"))
+        ((:error)
+         (%check (%primitive 'os-install-file src-name dst-name) dst-path "install")))
+      (truename dst-path))))
 
 ;;;; Listing directories
 

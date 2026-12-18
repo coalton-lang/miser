@@ -1126,11 +1126,13 @@
 #define MISER_PRIM_COMPARE_BYTES 165
 /* Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT. */
 #define MISER_PRIM_FNV1A_BYTES 166
-/* Look up ARG's current wrapper in a 1-key CLOS dispatch cache; return the entry's value or NIL. */
+/* Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL. */
 #define MISER_PRIM_CLOS_LOOKUP_1 167
-/* Look up ARG1 and ARG2's current wrappers in a 2-key CLOS dispatch cache; return the entry's value or NIL. */
+/* Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL. */
 #define MISER_PRIM_CLOS_LOOKUP_2 168
-#define MISER_PRIM_COUNT 169
+/* Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0. */
+#define MISER_PRIM_OS_INSTALL_FILE 169
+#define MISER_PRIM_COUNT 170
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1300,6 +1302,7 @@
 #define MISER_PRIM_FNV1A_BYTES_ARGS 3
 #define MISER_PRIM_CLOS_LOOKUP_1_ARGS 3
 #define MISER_PRIM_CLOS_LOOKUP_2_ARGS 4
+#define MISER_PRIM_OS_INSTALL_FILE_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1471,7 +1474,8 @@
     X(COMPARE_BYTES, "compare-bytes", 6) \
     X(FNV1A_BYTES, "fnv1a-bytes", 3) \
     X(CLOS_LOOKUP_1, "clos-lookup-1", 3) \
-    X(CLOS_LOOKUP_2, "clos-lookup-2", 4)
+    X(CLOS_LOOKUP_2, "clos-lookup-2", 4) \
+    X(OS_INSTALL_FILE, "os-install-file", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

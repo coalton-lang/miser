@@ -440,7 +440,8 @@ static int fnv1a_bytes(struct thread *th, value *args, value *result)
 }
 
 /* Return the current (non-obsolete) CLOS wrapper of V, or vm.nil if V needs
- * the Lisp slow path (array header, obsolete instance, unfinalized class). */
+ * the Lisp slow path (array header, condition, obsolete instance, unfinalized
+ * class). Acquire loads synchronize with release fences before wrapper stores. */
 static value clos_current_wrapper(value v, value builtins)
 {
     value w;
@@ -449,27 +450,28 @@ static value clos_current_wrapper(value v, value builtins)
         unsigned tag = widetag_of(v);
 
         if (tag == MISER_WIDETAG_STANDARD_INSTANCE) {
-            w = word_load(&obj(v)[MISER_STANDARD_INSTANCE_WRAPPER]);
+            w = word_load_acquire(&obj(v)[MISER_STANDARD_INSTANCE_WRAPPER]);
         } else if (tag == MISER_WIDETAG_STRUCTURE_INSTANCE) {
-            value layout = word_load(&obj(v)[MISER_STRUCTURE_INSTANCE_LAYOUT]);
+            value layout = word_load_acquire(&obj(v)[MISER_STRUCTURE_INSTANCE_LAYOUT]);
 
             if (!is_type(layout, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
-                header_info(obj(layout)[0]) <= MISER_LAYOUT_WRAPPER_SLOT) {
+                header_info(word_load(obj(layout))) <= MISER_LAYOUT_WRAPPER_SLOT) {
                 return vm.nil;
             }
-            w = word_load(&obj(layout)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_WRAPPER_SLOT]);
+            w = word_load_acquire(
+                &obj(layout)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_WRAPPER_SLOT]);
         } else if (tag == MISER_WIDETAG_FUNCALLABLE_INSTANCE) {
-            w = word_load(&obj(v)[MISER_FUNCALLABLE_INSTANCE_WRAPPER]);
+            w = word_load_acquire(&obj(v)[MISER_FUNCALLABLE_INSTANCE_WRAPPER]);
         } else if (tag == MISER_WIDETAG_ARRAY_HEADER) {
             return vm.nil;
         } else {
             size_t idx = v == vm.nil ? 0u : (size_t)tag;
 
             if (!is_type(builtins, MISER_WIDETAG_SIMPLE_VECTOR) ||
-                idx >= header_info(obj(builtins)[0])) {
+                idx >= header_info(word_load(obj(builtins)))) {
                 return vm.nil;
             }
-            w = word_load(&obj(builtins)[1 + idx]);
+            w = word_load_acquire(&obj(builtins)[1 + idx]);
         }
     } else {
         size_t code;
@@ -488,33 +490,39 @@ static value clos_current_wrapper(value v, value builtins)
             return vm.nil;
         }
         if (!is_type(builtins, MISER_WIDETAG_SIMPLE_VECTOR) ||
-            code >= header_info(obj(builtins)[0])) {
+            code >= header_info(word_load(obj(builtins)))) {
             return vm.nil;
         }
-        w = word_load(&obj(builtins)[1 + code]);
+        w = word_load_acquire(&obj(builtins)[1 + code]);
     }
     if (!is_type(w, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
-        header_info(obj(w)[0]) <= MISER_WRAPPER_HASH_SLOT ||
-        word_load(&obj(w)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_SUCCESSOR_SLOT]) != vm.nil) {
+        header_info(word_load(obj(w))) <= MISER_WRAPPER_HASH_SLOT ||
+        word_load_acquire(
+            &obj(w)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_SUCCESSOR_SLOT]) !=
+            vm.nil) {
         return vm.nil;
     }
     return w;
 }
 
-/* CLOS-LOOKUP-1: (cache builtins arg). */
+/* CLOS-LOOKUP-1: (cell builtins arg). Return the cached target on a hit,
+ * vm.t when the cache is populated but ARG needs the Lisp wrapper path
+ * (array header, condition, obsolete instance, uncached built-in), or vm.nil
+ * on a miss or empty/invalidated cache. */
 static int clos_lookup_1(value *args, value *result)
 {
-    value cache = args[0];
+    value cell = args[0];
     value builtins = args[1];
+    value cache = is_cons(cell) ? word_load_acquire(&obj(cell)[0]) : vm.nil;
     value k1;
 
-    if (cache == vm.nil) {
+    if (!is_cons(cache) && !is_type(cache, MISER_WIDETAG_SIMPLE_VECTOR)) {
         *result = vm.nil;
         return PRIM_OK;
     }
     k1 = clos_current_wrapper(args[2], builtins);
     if (k1 == vm.nil) {
-        *result = vm.nil;
+        *result = vm.t;
         return PRIM_OK;
     }
     if (is_cons(cache)) {
@@ -523,8 +531,8 @@ static int clos_lookup_1(value *args, value *result)
         *result = (is_cons(keys) && car(keys) == k1) ? cdr(cache) : vm.nil;
         return PRIM_OK;
     }
-    if (is_type(cache, MISER_WIDETAG_SIMPLE_VECTOR)) {
-        size_t len = (size_t)header_info(obj(cache)[0]);
+    {
+        size_t len = (size_t)header_info(word_load(obj(cache)));
 
         if (len != 0 && (len & (len - 1)) == 0) {
             value hv = word_load(&obj(k1)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
@@ -561,25 +569,28 @@ static int clos_lookup_1(value *args, value *result)
     return PRIM_OK;
 }
 
-/* CLOS-LOOKUP-2: (cache builtins arg1 arg2). */
+/* CLOS-LOOKUP-2: (cell builtins arg1 arg2). Return the cached target on a hit,
+ * vm.t when the cache is populated but either argument needs the Lisp wrapper
+ * path, or vm.nil on a miss or empty/invalidated cache. */
 static int clos_lookup_2(value *args, value *result)
 {
-    value cache = args[0];
+    value cell = args[0];
     value builtins = args[1];
+    value cache = is_cons(cell) ? word_load_acquire(&obj(cell)[0]) : vm.nil;
     value k1, k2;
 
-    if (cache == vm.nil) {
+    if (!is_cons(cache) && !is_type(cache, MISER_WIDETAG_SIMPLE_VECTOR)) {
         *result = vm.nil;
         return PRIM_OK;
     }
     k1 = clos_current_wrapper(args[2], builtins);
     if (k1 == vm.nil) {
-        *result = vm.nil;
+        *result = vm.t;
         return PRIM_OK;
     }
     k2 = clos_current_wrapper(args[3], builtins);
     if (k2 == vm.nil) {
-        *result = vm.nil;
+        *result = vm.t;
         return PRIM_OK;
     }
     if (is_cons(cache)) {
@@ -596,8 +607,8 @@ static int clos_lookup_2(value *args, value *result)
         *result = vm.nil;
         return PRIM_OK;
     }
-    if (is_type(cache, MISER_WIDETAG_SIMPLE_VECTOR)) {
-        size_t len = (size_t)header_info(obj(cache)[0]);
+    {
+        size_t len = (size_t)header_info(word_load(obj(cache)));
 
         if (len != 0 && (len & (len - 1)) == 0) {
             value hv1 = word_load(&obj(k1)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
@@ -679,31 +690,122 @@ void leave_safe_holding(struct thread *th)
     handle_pop(th, 1);
 }
 
+static int find_read_deadline(struct thread *th, int64_t fp_offset, const unsigned char *pc,
+                              long fd, int64_t rcvtimeo, int64_t *deadline)
+{
+    unsigned i;
+
+    for (i = th->nread_deadlines; i > 0; i--) {
+        struct read_deadline *d = &th->read_deadlines[i - 1];
+
+        if (d->fp_offset == fp_offset && d->pc == pc && d->fd == fd && d->rcvtimeo == rcvtimeo) {
+            *deadline = d->deadline;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void save_read_deadline(struct thread *th, int64_t fp_offset, const unsigned char *pc,
+                               long fd, int64_t rcvtimeo, int64_t deadline)
+{
+    unsigned i;
+
+    for (i = th->nread_deadlines; i > 0; i--) {
+        struct read_deadline *d = &th->read_deadlines[i - 1];
+
+        if (d->fp_offset == fp_offset && d->pc == pc && d->fd == fd) {
+            d->rcvtimeo = rcvtimeo;
+            d->deadline = deadline;
+            return;
+        }
+    }
+    if (th->nread_deadlines == THREAD_READ_DEADLINES) {
+        memmove(&th->read_deadlines[0], &th->read_deadlines[1],
+                (THREAD_READ_DEADLINES - 1) * sizeof th->read_deadlines[0]);
+        th->nread_deadlines--;
+    }
+    th->read_deadlines[th->nread_deadlines].fp_offset = fp_offset;
+    th->read_deadlines[th->nread_deadlines].pc = pc;
+    th->read_deadlines[th->nread_deadlines].fd = fd;
+    th->read_deadlines[th->nread_deadlines].rcvtimeo = rcvtimeo;
+    th->read_deadlines[th->nread_deadlines].deadline = deadline;
+    th->nread_deadlines++;
+}
+
+static void clear_read_deadline(struct thread *th, int64_t fp_offset, const unsigned char *pc,
+                                long fd)
+{
+    unsigned kept = 0, i;
+
+    for (i = 0; i < th->nread_deadlines; i++) {
+        struct read_deadline *d = &th->read_deadlines[i];
+
+        if (!(d->fp_offset == fp_offset && d->pc == pc && d->fd == fd)) {
+            th->read_deadlines[kept++] = *d;
+        }
+    }
+    th->nread_deadlines = kept;
+}
+
 /* Read from a socket descriptor without blocking indefinitely across Lisp
- * thread interrupts or timeouts, while honoring SO_RCVTIMEO. */
+ * thread interrupts or timeouts, while honoring SO_RCVTIMEO across resumes and
+ * preventing fd-reuse races across concurrent close. */
 static long read_socket_interruptible(struct thread *th, long fd, unsigned char *bytes,
                                       size_t length)
 {
+    int64_t fp_offset = (int64_t)(th->fp - th->regs.base);
+    const unsigned char *pc = th->pc;
+    uint64_t gen = os_fd_generation(fd);
     int64_t rcvtimeo = 0, deadline = 0;
     int have_timeout = 0;
 
+    if (gen == 0) {
+        clear_read_deadline(th, fp_offset, pc, fd);
+        return os_bad_fd_error();
+    }
     for (;;) {
         int would_block = 0;
         long n;
 
         if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+            if (!have_timeout) {
+                have_timeout = 1;
+                if (os_get_socket_option(fd, MISER_SOCKET_RECEIVE_TIMEOUT, &rcvtimeo) == 0 &&
+                    rcvtimeo > 0) {
+                    if (!find_read_deadline(th, fp_offset, pc, fd, rcvtimeo, &deadline)) {
+                        deadline = os_real_time() + rcvtimeo;
+                    }
+                }
+            }
+            if (rcvtimeo > 0) {
+                save_read_deadline(th, fp_offset, pc, fd, rcvtimeo, deadline);
+            }
             return os_interrupted_error();
         }
-        n = os_socket_read_nonblocking(fd, bytes, length, &would_block);
+        n = os_socket_read_nonblocking(fd, gen, bytes, length, &would_block);
         if (!would_block) {
+            if (n < 0 && os_error_kind(n) == OS_ERROR_INTERRUPTED) {
+                if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                    if (rcvtimeo > 0) {
+                        save_read_deadline(th, fp_offset, pc, fd, rcvtimeo, deadline);
+                    }
+                    return n;
+                }
+                continue;
+            }
+            clear_read_deadline(th, fp_offset, pc, fd);
             return n;
         }
         if (!have_timeout) {
             have_timeout = 1;
             if (os_get_socket_option(fd, MISER_SOCKET_RECEIVE_TIMEOUT, &rcvtimeo) == 0 &&
                 rcvtimeo > 0) {
-                deadline = os_real_time() + rcvtimeo;
+                if (!find_read_deadline(th, fp_offset, pc, fd, rcvtimeo, &deadline)) {
+                    deadline = os_real_time() + rcvtimeo;
+                }
             }
+            clear_read_deadline(th, fp_offset, pc, fd);
         }
         for (;;) {
             int64_t slice = 20000;
@@ -711,12 +813,20 @@ static long read_socket_interruptible(struct thread *th, long fd, unsigned char 
             long p;
 
             if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                if (rcvtimeo > 0) {
+                    save_read_deadline(th, fp_offset, pc, fd, rcvtimeo, deadline);
+                }
                 return os_interrupted_error();
+            }
+            if (os_fd_generation(fd) != gen) {
+                clear_read_deadline(th, fp_offset, pc, fd);
+                return os_bad_fd_error();
             }
             if (rcvtimeo > 0) {
                 int64_t rem = deadline - os_real_time();
 
                 if (rem <= 0) {
+                    clear_read_deadline(th, fp_offset, pc, fd);
                     return os_timeout_error();
                 }
                 if (rem < slice) {
@@ -724,12 +834,92 @@ static long read_socket_interruptible(struct thread *th, long fd, unsigned char 
                 }
             }
             p = os_poll(&fd, 1, slice, &ready);
+            if (os_fd_generation(fd) != gen) {
+                clear_read_deadline(th, fp_offset, pc, fd);
+                return os_bad_fd_error();
+            }
             if (p < 0) {
+                if (os_error_kind(p) == OS_ERROR_INTERRUPTED) {
+                    if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                        if (rcvtimeo > 0) {
+                            save_read_deadline(th, fp_offset, pc, fd, rcvtimeo, deadline);
+                        }
+                        return p;
+                    }
+                    continue;
+                }
+                clear_read_deadline(th, fp_offset, pc, fd);
                 return p;
             }
             if (p > 0 && ready) {
                 break;
             }
+        }
+    }
+}
+
+/* Read from a pipe or FIFO descriptor without blocking indefinitely across
+ * Lisp thread interrupts or timeouts, while preventing fd-reuse races across
+ * concurrent close. */
+static long read_pipe_interruptible(struct thread *th, long fd, unsigned char *bytes,
+                                    size_t length)
+{
+    uint64_t gen = os_fd_generation(fd);
+
+    if (gen == 0) {
+        return os_bad_fd_error();
+    }
+    for (;;) {
+        int would_block = 0;
+        long n;
+
+        if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+            return os_interrupted_error();
+        }
+        n = os_pipe_read_nonblocking(fd, gen, bytes, length, &would_block);
+        if (!would_block) {
+            if (n < 0 && os_error_kind(n) == OS_ERROR_INTERRUPTED &&
+                !(th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT))) {
+                continue;
+            }
+            return n;
+        }
+        for (;;) {
+            long p;
+
+            if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                return os_interrupted_error();
+            }
+            if (os_fd_generation(fd) != gen) {
+                return os_bad_fd_error();
+            }
+#ifdef _WIN32
+            p = os_poll(0, 0, 5000, 0);
+            if (p < 0) {
+                return p;
+            }
+            break;
+#else
+            {
+                unsigned char ready = 0;
+
+                p = os_poll(&fd, 1, 20000, &ready);
+                if (os_fd_generation(fd) != gen) {
+                    return os_bad_fd_error();
+                }
+                if (p < 0) {
+                    if (os_error_kind(p) == OS_ERROR_INTERRUPTED &&
+                        !(th->cleanup_depth == 0 &&
+                          (atomic_load(&th->pending) & PENDING_INTERRUPT))) {
+                        continue;
+                    }
+                    return p;
+                }
+                if (p > 0 && ready) {
+                    break;
+                }
+            }
+#endif
         }
     }
 }
@@ -755,10 +945,15 @@ static int transfer(struct thread *th, int reading, value *args, value *result)
     }
     if (reading) {
         long fd_num = (long)fixnum_value(fd);
+        int kind = length > 0 ? os_fd_kind(fd_num) : OS_FD_OTHER;
 
-        n = length > 0 && os_is_socket(fd_num)
-                ? read_socket_interruptible(th, fd_num, bytes, length)
-                : os_read(fd_num, bytes, length);
+        if (kind == OS_FD_SOCKET) {
+            n = read_socket_interruptible(th, fd_num, bytes, length);
+        } else if (kind == OS_FD_PIPE) {
+            n = read_pipe_interruptible(th, fd_num, bytes, length);
+        } else {
+            n = os_read(fd_num, bytes, length);
+        }
     } else {
         n = os_write((long)fixnum_value(fd), bytes, length);
     }
