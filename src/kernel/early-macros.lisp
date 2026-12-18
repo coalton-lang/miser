@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/kernel/early-macros
   (:use #:cl #:miser-internal/kernel/primitives)
-  (:import-from #:miser-ext #:defglobal)
+  (:import-from #:miser-ext #:defglobal #:*source-tracking-policy*)
   (:export
    #:parse-body
    #:destructure
@@ -11,6 +11,8 @@
    #:check-package-lock
    #:*destructuring-error-type*
    #:*debug-quality-hook*
+   #:source-tracking-enabled-p
+   #:source-tracking-for-debug-p
    #:source-location-arguments
    #:source-location-form)
   (:documentation
@@ -37,6 +39,20 @@ standard ones."))
 signals an error if the definition violates a package lock, or NIL. The
 package system sets it.")
 
+(defvar *source-tracking-policy* t
+  "Controls whether COMPILE-FILE, LOAD, and EVAL record source file and
+position metadata for definitions.
+
+  T           Always record source locations, regardless of DEBUG quality.
+  (DEBUG n)   Record only when the effective DEBUG quality is at least n (0..3).
+  NIL         Never record source locations, regardless of DEBUG quality.
+
+Set or bind this to NIL or '(DEBUG n) to omit source locations from newly
+compiled code, tapes, and definitions to save space and avoid embedding
+source pathnames. Lambda lists, docstrings, and DEBUG 2/3 frame information
+continue to follow the DEBUG optimize quality. To remove already-recorded
+source locations when saving a world or executable, use stripping.")
+
 (defvar *source-file* nil
   "The name of the source file being compiled or loaded, or NIL.")
 
@@ -47,19 +63,51 @@ package system sets it.")
   "A function of a macro environment returning its effective DEBUG optimize
 quality, or NIL before the compiler installs it.")
 
-(defun %debug-quality-positive-p (&optional environment)
-  "True if the effective DEBUG optimize quality in ENVIRONMENT is positive."
+(defun %debug-quality (&optional environment)
+  "Return the effective DEBUG optimize quality in ENVIRONMENT (default 1)."
   (let ((hook (and (boundp '*debug-quality-hook*) *debug-quality-hook*)))
-    (cond (hook (> (funcall hook environment) 0))
+    (cond (hook (funcall hook environment))
           (t (let ((entry (assoc 'debug (%global-policy))))
-               (or (null entry) (> (cdr entry) 0)))))))
+               (cond (entry (cdr entry))
+                     (t 1)))))))
+
+(defun %source-tracking-threshold ()
+  "Validate *SOURCE-TRACKING-POLICY* and return its minimum DEBUG quality
+(0 for T, n for (DEBUG n), or NIL for NIL)."
+  (let ((policy (cond ((boundp '*source-tracking-policy*) *source-tracking-policy*)
+                      (t t))))
+    (cond ((eq policy t) 0)
+          ((null policy) nil)
+          ((and (consp policy)
+                (eq (car policy) 'debug)
+                (consp (cdr policy))
+                (null (cdr (cdr policy)))
+                (integerp (car (cdr policy)))
+                (<= 0 (car (cdr policy)) 3))
+           (car (cdr policy)))
+          (t (error 'type-error
+                    :datum policy
+                    :expected-type '(or boolean (cons (eql debug) (cons (integer 0 3) null))))))))
+
+(defun source-tracking-enabled-p ()
+  "Validate *SOURCE-TRACKING-POLICY* and return true unless it is NIL."
+  (not (null (%source-tracking-threshold))))
+
+(defun source-tracking-for-debug-p (debug-quality)
+  "True if *SOURCE-TRACKING-POLICY* records source locations at DEBUG-QUALITY."
+  (let ((threshold (%source-tracking-threshold)))
+    (and threshold (>= debug-quality threshold))))
 
 (defun source-location-arguments (&optional environment)
   "Return ((%source-file file) position) for the form being compiled or loaded,
-or NIL when no source file is active or DEBUG is 0 in ENVIRONMENT."
+or NIL when no source file is active or *SOURCE-TRACKING-POLICY* disables
+recording in ENVIRONMENT."
   (let ((file (and (boundp '*source-file*) *source-file*))
-        (position (and (boundp '*source-position*) *source-position*)))
-    (cond ((and file (%debug-quality-positive-p environment))
+        (position (and (boundp '*source-position*) *source-position*))
+        (threshold (%source-tracking-threshold)))
+    (cond ((and file threshold
+                (or (= threshold 0)
+                    (>= (%debug-quality environment) threshold)))
            (list `(%source-file ,file) position))
           (t '()))))
 

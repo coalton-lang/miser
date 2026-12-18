@@ -64,6 +64,7 @@
    #:with-locked-hash-table
    #:function-lambda-list
    #:definition-source
+   #:*source-tracking-policy*
    #:*module-provider-functions*
    #:*module-directories*
    #:defglobal

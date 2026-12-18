@@ -3,7 +3,7 @@
   (:import-from #:miser-internal/kernel/early-macros #:check-package-lock #:%check-symbol #:%set-property)
   (:export
    #:remove-compile-time-properties
-   #:*record-definition-sources*
+   #:*definition-sources-enabled*
    #:*pending-definition-sources*
    #:*definition-source-recorder*
    #:*pending-source-file-handles*
@@ -184,9 +184,9 @@ signal a TYPE-ERROR if NAME is neither."
   (%set-property (%name-symbol name) (%name-indicator name 'ftype 'setf-ftype) type)
   name)
 
-(defvar *record-definition-sources* t
-  "True while definitions record their source locations. Stripping sets it to
-NIL when removing :DEBUG-INFO.")
+(defvar *definition-sources-enabled* t
+  "True while definition source metadata is active. Stripping sets it to NIL
+when removing :DEBUG-INFO.")
 
 (defvar *pending-definition-sources* '()
   "Definition source updates collected during cold init before weak hash tables exist.")
@@ -207,7 +207,7 @@ NIL when removing :DEBUG-INFO.")
   "Return a mutable (file) handle for string FILE, cleared when :DEBUG-INFO is
 stripped, or FILE itself when it is NIL or a cold-section offset."
   (cond ((not (stringp file)) file)
-        ((or (not (boundp '*record-definition-sources*)) *record-definition-sources*)
+        ((or (not (boundp '*definition-sources-enabled*)) *definition-sources-enabled*)
          (let ((hook (and (boundp '*source-file-interner*) *source-file-interner*)))
            (cond (hook (funcall hook file))
                  (t (let ((handle (cons file nil)))
@@ -226,7 +226,7 @@ stripped, or FILE itself when it is NIL or a cold-section offset."
   "Record FILE and POSITION as the source location of NAME as KIND, or clear
 it if FILE is NIL. Return NAME."
   (%check-symbol name)
-  (when (or (not (boundp '*record-definition-sources*)) *record-definition-sources*)
+  (when (or (not (boundp '*definition-sources-enabled*)) *definition-sources-enabled*)
     (let ((file (unwrap-source-file file))
           (hook (and (boundp '*definition-source-recorder*) *definition-source-recorder*)))
       (cond (hook (funcall hook ':symbol name kind file position))
@@ -240,7 +240,7 @@ it if FILE is NIL. Return NAME."
   "Record FILE and POSITION as the source location of OBJECT, or clear it if
 FILE is NIL (recording :UNKNOWN when UNKNOWN-IF-NIL is true so lookup does not
 fall back to a shared helper template). Return OBJECT."
-  (when (or (not (boundp '*record-definition-sources*)) *record-definition-sources*)
+  (when (or (not (boundp '*definition-sources-enabled*)) *definition-sources-enabled*)
     (let* ((file (unwrap-source-file file))
            (hook (and (boundp '*definition-source-recorder*) *definition-source-recorder*))
            (value (cond (file (cons file position))

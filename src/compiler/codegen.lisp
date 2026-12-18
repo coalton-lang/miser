@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/compiler/codegen
   (:use #:cl #:miser-internal/compiler/ir)
   (:import-from #:miser-internal/compiler/convert #:runtime-check-type)
+  (:import-from #:miser-internal/kernel/early-macros #:source-tracking-for-debug-p)
   (:import-from #:miser-internal/kernel/primitives #:*source-file* #:*source-position*)
   (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
@@ -1589,16 +1590,24 @@ special bindings made."
 
 (defun lambda-template (node)
   "Return the template of the analyzed lambda-node NODE, compiling it first if
-needed. Unless NODE's DEBUG quality is 0, the template gets a debug info record
-with its name, the source file and position of the top-level form, its lambda
-list, and its docstring."
+needed. When NODE's DEBUG quality is positive, the template gets a debug info
+record with its name, lambda list, and docstring, plus the top-level form's
+source file and position when MISER-EXT:*SOURCE-TRACKING-POLICY* enables
+recording. When DEBUG is 0 but source tracking is active, the record holds
+only the name and source location, with :UNAVAILABLE for the lambda list."
   (or (lambda-node-template node)
       (let ((template (assemble:make-template (lambda-node-name node))))
         (setf (lambda-node-template node) template)
         (%compile-function node template)
-        (when (plusp (lambda-node-debug node))
-          (setf (assemble:template-debug-info template)
-                (tape:encode-debug-info (lambda-node-name node) *source-file* *source-position*
-                                        (lambda-node-lambda-list node)
-                                        (lambda-node-documentation node))))
+        (let* ((debug (lambda-node-debug node))
+               (keep-debug (plusp debug))
+               (keep-source (and *source-file* (source-tracking-for-debug-p debug))))
+          (when (or keep-debug keep-source)
+            (setf (assemble:template-debug-info template)
+                  (tape:encode-debug-info (lambda-node-name node)
+                                          (and keep-source *source-file*)
+                                          (and keep-source *source-position*)
+                                          (cond (keep-debug (lambda-node-lambda-list node))
+                                                (t ':unavailable))
+                                          (and keep-debug (lambda-node-documentation node))))))
         template)))

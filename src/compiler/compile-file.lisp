@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/compiler/compile-file
   (:use #:cl)
   (:import-from #:miser-internal/reader/reader #:*source-positions* #:*source-stream* #:*form-position*)
+  (:import-from #:miser-internal/kernel/early-macros #:source-tracking-enabled-p)
   (:local-nicknames (#:ir #:miser-internal/compiler/ir)
                     (#:env #:miser-internal/compiler/env)
                     (#:convert #:miser-internal/compiler/convert)
@@ -321,14 +322,22 @@ and the size of the tape."
          (lambda ()
            (with-open-file (stream input-file :external-format external-format)
              (loop
-               (let* ((*source-positions* (make-hash-table :test 'eq))
-                      (*form-position* nil)
-                      (form (let ((*source-stream* stream)) (read stream nil stream))))
-                 (when (eq form stream)
-                   (return))
-                 (let ((codegen:*source-position*
-                         (or (gethash form *source-positions*) *form-position*)))
-                   (%process form environment nil)))))
+               (cond ((source-tracking-enabled-p)
+                      (let* ((*source-positions* (make-hash-table :test 'eq))
+                             (*form-position* nil)
+                             (form (let ((*source-stream* stream)) (read stream nil stream))))
+                        (when (eq form stream)
+                          (return))
+                        (let ((codegen:*source-position*
+                                (or (gethash form *source-positions*) *form-position*)))
+                          (%process form environment nil))))
+                     (t
+                      (let ((form (read stream nil stream)))
+                        (when (eq form stream)
+                          (return))
+                        (let ((codegen:*source-position* nil)
+                              (*source-positions* nil))
+                          (%process form environment nil)))))))
            (tape:write-tape output (reverse *operations*))))))
     (when print
       (%report-compilation input-file output start))
