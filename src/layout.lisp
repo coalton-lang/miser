@@ -1082,7 +1082,20 @@ from the operating system, and return 0, or a negative error code.")
     (os-environ ()
      "Return a simple vector of NAME=VALUE strings of the process environment, or a negative error code.")
     (os-unix-time-microseconds ()
-     "Return the current Unix time in microseconds since 1970 began, GMT."))
+     "Return the current Unix time in microseconds since 1970 began, GMT.")
+    (os-term-enable-raw ()
+     "Put standard input and output into raw virtual-terminal mode, saving the previous mode, and
+install any OS resize watcher. Return 0 on success or a negative OS error code.")
+    (os-term-disable-raw ()
+     "Restore the terminal mode saved by OS-TERM-ENABLE-RAW and stop any resize watcher. Return 0
+on success or a negative OS error code.")
+    (os-term-size ()
+     "Return #(rows cols) for the interactive terminal attached to standard input or output, or NIL
+if neither is a terminal.")
+    (os-term-read (object start end timeout)
+     "Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into
+bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF,
+NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

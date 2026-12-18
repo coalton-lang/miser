@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #ifdef __linux__
@@ -48,6 +49,7 @@
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -1812,6 +1814,203 @@ void os_init(void)
     }
     /* A write to a closed pipe or socket returns EPIPE instead. */
     signal(SIGPIPE, SIG_IGN);
+}
+
+/* Terminal control and raw byte input. */
+
+static pthread_mutex_t term_lock = PTHREAD_MUTEX_INITIALIZER;
+static int term_raw_active;
+static struct termios saved_termios;
+static struct sigaction saved_winch_action;
+static int winch_pipe[2] = {-1, -1};
+static atomic_int winch_write_fd = -1;
+
+static void on_winch(int sig)
+{
+    int saved_errno = errno;
+    int fd = atomic_load_explicit(&winch_write_fd, memory_order_relaxed);
+
+    (void)sig;
+    if (fd >= 0) {
+        char b = 'w';
+        ssize_t r = write(fd, &b, 1);
+
+        (void)r;
+    }
+    errno = saved_errno;
+}
+
+static void set_nonblock_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+long os_term_enable_raw(void)
+{
+    struct termios raw;
+    struct sigaction action;
+    int fds[2];
+
+    pthread_mutex_lock(&term_lock);
+    if (term_raw_active) {
+        pthread_mutex_unlock(&term_lock);
+        return 0;
+    }
+    if (tcgetattr(0, &saved_termios) < 0) {
+        long code = fail();
+
+        pthread_mutex_unlock(&term_lock);
+        return code;
+    }
+    raw = saved_termios;
+    raw.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_oflag &= ~(tcflag_t)(OPOST);
+    raw.c_cflag |= (tcflag_t)(CS8);
+    raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(0, TCSAFLUSH, &raw) < 0) {
+        long code = fail();
+
+        pthread_mutex_unlock(&term_lock);
+        return code;
+    }
+    if (pipe(fds) == 0) {
+        set_nonblock_cloexec(fds[0]);
+        set_nonblock_cloexec(fds[1]);
+        winch_pipe[0] = fds[0];
+        winch_pipe[1] = fds[1];
+        atomic_store_explicit(&winch_write_fd, fds[1], memory_order_release);
+        memset(&action, 0, sizeof action);
+        action.sa_handler = on_winch;
+        sigemptyset(&action.sa_mask);
+        action.sa_flags = 0;
+        sigaction(SIGWINCH, &action, &saved_winch_action);
+    }
+    term_raw_active = 1;
+    pthread_mutex_unlock(&term_lock);
+    return 0;
+}
+
+long os_term_disable_raw(void)
+{
+    long code = 0;
+
+    pthread_mutex_lock(&term_lock);
+    if (!term_raw_active) {
+        pthread_mutex_unlock(&term_lock);
+        return 0;
+    }
+    if (winch_pipe[0] >= 0) {
+        sigaction(SIGWINCH, &saved_winch_action, 0);
+        atomic_store_explicit(&winch_write_fd, -1, memory_order_release);
+        close(winch_pipe[0]);
+        close(winch_pipe[1]);
+        winch_pipe[0] = winch_pipe[1] = -1;
+    }
+    if (tcsetattr(0, TCSAFLUSH, &saved_termios) < 0) {
+        code = fail();
+    }
+    term_raw_active = 0;
+    pthread_mutex_unlock(&term_lock);
+    return code;
+}
+
+long os_term_size(int *rows, int *cols)
+{
+    struct winsize ws;
+
+    memset(&ws, 0, sizeof ws);
+    if (ioctl(0, TIOCGWINSZ, &ws) < 0 && ioctl(1, TIOCGWINSZ, &ws) < 0) {
+        return fail();
+    }
+    if (ws.ws_row == 0 || ws.ws_col == 0) {
+        return -ENOTTY;
+    }
+    *rows = (int)ws.ws_row;
+    *cols = (int)ws.ws_col;
+    return 0;
+}
+
+long os_term_read(void *buf, size_t bytes, int64_t microseconds, int *event)
+{
+    struct pollfd fds[2];
+    nfds_t nfds = 1;
+    int wfd;
+    int timeout = microseconds < 0 ? -1
+                  : microseconds / 1000 >= INT_MAX ? INT_MAX
+                  : (int)((microseconds + 999) / 1000);
+    int r;
+
+    pthread_mutex_lock(&term_lock);
+    wfd = winch_pipe[0];
+    pthread_mutex_unlock(&term_lock);
+
+    fds[0].fd = 0;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+    if (wfd >= 0) {
+        fds[1].fd = wfd;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        nfds = 2;
+    }
+    r = poll(fds, nfds, timeout);
+    if (r < 0) {
+        if (errno == EINTR && wfd >= 0) {
+            char drain[64];
+
+            if (read(wfd, drain, sizeof drain) > 0) {
+                while (read(wfd, drain, sizeof drain) > 0) {
+                }
+                *event = OS_TERM_RESIZE;
+                return 0;
+            }
+            errno = EINTR;
+        }
+        return fail();
+    }
+    if (r == 0) {
+        *event = OS_TERM_TIMEOUT;
+        return 0;
+    }
+    if (nfds == 2 && (fds[1].revents & POLLIN)) {
+        char drain[64];
+
+        while (read(wfd, drain, sizeof drain) > 0) {
+        }
+        *event = OS_TERM_RESIZE;
+        return 0;
+    }
+    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+        ssize_t n;
+
+        if (bytes == 0) {
+            *event = OS_TERM_DATA;
+            return 0;
+        }
+        n = read(0, buf, bytes);
+        if (n > 0) {
+            *event = OS_TERM_DATA;
+            return (long)n;
+        }
+        if (n == 0) {
+            *event = OS_TERM_EOF;
+            return 0;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            *event = OS_TERM_TIMEOUT;
+            return 0;
+        }
+        return fail();
+    }
+    *event = OS_TERM_TIMEOUT;
+    return 0;
 }
 
 #else

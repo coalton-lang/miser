@@ -1106,7 +1106,15 @@
 #define MISER_PRIM_OS_ENVIRON 159
 /* Return the current Unix time in microseconds since 1970 began, GMT. */
 #define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS 160
-#define MISER_PRIM_COUNT 161
+/* Put standard input and output into raw virtual-terminal mode, saving the previous mode, and install any OS resize watcher. Return 0 on success or a negative OS error code. */
+#define MISER_PRIM_OS_TERM_ENABLE_RAW 161
+/* Restore the terminal mode saved by OS-TERM-ENABLE-RAW and stop any resize watcher. Return 0 on success or a negative OS error code. */
+#define MISER_PRIM_OS_TERM_DISABLE_RAW 162
+/* Return #(rows cols) for the interactive terminal attached to standard input or output, or NIL if neither is a terminal. */
+#define MISER_PRIM_OS_TERM_SIZE 163
+/* Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF, NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code. */
+#define MISER_PRIM_OS_TERM_READ 164
+#define MISER_PRIM_COUNT 165
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1268,6 +1276,10 @@
 #define MISER_PRIM_OS_RANDOM_BYTES_ARGS 3
 #define MISER_PRIM_OS_ENVIRON_ARGS 0
 #define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS_ARGS 0
+#define MISER_PRIM_OS_TERM_ENABLE_RAW_ARGS 0
+#define MISER_PRIM_OS_TERM_DISABLE_RAW_ARGS 0
+#define MISER_PRIM_OS_TERM_SIZE_ARGS 0
+#define MISER_PRIM_OS_TERM_READ_ARGS 4
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1431,7 +1443,11 @@
     X(SET_SYMBOL_GLOBAL, "set-symbol-global", 2) \
     X(OS_RANDOM_BYTES, "os-random-bytes", 3) \
     X(OS_ENVIRON, "os-environ", 0) \
-    X(OS_UNIX_TIME_MICROSECONDS, "os-unix-time-microseconds", 0)
+    X(OS_UNIX_TIME_MICROSECONDS, "os-unix-time-microseconds", 0) \
+    X(OS_TERM_ENABLE_RAW, "os-term-enable-raw", 0) \
+    X(OS_TERM_DISABLE_RAW, "os-term-disable-raw", 0) \
+    X(OS_TERM_SIZE, "os-term-size", 0) \
+    X(OS_TERM_READ, "os-term-read", 4)
 
 /* Image roots. */
 /* The symbol NIL. */

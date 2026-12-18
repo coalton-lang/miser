@@ -277,4 +277,16 @@ void os_machine(char *os, char *arch, char *host, size_t size);
 void os_catch_interrupts(void (*handler)(void));
 _Noreturn void os_exit(int code);
 
+/* Terminal control and raw byte input. */
+enum {
+    OS_TERM_DATA = 0,
+    OS_TERM_EOF = 1,
+    OS_TERM_TIMEOUT = 2,
+    OS_TERM_RESIZE = 3
+};
+long os_term_enable_raw(void);
+long os_term_disable_raw(void);
+long os_term_size(int *rows, int *cols);
+long os_term_read(void *buf, size_t bytes, int64_t microseconds, int *event);
+
 #endif
