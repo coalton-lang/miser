@@ -46,6 +46,10 @@
    #:%defpackage
    #:%in-package
    #:%set-documentation
+   #:%set-definition-source
+   #:%set-object-source
+   #:%source-file
+   #:%intern-source-file
    #:%cold-string
    ;; The check of the symbols that PROGV binds.
    #:%check-progv-symbols
@@ -126,6 +130,14 @@ Miser on its own (src/kernel/environment.lisp):
   (%in-package name)                        Make the package NAME current.
   (%set-documentation name type doc)        Set the documentation of NAME of the
                                             documentation TYPE to DOC.
+  (%set-definition-source name kind file pos)
+                                            Record FILE and POS as the source
+                                            location of NAME of KIND, or clear
+                                            it if FILE is NIL.
+  (%set-object-source object file pos [unknown])
+                                            Record FILE and POS as the source
+                                            location of OBJECT, or clear it (or
+                                            mark it :UNKNOWN) if FILE is NIL.
   (%cold-string string)                     STRING; in the cold world, the
                                             compiler makes a literal STRING the
                                             offset of a record of it in the

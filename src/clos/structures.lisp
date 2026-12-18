@@ -1,6 +1,8 @@
 (defpackage #:miser-internal/clos/structures
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-internal/kernel/objects #:allocate-structure)
+  (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
+  (:import-from #:miser-internal/kernel/hash-tables #:object-definition-source)
   (:local-nicknames (#:st #:miser-internal/kernel/defstruct) (#:classes #:miser-internal/clos/classes)
                     (#:mop #:miser-mop))
   (:export #:structure-class-for #:read-location #:write-location #:allocate-structure-instance)
@@ -17,14 +19,18 @@
 (defun %layout-class (layout)
   (or (st:layout-class layout)
       (setf (st:layout-class layout)
-            (let ((class (gethash (st:layout-name layout) *classes*)))
-              (cond ((null class) (%realize-layout layout nil))
+            (let* ((name (st:layout-name layout))
+                   (current-p (eq layout (st:find-layout name)))
+                   (class (and current-p (gethash name *classes*))))
+              (cond ((not current-p) (%realize-layout layout nil nil))
+                    ((null class) (%realize-layout layout nil t))
                     ;; A structure redefined with a new layout has the same
-                    ;; class, made again from that layout.
+                    ;; class, made again from that layout, if NAME is its proper name.
                     ((and (eq (class-of class) (find-class 'structure-class))
-                          (not (%realizes-p class layout)))
-                     (%realize-layout layout class))
-                    (t class))))))
+                          (eq (c-name class) name))
+                     (cond ((%realizes-p class layout) class)
+                           (t (%realize-layout layout class t))))
+                    (t (%realize-layout layout nil nil)))))))
 
 (defun %realizes-p (class layout)
   "True if the structure class CLASS has the parent and the slots of LAYOUT."
@@ -40,7 +46,7 @@
                     (and slot (eql (s-location slot) (st:slot-description-index description)))))
                 descriptions))))
 
-(defun %realize-layout (layout class)
+(defun %realize-layout (layout class &optional (register t))
   "Make the structure class of LAYOUT, or remake CLASS as that class."
   (let* ((name (st:layout-name layout))
          (class (cond (class
@@ -63,7 +69,12 @@
       (let ((d (find (s-name s) descriptions :key #'st:slot-description-name)))
         (setf (s-location s) (st:slot-description-index d))))
     (mop:add-direct-subclass parent class)
-    (setf (gethash name *classes*) class)))
+    (let ((source (object-definition-source layout)))
+      (cond ((consp source) (%set-object-source class (car source) (cdr source)))
+            (t (%set-object-source class nil nil))))
+    (when register
+      (setf (gethash name *classes*) class))
+    class))
 
 (defun structure-class-for (name object)
   "Find the structure class of OBJECT, or that of a named structure when OBJECT is NIL.
@@ -85,3 +96,22 @@ Record the class's wrapper in OBJECT's layout, where CLASS-OF finds it next time
 (defun allocate-structure-instance (class)
   "Allocate fresh storage using CLASS's native structure layout, without running a constructor."
   (allocate-structure (c-name class)))
+
+(defun %refresh-structure-class (name layout source-file source-position)
+  "Update any currently active proper structure class for NAME after DEFSTRUCT
+runs, leaving aliased or detached structure classes untouched."
+  (let ((class (gethash name *classes*))
+        (struct-meta (find-class 'structure-class nil)))
+    (cond ((and class struct-meta
+                (eq (class-of class) struct-meta)
+                (eq (c-name class) name))
+           (unless (eq (st:layout-class layout) class)
+             (%realize-layout layout class t)
+             (setf (st:layout-class layout) class))
+           (%set-object-source class source-file source-position))
+          ((and (st:layout-class layout)
+                (not (eq (st:layout-class layout) class)))
+           (setf (st:layout-class layout) nil
+                 (st:layout-wrapper layout) nil)))))
+
+(setq st:*structure-class-redefined-hook* '%refresh-structure-class)

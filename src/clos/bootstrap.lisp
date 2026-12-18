@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/clos/bootstrap
   (:use #:cl #:miser-internal/clos/metaobjects #:miser-internal/clos/storage)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
-  (:import-from #:miser-internal/kernel/primitives #:%cold-string #:%set-documentation)
+  (:import-from #:miser-internal/kernel/early-macros #:source-location-arguments)
+  (:import-from #:miser-internal/kernel/primitives #:%cold-string #:%set-documentation #:%set-object-source)
   (:import-from #:miser-ext #:simple-program-error)
   (:local-nicknames (#:mop #:miser-mop) (#:classes #:miser-internal/clos/classes)
                     (#:dispatch #:miser-internal/clos/dispatch) (#:comb #:miser-internal/clos/combination)
@@ -36,8 +37,9 @@
 (defun %kernel-method (gf ll specializers fn &optional extra)
   (dispatch:install-method-entry gf (g-method-class gf) ll (mapcar 'find-class specializers) fn nil extra))
 
-(defmacro kernel-generic (name ll &body methods)
+(defmacro kernel-generic (name ll &body methods &environment env)
   (let* ((gf (gensym "GENERIC")) (forms nil)
+         (args (source-location-arguments env))
          (order (and (eq (caar methods) ':argument-precedence-order) (cdr (pop methods))))
          ;; The GF accepts initargs from slots as well as methods; its
          ;; rest-only primary must not itself declare every initarg valid.
@@ -52,7 +54,7 @@
     `(let ((,gf (ensure-generic-function ',name :lambda-list ',(append ll keys)
                                          ,@(and order `(:argument-precedence-order ',order)))))
        ,@(reverse forms)
-       ,gf)))
+       (%set-object-source ,gf ,(first args) ,(second args)))))
 
 (defmacro kernel-readers (&rest specs)
   `(progn

@@ -3,6 +3,12 @@
   (:import-from #:miser-internal/kernel/early-macros #:check-package-lock #:%check-symbol #:%set-property)
   (:export
    #:remove-compile-time-properties
+   #:*record-definition-sources*
+   #:*pending-definition-sources*
+   #:*definition-source-recorder*
+   #:*pending-source-file-handles*
+   #:*source-file-interner*
+   #:unwrap-source-file
    #:*init-global-hook*)
   (:documentation
    "The global environment of the cold runtime: the definition and query
@@ -51,21 +57,23 @@ the cold world, so their definitions here serve Miser once it runs."))
                  expander)
   name)
 
-(defun %define-symbol-macro (name expansion)
+(defun %define-symbol-macro (name expansion &optional source-file source-position)
   (%check-symbol name)
   (when (%global-global-p name)
     (error "~S names a global variable, which cannot be defined as a symbol macro." name))
   (check-package-lock "Defining the symbol macro" name)
   (%set-property name 'symbol-macro expansion)
+  (%set-definition-source name ':symbol-macro source-file source-position)
   name)
 
-(defun %defconstant (name value)
+(defun %defconstant (name value &optional source-file source-position)
   (%check-symbol name)
   (when (%global-global-p name)
     (error "~S names a global variable, which cannot be defined as a constant." name))
   (check-package-lock "Defining the constant" name)
   (%object-set name ':symbol ':value value)
   (%set-property name 'constant t)
+  (%set-definition-source name ':constant source-file source-position)
   name)
 
 (defun %proclaim-special (name)
@@ -175,6 +183,75 @@ signal a TYPE-ERROR if NAME is neither."
 (defun %set-global-ftype (name type)
   (%set-property (%name-symbol name) (%name-indicator name 'ftype 'setf-ftype) type)
   name)
+
+(defvar *record-definition-sources* t
+  "True while definitions record their source locations. Stripping sets it to
+NIL when removing :DEBUG-INFO.")
+
+(defvar *pending-definition-sources* '()
+  "Definition source updates collected during cold init before weak hash tables exist.")
+
+(defvar *definition-source-recorder* nil
+  "Hook installed by hash-tables.lisp to store source records in weak tables.")
+
+(defvar *pending-source-file-handles* '()
+  "Source-file handles created during cold init before weak hash tables exist.")
+
+(defvar *source-file-interner* nil
+  "Hook installed by hash-tables.lisp to intern mutable source-file handles.")
+
+(defun %source-file (file)
+  file)
+
+(defun %intern-source-file (file)
+  "Return a mutable (file) handle for string FILE, cleared when :DEBUG-INFO is
+stripped, or FILE itself when it is NIL or a cold-section offset."
+  (cond ((not (stringp file)) file)
+        ((or (not (boundp '*record-definition-sources*)) *record-definition-sources*)
+         (let ((hook (and (boundp '*source-file-interner*) *source-file-interner*)))
+           (cond (hook (funcall hook file))
+                 (t (let ((handle (cons file nil)))
+                      (setq *pending-source-file-handles*
+                            (cons handle (and (boundp '*pending-source-file-handles*)
+                                              *pending-source-file-handles*)))
+                      handle)))))
+        (t (cons nil nil))))
+
+(defun unwrap-source-file (file)
+  "Unwrap a source-file handle cell to its string or cold-string offset, or NIL."
+  (cond ((consp file) (car file))
+        (t file)))
+
+(defun %set-definition-source (name kind file position)
+  "Record FILE and POSITION as the source location of NAME as KIND, or clear
+it if FILE is NIL. Return NAME."
+  (%check-symbol name)
+  (when (or (not (boundp '*record-definition-sources*)) *record-definition-sources*)
+    (let ((file (unwrap-source-file file))
+          (hook (and (boundp '*definition-source-recorder*) *definition-source-recorder*)))
+      (cond (hook (funcall hook ':symbol name kind file position))
+            (t (setq *pending-definition-sources*
+                     (cons (list ':symbol name kind file position)
+                           (and (boundp '*pending-definition-sources*)
+                                *pending-definition-sources*)))))))
+  name)
+
+(defun %set-object-source (object file position &optional unknown-if-nil)
+  "Record FILE and POSITION as the source location of OBJECT, or clear it if
+FILE is NIL (recording :UNKNOWN when UNKNOWN-IF-NIL is true so lookup does not
+fall back to a shared helper template). Return OBJECT."
+  (when (or (not (boundp '*record-definition-sources*)) *record-definition-sources*)
+    (let* ((file (unwrap-source-file file))
+           (hook (and (boundp '*definition-source-recorder*) *definition-source-recorder*))
+           (value (cond (file (cons file position))
+                        (unknown-if-nil ':unknown)
+                        (t nil))))
+      (cond (hook (funcall hook ':object object nil value nil))
+            (t (setq *pending-definition-sources*
+                     (cons (list ':object object nil value nil)
+                           (and (boundp '*pending-definition-sources*)
+                                *pending-definition-sources*)))))))
+  object)
 
 (defun remove-compile-time-properties (symbol)
   "Remove from SYMBOL the definitions that only the compiler uses: macros,

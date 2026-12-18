@@ -110,7 +110,8 @@ thunk."
 
 (defun %constant-value (form)
   (cond ((and (consp form) (eq (first form) 'quote)) (second form))
-        ((convert:cold-string-form-p form) (ir:make-cold-string (second form)))
+        ((or (convert:cold-string-form-p form) (convert:source-file-form-p form))
+         (ir:make-cold-string (second form)))
         ((symbolp form) (values (prim:%global-constant form)))
         (t form)))
 
@@ -130,6 +131,7 @@ inlining, or open-coding."
        (every (lambda (argument)
                 (or (%function-form-p argument)
                     (convert:cold-string-form-p argument)
+                    (convert:source-file-form-p argument)
                     (constantp argument environment)))
               (rest form))))
 

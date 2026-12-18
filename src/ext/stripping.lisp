@@ -8,12 +8,16 @@
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/packages
                 #:weaken-package-tables #:weak-package-holders #:restore-package-tables)
-  (:import-from #:miser-internal/kernel/environment #:remove-compile-time-properties)
+  (:import-from #:miser-internal/kernel/early-macros #:*debug-quality-hook*)
+  (:import-from #:miser-internal/kernel/environment
+                #:remove-compile-time-properties #:*record-definition-sources*)
   (:import-from #:miser-internal/kernel/symbols
                 #:function-defined-p #:remove-documentation #:*function-documentation-hook*
-                #:*cold-string-decoder*)
+                #:*cold-string-decoder* #:package-source #:set-package-source)
   (:import-from #:miser-internal/kernel/repl #:program-entry #:write-world-image)
-  (:import-from #:miser-internal/kernel/hash-tables #:call-deferring-finalizers #:make-ephemeron)
+  (:import-from #:miser-internal/kernel/hash-tables
+                #:call-deferring-finalizers #:make-ephemeron
+                #:clear-definition-sources #:take-definition-sources #:restore-definition-sources)
   #-miser-no-pretty-printer
   (:import-from #:miser-internal/pprint/pprint #:dispatch-table-p #:dispatch-table-entries)
   (:import-from #:miser-internal/types/ctype #:forget-type-caches)
@@ -211,6 +215,7 @@ and a stub for it that names OPTION."
                                  (setf macro-function) (setf compiler-macro-function)
                                  miser-internal/conditions/signals:%read-values)
                                ':keep-compiler)
+          (setf *debug-quality-hook* nil)
           (setf (fdefinition 'miser-internal/compiler/compile-file:call-with-compilation-unit)
                 (lambda (function &optional override)
                   (declare (ignore override))
@@ -600,6 +605,31 @@ that had definitions and that the program still refers to."
                       (push (cdr entry) names))
                     (setq index (+ index 1)))))))))
 
+(defun %clear-definition-sources ()
+  "Remove all recorded definition sources and disable further recording."
+  (setq *record-definition-sources* nil)
+  (dolist (package (list-all-packages))
+    (set-package-source package nil))
+  (clear-definition-sources))
+
+(defun %call-without-definition-sources (function)
+  "Call FUNCTION with all recorded definition sources temporarily removed and
+recording disabled, restoring them afterward."
+  (let ((recording *record-definition-sources*)
+        (packages '()))
+    (dolist (package (list-all-packages))
+      (let ((source (package-source package)))
+        (when source
+          (push (cons package source) packages)
+          (set-package-source package nil))))
+    (multiple-value-bind (symbols objects handles) (take-definition-sources)
+      (setq *record-definition-sources* nil)
+      (unwind-protect (funcall function)
+        (setq *record-definition-sources* recording)
+        (restore-definition-sources symbols objects handles)
+        (dolist (entry packages)
+          (set-package-source (car entry) (cdr entry)))))))
+
 (defun strip (plan toplevel)
   "Strip the running world as PLAN says, for a program that calls TOPLEVEL,
 write its report if it has one, and return the function that writes the
@@ -609,6 +639,8 @@ be written. The image leaves out the cold section if PLAN removes both debug
 info and docstrings."
   (let* ((options (plan-options plan))
          (kept (plan-kept plan))
+         (drop-sources (not (member ':debug-info kept)))
+         (destructive (stripping-destroys-p plan))
          (markers (remove nil (list (unless (member ':documentation kept) ':miser-no-documentation)
                                     (unless (or (member ':debug-info kept) (member ':documentation kept))
                                       ':miser-no-debug-info)
@@ -626,6 +658,8 @@ info and docstrings."
       (dolist (feature (%removed plan))
         (unless (sixth feature)
           (%remove-feature feature)))
+      (when (and drop-sources destructive)
+        (%clear-definition-sources))
       (when (>= (plan-level plan) 3)
         (multiple-value-setq (deleted removed dropped referred)
           (%shake options (member ':compiler kept) toplevel markers))))
@@ -633,8 +667,12 @@ info and docstrings."
       (%report (getf options ':report) (plan-level plan) kept deleted removed dropped referred))
     (lambda (name toplevel control-stack-size)
       (let ((problem nil))
-        (%call-without late-symbols stubs
-                       (lambda ()
-                         (setq problem (write-world-image name toplevel markers
-                                                          control-stack-size))))
+        (flet ((write-it ()
+                 (%call-without late-symbols stubs
+                                (lambda ()
+                                  (setq problem (write-world-image name toplevel markers
+                                                                   control-stack-size))))))
+          (cond ((and drop-sources (not destructive))
+                 (%call-without-definition-sources #'write-it))
+                (t (write-it))))
         problem))))

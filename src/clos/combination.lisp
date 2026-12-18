@@ -1,11 +1,12 @@
 (defpackage #:miser-internal/clos/combination
   (:use #:cl #:miser-internal/clos/metaobjects)
+  (:import-from #:miser-internal/kernel/primitives #:%set-definition-source)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/clos/syntax #:next-method-call #:define-short
                 #:define-long #:group-methods #:effective-arguments #:effective-option-form)
   (:local-nicknames (#:mop #:miser-mop))
   (:export #:combination-for #:effective-form #:effective-function #:cached-effective-function #:invoke-method
-           #:lowers-without-compiler-p)
+           #:lowers-without-compiler-p #:method-combination-defined-p)
   (:documentation "Method combination and the precompiled effective-method closure templates."))
 
 (in-package #:miser-internal/clos/combination)
@@ -73,19 +74,24 @@ documentation) lists, which a short-form one ends with its operator.")
                       (%one-call (car primary))
                       `(,op ,@(mapcar '%one-call primary))))))
 
-(defun define-long (name builder &optional documentation)
+(defun define-long (name builder &optional documentation source-file source-position)
   "Register BUILDER, a function of generic function, options and ordered methods."
   (let ((entry (assoc name *combinations*)))
     (cond (entry (setf (cdr entry) (list builder documentation)))
           (t (push (list name builder documentation) *combinations*))))
+  (%set-definition-source name ':method-combination source-file source-position)
   (flush-dispatch-caches)
   name)
 
-(defun define-short (name operator identity &optional documentation)
+(defun method-combination-defined-p (name)
+  "True if NAME names a defined method combination."
+  (and (symbolp name) (assoc name *combinations*) t))
+
+(defun define-short (name operator identity &optional documentation source-file source-position)
   "Register a short method combination with OPERATOR and IDENTITY-WITH-ONE-ARGUMENT."
   (define-long name (lambda (gf options methods)
                       (%short-form name operator identity gf options methods))
-               documentation)
+               documentation source-file source-position)
   (setf (cdddr (assoc name *combinations*)) (list operator))
   name)
 

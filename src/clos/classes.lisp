@@ -1,10 +1,11 @@
 (defpackage #:miser-internal/clos/classes
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
-  (:import-from #:miser-internal/clos/syntax #:clos-program-error #:note-class)
+  (:import-from #:miser-internal/clos/syntax #:clos-program-error #:note-class #:set-class-source)
+  (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
   (:local-nicknames (#:mop #:miser-mop))
   (:export #:bootstrap-classes #:standard-cpl #:effective-slot #:effective-slots #:assign-slot-locations
            #:effective-defaults #:finalize-class #:obsolete-class #:ensure-class-definition #:initialize-class
-           #:canonical-class-args #:empty-class #:condition-class
+           #:canonical-class-args #:empty-class #:condition-class #:set-class-source
            #:new-slot #:initialize-slot #:refresh-slot-flags #:*slot-overrides*
            #:*accessor-installer*)
   (:documentation "Class finalization, shared slot ownership and the initial class graph."))
@@ -380,3 +381,10 @@ refers to it. Return NAME."
             (c-direct-defaults class) (getf args ':direct-default-initargs (c-direct-defaults class)))
       (when *accessor-installer* (funcall *accessor-installer* class))
       class)))
+
+(defun set-class-source (class source-file source-position)
+  "Record SOURCE-FILE and SOURCE-POSITION on CLASS and its generated accessor
+methods, or clear them when SOURCE-FILE is NIL. Return CLASS."
+  (%set-object-source class source-file source-position)
+  (dolist (method (c-accessors class) class)
+    (%set-object-source method source-file source-position t)))

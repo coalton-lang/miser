@@ -1,8 +1,11 @@
 (defpackage #:miser-internal/kernel/packages
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body #:*package-lock-hook*)
+  (:import-from #:miser-internal/kernel/environment
+                #:*record-definition-sources* #:unwrap-source-file)
   (:import-from #:miser-internal/kernel/symbols
-                #:name-hash #:package-documentation #:set-package-documentation)
+                #:name-hash #:package-documentation #:set-package-documentation
+                #:package-source #:set-package-source)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/strings
@@ -38,7 +41,7 @@ packages is element 0 of the VM root LISP-ROOTS."))
                     (:predicate packagep) (:copier nil) (:conc-name %package-)
                     (:print-object %print-package))
   name nicknames use-list used-by-list local-nicknames shadowing-symbols
-  internal-symbols external-symbols documentation)
+  internal-symbols external-symbols documentation source)
 
 (defun %print-package (package stream)
   (when *print-readably*
@@ -55,6 +58,15 @@ packages, or NIL."
   "Set the documentation of PACKAGE to DOCUMENTATION, a string or NIL, and return
 DOCUMENTATION."
   (setf (%package-documentation package) documentation))
+
+(defun package-source (package)
+  "Return the source location (file . position) of PACKAGE, or NIL."
+  (%package-source package))
+
+(defun set-package-source (package source)
+  "Set the source location of PACKAGE to SOURCE, (file . position) or NIL, and
+return SOURCE."
+  (setf (%package-source package) source))
 
 (defun %all-packages ()
   (svref (vm-root lisp-roots) 0))
@@ -766,7 +778,8 @@ continuing returns NIL, or makes them stop using it."
   (setf (%package-name package) nil
         (%package-internal-symbols package) (%make-table 1)
         (%package-external-symbols package) (%make-table 1)
-        (%package-shadowing-symbols package) '()))
+        (%package-shadowing-symbols package) '()
+        (%package-source package) nil))
 
 (defun map-symbols (function package &key (internal t) (external t) inherited)
   "Call FUNCTION on the symbols of PACKAGE: its internal, external, and inherited
@@ -1040,7 +1053,7 @@ and :SHADOWING-IMPORT-FROM, or in both :EXPORT and :INTERN."
   (%check-disjoint options '(:shadow :intern :import-from :shadowing-import-from))
   (%check-disjoint options '(:export :intern)))
 
-(defun %defpackage (name options)
+(defun %defpackage (name options &optional source-file source-position)
   "Define or update the package NAME from OPTIONS, a property list of normalized
 DEFPACKAGE options, and return it."
   (%check-defpackage options)
@@ -1058,8 +1071,7 @@ DEFPACKAGE options, and return it."
     ;; The standard's order: shadowing, then use, then importing and
     ;; interning, then exporting.
     (dolist (keys '((:shadow :shadowing-import-from) (:use) (:import-from :intern)
-                    (:export) (:local-nicknames) (:documentation))
-                  package)
+                    (:export) (:local-nicknames) (:documentation)))
       (do ((tail options (cdr (cdr tail))))
           ((null tail))
         (let ((value (car (cdr tail))))
@@ -1080,7 +1092,11 @@ DEFPACKAGE options, and return it."
                (dolist (entry value)
                  (add-package-local-nickname (car entry) (car (cdr entry)) package)))
               ((:documentation) (setf (documentation package t) value))
-              (otherwise nil))))))))
+              (otherwise nil))))))
+    (when (or (not (boundp '*record-definition-sources*)) *record-definition-sources*)
+      (let ((file (unwrap-source-file source-file)))
+        (setf (%package-source package) (and file (cons file source-position)))))
+    package))
 
 (defun %find-accessible (package-name name)
   "Return the symbol named NAME accessible in the package PACKAGE-NAME. If there

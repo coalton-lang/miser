@@ -1,11 +1,13 @@
 (defpackage #:miser-internal/kernel/setf
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/early-macros
-                #:macro-expander #:check-package-lock #:parse-body #:%set-property)
+                #:macro-expander #:check-package-lock #:parse-body #:%set-property
+                #:source-location-arguments)
   (:export
    #:vm-root
    #:set-vm-root
    #:layout-number
+   #:setf-expander
    #:remove-setf-expander)
   (:documentation
    "Generalized reference (section 5.1 of the standard): SETF and the macros
@@ -373,38 +375,40 @@ since a long-form DEFSETF binds its parameters to forms."
                    tail (cdr tail)))
             (t (push (car tail) result))))))
 
-(defmacro defsetf (access &rest arguments)
+(defmacro defsetf (access &rest arguments &environment env)
   "Define the setf expander of ACCESS. In the short form, (defsetf access update),
 (setf (access args...) new) calls (update args... new). In the long form,
 (defsetf access lambda-list (store...) . body), BODY computes the storing form
 from the store variables and the parameters of LAMBDA-LIST, which are bound to
 the temporaries that hold the arguments, in a block named ACCESS. Either form
 may have a docstring, which becomes the SETF documentation of ACCESS."
-  (multiple-value-bind (definition documentation)
-      (cond ((and arguments (symbolp (car arguments)))
-             (values `(%define-setf-expander ',access (%simple-expander ',(car arguments)))
-                     (car (cdr arguments))))
-            (t (multiple-value-bind (lambda-list environment) (%without-environment (car arguments))
-                 (multiple-value-bind (declarations forms documentation)
-                     (parse-body (cdr (cdr arguments)) t)
-                   (let ((place (gensym "PLACE"))
-                         (environment (or environment (gensym "ENVIRONMENT"))))
-                     (values
-                      `(%define-setf-expander
-                        ',access
-                        (lambda (,place ,environment)
-                          (declare (ignorable ,environment))
-                          (%defsetf-expansion ,place ,(length (car (cdr arguments)))
-                                              (lambda (,@(car (cdr arguments))
-                                                       ,@(%quote-defaults lambda-list))
-                                                ,@declarations
-                                                (block ,access ,@forms)))))
-                      documentation))))))
-    `(progn
-       (eval-when (:compile-toplevel :load-toplevel :execute)
-         ,definition)
-       ,@(cond (documentation `((%set-documentation ',access 'setf ,documentation))))
-       ',access)))
+  (let ((short-p (and arguments (symbolp (car arguments)))))
+    (multiple-value-bind (definition documentation)
+        (cond (short-p
+               (values `(%define-setf-expander ',access (%simple-expander ',(car arguments))
+                                               t ,@(source-location-arguments env))
+                       (car (cdr arguments))))
+              (t (multiple-value-bind (lambda-list environment) (%without-environment (car arguments))
+                   (multiple-value-bind (declarations forms documentation)
+                       (parse-body (cdr (cdr arguments)) t)
+                     (let ((place (gensym "PLACE"))
+                           (environment (or environment (gensym "ENVIRONMENT"))))
+                       (values
+                        `(%define-setf-expander
+                          ',access
+                          (lambda (,place ,environment)
+                            (declare (ignorable ,environment))
+                            (%defsetf-expansion ,place ,(length (car (cdr arguments)))
+                                                (lambda (,@(car (cdr arguments))
+                                                         ,@(%quote-defaults lambda-list))
+                                                  ,@declarations
+                                                  (block ,access ,@forms)))))
+                        documentation))))))
+      `(progn
+         (eval-when (:compile-toplevel :load-toplevel :execute)
+           ,definition)
+         ,@(cond (documentation `((%set-documentation ',access 'setf ,documentation))))
+         ',access))))
 
 (defmacro define-setf-expander (access lambda-list &body body)
   "Define the setf expander of ACCESS: BODY, with the parameters of the macro
@@ -415,11 +419,21 @@ of the expansion."
 
 ;;;; Runtime support
 
-(defun %define-setf-expander (name expander)
+(defun setf-expander (symbol)
+  "Return the setf expander of SYMBOL, or NIL."
+  (and (symbolp symbol) (get symbol 'setf-expander)))
+
+(defun %define-setf-expander (name expander &optional generated-p source-file source-position)
   "Make EXPANDER the setf expander of NAME, and return NAME."
   (check-package-lock "Defining the setf expander of" name)
   (setf (get name 'setf-expander) expander)
+  (when generated-p
+    (%set-object-source expander source-file source-position t))
   name)
+
+(defmacro %install-setf-expander (name expander &environment env)
+  "Install a generated setf EXPANDER for NAME with this form's source location."
+  `(%define-setf-expander ,name ,expander t ,@(source-location-arguments env)))
 
 (defun remove-setf-expander (symbol)
   "Remove the setf expander of SYMBOL, which only the compiler uses, and return
@@ -510,7 +524,7 @@ stores in the result."
                  (cddaar %set-cdr cdr car car) (cddadr %set-cdr cdr car cdr)
                  (cdddar %set-cdr cdr cdr car) (cddddr %set-cdr cdr cdr cdr)
                  (second %set-car cdr) (third %set-car cdr cdr) (fourth %set-car cdr cdr cdr)))
-  (%define-setf-expander (car entry) (%cxr-expander (car (cdr entry)) (cdr (cdr entry)))))
+  (%install-setf-expander (car entry) (%cxr-expander (car (cdr entry)) (cdr (cdr entry)))))
 
 (defun %nth-expander (n)
   "Return the setf expander of a place (accessor list) that is element N."
@@ -524,7 +538,7 @@ stores in the result."
 
 (let ((n 4))
   (dolist (name '(fifth sixth seventh eighth ninth tenth))
-    (%define-setf-expander name (%nth-expander n))
+    (%install-setf-expander name (%nth-expander n))
     (setq n (+ n 1))))
 
 (%define-setf-expander
@@ -536,7 +550,7 @@ stores in the result."
          (new (gensym "NEW")))
      (values (list n list) (cdr place) (list new) `(%set-nth ,n ,list ,new) `(nth ,n ,list)))))
 
-(%define-setf-expander 'svref (%simple-expander '%set-svref))
+(%install-setf-expander 'svref (%simple-expander '%set-svref))
 ;; An element of a vector, with one subscript, is stored by one instruction.
 (let ((one-subscript (%simple-expander '%set-aref1)))
   (%define-setf-expander 'aref (lambda (place environment)
@@ -589,8 +603,8 @@ whose new value STORE, such as DPB, puts into the integer in the inner place."
                    ,new)
                 `(,access ,bytespec ,access-form))))))
 
-(%define-setf-expander 'ldb (%byte-expander 'ldb 'dpb))
-(%define-setf-expander 'mask-field (%byte-expander 'mask-field 'deposit-field))
+(%install-setf-expander 'ldb (%byte-expander 'ldb 'dpb))
+(%install-setf-expander 'mask-field (%byte-expander 'mask-field 'deposit-field))
 
 ;;; (setf (apply #'name args...) new) calls the function (setf name) with the
 ;;; new value and the arguments, as for AREF, BIT, and SBIT (CLHS 5.1.2.5).

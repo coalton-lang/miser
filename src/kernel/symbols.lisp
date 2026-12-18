@@ -17,7 +17,9 @@
    #:*cold-string-decoder*
    #:remove-documentation
    #:package-documentation
-   #:set-package-documentation)
+   #:set-package-documentation
+   #:package-source
+   #:set-package-source)
   (:documentation
    "Symbols (chapter 10 of the standard), the global function namespace:
 FDEFINITION and its relatives, which accept (setf name) function names, and

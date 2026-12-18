@@ -134,6 +134,11 @@ Pass NIL for BINDING for the global function, even where a local one shadows it.
     (cond (entry (cdr entry))
           (t 1))))
 
+(defun %debug-quality (environment)
+  (policy (and (environment-p environment) environment) 'debug))
+
+(setq miser-internal/kernel/early-macros:*debug-quality-hook* '%debug-quality)
+
 (defvar *macroexpand-hook* 'funcall
   "The function that calls macro expanders.")
 
@@ -246,16 +251,17 @@ or NIL to evaluate the form with EVAL inside forms that define them, as the
 cross-compiler, which uses its host's EVAL, does.")
 
 (defun %macros-only (environment)
-  "Return an environment with the local macros and symbol macros of ENVIRONMENT,
-without its local variables, functions, and declarations, which code
-evaluated at compile time may not refer to."
+  "Return an environment with the local macros, symbol macros, and optimize
+policy of ENVIRONMENT, without its local variables, functions, and other
+declarations, which code evaluated at compile time may not refer to."
   (and environment
        (augment-environment
         nil
         :functions (remove-if-not (lambda (entry) (macro-binding-p (cdr entry)))
                                   (environment-functions environment))
         :variables (remove-if-not (lambda (entry) (symbol-macro-binding-p (cdr entry)))
-                                  (environment-variables environment)))))
+                                  (environment-variables environment))
+        :policy (environment-policy environment))))
 
 (defun eval-in-environment (form environment)
   "Evaluate FORM at compile time, with the local macros and symbol macros of

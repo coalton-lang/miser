@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/conditions/types
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-internal/kernel/early-macros #:source-location-arguments)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-ext
                 #:simple-program-error #:simple-control-error #:simple-storage-condition)
@@ -258,21 +259,25 @@ were a generic function with a method for each type."
       (when pair
         (return (cdr pair))))))
 
-(defun %define-accessor (name type slot writerp)
+(defun %define-accessor (name type slot writerp &optional source-file source-position)
   "Make the function NAME read the slot SLOT of conditions of TYPE, or write it if
 WRITERP is true, while it accesses the slots of other types as before."
   (let* ((entry (%accessor-entry name))
-         (pair (assoc type (cdr entry))))
+         (pair (assoc type (cdr entry)))
+         (fn (cond (writerp
+                    (lambda (value condition)
+                      (setf (condition-slot-value condition (%accessed-slot entry condition))
+                            value)))
+                   (t (lambda (condition)
+                        (condition-slot-value condition (%accessed-slot entry condition)))))))
     (cond (pair (rplacd pair slot))
           (t (rplacd entry (acons type slot (cdr entry)))))
-    (%defun name (cond (writerp
-                        (lambda (value condition)
-                          (setf (condition-slot-value condition (%accessed-slot entry condition))
-                                value)))
-                       (t (lambda (condition)
-                            (condition-slot-value condition (%accessed-slot entry condition))))))))
+    (%defun name fn)
+    (%set-object-source fn source-file source-position t)
+    name))
 
-(defun %define-condition (name supers slots default-initargs report documentation)
+(defun %define-condition (name supers slots default-initargs report documentation
+                          &optional source-file source-position)
   "Define the condition type NAME as DEFINE-CONDITION does, with the direct
 supertypes SUPERS, the direct SLOTS, the DEFAULT-INITARGS, the REPORT, and the
 DOCUMENTATION that a CONDITION-CLASS holds; initialize its new shared slots;
@@ -283,6 +288,7 @@ and install the readers and writers of its slots. Return NAME."
     (setf (get name 'condition-class) class)
     (unless (member name *condition-class-names*)
       (push name *condition-class-names*))
+    (%set-object-source class source-file source-position)
     (dolist (entry (%effective-slots class))
       (let ((slot (car entry))
             (initfunction (car (cdr (cdr entry)))))
@@ -291,9 +297,11 @@ and install the readers and writers of its slots. Return NAME."
     (cond (*define-class* (funcall *define-class* class nil))
           (t (dolist (slot slots)
                (dolist (reader (condition-slot-readers slot))
-                 (%define-accessor reader name (condition-slot-name slot) nil))
+                 (%define-accessor reader name (condition-slot-name slot) nil
+                                   source-file source-position))
                (dolist (writer (condition-slot-writers slot))
-                 (%define-accessor writer name (condition-slot-name slot) t))))))
+                 (%define-accessor writer name (condition-slot-name slot) t
+                                   source-file source-position))))))
   name)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -356,7 +364,7 @@ so that the forms after its definition can use the type."
           (%make-condition-class name supers (%precedence name supers) '() '() nil nil)))
   name)
 
-(defmacro define-condition (name parent-types slot-specs &rest options)
+(defmacro define-condition (name parent-types slot-specs &rest options &environment env)
   "Define NAME as a condition type whose direct supertypes are PARENT-TYPES, or
 CONDITION if there are none, with the slots of SLOT-SPECS and the options
 :DEFAULT-INITARGS, :REPORT, and :DOCUMENTATION. Return NAME."
@@ -379,7 +387,8 @@ CONDITION if there are none, with the slots of SLOT-SPECS and the options
        (%define-condition ',name ',supers
                           (list ,@(mapcar '%slot-form slot-specs))
                           ,(%default-initargs-form default-initargs)
-                          ,report ,documentation))))
+                          ,report ,documentation
+                          ,@(source-location-arguments env)))))
 
 ;;;; Slots
 
