@@ -24,6 +24,13 @@
                    (class (and current-p (gethash name *classes*))))
               (cond ((not current-p) (%realize-layout layout nil nil))
                     ((null class) (%realize-layout layout nil t))
+                    ;; Built-in system classes backed by internal DEFSTRUCT layouts
+                    ;; (such as READTABLE, PACKAGE, HASH-TABLE, PATHNAME,
+                    ;; RANDOM-STATE, RESTART, and STREAM) keep their registered
+                    ;; BUILT-IN-CLASS.
+                    ((and (eq (class-of class) (find-class 'built-in-class))
+                          (eq (c-name class) name))
+                     class)
                     ;; A structure redefined with a new layout has the same
                     ;; class, made again from that layout, if NAME is its proper name.
                     ((and (eq (class-of class) (find-class 'structure-class))
