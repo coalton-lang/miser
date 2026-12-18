@@ -121,6 +121,60 @@ static wchar_t *wide(const char *path)
     return w;
 }
 
+static int device_path(const wchar_t *w)
+{
+    return wcsncmp(w, L"\\\\?\\", 4) == 0 || wcsncmp(w, L"\\\\.\\", 4) == 0;
+}
+
+/* Like wide, for file operations that need room for EXTRA more UTF-16
+ * units. Only use \\?\ when necessary: it disables Win32 normalization,
+ * so it must be applied to the full path, not to the caller's spelling. */
+static wchar_t *wide_path(const char *path, DWORD extra)
+{
+    wchar_t *w = wide(path), *full;
+    DWORD limit = MAX_PATH - extra, room, length;
+
+    if (!w || device_path(w)) {
+        return w;
+    }
+    /* The required size includes the terminator; the length does not.
+     * Leave names that cannot be expanded to the file call to diagnose. */
+    room = GetFullPathNameW(w, 0, 0, 0);
+    if (room <= limit) {
+        return w;
+    }
+    for (;;) {
+        /* Replacing the leading \\ of a UNC name by \\?\UNC\ adds six. */
+        full = malloc(((size_t)room + 6) * sizeof *full);
+        if (!full) {
+            free(w);
+            return 0;
+        }
+        length = GetFullPathNameW(w, room, full, 0);
+        if (length < room) {
+            break;
+        }
+        /* Another thread may have changed the current directory. */
+        free(full);
+        room = length;
+    }
+    if (!length) {
+        free(full);
+        return w;
+    }
+    free(w);
+    /* Resolving . and .. can bring the name back under the limit. */
+    if (length >= limit && !device_path(full)) {
+        int unc = full[0] == L'\\' && full[1] == L'\\';
+        const wchar_t *prefix = unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
+        size_t p = wcslen(prefix), skip = unc ? 2 : 0;
+
+        memmove(full + p, full + skip, (length + 1 - skip) * sizeof *full);
+        memcpy(full, prefix, p * sizeof *full);
+    }
+    return full;
+}
+
 /* The WTF-8 form of a UTF-16 string, which the caller frees, or 0. */
 static char *narrow(const wchar_t *w)
 {
@@ -135,13 +189,15 @@ static char *narrow(const wchar_t *w)
 
 static HANDLE open_file(const char *path, DWORD access, DWORD disposition)
 {
-    wchar_t *w = wide(path);
-    HANDLE h = INVALID_HANDLE_VALUE;
+    wchar_t *w = wide_path(path, 0);
+    HANDLE h;
 
-    if (w) {
-        h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
-                        disposition, FILE_ATTRIBUTE_NORMAL, 0);
+    if (!w) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
     }
+    h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                    disposition, FILE_ATTRIBUTE_NORMAL, 0);
     free(w);
     return h;
 }
@@ -790,12 +846,12 @@ static int64_t filetime_seconds(FILETIME t)
 
 long os_stat(const char *path, struct os_stat *st)
 {
-    wchar_t *w = wide(path);
+    wchar_t *w = wide_path(path, 0);
     /* Opening the file follows links, as stat does on POSIX. */
     HANDLE h = w ? CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
                  : INVALID_HANDLE_VALUE;
-    long code = !w ? os_invalid() : h == INVALID_HANDLE_VALUE ? fail() : 0;
+    long code = !w ? os_no_memory() : h == INVALID_HANDLE_VALUE ? fail() : 0;
     BY_HANDLE_FILE_INFORMATION info;
     WIN32_FIND_DATAW entry;
     HANDLE find;
@@ -827,11 +883,10 @@ long os_stat(const char *path, struct os_stat *st)
     return code;
 }
 
-/* Apply the function of one path to path. */
-static long by_name(BOOL (WINAPI *f)(LPCWSTR), const char *path)
+/* Apply the function to the name, then free it. */
+static long by_name(BOOL (WINAPI *f)(LPCWSTR), wchar_t *w)
 {
-    wchar_t *w = wide(path);
-    long code = !w ? os_invalid() : f(w) ? 0 : fail();
+    long code = !w ? os_no_memory() : f(w) ? 0 : fail();
 
     free(w);
     return code;
@@ -844,7 +899,7 @@ static BOOL WINAPI create_directory(LPCWSTR path)
 
 long os_delete_file(const char *path)
 {
-    return by_name(DeleteFileW, path);
+    return by_name(DeleteFileW, wide_path(path, 0));
 }
 
 /* Windows runs a file for its name, not for a mode of the file. */
@@ -855,17 +910,18 @@ static BOOL WINAPI file_exists(LPCWSTR path)
 
 long os_make_executable(const char *path)
 {
-    return by_name(file_exists, path);
+    return by_name(file_exists, wide_path(path, 0));
 }
 
 long os_make_directory(const char *path)
 {
-    return by_name(create_directory, path);
+    /* CreateDirectoryW reserves room for an 8.3 file name. */
+    return by_name(create_directory, wide_path(path, 12));
 }
 
 long os_delete_directory(const char *path)
 {
-    return by_name(RemoveDirectoryW, path);
+    return by_name(RemoveDirectoryW, wide_path(path, 0));
 }
 
 /* Whether a file with the attributes and reparse tag is a link: a
@@ -1125,12 +1181,12 @@ static long delete_entry(HANDLE parent, const wchar_t *name)
 
 long os_delete_tree(const char *path)
 {
-    wchar_t *w = wide(path);
+    wchar_t *w = wide_path(path, 0);
     size_t n = w ? wcslen(w) : 0;
     long code;
 
     if (!w) {
-        return os_invalid();
+        return os_no_memory();
     }
     /* A final separator would make the system follow a link. */
     while (n > 1 && (w[n - 1] == L'\\' || w[n - 1] == L'/') && w[n - 2] != L':') {
@@ -1140,16 +1196,18 @@ long os_delete_tree(const char *path)
     free(w);
     return code;
 }
+
 long os_set_current_directory(const char *path)
 {
-    return by_name(SetCurrentDirectoryW, path);
+    return by_name(SetCurrentDirectoryW, wide(path));
 }
 
 long os_rename_file(const char *from, const char *to)
 {
-    wchar_t *a = wide(from);
-    wchar_t *b = wide(to);
-    long code = !a || !b ? os_invalid() : MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
+    wchar_t *a = wide_path(from, 0);
+    wchar_t *b = wide_path(to, 0);
+    long code = !a || !b ? os_no_memory()
+                : MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
 
     free(a);
     free(b);
@@ -1171,6 +1229,9 @@ static long check_regular_source(const wchar_t *a)
 
 static volatile LONG replace_backup_seq;
 
+/* ".miser-bak.", the process ID, a dot, and the sequence number. */
+#define REPLACE_SUFFIX_MAX (11 + 10 + 1 + 10)
+
 static wchar_t *append_ulong_w(wchar_t *p, unsigned long v)
 {
     wchar_t tmp[32];
@@ -1190,7 +1251,7 @@ static wchar_t *append_ulong_w(wchar_t *p, unsigned long v)
 static wchar_t *make_replace_backup_name(const wchar_t *b)
 {
     size_t blen = wcslen(b);
-    wchar_t *backup = malloc((blen + 64) * sizeof *backup);
+    wchar_t *backup = malloc((blen + REPLACE_SUFFIX_MAX + 1) * sizeof *backup);
     int attempt;
 
     if (!backup) {
@@ -1244,12 +1305,12 @@ static long replace_with_backup(const wchar_t *a, const wchar_t *b)
 
 long os_replace_file(const char *from, const char *to)
 {
-    wchar_t *a = wide(from);
-    wchar_t *b = wide(to);
+    wchar_t *a = wide_path(from, 0);
+    wchar_t *b = wide_path(to, REPLACE_SUFFIX_MAX);
     long code;
 
     if (!a || !b) {
-        code = os_invalid();
+        code = os_no_memory();
     } else if ((code = check_regular_source(a)) != 0) {
         /* Reject missing, directory, or symlink/reparse-point sources. */
     } else {
@@ -1275,12 +1336,12 @@ long os_replace_file(const char *from, const char *to)
 
 long os_install_file(const char *from, const char *to)
 {
-    wchar_t *a = wide(from);
-    wchar_t *b = wide(to);
+    wchar_t *a = wide_path(from, 0);
+    wchar_t *b = wide_path(to, 0);
     long code;
 
     if (!a || !b) {
-        code = os_invalid();
+        code = os_no_memory();
     } else if ((code = check_regular_source(a)) != 0) {
         /* Reject missing, directory, or symlink/reparse-point sources. */
     } else {
@@ -1312,10 +1373,10 @@ long os_list_directory(const char *path, char ***names, size_t *count)
     memcpy(pattern, path, length);
     suffix = length && strchr("/\\:", path[length - 1]) ? "*" : "\\*";
     memcpy(pattern + length, suffix, strlen(suffix) + 1);
-    w = wide(pattern);
+    w = wide_path(pattern, 0);
     free(pattern);
     find = w ? FindFirstFileW(w, &entry) : INVALID_HANDLE_VALUE;
-    status = !w ? os_invalid() : find != INVALID_HANDLE_VALUE ? 0
+    status = !w ? os_no_memory() : find != INVALID_HANDLE_VALUE ? 0
              : GetLastError() == ERROR_FILE_NOT_FOUND ? 1 : fail();
     free(w);
     while (status == 0) {
@@ -1357,13 +1418,13 @@ long os_current_directory(char **name)
 
 long os_truename(const char *path, char **name)
 {
-    wchar_t *w = wide(path);
+    wchar_t *w = wide_path(path, 0);
     HANDLE h = w ? CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
                  : INVALID_HANDLE_VALUE;
     DWORD n = h != INVALID_HANDLE_VALUE ? GetFinalPathNameByHandleW(h, 0, 0, 0) : 0;
     wchar_t *full = n ? malloc((n + 1) * sizeof *full) : 0;
-    long code = !w ? os_invalid() : !n ? fail() : !full ? -(long)ERROR_NOT_ENOUGH_MEMORY
+    long code = !w ? os_no_memory() : !n ? fail() : !full ? os_no_memory()
                 : GetFinalPathNameByHandleW(h, full, n + 1, 0) ? 0 : fail();
 
     if (code == 0) {

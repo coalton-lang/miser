@@ -458,6 +458,47 @@ int test_os_delete_tree(void)
     return 0;
 }
 
+/* A relative path longer than MAX_PATH, with ordinary-sized components. */
+#define LONG_ROOT "miser-test-long"
+#define SEGMENT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define LONG_DIRECTORY LONG_ROOT "/" SEGMENT "/" SEGMENT
+
+int test_os_long_paths(void)
+{
+    value fd, v;
+
+    test_vm_init(&th, 1 << 20);
+    P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_ROOT));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT "/" SEGMENT)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_DIRECTORY)) == FIX(0));
+    fd = P(MISER_PRIM_OS_OPEN, 2, S(LONG_DIRECTORY "/a.txt"),
+           FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
+    CHECK(is_fixnum(fd) && fixnum_value(fd) > 2);
+    CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("long"), FIX(0), FIX(4)) == FIX(4));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_RENAME_FILE, 2, S(LONG_DIRECTORY "/a.txt"),
+            S(LONG_DIRECTORY "/b.txt")) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_INSTALL_FILE, 2, S(LONG_DIRECTORY "/b.txt"),
+            S(LONG_DIRECTORY "/c.txt")) == FIX(0));
+    CHECK(touch(LONG_DIRECTORY "/b.txt"));
+    CHECK(P(MISER_PRIM_OS_REPLACE_FILE, 2, S(LONG_DIRECTORY "/c.txt"),
+            S(LONG_DIRECTORY "/b.txt")) == FIX(0));
+    v = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(LONG_DIRECTORY));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(v)[0]) == 1 &&
+          text_is(obj(v)[1], "b.txt"));
+    v = P(MISER_PRIM_OS_TRUENAME, 1, S(LONG_DIRECTORY "/./b.txt"));
+    CHECK(ends_with(v, "b.txt"));
+    v = P(MISER_PRIM_OS_STAT, 1, v);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(0) && obj(v)[2] == FIX(4));
+    CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_DIRECTORY)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_ROOT)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_STAT, 1, S(LONG_ROOT)) == vm.nil);
+    test_vm_free(&th);
+    return 0;
+}
+
 /* The port of the socket fd. */
 static value port_of(value fd)
 {

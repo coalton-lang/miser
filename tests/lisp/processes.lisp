@@ -70,6 +70,27 @@ output, without carriage returns or a final newline."
     (check (handler-case (progn (setf (sys:current-directory) (%file "missing/")) nil)
              (file-error () t)))))
 
+(deftest long-relative-file-name
+  ;; The directory fits SetCurrentDirectoryW, but the file needs a long path.
+  (when (%windows-p)
+    (let* ((start (sys:current-directory))
+           (base (sys:native-namestring (%file "")))
+           (units (/ (length (miser-ext:string-to-octets base :external-format ':utf-16le)) 2)))
+      (when (< units 255)
+        (let* ((part (make-string (- 255 units) :initial-element #\a))
+               (directory (sys:parse-native-namestring (concatenate 'string base part "/"))))
+          (ensure-directories-exist directory)
+          (unwind-protect
+               (progn
+                 (setf (sys:current-directory) directory)
+                 (check (equal (sys:current-directory) directory))
+                 (let ((*default-pathname-defaults* (pathname "")))
+                   (with-open-file (out "relative.txt" :direction ':output :if-exists ':supersede)
+                     (write-line "long" out))
+                   (check (probe-file "relative.txt"))))
+            (setf (sys:current-directory) start)
+            (sys:delete-directory directory :recursive t)))))))
+
 (deftest native-namestrings
   (let ((name (sys:native-namestring (%file "a b/c.d.lisp"))))
     (check (search (cond ((%windows-p) "\\a b\\c.d.lisp") (t "/a b/c.d.lisp")) name))

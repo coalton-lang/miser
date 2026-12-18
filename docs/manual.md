@@ -255,6 +255,11 @@ update it. Bind it to `#p""` to follow the process's current directory.
   never falls back to truncation.
 - `file-write-date` returns `nil` for a missing file.
 
+On Windows, file operations accept paths longer than `MAX_PATH` without
+requiring a system setting or a `\\?\` prefix. The usual Windows limits
+still apply to individual file names, the current directory, and program
+and library loading.
+
 ### Subprocesses
 
 `miser-sys:run-program` takes a list to run a program directly, or a
