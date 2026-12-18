@@ -195,10 +195,10 @@ index a70f084e..26b6200c 100644
  (defgeneric xref-doit (type thing)
 diff --git a/swank/miser.lisp b/swank/miser.lisp
 new file mode 100644
-index 00000000..50e44883
+index 00000000..18aa4015
 --- /dev/null
 +++ b/swank/miser.lisp
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,531 @@
 +;;;; -*- indent-tabs-mode: nil -*-
 +;;;; Swank backend for Miser
 +
@@ -490,18 +490,27 @@ index 00000000..50e44883
 +                          chars))
 +                       (t (single-byte-character-offset bytes start count))))))))))
 +
++(defun resolve-location-file (file)
++  (let* ((resolved (miser-ext:resolve-source-pathname file))
++         (merged (merge-pathnames resolved))
++         (physical (translate-logical-pathname merged))
++         (final (cond ((eq (first (pathname-directory physical)) ':absolute) physical)
++                      (t (merge-pathnames physical (miser-sys:current-directory))))))
++    (values final (or (miser-sys:native-namestring final) (namestring final)))))
++
 +(defun location-for (file position)
 +  (cond ((and file (eql 0 (search +buffer-prefix+ file)))
 +         (buffer-location file position))
 +        ((and file position)
-+         (let* ((pathname (merge-pathnames file))
-+                (offset (file-character-offset pathname position)))
-+           (make-location `(:file ,(namestring pathname))
-+                          (cond (offset `(:offset 1 ,offset))
-+                                (t `(:position ,(1+ position)))))))
++         (multiple-value-bind (pathname native) (resolve-location-file file)
++           (let ((offset (file-character-offset pathname position)))
++             (make-location `(:file ,native)
++                            (cond (offset `(:offset 1 ,offset))
++                                  (t `(:position ,(1+ position))))))))
 +        (file
-+         (make-location `(:file ,(namestring (merge-pathnames file)))
-+                        '(:position 1)))
++         (multiple-value-bind (pathname native) (resolve-location-file file)
++           (declare (ignore pathname))
++           (make-location `(:file ,native) '(:position 1))))
 +        (t (make-error-location "No source location is available."))))
 +
 +(defimplementation call-with-compilation-hooks (function)

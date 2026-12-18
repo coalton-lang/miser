@@ -36,7 +36,8 @@
                 #:generics-needing-compiler
                 #:clear-metaobject-documentation #:call-with-materialized-metaobject-documentation)
   (:import-from #:miser-ext #:without-package-locks #:package-locked-p #:gc
-                #:make-weak-vector #:weak-vector-ref)
+                #:make-weak-vector #:weak-vector-ref
+                #:*source-tracking-translations* #:*source-lookup-translations*)
   (:import-from #:miser-exe #:define-executable-feature #:world-save-error)
   (:export
    #:plan-stripping
@@ -683,17 +684,25 @@ that had definitions and that the program still refers to."
   (%object-set symbol ':symbol ':value value))
 
 (defun %clear-definition-sources ()
-  "Remove all recorded definition sources and disable further recording."
+  "Remove all recorded definition sources, path translation tables, and disable
+further recording."
   (%set-global-value '*definition-sources-enabled* nil)
-  (setq *definition-sources-enabled* nil)
+  (%set-global-value '*source-tracking-translations* '())
+  (%set-global-value '*source-lookup-translations* '())
+  (setq *definition-sources-enabled* nil
+        *source-tracking-translations* '()
+        *source-lookup-translations* '())
   (dolist (package (list-all-packages))
     (set-package-source package nil))
   (clear-definition-sources))
 
 (defun %call-without-definition-sources (function)
-  "Call FUNCTION with all recorded definition sources temporarily removed and
-recording disabled, restoring them afterward."
+  "Call FUNCTION with all recorded definition sources and global path
+translation tables temporarily removed and recording disabled, restoring them
+afterward."
   (let ((enabled (%global-value '*definition-sources-enabled*))
+        (tracking-translations (%global-value '*source-tracking-translations*))
+        (lookup-translations (%global-value '*source-lookup-translations*))
         (packages '()))
     (dolist (package (list-all-packages))
       (let ((source (package-source package)))
@@ -702,9 +711,13 @@ recording disabled, restoring them afterward."
           (set-package-source package nil))))
     (multiple-value-bind (symbols objects handles) (take-definition-sources)
       (%set-global-value '*definition-sources-enabled* nil)
+      (%set-global-value '*source-tracking-translations* '())
+      (%set-global-value '*source-lookup-translations* '())
       (let ((*definition-sources-enabled* nil))
         (unwind-protect (funcall function)
           (%set-global-value '*definition-sources-enabled* enabled)
+          (%set-global-value '*source-tracking-translations* tracking-translations)
+          (%set-global-value '*source-lookup-translations* lookup-translations)
           (restore-definition-sources symbols objects handles)
           (dolist (entry packages)
             (set-package-source (car entry) (cdr entry))))))))

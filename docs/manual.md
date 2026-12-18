@@ -375,6 +375,24 @@ and `eval` record definition source locations:
 To remove already-recorded source locations when saving a world or executable,
 use [stripping](#stripping) (`:level 1` or `:keep-source-locations nil`).
 
+**Portable source paths.** Two alists of `(from . to)` non-wild directory
+pathname designators translate recorded source paths using structured CL
+pathname components (longest matching directory prefix wins; case-insensitive
+on Windows):
+
+- `miser-ext:*source-tracking-translations*` — rewrites paths as `compile-file`
+  and `load` record them (for example, `(cons (truename ".") #P"myapp/")` or
+  `#P""` in a build script so saved worlds and tapes do not embed local
+  absolute paths).
+- `miser-ext:*source-lookup-translations*` — rewrites recorded paths when
+  `miser-ext:resolve-source-pathname` is called (as Swank does before opening a
+  file, while `miser-ext:definition-source` keeps returning the recorded path
+  verbatim). For example, `(push (cons #P"src/" #P"/path/to/miser/src/")
+  miser-ext:*source-lookup-translations*)` lets SLIME locate Miser's built-in
+  sources from any working directory.
+
+Both translation lists are cleared when `:source-locations` is stripped.
+
 ### Data representation
 
 - **Numbers.** Fixnums are 62 bits. Single-floats and most ordinary

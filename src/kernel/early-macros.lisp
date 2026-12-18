@@ -51,9 +51,11 @@ position metadata for definitions.
 Set or bind this to NIL or '(DEBUG n) to omit source locations from newly
 compiled code, tapes, and definitions to save space and avoid embedding
 source pathnames. Lambda lists, docstrings, and DEBUG 2/3 frame information
-continue to follow the DEBUG optimize quality. To remove already-recorded
-source locations when saving a world or executable, strip :SOURCE-LOCATIONS
-(level 1 or higher, or :KEEP-SOURCE-LOCATIONS NIL).")
+continue to follow the DEBUG optimize quality. To rewrite recorded source paths
+to portable directories, see *SOURCE-TRACKING-TRANSLATIONS* and
+*SOURCE-LOOKUP-TRANSLATIONS*. To remove already-recorded source locations when
+saving a world or executable, strip :SOURCE-LOCATIONS (level 1 or higher, or
+:KEEP-SOURCE-LOCATIONS NIL).")
 
 (defvar *source-file* nil
   "The name of the source file being compiled or loaded, or NIL.")

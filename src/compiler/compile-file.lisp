@@ -2,6 +2,7 @@
   (:use #:cl)
   (:import-from #:miser-internal/reader/reader #:*source-positions* #:*source-stream* #:*form-position*)
   (:import-from #:miser-internal/kernel/early-macros #:source-tracking-enabled-p)
+  (:import-from #:miser-internal/compiler/load #:record-source-file)
   (:local-nicknames (#:ir #:miser-internal/compiler/ir)
                     (#:env #:miser-internal/compiler/env)
                     (#:convert #:miser-internal/compiler/convert)
@@ -289,13 +290,15 @@ unless OVERRIDE is true."
                                      (print *compile-print*) (external-format ':utf-8))
   "Compile the source file INPUT-FILE to a tape file, by default of the same name
 with the type tape. Return the tape's truename, whether there were warnings,
-and whether there were warnings other than style warnings. The debug info of
-the functions records INPUT-FILE as given, and the file position of each
-top-level form. An optimize proclamation that the file makes at compile time
-applies to the rest of the file, and ends when COMPILE-FILE returns. VERBOSE
-prints the file's name before compiling; PRINT prints how long compiling took
-and the size of the tape."
+and whether there were warnings other than style warnings. Defining forms and
+compiled functions record INPUT-FILE (rewritten through
+MISER-EXT:*SOURCE-TRACKING-TRANSLATIONS*) and the file position of each
+top-level form according to MISER-EXT:*SOURCE-TRACKING-POLICY*. An optimize
+proclamation that the file makes at compile time applies to the rest of the
+file, and ends when COMPILE-FILE returns. VERBOSE prints the file's name before
+compiling; PRINT prints how long compiling took and the size of the tape."
   (let ((output (%output-pathname input-file output-file))
+        (truename (truename input-file))
         (warnings-p nil)
         (failure-p nil)
         (start (get-internal-real-time))
@@ -307,9 +310,8 @@ and the size of the tape."
           (prim:*policy* prim:*policy*)
           (*gensym-counter* 0)
           (*compile-file-pathname* (pathname input-file))
-          (*compile-file-truename* (truename input-file))
-          (codegen:*source-file* (cond ((stringp input-file) input-file)
-                                       (t (namestring input-file))))
+          (*compile-file-truename* truename)
+          (codegen:*source-file* (record-source-file input-file truename))
           (convert:*load-time-value-hook* '%load-time-value)
           (tape:*load-form-compiler* '%load-form-template)
           #-(or miser-xc-host miser-no-clos) (miser-internal/clos/metaobjects:*compile-time-classes* '())
