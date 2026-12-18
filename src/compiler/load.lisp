@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/compiler/load
   (:use #:cl)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
-                    (#:prim #:miser-internal/kernel/primitives))
+                    (#:prim #:miser-internal/kernel/primitives)
+                    (#:reader #:miser-internal/reader/reader))
   (:import-from #:miser-ext
                 #:concatenate-tapes #:invalid-tape #:abi-fingerprint #:defglobal #:definition-source
                 #:*module-provider-functions* #:*module-directories*)
@@ -610,15 +611,31 @@ source tree, as in src/compiler/load.lisp."
     (otherwise (funcall (second operation)))))
 
 #-miser-xc-host
-(defun %load-source (stream print)
+(defun %load-source (stream print &optional source-file)
   "Evaluate the forms read from STREAM in turn, printing their values if PRINT."
-  (loop
-    (let ((form (read stream nil stream)))
-      (when (eq form stream)
-        (return))
-      (let ((value (eval form)))
-        (when print
-          (format t "~&~S~%" value))))))
+  (let ((prim:*source-file* source-file)
+        (prim:*source-position* nil)
+        (reader:*source-positions* nil))
+    (loop
+      (cond (source-file
+             (let* ((reader:*source-positions* (make-hash-table :test 'eq))
+                    (reader:*form-position* nil)
+                    (form (let ((reader:*source-stream* stream))
+                            (read stream nil stream))))
+               (when (eq form stream)
+                 (return))
+               (let ((prim:*source-position*
+                       (or (gethash form reader:*source-positions*) reader:*form-position*)))
+                 (let ((value (eval form)))
+                   (when print
+                     (format t "~&~S~%" value))))))
+            (t
+             (let ((form (read stream nil stream)))
+               (when (eq form stream)
+                 (return))
+               (let ((value (eval form)))
+                 (when print
+                   (format t "~&~S~%" value)))))))))
 
 #-miser-xc-host
 (defun %probe-file-not-directory (pathname)
@@ -673,7 +690,7 @@ took."
                                  (miser-internal/streams/streams:file-stream-pathname filespec)))
                   (*load-pathname* (and pathname (merge-pathnames pathname)))
                   (*load-truename* (and pathname (truename filespec))))
-             (%load-source filespec print)
+             (%load-source filespec print (and *load-pathname* (namestring *load-pathname*)))
              t))
           (t (let ((path (%load-path filespec)))
                (cond ((and (not if-does-not-exist) (not (probe-file path))) nil)
@@ -685,7 +702,7 @@ took."
                           (cond ((or (tape-file-p path) (%tape-type-p path))
                                  (read-tape path '%perform))
                                 (t (with-open-file (stream path :external-format external-format)
-                                     (%load-source stream print))))
+                                     (%load-source stream print (namestring path)))))
                           (when print
                             (%report-load path start))
                           t))))))))

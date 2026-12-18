@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/compiler/codegen
   (:use #:cl #:miser-internal/compiler/ir)
   (:import-from #:miser-internal/compiler/convert #:runtime-check-type)
+  (:import-from #:miser-internal/kernel/primitives #:*source-file* #:*source-position*)
   (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
                     (#:regalloc #:miser-internal/compiler/regalloc)
@@ -1585,12 +1586,6 @@ special bindings made."
       (assemble:assemble template (nreverse (fstate-code *fs*)) parameter-count
                          (subseq (fstate-constants *fs*) 0)
                          :virtual-register-count (fstate-vregs *fs*)))))
-
-(defvar *source-file* nil
-  "The name of the source file being compiled, for debug info, or NIL.")
-
-(defvar *source-position* nil
-  "The file position of the top-level form being compiled, or NIL.")
 
 (defun lambda-template (node)
   "Return the template of the analyzed lambda-node NODE, compiling it first if

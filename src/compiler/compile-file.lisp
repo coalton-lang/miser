@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/compiler/compile-file
   (:use #:cl)
-  (:import-from #:miser-internal/reader/reader #:*source-positions* #:*source-stream*)
+  (:import-from #:miser-internal/reader/reader #:*source-positions* #:*source-stream* #:*form-position*)
   (:local-nicknames (#:ir #:miser-internal/compiler/ir)
                     (#:env #:miser-internal/compiler/env)
                     (#:convert #:miser-internal/compiler/convert)
@@ -195,7 +195,10 @@ operation, unless it is a constant, which has no effect when loaded."
 
 (defun %process (form environment compile-time-too)
   "Process FORM as a top-level form."
-  (let ((form (macroexpand form environment)))
+  (let* ((codegen:*source-position*
+           (or (and *source-positions* (gethash form *source-positions*))
+               codegen:*source-position*))
+         (form (macroexpand form environment)))
     (cond ((not (consp form)) (%compile-toplevel form environment compile-time-too))
           (t (case (first form)
                ((progn)
@@ -316,13 +319,14 @@ and the size of the tape."
          (lambda ()
            (with-open-file (stream input-file :external-format external-format)
              (loop
-               (peek-char t stream nil)
-               (let* ((codegen:*source-position* (file-position stream))
-                      (*source-positions* (make-hash-table :test 'eq))
+               (let* ((*source-positions* (make-hash-table :test 'eq))
+                      (*form-position* nil)
                       (form (let ((*source-stream* stream)) (read stream nil stream))))
                  (when (eq form stream)
                    (return))
-                 (%process form environment nil))))
+                 (let ((codegen:*source-position*
+                         (or (gethash form *source-positions*) *form-position*)))
+                   (%process form environment nil)))))
            (tape:write-tape output (reverse *operations*))))))
     (when print
       (%report-compilation input-file output start))

@@ -3,7 +3,7 @@
   (:import-from #:miser-internal/kernel/defstruct #:structure-constructor)
   (:import-from #:miser-internal/kernel/character-names #:name-code)
   (:import-from #:miser-ext #:simple-reader-error)
-  (:export #:*source-positions* #:*source-stream*)
+  (:export #:*source-positions* #:*source-stream* #:*form-position*)
   (:documentation
    "The Lisp reader (CLHS chapter 2).
 
@@ -241,10 +241,38 @@ non-terminating."
 (defvar *labels* '()
   "The #n= labels of the object being read, as (n placeholder . object).")
 
+(defvar *source-positions* nil
+  "While compiling or loading a file, the file position of each list in the current top-level form.")
+
+(defvar *source-stream* nil)
+
+(defvar *form-position* nil
+  "While reading from *SOURCE-STREAM*, the starting position of the top-level form.")
+
+(defvar *tracking-top-form* nil)
+(defvar *track-next-form* nil)
+(defvar *macro-char-position* nil)
+
+(defun %char-start-position (stream char)
+  "Return the position of CHAR, which was just read from STREAM."
+  #+miser-xc-host
+  (declare (ignore char))
+  #+miser-xc-host
+  (let ((position (file-position stream)))
+    (and position (1- position)))
+  #-miser-xc-host
+  (progn
+    (unread-char char stream)
+    (prog1 (file-position stream)
+      (read-char stream t nil t))))
+
 (defun %read (stream eof-error-p eof-value recursive-p &optional end-char)
   "Read an object from STREAM. Return *DOT* for a consing dot, and *END* if the
 first significant character is END-CHAR."
-  (let ((syntax (readtable-syntax *readtable*)))
+  (let* ((syntax (readtable-syntax *readtable*))
+         (source-p (and (eq stream *source-stream*) (not *read-suppress*)))
+         (track (and source-p (or (not recursive-p) *track-next-form*)))
+         (*track-next-form* nil))
     (loop
       (let ((char (read-char stream nil nil t)))
         (when (null char)
@@ -256,13 +284,25 @@ first significant character is END-CHAR."
         (case (%char-syntax char syntax)
           ((:whitespace))
           ((:terminating :non-terminating)
-           (let ((values (multiple-value-list
-                          (funcall (%macro-function char *readtable*) stream char))))
-             (when values
-               (return (first values)))
-             ;; The reader macro may have changed the readtable.
-             (setq syntax (readtable-syntax *readtable*))))
-          (otherwise (return (%read-token stream char))))))))
+           (let* ((handler (%macro-function char *readtable*))
+                  (position (and source-p
+                                 (not (eq handler #'%read-comment))
+                                 (%char-start-position stream char))))
+             (when track
+               (setq *form-position* position))
+             (let* ((*tracking-top-form* track)
+                    (*macro-char-position* position)
+                    (values (multiple-value-list (funcall handler stream char))))
+               (when values
+                 (return (first values)))
+               (when track
+                 (setq *form-position* nil))
+               ;; The reader macro may have changed the readtable.
+               (setq syntax (readtable-syntax *readtable*)))))
+          (otherwise
+           (when track
+             (setq *form-position* (%char-start-position stream char)))
+           (return (%read-token stream char))))))))
 
 (defun %read-recursive (stream)
   "Read an object from STREAM inside another object."
@@ -692,17 +732,14 @@ starts with a sign, a decimal point, or a digit."
 
 ;;;; Standard reader macros
 
-(defvar *source-positions* nil
-  "While compiling a file, the file position of each list in the current top-level form.")
-
-(defvar *source-stream* nil)
-
 (defun %read-list (stream char)
   (declare (ignore char))
-  (let* ((position (and (eq stream *source-stream*) (file-position stream)))
+  (let* ((position (and (eq stream *source-stream*)
+                        (not *read-suppress*)
+                        *macro-char-position*))
          (form (%read-delimited stream #\) t)))
-    (when (and position (consp form))
-      (setf (gethash form *source-positions*) (1- position)))
+    (when (and position *source-positions* (consp form))
+      (setf (gethash form *source-positions*) position))
     form))
 
 (defun %read-right-parenthesis (stream char)
@@ -991,7 +1028,11 @@ form as well, leaving no object, and #- reads its form as one object."
   (let ((success (let ((expression (let ((*package* (find-package '#:keyword)))
                                      (%read-recursive stream))))
                    (and (not *read-suppress*) (%feature-true-p stream expression)))))
-    (cond ((eq success (char= char #\+)) (%read-recursive stream))
+    (cond ((eq success (char= char #\+))
+           (let ((*track-next-form* *tracking-top-form*))
+             (when *tracking-top-form*
+               (setq *form-position* nil))
+             (%read-recursive stream)))
           (t (let ((*read-suppress* t))
                (%read-recursive stream))
              (values)))))
