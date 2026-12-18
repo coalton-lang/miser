@@ -442,7 +442,42 @@ static int wait_for_input(struct thread *th, value *args, value *result)
         list[i] = small(obj(fds)[1 + i]);
     }
     enter_safe(th);
-    count = os_poll(list, n, timeout == vm.nil ? -1 : fixnum_value(timeout), ready);
+    {
+        int64_t timeout_us = timeout == vm.nil ? -1 : fixnum_value(timeout);
+
+        if (timeout_us == 0) {
+            count = os_poll(list, n, 0, ready);
+        } else {
+            int64_t deadline = timeout_us < 0 ? 0 : os_real_time() + timeout_us;
+
+            for (;;) {
+                int64_t slice = 20000;
+
+                if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                    count = os_interrupted_error();
+                    break;
+                }
+                if (timeout_us >= 0) {
+                    int64_t rem = deadline - os_real_time();
+
+                    if (rem <= 0) {
+                        count = 0;
+                        break;
+                    }
+                    if (rem < slice) {
+                        slice = rem;
+                    }
+                }
+                count = os_poll(list, n, slice, ready);
+                if (count != 0) {
+                    break;
+                }
+                if (timeout_us >= 0 && os_real_time() >= deadline) {
+                    break;
+                }
+            }
+        }
+    }
     leave_safe(th);
     /* Made after the wait, during which a collection may run. */
     v = count < 0 ? 0 : alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, n);
@@ -1006,7 +1041,41 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         if (status != PRIM_OK) {
             break;
         }
-        code = os_term_read(bytes, length, timeout_us, &event);
+        if (timeout_us == 0) {
+            code = os_term_read(bytes, length, 0, &event);
+        } else {
+            int64_t deadline = timeout_us < 0 ? 0 : os_real_time() + timeout_us;
+
+            code = 0;
+            event = OS_TERM_TIMEOUT;
+            for (;;) {
+                int64_t slice = 20000;
+
+                if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                    code = os_interrupted_error();
+                    break;
+                }
+                if (timeout_us > 0) {
+                    int64_t rem = deadline - os_real_time();
+
+                    if (rem <= 0) {
+                        code = 0;
+                        event = OS_TERM_TIMEOUT;
+                        break;
+                    }
+                    if (rem < slice) {
+                        slice = rem;
+                    }
+                }
+                code = os_term_read(bytes, length, slice, &event);
+                if (code != 0 || event != OS_TERM_TIMEOUT) {
+                    break;
+                }
+                if (timeout_us > 0 && os_real_time() >= deadline) {
+                    break;
+                }
+            }
+        }
         leave_safe_holding(th);
         if (code < 0) {
             if (os_error_kind(code) == OS_ERROR_INTERRUPTED) {

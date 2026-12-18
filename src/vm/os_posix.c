@@ -312,6 +312,73 @@ int os_socket_error_kind(long code)
 
 /* Descriptors. */
 
+/* Track socket descriptors in a lock-free bitmap so regular file reads pay no
+ * extra syscall. Descriptors >= 4096 fall back to getsockopt(SO_TYPE). */
+#define SOCKET_BITS_WORDS 64
+static atomic_uint_least64_t socket_bits[SOCKET_BITS_WORDS];
+
+static void mark_socket(long fd, int is_sock)
+{
+    if (fd >= 0 && fd < SOCKET_BITS_WORDS * 64) {
+        uint64_t bit = UINT64_C(1) << ((unsigned)fd & 63u);
+
+        if (is_sock) {
+            atomic_fetch_or(&socket_bits[fd >> 6], bit);
+        } else {
+            atomic_fetch_and(&socket_bits[fd >> 6], ~bit);
+        }
+    }
+}
+
+int os_is_socket(long fd)
+{
+    if (fd < 0) {
+        return 0;
+    }
+    if (fd < SOCKET_BITS_WORDS * 64) {
+        return (atomic_load(&socket_bits[fd >> 6]) & (UINT64_C(1) << ((unsigned)fd & 63u))) != 0;
+    }
+    {
+        int type = 0;
+        socklen_t len = sizeof type;
+
+        return getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0;
+    }
+}
+
+long os_timeout_error(void)
+{
+    return -ETIMEDOUT;
+}
+
+long os_interrupted_error(void)
+{
+    return -EINTR;
+}
+
+long os_socket_read_nonblocking(long fd, void *buf, size_t bytes, int *would_block)
+{
+    ssize_t n;
+
+    *would_block = 0;
+    n = recv((int)fd, buf, bytes, MSG_DONTWAIT);
+    if (n < 0) {
+        if (errno == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+            || errno == EWOULDBLOCK
+#endif
+        ) {
+            *would_block = 1;
+            return 0;
+        }
+        if (errno == ENOTSOCK) {
+            return os_read(fd, buf, bytes);
+        }
+        return fail();
+    }
+    return (long)n;
+}
+
 long os_open(const char *path, unsigned flags)
 {
     int mode = flags & MISER_OPEN_OUTPUT ? (flags & MISER_OPEN_INPUT ? O_RDWR : O_WRONLY)
@@ -329,6 +396,9 @@ long os_open(const char *path, unsigned flags)
     } while (fd < 0 && errno == EINTR);
     if (fd >= 0 && (flags & MISER_OPEN_APPEND)) {
         lseek(fd, 0, SEEK_END);
+    }
+    if (fd >= 0) {
+        mark_socket(fd, 0);
     }
     return fd < 0 ? fail() : fd;
 }
@@ -351,8 +421,10 @@ long os_close(long fd)
     /* Descriptors 0 to 2 stay open, on the null device, so that a file
      * opened later is not taken for standard input or output. */
     if (fd >= 0 && fd <= 2) {
+        mark_socket(fd, 0);
         return make_null((int)fd);
     }
+    mark_socket(fd, 0);
     return close((int)fd) == 0 ? 0 : fail();
 }
 
@@ -944,6 +1016,7 @@ long os_socket(int ipv6, int datagram)
         return fail();
     }
     close_on_exec(fd);
+    mark_socket(fd, 1);
     return fd;
 }
 
@@ -1057,6 +1130,7 @@ long os_accept(long fd)
     }
     close_on_exec(s);
 #endif
+    mark_socket(s, 1);
     return s;
 }
 
@@ -1101,6 +1175,7 @@ long os_accept_nonblocking(long fd)
         close(s);
         return -(long)saved_errno;
     }
+    mark_socket(s, 1);
     return s;
 }
 

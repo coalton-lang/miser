@@ -679,6 +679,61 @@ void leave_safe_holding(struct thread *th)
     handle_pop(th, 1);
 }
 
+/* Read from a socket descriptor without blocking indefinitely across Lisp
+ * thread interrupts or timeouts, while honoring SO_RCVTIMEO. */
+static long read_socket_interruptible(struct thread *th, long fd, unsigned char *bytes,
+                                      size_t length)
+{
+    int64_t rcvtimeo = 0, deadline = 0;
+    int have_timeout = 0;
+
+    for (;;) {
+        int would_block = 0;
+        long n;
+
+        if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+            return os_interrupted_error();
+        }
+        n = os_socket_read_nonblocking(fd, bytes, length, &would_block);
+        if (!would_block) {
+            return n;
+        }
+        if (!have_timeout) {
+            have_timeout = 1;
+            if (os_get_socket_option(fd, MISER_SOCKET_RECEIVE_TIMEOUT, &rcvtimeo) == 0 &&
+                rcvtimeo > 0) {
+                deadline = os_real_time() + rcvtimeo;
+            }
+        }
+        for (;;) {
+            int64_t slice = 20000;
+            unsigned char ready = 0;
+            long p;
+
+            if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                return os_interrupted_error();
+            }
+            if (rcvtimeo > 0) {
+                int64_t rem = deadline - os_real_time();
+
+                if (rem <= 0) {
+                    return os_timeout_error();
+                }
+                if (rem < slice) {
+                    slice = rem;
+                }
+            }
+            p = os_poll(&fd, 1, slice, &ready);
+            if (p < 0) {
+                return p;
+            }
+            if (p > 0 && ready) {
+                break;
+            }
+        }
+    }
+}
+
 /* WRITE-BYTES and READ-BYTES: (fd object start end). */
 static int transfer(struct thread *th, int reading, value *args, value *result)
 {
@@ -698,8 +753,15 @@ static int transfer(struct thread *th, int reading, value *args, value *result)
     if (status != PRIM_OK) {
         return status;
     }
-    n = reading ? os_read((long)fixnum_value(fd), bytes, length)
-                : os_write((long)fixnum_value(fd), bytes, length);
+    if (reading) {
+        long fd_num = (long)fixnum_value(fd);
+
+        n = length > 0 && os_is_socket(fd_num)
+                ? read_socket_interruptible(th, fd_num, bytes, length)
+                : os_read(fd_num, bytes, length);
+    } else {
+        n = os_write((long)fixnum_value(fd), bytes, length);
+    }
     leave_safe_holding(th);
     *result = n < 0 && os_error_kind(n) == OS_ERROR_INTERRUPTED ? vm.nil : make_fixnum(n);
     return PRIM_OK;
