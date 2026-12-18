@@ -210,6 +210,15 @@ long os_get_socket_option(long fd, int option, int64_t *value);
 long os_shutdown(long fd, int how);
 /* Classify a negative OS error code into a MISER_SOCKET_ERROR_* kind. */
 int os_socket_error_kind(long code);
+/* True if fd is an open socket descriptor. */
+int os_is_socket(long fd);
+/* Negative OS error codes for socket timeout and interrupted wait. */
+long os_timeout_error(void);
+long os_interrupted_error(void);
+/* Read from socket fd without blocking. Set *would_block to 1 and return 0 if
+ * no data is currently available; otherwise set *would_block to 0 and return
+ * bytes read (0 on EOF) or a negative OS error code. */
+long os_socket_read_nonblocking(long fd, void *buf, size_t bytes, int *would_block);
 
 /* Threads, and the mutexes and condition variables that coordinate
  * them, as handles the functions that make them allocate. */

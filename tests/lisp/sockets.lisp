@@ -650,6 +650,43 @@ in the runtime socket test package."
                (check (not (open-stream-p cs))))
           (sock:socket-close client :abort t)
           (sock:socket-close server :abort t)))
+      ;; interrupt-thread and with-timeout wake blocked TCP socket-stream reads
+      ;; while leaving the stream open and usable afterwards.
+      (sock:with-socket (client (sock:tcp-connect \"127.0.0.1\" port
+                                                  :element-type '(unsigned-byte 8)))
+        (sock:with-socket (server (sock:tcp-accept listener :timeout 2
+                                                   :element-type '(unsigned-byte 8)))
+          (let* ((cs (sock:socket-stream client))
+                 (ss (sock:socket-stream server))
+                 (interrupted nil)
+                 (worker (th:make-thread
+                          (lambda ()
+                            (let ((buf (make-array 4 :element-type '(unsigned-byte 8))))
+                              (setq interrupted
+                                    (handler-case
+                                        (progn (read-sequence buf cs) ':returned)
+                                      (miser-sys:interactive-interrupt () ':interrupted))))))))
+            (sleep 0.04)
+            (th:interrupt-thread worker
+                                 (lambda () (error 'miser-sys:interactive-interrupt)))
+            (th:join-thread worker)
+            (check (eq interrupted ':interrupted))
+            ;; with-timeout must also wake a blocked socket-stream read promptly.
+            (let ((timed-out
+                    (handler-case
+                        (th:with-timeout 0.08
+                          (let ((buf (make-array 4 :element-type '(unsigned-byte 8))))
+                            (read-sequence buf cs)
+                            ':returned))
+                      (th:timeout () ':timeout))))
+              (check (eq timed-out ':timeout)))
+            ;; The stream remains intact after both interruptions.
+            (write-byte 42 ss)
+            (finish-output ss)
+            (check (= (read-byte cs) 42)))))
+      ;; Stop the idle timeout timer thread before later thread-snapshot tests.
+      (when miser-internal/kernel/system:*other-threads-hook*
+        (funcall miser-internal/kernel/system:*other-threads-hook*))
       ;; Nested clear-output / finish-output during %flush-buffer error handling
       ;; must not resurrect stale buffered bytes on unwind.
       (sock:with-socket (client (sock:tcp-connect \"127.0.0.1\" port

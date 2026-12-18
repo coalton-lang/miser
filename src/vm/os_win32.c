@@ -284,6 +284,7 @@ void os_error_message(long code, char *buf, size_t size)
 static struct file {
     HANDLE handle;
     int socket;
+    int shutdown_read;
 } *files;
 static long nfiles;
 
@@ -331,6 +332,20 @@ static SOCKET socket_of(long fd)
     return s;
 }
 
+static int socket_shutdown_read(long fd)
+{
+    int shut = 0;
+
+    if (fd > 2) {
+        AcquireSRWLockShared(&tables);
+        if (fd < nfiles && files[fd].handle && files[fd].socket && files[fd].shutdown_read) {
+            shut = 1;
+        }
+        ReleaseSRWLockShared(&tables);
+    }
+    return shut;
+}
+
 static int is_datagram_socket(long fd)
 {
     int datagram = 0;
@@ -369,6 +384,7 @@ static long new_descriptor(HANDLE h, int socket)
     if (ok) {
         files[fd].handle = h;
         files[fd].socket = socket;
+        files[fd].shutdown_read = 0;
     }
     ReleaseSRWLockExclusive(&tables);
     if (!ok) {
@@ -425,6 +441,7 @@ long os_close(long fd)
             h = files[fd].handle;
             socket = files[fd].socket;
             files[fd].handle = 0;
+            files[fd].shutdown_read = 0;
         }
         ReleaseSRWLockExclusive(&tables);
         if (!h) {
@@ -617,8 +634,12 @@ long os_read(long fd, void *buf, size_t bytes)
         return fail();
     }
     if (s != INVALID_SOCKET) {
-        int got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
+        int got;
 
+        if (socket_shutdown_read(fd)) {
+            return 0;
+        }
+        got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
         return got < 0 ? -(long)WSAGetLastError() : got;
     }
     if (fd != 0 || !GetConsoleMode(h, &mode)) {
@@ -2003,7 +2024,19 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
         p[i].revents = 0;
         count = p[i].fd == INVALID_SOCKET ? NOT_SOCKET : count;
     }
-    /* Wait in slices, so that Ctrl-C can end the wait. */
+    if (count == 0) {
+        long ready_shut = 0;
+
+        for (i = 0; i < n; i++) {
+            ready[i] = (unsigned char)(socket_shutdown_read(fds[i]) ? 1 : 0);
+            ready_shut += ready[i];
+        }
+        if (ready_shut > 0) {
+            free(p);
+            return ready_shut;
+        }
+    }
+    /* Wait in slices, so that Ctrl-C and local shutdown can end the wait. */
     while (count == 0) {
         int slice;
 
@@ -2019,12 +2052,22 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
         count = WSAPoll(p, (ULONG)n, slice);
         if (count < 0) {
             count = net_fail();
-        } else if (count == 0 && my_interrupt() &&
-                   WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
-            count = -(long)ERROR_OPERATION_ABORTED;
-        } else if (count == 0 && microseconds >= 0 &&
-                   (microseconds == 0 || os_real_time() >= deadline)) {
-            break;
+        } else if (count == 0) {
+            long ready_shut = 0;
+
+            for (i = 0; i < n; i++) {
+                ready[i] = (unsigned char)(socket_shutdown_read(fds[i]) ? 1 : 0);
+                ready_shut += ready[i];
+            }
+            if (ready_shut > 0) {
+                free(p);
+                return ready_shut;
+            }
+            if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
+                count = -(long)ERROR_OPERATION_ABORTED;
+            } else if (microseconds >= 0 && (microseconds == 0 || os_real_time() >= deadline)) {
+                break;
+            }
         }
     }
     for (i = 0; count > 0 && i < n; i++) {
@@ -2174,6 +2217,13 @@ long os_shutdown(long fd, int how)
     if (s == INVALID_SOCKET) {
         return NOT_SOCKET;
     }
+    if (how == 0 || how == 2) {
+        AcquireSRWLockExclusive(&tables);
+        if (fd > 2 && fd < nfiles && files[fd].handle && files[fd].socket) {
+            files[fd].shutdown_read = 1;
+        }
+        ReleaseSRWLockExclusive(&tables);
+    }
     code = shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0 : net_fail();
     /* On Winsock, shutdown(SD_BOTH) alone does not wake a thread already
      * blocked in recv() or send(); cancel pending I/O on the overlapped socket. */
@@ -2181,6 +2231,52 @@ long os_shutdown(long fd, int how)
         CancelIoEx((HANDLE)s, 0);
     }
     return code;
+}
+
+int os_is_socket(long fd)
+{
+    return socket_of(fd) != INVALID_SOCKET;
+}
+
+long os_timeout_error(void)
+{
+    return -(long)WSAETIMEDOUT;
+}
+
+long os_interrupted_error(void)
+{
+    return -(long)ERROR_OPERATION_ABORTED;
+}
+
+long os_socket_read_nonblocking(long fd, void *buf, size_t bytes, int *would_block)
+{
+    SOCKET s = socket_of(fd);
+    WSAPOLLFD pfd;
+    int r, got;
+
+    *would_block = 0;
+    if (s == INVALID_SOCKET) {
+        return os_read(fd, buf, bytes);
+    }
+    if (socket_shutdown_read(fd)) {
+        return 0;
+    }
+    pfd.fd = s;
+    pfd.events = POLLRDNORM;
+    pfd.revents = 0;
+    r = WSAPoll(&pfd, 1, 0);
+    if (r < 0) {
+        return net_fail();
+    }
+    if (r == 0) {
+        *would_block = 1;
+        return 0;
+    }
+    if (pfd.revents & POLLNVAL) {
+        return -(long)WSAEBADF;
+    }
+    got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
+    return got < 0 ? net_fail() : got;
 }
 
 /* Threads. */
