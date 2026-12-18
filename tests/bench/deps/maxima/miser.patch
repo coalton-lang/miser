@@ -1,15 +1,241 @@
---- a/src/maxima.asd
-+++ b/src/maxima.asd
-@@ -968,3 +968,3 @@
-                   (:file "max_ext")
--                  (:file "../lisp-utils/defsystem") ;; some share packages use defsystem
-+                  #-miser (:file "../lisp-utils/defsystem") ;; some share packages use defsystem
-                   (:file "init-cl"))))
---- a/src/mforma.lisp
-+++ b/src/mforma.lisp
-@@ -118,4 +118,3 @@
-   `(member ,x '(#\linefeed #\return #\space #\tab #\page
--		#-(or clisp gcl openmcl abcl) #\vt
--		#+clisp #\code11)
-+                #-(or gcl openmcl abcl) #.(code-char 11))
-     :test #'char=))
+diff --git a/configure.lisp b/configure.lisp
+index 7e531a6..c9d92aa 100644
+--- a/configure.lisp
++++ b/configure.lisp
+@@ -87,3 +87,4 @@
+ 	#+ecl "ecl"
+-	#-(or clisp cmu scl sbcl gcl allegro ccl abcl ecl) "unknownlisp")
++	#+miser "miser"
++	#-(or clisp cmu scl sbcl gcl allegro ccl abcl ecl miser) "unknownlisp")
+
+@@ -161,2 +162,4 @@
+ 			      (cons "@POSIX_SHELL@" shell)
++			      (cons "@abs_top_srcdir@" prefix)
++			      (cons "@abs_top_builddir@" prefix)
+ 			      (cons "@expanded_top_srcdir@" 
+diff --git a/lisp-utils/defsystem.lisp b/lisp-utils/defsystem.lisp
+index 78a9577..a911c0d 100644
+--- a/lisp-utils/defsystem.lisp
++++ b/lisp-utils/defsystem.lisp
+@@ -33,2 +33,4 @@
+     (make-package "MAKE" :nicknames '("MK") :use '("COMMON-LISP")))
++  ;; MK:DEFSYSTEM refers to LISP:REQUIRE on implementations it doesn't know.
++  #+miser (miser-ext:add-package-local-nickname "LISP" "COMMON-LISP" "MAKE")
+   (shadow '("ENSURE-DIRECTORIES-EXIST"
+diff --git a/share/contrib/operatingsystem/operatingsystem.lisp b/share/contrib/operatingsystem/operatingsystem.lisp
+index e7a0032..cfc0878 100644
+--- a/share/contrib/operatingsystem/operatingsystem.lisp
++++ b/share/contrib/operatingsystem/operatingsystem.lisp
+@@ -33,3 +33,5 @@
+   #+ecl (si:chdir dir)
+-  #-(or abcl allegro clisp cmu cormanlisp gcl lispworks lucid sbcl ccl ecl)
++  #+miser (setf (miser-sys:current-directory) dir
++                *default-pathname-defaults* (miser-sys:current-directory))
++  #-(or abcl allegro clisp cmu cormanlisp gcl lispworks lucid sbcl ccl ecl miser)
+   (error 'not-implemented :proc (list 'chdir dir)))
+@@ -45,6 +47,4 @@
+   #+sbcl (sb-unix:unix-mkdir (namestring (sb-ext:native-pathname dir)) #o777)
+-  #+ccl (ensure-directories-exist dir)
+-  #+ecl (ensure-directories-exist dir)
+-  #+abcl (ensure-directories-exist dir)
+-  #-(or abcl allegro clisp cmu gcl lispworks sbcl ccl ecl)
++  #+(or ccl ecl abcl miser) (ensure-directories-exist dir)
++  #-(or abcl allegro clisp cmu gcl lispworks sbcl ccl ecl miser)
+   (error 'not-implemented :proc (list 'mkdir dir)))
+@@ -60,2 +60,3 @@
+   #+ecl (si:rmdir dir)
++  #+miser (miser-sys:delete-directory dir)
+   #+lispworks
+@@ -65,3 +66,3 @@
+       (delete-file dir))
+-  #-(or allegro clisp cmu lispworks sbcl ecl ccl) (delete-file dir))
++  #-(or allegro clisp cmu lispworks sbcl ecl ccl miser) (delete-file dir))
+   
+diff --git a/src/command-line.lisp b/src/command-line.lisp
+index 9c7413d..820bac2 100644
+--- a/src/command-line.lisp
++++ b/src/command-line.lisp
+@@ -171,2 +171,5 @@
+
++     #+miser
++     (miser-sys:program-arguments)
++
+      #+gcl
+diff --git a/src/globals.lisp b/src/globals.lisp
+index e091731..b1dde02 100644
+--- a/src/globals.lisp
++++ b/src/globals.lisp
+@@ -1604,3 +1604,4 @@
+   #+ecl "ecl"
+-  #-(or clisp cmu sbcl gcl allegro openmcl abcl lispworks ecl) "unknownlisp")
++  #+miser "miser"
++  #-(or clisp cmu sbcl gcl allegro openmcl abcl lispworks ecl miser) "unknownlisp")
+
+diff --git a/src/gnuplot_def.lisp b/src/gnuplot_def.lisp
+index 8069037..723fc3e 100644
+--- a/src/gnuplot_def.lisp
++++ b/src/gnuplot_def.lisp
+@@ -729,2 +729,3 @@
+ (defvar *gnuplot-stream* nil)
++#+miser (defvar *gnuplot-process* nil)
+ (defvar *gnuplot-command* "")
+@@ -759,3 +760,7 @@
+   #+abcl (setq *gnuplot-stream* (system::process-input (system::run-program path nil :wait nil)))
+-  #-(or clisp cmu sbcl gcl scl lispworks ecl ccl allegro abcl)
++  #+miser
++  (setf *gnuplot-process* (miser-sys:run-program (list path) :input ':stream :wait nil
++                                                :output *error-output* :error ':output)
++        *gnuplot-stream* (miser-sys:process-input *gnuplot-process*))
++  #-(or clisp cmu sbcl gcl scl lispworks ecl ccl allegro abcl miser)
+   (merror (intl:gettext "plotting: I don't know how to tell this Lisp to run Gnuplot."))
+@@ -789,5 +794,5 @@
+   (unless (null *gnuplot-stream*)
+-      (progn
+-        (close *gnuplot-stream*)
+-        (setq *gnuplot-stream* nil))))
++    (close *gnuplot-stream*)
++    (setq *gnuplot-stream* nil)
++    #+miser (miser-sys:process-wait (shiftf *gnuplot-process* nil))))
+
+diff --git a/src/init-cl.lisp b/src/init-cl.lisp
+index 5e8d0c4..ec83bb7 100644
+--- a/src/init-cl.lisp
++++ b/src/init-cl.lisp
+@@ -679,3 +679,3 @@ non-zero exit code. Should only be set by the command-line option
+
+-  #+sbcl (setf *read-default-float-format* 'double-float)
++  #+(or sbcl miser) (setf *read-default-float-format* 'double-float)
+
+diff --git a/src/intl.lisp b/src/intl.lisp
+index fb8bc0f..06b2a52 100644
+--- a/src/intl.lisp
++++ b/src/intl.lisp
+@@ -492,2 +492,3 @@
+ 	     #+SBCL (sb-ext:posix-getenv var)
++	     #+miser (miser-sys:getenv var)
+ 	     #+Allegro (system:getenv var)
+diff --git a/src/macsys.lisp b/src/macsys.lisp
+index de5754e..b80c7c8 100644
+--- a/src/macsys.lisp
++++ b/src/macsys.lisp
+@@ -38,6 +38,7 @@
+
+-#+sbcl
++#+(or sbcl miser)
+ (defun used-area (&optional unused)
+   (declare (ignore unused))
+-  (sb-ext:get-bytes-consed))
++  #+sbcl (sb-ext:get-bytes-consed)
++  #+miser (miser-ext:get-bytes-consed))
+
+@@ -81,3 +82,3 @@
+
+-#-(or cmu scl sbcl clisp allegro openmcl lispworks)
++#-(or cmu scl sbcl clisp allegro openmcl lispworks miser)
+ (defun used-area (&optional unused)
+@@ -212,3 +213,3 @@
+ 	  (format t "~%")
+-	  #+(or cmu scl sbcl clisp openmcl)
++	  #+(or cmu scl sbcl clisp openmcl miser)
+ 	  (let ((total-bytes (- area-after area-before)))
+@@ -674,3 +675,5 @@
+ (defun macsyma-top-level (&optional (input-stream *standard-input*) batch-flag)
+-  (let ((*package* (find-package :maxima)))
++  (let ((*package* (find-package :maxima))
++        ;; Let Maxima's *DEBUGGER-HOOK* handle errors even in a batch-built image.
++        #+miser (miser-ext:*invoke-debugger-hook* nil))
+     (if *maxima-started*
+@@ -879,2 +882,6 @@
+                         while line do (format (or s *standard-output*) "~a~%" line))))
++    #+miser
++    (miser-sys:process-exit-code
++     (miser-sys:run-program (format nil "~{~a~^ ~}" args)
++                            :output (or s *standard-output*) :error *error-output*))
+     #+abcl (extensions::run-shell-command (format nil "~{~a~^ ~}" args) :output (or s *standard-output*))
+@@ -886,3 +893,3 @@
+
+-    #-(or gcl ecl clisp cmu scl allegro sbcl openmcl abcl lispworks)
++    #-(or gcl ecl clisp cmu scl allegro sbcl openmcl abcl lispworks miser)
+       (merror (intl:gettext "system: not defined for this Lisp implementation (~m)") (lisp-implementation-type)))
+@@ -947,3 +954,5 @@
+   (progn (ext:gc :full t) t)
+-  #-(or allegro clisp ecl gcl sbcl cmucl)
++  #+miser
++  (progn (miser-ext:gc :full t) t)
++  #-(or allegro clisp ecl gcl sbcl cmucl miser)
+   nil)
+diff --git a/src/maxima-build.lisp b/src/maxima-build.lisp
+index b7a70ff..a40c8db 100644
+--- a/src/maxima-build.lisp
++++ b/src/maxima-build.lisp
+@@ -22,2 +22,7 @@
+ (defun maxima-dump ()
++  #+miser
++  (progn
++    ;; RUN-PROGRAM uses a copier thread for output to a Lisp string stream.
++    (require "miser-thread")
++    (miser-exe:save-executable "binary-miser/maxima" :toplevel 'cl-user::run))
+   #+clisp (ext:saveinitmem "binary-clisp/maxima.mem" :init-function (function cl-user::run))
+@@ -30,3 +35,3 @@
+   #+(and openmcl 64-bit-target) (ccl:save-application "binary-ccl64/maxima" :toplevel-function 'cl-user::run)
+-  #-(or clisp sbcl gcl cmu allegro lispworks ccl)
++  #-(or clisp sbcl gcl cmu allegro lispworks ccl miser)
+   (format t "Sorry, I don't know how to dump an image on this Lisp"))
+diff --git a/src/maxima.in b/src/maxima.in
+index cb2cb13..477e83f 100755
+--- a/src/maxima.in
++++ b/src/maxima.in
+@@ -32,3 +32,3 @@ lisp_is_usable() {
+             [ -x "$dir/@SCL_RUNTIME@" ] || command -v "@SCL_NAME@" >/dev/null 2>&1 ;;
+-        gcl|ecl)
++        gcl|ecl|miser)
+             [ -x "$dir/maxima" ] ;;
+@@ -288,2 +288,5 @@ elif [ "$MAXIMA_LISP" = "ccl64" ]; then
+
++elif [ "$MAXIMA_LISP" = "miser" ]; then
++   exec "$maxima_image_base" "$@"
++
+ elif [ "$MAXIMA_LISP" = "ecl" ]; then
+diff --git a/src/maxima.system b/src/maxima.system
+index c11c5e5..dc16e07 100644
+--- a/src/maxima.system
++++ b/src/maxima.system
+@@ -131,3 +131,5 @@
+   "binary-ecl"
+-  #-(or clisp cmu scl sbcl gcl allegro openmcl abcl lispworks ecl)
++  #+miser
++  "binary-miser"
++  #-(or clisp cmu scl sbcl gcl allegro openmcl abcl lispworks ecl miser)
+   "binary-unknownlisp")
+diff --git a/src/mlisp.lisp b/src/mlisp.lisp
+index 823cfd9..191606b 100644
+--- a/src/mlisp.lisp
++++ b/src/mlisp.lisp
+@@ -1244,3 +1244,5 @@ wrapper for this."
+ (mapc #'(lambda (x) (putprop (car x) (cadr x) 'assign))
+-      '(($all neverset)))
++      '(($all neverset)
++        ;; Reject the alias for CL:LAMBDA before MSET adds it to $VALUES.
++        #+miser (cl:lambda neverset)))
+
+diff --git a/src/utils.lisp b/src/utils.lisp
+index f843ba4..fefffce 100644
+--- a/src/utils.lisp
++++ b/src/utils.lisp
+@@ -28,2 +28,3 @@
+   #+sbcl    (sb-ext:posix-getenv envvar)
++  #+miser   (miser-sys:getenv envvar)
+   #+clisp   (ext:getenv envvar)
+@@ -41,2 +42,3 @@
+   #+sbcl               (sb-ext:quit :unix-status exit-code)
++  #+miser              (miser-sys:exit :code exit-code)
+   #+allegro            (excl:exit exit-code :quiet t)
+@@ -146,2 +148,3 @@
+ #+sbcl (sb-unix:unix-getpid)
++#+miser (miser-sys:getpid)
+ #+gcl (system:getpid)
+@@ -164,3 +167,3 @@
+     (getpid-from-environment))
+-#-(or clisp cmu scl sbcl gcl openmcl lispworks ecl ccl allegro abcl)
++#-(or clisp cmu scl sbcl gcl openmcl lispworks ecl ccl allegro abcl miser)
+   (getpid-from-environment)

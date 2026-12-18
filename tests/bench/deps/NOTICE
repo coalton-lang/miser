@@ -16,12 +16,18 @@ Patch: maxima/miser.patch
 License: GPLv2, see COPYING in the Maxima checkout
 ============================================================================
 
-src/maxima.asd: Copyright 2007 by Luigi Panzeri.
-src/mforma.lisp: Copyright 1982 Massachusetts Institute of Technology;
-Copyright 1984, 1987 William Schelter, University of Texas.
+src/macsys.lisp and src/utils.lisp: Copyright 1981 Massachusetts Institute
+of Technology; src/mlisp.lisp: Copyright 1982 Massachusetts Institute of
+Technology. All three: Copyright 1984, 1987 William Schelter, University
+of Texas.
+src/command-line.lisp: Copyright 2003 James F. Amundson (GPL-2.0-or-later).
+src/gnuplot_def.lisp: Copyright 2007-2021 J. Villate (GPL-2.0-or-later).
+src/intl.lisp: Copyright 1999-2010 Paul Foley (see the license in that file).
+share/contrib/operatingsystem/operatingsystem.lisp: Copyright 1999-2010
+Sam Steingold (LGPL-3.0-or-later).
 
-The port spells vertical tab portably and skips the optional MK:DEFSYSTEM
-loader on Miser. The upstream demo is GPL-2.0-or-later.
+The port adds Miser support to Maxima's Lisp-only build and runtime.
+The upstream demo is GPL-2.0-or-later.
 
 ============================================================================
 Screamer
