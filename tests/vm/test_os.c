@@ -134,6 +134,10 @@ int test_os_files(void)
            FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
     CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("new"), FIX(0), FIX(3)) == FIX(3));
     CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+    /* A missing target directory must be reported as such, leaving the
+     * source available for the subsequent replacement. */
+    code = P(MISER_PRIM_OS_REPLACE_FILE, 2, S(names[0]), S(DIRECTORY "/missing/target"));
+    CHECK(is_code(code) && os_error_kind((long)fixnum_value(code)) == OS_ERROR_MISSING);
 #ifndef _WIN32
     CHECK(chmod(names[1], 0640) == 0);
 #endif
@@ -492,6 +496,18 @@ int test_os_long_paths(void)
     CHECK(ends_with(v, "b.txt"));
     v = P(MISER_PRIM_OS_STAT, 1, v);
     CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(0) && obj(v)[2] == FIX(4));
+#ifdef _WIN32
+    {
+        /* A full-length NTFS component leaves no room for a backup suffix. */
+        char target[sizeof(LONG_DIRECTORY "/") + 255] = LONG_DIRECTORY "/";
+
+        memset(target + strlen(target), 'x', 255);
+        CHECK(touch(target));
+        CHECK(P(MISER_PRIM_OS_REPLACE_FILE, 2, S(LONG_DIRECTORY "/b.txt"), S(target)) == FIX(0));
+        v = P(MISER_PRIM_OS_STAT, 1, S(target));
+        CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[2] == FIX(4));
+    }
+#endif
     CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_DIRECTORY)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_ROOT)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_STAT, 1, S(LONG_ROOT)) == vm.nil);
