@@ -581,7 +581,7 @@ of those that lost methods or dispatched on EQL specializers."
               (if (wrapper-p key) (current-wrapper arg) key)))
           profile))
 
-(defconstant +max-cache-size+ 128)
+(defconstant +max-cache-size+ 1024)
 
 (declaim (inline %key-hash))
 (defun %key-hash (key)
@@ -602,12 +602,30 @@ of those that lost methods or dispatched on EQL specializers."
 
 (defun %probe (cache k1 k2 rest)
   ;; The effective method function of the entry of CACHE, a vector, for the keys.
-  (let ((mask (1- (prim:%header-info cache))) (i (%hash k1 k2 rest)))
-    (dotimes (n (1+ mask))
-      (let ((entry (svref cache (setf i (logand mask i)))))
-        (cond ((null entry) (return nil))
-              ((%match-p entry k1 k2 rest) (return (cdr entry)))))
-      (incf i))))
+  (let* ((mask (1- (prim:%header-info cache)))
+         (start (logand mask (%hash k1 k2 rest)))
+         (entry (svref cache start)))
+    (cond ((null entry) nil)
+          ((null rest)
+           (let ((keys (car entry)))
+             (cond ((and (eq (car keys) k1) (eq (cadr keys) k2)) (cdr entry))
+                   (t (let ((i start))
+                        (loop
+                          (setq i (logand mask (1+ i)))
+                          (when (= i start) (return nil))
+                          (setq entry (svref cache i))
+                          (cond ((null entry) (return nil))
+                                (t (let ((keys (car entry)))
+                                     (when (and (eq (car keys) k1) (eq (cadr keys) k2))
+                                       (return (cdr entry))))))))))))
+          ((%match-p entry k1 k2 rest) (cdr entry))
+          (t (let ((i start))
+               (loop
+                 (setq i (logand mask (1+ i)))
+                 (when (= i start) (return nil))
+                 (setq entry (svref cache i))
+                 (cond ((null entry) (return nil))
+                       ((%match-p entry k1 k2 rest) (return (cdr entry))))))))))
 
 (defun %place (cache entry)
   (let* ((mask (1- (length cache))) (keys (car entry))
@@ -728,14 +746,18 @@ of those that lost methods or dispatched on EQL specializers."
 
 (defun %probe-single-key (cache key)
   ;; With only one key, %HASH is just %KEY-HASH. The cache can be full.
-  (let* ((size (prim:%header-info cache))
-         (mask (1- size))
-         (i (logand mask (%key-hash key))))
-    (dotimes (n size)
-      (let ((entry (svref cache i)))
-        (cond ((null entry) (return nil))
-              ((eq key (caar entry)) (return (cdr entry)))))
-      (setq i (logand mask (1+ i))))))
+  (let* ((mask (1- (prim:%header-info cache)))
+         (start (logand mask (%key-hash key)))
+         (entry (svref cache start)))
+    (cond ((null entry) nil)
+          ((eq key (caar entry)) (cdr entry))
+          (t (let ((i start))
+               (loop
+                 (setq i (logand mask (1+ i)))
+                 (when (= i start) (return nil))
+                 (setq entry (svref cache i))
+                 (cond ((null entry) (return nil))
+                       ((eq key (caar entry)) (return (cdr entry))))))))))
 
 (defun %dispatch (gf profile cell args)
   ;; Compute each key once, find the effective method, and tail-call it.
@@ -759,29 +781,60 @@ of those that lost methods or dispatched on EQL specializers."
       (%dispatch gf profile cell args)
       (funcall (or (cdar cell) (%miss gf args)) args)))
 
-(declaim (inline %fixed-hit))
-(defun %fixed-hit (arg cell)
-  ;; A fixnum's built-in wrapper is never obsolete. Do not bypass an EQL
-  ;; specializer, an obsolete instance, or the usual miss protocol.
-  (let ((key (if (typep arg 'fixnum) (fixnum-wrapper) (%key arg nil))))
-    (and key (%single-key-hit key (car cell)))))
-
 (defun %fixed-discriminator (gf min profile cell)
   "Pass ordinary arguments on a direct hit. The miss and every other
 effective method still use a list."
-  (let ((pos (caar profile)))
-    (macrolet ((fixed (parameters argument)
+  (let ((pos (caar profile))
+        (builtins *built-in-wrappers*))
+    (macrolet ((fixed-none (parameters)
                  `(lambda ,parameters
-                    (let ((hit (if pos (%fixed-hit ,argument cell) (cdar cell))))
+                    (let ((hit (cdar cell)))
+                      (cond ((consp hit)
+                             (let ((context (cdr hit)))
+                               (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
+                            (t (let ((args (list ,@parameters)))
+                                 (funcall (or hit (%miss gf args cell)) args)))))))
+               (fixed (parameters argument)
+                 `(lambda ,parameters
+                    (let ((hit (prim:%primitive 'clos-lookup-1 (car cell) builtins ,argument)))
                       (cond ((consp hit)
                              (let ((context (cdr hit)))
                                (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
                             (t (let ((args (list ,@parameters)))
                                  (funcall (or hit (%miss gf args cell)) args))))))))
       (ecase min
-        ((1) (fixed (x) x))
-        ((2) (fixed (x y) (if (eql pos 0) x y)))
-        ((3) (fixed (x y z) (case pos ((0) x) ((1) y) (otherwise z))))))))
+        ((1) (if pos (fixed (x) x) (fixed-none (x))))
+        ((2) (case pos
+               ((nil) (fixed-none (x y)))
+               ((0) (fixed (x y) x))
+               (otherwise (fixed (x y) y))))
+        ((3) (case pos
+               ((nil) (fixed-none (x y z)))
+               ((0) (fixed (x y z) x))
+               ((1) (fixed (x y z) y))
+               (otherwise (fixed (x y z) z))))))))
+
+(defun %fixed-discriminator-2 (gf min profile cell)
+  "Pass ordinary arguments on a direct hit for 2-key generic functions without
+EQL specializers, avoiding &REST list consing on every dispatch."
+  (let ((pos1 (caar profile))
+        (pos2 (caadr profile))
+        (builtins *built-in-wrappers*))
+    (macrolet ((fixed2 (parameters a1 a2)
+                 `(lambda ,parameters
+                    (let ((hit (prim:%primitive 'clos-lookup-2 (car cell) builtins ,a1 ,a2)))
+                      (cond ((consp hit)
+                             (let ((context (cdr hit)))
+                               (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
+                            (t (let ((args (list ,@parameters)))
+                                 (funcall (or hit (%miss gf args cell)) args))))))))
+      (ecase min
+        ((2) (if (eql pos1 0)
+                 (fixed2 (x y) x y)
+                 (fixed2 (x y) y x)))
+        ((3) (fixed2 (x y z)
+                     (case pos1 ((0) x) ((1) y) (otherwise z))
+                     (case pos2 ((0) x) ((1) y) (otherwise z))))))))
 
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
@@ -796,6 +849,11 @@ effective method still use a list."
                   (null (cdr profile)) (null (cdar profile))
                   (some #'direct-entry (g-methods gf)))
              (%fixed-discriminator gf min profile cell))
+            ((and (eql min max) (or (= min 2) (= min 3))
+                  (consp profile) (consp (cdr profile)) (null (cddr profile))
+                  (null (cdar profile)) (null (cdadr profile))
+                  (some #'direct-entry (g-methods gf)))
+             (%fixed-discriminator-2 gf min profile cell))
             ;; With one required argument only the first position can contribute a key.
             ((and (= min 1) (or (null max) (= max 1)))
              (lambda (&rest args)

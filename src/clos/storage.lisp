@@ -3,7 +3,7 @@
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives) (#:st #:miser-internal/kernel/defstruct)
                     (#:mop #:miser-mop))
   (:export #:instance-kind #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:fixnum-wrapper
-           #:note-built-in-wrapper #:forget-built-in-wrappers #:allocate-slots
+           #:*built-in-wrappers* #:note-built-in-wrapper #:forget-built-in-wrappers #:allocate-slots
            #:storage-class-name #:replace-wrapper #:replace-slots #:callable-function #:copy-callable-function
            #:*constructor-generics* #:*constructor-epoch* #:constructor-bindings-p)
   (:documentation "The CLOS boundary with the VM. No dispatch or class lookup here."))
@@ -39,9 +39,9 @@ instance's own, or one CLOS keeps in a structure's layout or for a type code."
   (let ((code (prim:%type-code object)))
     (case code
       ((#.+widetag-standard-instance+) (prim:%object-ref object ':standard-instance ':wrapper))
-      ((#.+widetag-funcallable-instance+) (prim:%object-ref object ':funcallable-instance ':wrapper))
       ((#.+widetag-structure-instance+)
        (st:layout-wrapper (prim:%object-ref object ':structure-instance ':layout)))
+      ((#.+widetag-funcallable-instance+) (prim:%object-ref object ':funcallable-instance ':wrapper))
       ((#.+widetag-array-header+) nil)
       (otherwise (svref *built-in-wrappers* (if object code 0))))))
 
