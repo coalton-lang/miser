@@ -49,6 +49,7 @@ instance's own, or one CLOS keeps in a structure's layout or for a type code."
   "Record WRAPPER for the objects whose type code is that of OBJECT, a built-in object."
   (let ((code (prim:%type-code object)))
     (unless (eql code +widetag-array-header+)
+      (prim:%primitive 'memory-barrier)
       (setf (svref *built-in-wrappers* (if object code 0)) wrapper))))
 
 (defun forget-built-in-wrappers ()
@@ -64,6 +65,7 @@ records again as it needs them."
 
 (defun replace-wrapper (instance value)
   "Replace the native wrapper pointer of INSTANCE."
+  (prim:%primitive 'memory-barrier)
   (cond ((%callable-storage-p instance) (prim:%object-set instance ':funcallable-instance ':wrapper value))
         (t (prim:%object-set instance ':standard-instance ':wrapper value))))
 

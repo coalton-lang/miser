@@ -54,6 +54,7 @@ static const char *signature(unsigned prim)
         return "....";
     case MISER_PRIM_OS_RENAME_FILE:
     case MISER_PRIM_OS_REPLACE_FILE:
+    case MISER_PRIM_OS_INSTALL_FILE:
         return "ss";
     case MISER_PRIM_OS_SETENV:
         return "sn";
@@ -505,6 +506,8 @@ static long by_path(unsigned prim, const char *path, const char *other)
         return os_rename_file(path, other);
     case MISER_PRIM_OS_REPLACE_FILE:
         return os_replace_file(path, other);
+    case MISER_PRIM_OS_INSTALL_FILE:
+        return os_install_file(path, other);
     case MISER_PRIM_OS_MAKE_DIRECTORY:
         return os_make_directory(path);
     case MISER_PRIM_OS_MAKE_EXECUTABLE:
@@ -685,9 +688,19 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
             *result = vm.nil;
         }
         break;
-    case MISER_PRIM_OS_CLOSE:
-        *result = make_fixnum(os_close(small(args[0])));
+    case MISER_PRIM_OS_CLOSE: {
+        long fd = small(args[0]);
+        unsigned kept = 0, i;
+
+        for (i = 0; i < th->nread_deadlines; i++) {
+            if (th->read_deadlines[i].fd != fd) {
+                th->read_deadlines[kept++] = th->read_deadlines[i];
+            }
+        }
+        th->nread_deadlines = kept;
+        *result = make_fixnum(os_close(fd));
         break;
+    }
     case MISER_PRIM_OS_SEEK:
         n = fixnum_value(args[2]);
         *result = make_fixnum(n < 0 || n > 2 ? os_invalid()
@@ -717,6 +730,7 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_OS_DELETE_FILE:
     case MISER_PRIM_OS_RENAME_FILE:
     case MISER_PRIM_OS_REPLACE_FILE:
+    case MISER_PRIM_OS_INSTALL_FILE:
     case MISER_PRIM_OS_MAKE_DIRECTORY:
     case MISER_PRIM_OS_DELETE_DIRECTORY:
     case MISER_PRIM_OS_DELETE_TREE:
@@ -945,6 +959,17 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
             n == MISER_SOCKET_EXCLUSIVE_ADDRESS) {
             *result = make_fixnum(os_socket_option(small(args[0]), (int)n, args[2] != vm.nil));
         } else if (n >= MISER_SOCKET_RECEIVE_TIMEOUT && n <= MISER_SOCKET_SEND_BUFFER) {
+            if (n == MISER_SOCKET_RECEIVE_TIMEOUT) {
+                long fd = small(args[0]);
+                unsigned kept = 0, i;
+
+                for (i = 0; i < th->nread_deadlines; i++) {
+                    if (th->read_deadlines[i].fd != fd) {
+                        th->read_deadlines[kept++] = th->read_deadlines[i];
+                    }
+                }
+                th->nread_deadlines = kept;
+            }
             if (args[2] == vm.nil &&
                 (n == MISER_SOCKET_RECEIVE_TIMEOUT || n == MISER_SOCKET_SEND_TIMEOUT)) {
                 *result = make_fixnum(os_socket_option(small(args[0]), (int)n, 0));

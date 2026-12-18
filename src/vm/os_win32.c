@@ -285,12 +285,15 @@ static struct file {
     HANDLE handle;
     int socket;
     int shutdown_read;
+    uint64_t gen;
 } *files;
 static long nfiles;
+static uint64_t std_gen[3] = {1, 1, 1};
 
 /* Threads open, close, and look up descriptors, and start and wait for
- * processes, at once. */
+ * processes, at once. Lock order is always fd_read_locks[stripe] -> tables. */
 static SRWLOCK tables = SRWLOCK_INIT;
+static SRWLOCK fd_read_locks[64];
 
 static HANDLE std_handle(long fd)
 {
@@ -385,6 +388,9 @@ static long new_descriptor(HANDLE h, int socket)
         files[fd].handle = h;
         files[fd].socket = socket;
         files[fd].shutdown_read = 0;
+        if (++files[fd].gen == 0) {
+            files[fd].gen = 1;
+        }
     }
     ReleaseSRWLockExclusive(&tables);
     if (!ok) {
@@ -435,15 +441,23 @@ long os_close(long fd)
     int socket = 0;
 
     if (fd > 2) {
-        /* Empty the slot first, so that no other thread uses the handle. */
+        SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+
+        /* Hold the descriptor's read stripe while clearing the slot so no
+         * concurrent nonblocking read can operate on a closed or reused handle. */
+        AcquireSRWLockExclusive(lock);
         AcquireSRWLockExclusive(&tables);
         if (fd < nfiles) {
             h = files[fd].handle;
             socket = files[fd].socket;
             files[fd].handle = 0;
             files[fd].shutdown_read = 0;
+            if (++files[fd].gen == 0) {
+                files[fd].gen = 1;
+            }
         }
         ReleaseSRWLockExclusive(&tables);
+        ReleaseSRWLockExclusive(lock);
         if (!h) {
             SetLastError(ERROR_INVALID_HANDLE);
             return fail();
@@ -451,12 +465,28 @@ long os_close(long fd)
         return socket ? (closesocket((SOCKET)h) == 0 ? 0 : -(long)WSAGetLastError())
                       : (CloseHandle(h) != 0 ? 0 : fail());
     }
-    h = handle_of(fd);
-    if (!h || !CloseHandle(h)) {
-        return fail();
+    if (fd >= 0 && fd <= 2) {
+        SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+
+        AcquireSRWLockExclusive(lock);
+        AcquireSRWLockExclusive(&tables);
+        if (++std_gen[fd] == 0) {
+            std_gen[fd] = 1;
+        }
+        ReleaseSRWLockExclusive(&tables);
+        h = std_handle(fd);
+        if (!h || h == INVALID_HANDLE_VALUE || !CloseHandle(h)) {
+            long code = fail();
+
+            ReleaseSRWLockExclusive(lock);
+            return code;
+        }
+        SetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, 0);
+        ReleaseSRWLockExclusive(lock);
+        return 0;
     }
-    SetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, 0);
-    return 0;
+    SetLastError(ERROR_INVALID_HANDLE);
+    return fail();
 }
 
 /* A console is written and read in UTF-16 with WriteConsoleW and
@@ -1126,6 +1156,92 @@ long os_rename_file(const char *from, const char *to)
     return code;
 }
 
+static long check_regular_source(const wchar_t *a)
+{
+    DWORD attr = GetFileAttributesW(a);
+
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        return fail();
+    }
+    if (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return -(long)ERROR_ACCESS_DENIED;
+    }
+    return 0;
+}
+
+static volatile LONG replace_backup_seq;
+
+static wchar_t *append_ulong_w(wchar_t *p, unsigned long v)
+{
+    wchar_t tmp[32];
+    size_t n = 0;
+
+    do {
+        tmp[n++] = (wchar_t)(L'0' + (v % 10u));
+        v /= 10u;
+    } while (v > 0);
+    while (n > 0) {
+        *p++ = tmp[--n];
+    }
+    *p = 0;
+    return p;
+}
+
+static wchar_t *make_replace_backup_name(const wchar_t *b)
+{
+    size_t blen = wcslen(b);
+    wchar_t *backup = malloc((blen + 64) * sizeof *backup);
+    int attempt;
+
+    if (!backup) {
+        return 0;
+    }
+    for (attempt = 0; attempt < 16; attempt++) {
+        unsigned long seq = (unsigned long)InterlockedIncrement(&replace_backup_seq);
+        wchar_t *p = backup;
+
+        memcpy(p, b, blen * sizeof *b);
+        p += blen;
+        memcpy(p, L".miser-bak.", 11 * sizeof *p);
+        p += 11;
+        p = append_ulong_w(p, (unsigned long)GetCurrentProcessId());
+        *p++ = L'.';
+        p = append_ulong_w(p, seq);
+        if (GetFileAttributesW(backup) == INVALID_FILE_ATTRIBUTES &&
+            GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return backup;
+        }
+    }
+    free(backup);
+    return 0;
+}
+
+static long replace_with_backup(const wchar_t *a, const wchar_t *b)
+{
+    wchar_t *backup = make_replace_backup_name(b);
+    long code;
+
+    if (!backup) {
+        return -(long)ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (ReplaceFileW(b, a, backup, 0, 0, 0)) {
+        DeleteFileW(backup);
+        code = 0;
+    } else {
+        DWORD err = GetLastError();
+
+        /* If ReplaceFileW failed mid-swap (e.g. ERROR_UNABLE_TO_MOVE_REPLACEMENT),
+         * restore the original target from its backup so neither file is lost. */
+        if (GetFileAttributesW(b) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(backup) != INVALID_FILE_ATTRIBUTES) {
+            MoveFileExW(backup, b, 0);
+        }
+        code = -(long)err;
+    }
+    free(backup);
+    return code;
+}
+
 long os_replace_file(const char *from, const char *to)
 {
     wchar_t *a = wide(from);
@@ -1134,13 +1250,44 @@ long os_replace_file(const char *from, const char *to)
 
     if (!a || !b) {
         code = os_invalid();
-    } else if (ReplaceFileW(b, a, 0, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
-                            0, 0)) {
-        code = 0;
+    } else if ((code = check_regular_source(a)) != 0) {
+        /* Reject missing, directory, or symlink/reparse-point sources. */
     } else {
-        /* ReplaceFileW can fail where a rename does not, as on some
-         * network file systems, and can leave the file to replace gone. */
-        code = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
+        code = replace_with_backup(a, b);
+        /* If the target did not yet exist, install atomically on the same
+         * volume; if a concurrent creator appeared first, retry ReplaceFileW. */
+        if (code == -(long)ERROR_FILE_NOT_FOUND &&
+            GetFileAttributesW(b) == INVALID_FILE_ATTRIBUTES &&
+            GetLastError() == ERROR_FILE_NOT_FOUND) {
+            if (MoveFileExW(a, b, 0)) {
+                code = 0;
+            } else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                code = replace_with_backup(a, b);
+            } else {
+                code = fail();
+            }
+        }
+    }
+    free(a);
+    free(b);
+    return code;
+}
+
+long os_install_file(const char *from, const char *to)
+{
+    wchar_t *a = wide(from);
+    wchar_t *b = wide(to);
+    long code;
+
+    if (!a || !b) {
+        code = os_invalid();
+    } else if ((code = check_regular_source(a)) != 0) {
+        /* Reject missing, directory, or symlink/reparse-point sources. */
+    } else {
+        /* MoveFileExW with flags 0 performs a same-volume atomic move and fails
+         * with ERROR_ALREADY_EXISTS if target exists or ERROR_NOT_SAME_DEVICE
+         * across volumes, leaving both source and target untouched. */
+        code = MoveFileExW(a, b, 0) ? 0 : fail();
     }
     free(a);
     free(b);
@@ -2032,8 +2179,21 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
             ready_shut += ready[i];
         }
         if (ready_shut > 0) {
+            int pr = WSAPoll(p, (ULONG)n, 0);
+            long merged = 0;
+
+            for (i = 0; i < n; i++) {
+                if (pr > 0 && (p[i].revents & POLLNVAL)) {
+                    free(p);
+                    return -(long)WSAEBADF;
+                }
+                if (pr > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR))) {
+                    ready[i] = 1;
+                }
+                merged += ready[i];
+            }
             free(p);
-            return ready_shut;
+            return merged;
         }
     }
     /* Wait in slices, so that Ctrl-C and local shutdown can end the wait. */
@@ -2060,8 +2220,21 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
                 ready_shut += ready[i];
             }
             if (ready_shut > 0) {
+                int pr = WSAPoll(p, (ULONG)n, 0);
+                long merged = 0;
+
+                for (i = 0; i < n; i++) {
+                    if (pr > 0 && (p[i].revents & POLLNVAL)) {
+                        free(p);
+                        return -(long)WSAEBADF;
+                    }
+                    if (pr > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR))) {
+                        ready[i] = 1;
+                    }
+                    merged += ready[i];
+                }
                 free(p);
-                return ready_shut;
+                return merged;
             }
             if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
                 count = -(long)ERROR_OPERATION_ABORTED;
@@ -2070,13 +2243,25 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
             }
         }
     }
-    for (i = 0; count > 0 && i < n; i++) {
-        if (p[i].revents & POLLNVAL) {
-            count = -(long)WSAEBADF;
+    if (count > 0) {
+        long merged = 0;
+
+        for (i = 0; i < n; i++) {
+            if (p[i].revents & POLLNVAL) {
+                free(p);
+                return -(long)WSAEBADF;
+            }
+            ready[i] = (unsigned char)(((p[i].revents & (POLLRDNORM | POLLHUP | POLLERR)) ||
+                                        socket_shutdown_read(fds[i]))
+                                           ? 1
+                                           : 0);
+            merged += ready[i];
         }
+        free(p);
+        return merged;
     }
     for (i = 0; i < n; i++) {
-        ready[i] = count > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR));
+        ready[i] = 0;
     }
     free(p);
     return count;
@@ -2217,25 +2402,56 @@ long os_shutdown(long fd, int how)
     if (s == INVALID_SOCKET) {
         return NOT_SOCKET;
     }
-    if (how == 0 || how == 2) {
+    code = shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0 : net_fail();
+    if (code == 0 && (how == 0 || how == 2)) {
         AcquireSRWLockExclusive(&tables);
-        if (fd > 2 && fd < nfiles && files[fd].handle && files[fd].socket) {
+        if (fd > 2 && fd < nfiles && files[fd].handle == (HANDLE)s && files[fd].socket) {
             files[fd].shutdown_read = 1;
         }
         ReleaseSRWLockExclusive(&tables);
     }
-    code = shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0 : net_fail();
     /* On Winsock, shutdown(SD_BOTH) alone does not wake a thread already
      * blocked in recv() or send(); cancel pending I/O on the overlapped socket. */
-    if (how == 2) {
+    if (code == 0 && how == 2) {
         CancelIoEx((HANDLE)s, 0);
     }
     return code;
 }
 
-int os_is_socket(long fd)
+int os_fd_kind(long fd)
 {
-    return socket_of(fd) != INVALID_SOCKET;
+    HANDLE h;
+
+    if (socket_of(fd) != INVALID_SOCKET) {
+        return OS_FD_SOCKET;
+    }
+    h = handle_of(fd);
+    if (h && GetFileType(h) == FILE_TYPE_PIPE) {
+        return OS_FD_PIPE;
+    }
+    return OS_FD_OTHER;
+}
+
+uint64_t os_fd_generation(long fd)
+{
+    uint64_t gen = 0;
+
+    if (fd >= 0 && fd <= 2) {
+        HANDLE h = std_handle(fd);
+
+        if (h && h != INVALID_HANDLE_VALUE) {
+            AcquireSRWLockShared(&tables);
+            gen = std_gen[fd];
+            ReleaseSRWLockShared(&tables);
+        }
+    } else if (fd > 2) {
+        AcquireSRWLockShared(&tables);
+        if (fd < nfiles && files[fd].handle) {
+            gen = files[fd].gen;
+        }
+        ReleaseSRWLockShared(&tables);
+    }
+    return gen;
 }
 
 long os_timeout_error(void)
@@ -2248,17 +2464,38 @@ long os_interrupted_error(void)
     return -(long)ERROR_OPERATION_ABORTED;
 }
 
-long os_socket_read_nonblocking(long fd, void *buf, size_t bytes, int *would_block)
+long os_bad_fd_error(void)
 {
-    SOCKET s = socket_of(fd);
+    return -(long)ERROR_INVALID_HANDLE;
+}
+
+long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
+{
+    SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+    SOCKET s = INVALID_SOCKET;
     WSAPOLLFD pfd;
     int r, got;
+    long code;
 
     *would_block = 0;
+    if (fd <= 2) {
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    /* Serialize generation check + readiness check + recv per descriptor stripe
+     * so concurrent readers cannot race with close/reuse or block in recv,
+     * while leaving FIONBIO untouched so duplex sends stay blocking. */
+    AcquireSRWLockExclusive(lock);
+    AcquireSRWLockShared(&tables);
+    if (fd < nfiles && files[fd].handle && files[fd].socket && files[fd].gen == gen) {
+        s = (SOCKET)files[fd].handle;
+    }
+    ReleaseSRWLockShared(&tables);
     if (s == INVALID_SOCKET) {
-        return os_read(fd, buf, bytes);
+        ReleaseSRWLockExclusive(lock);
+        return -(long)ERROR_INVALID_HANDLE;
     }
     if (socket_shutdown_read(fd)) {
+        ReleaseSRWLockExclusive(lock);
         return 0;
     }
     pfd.fd = s;
@@ -2266,17 +2503,85 @@ long os_socket_read_nonblocking(long fd, void *buf, size_t bytes, int *would_blo
     pfd.revents = 0;
     r = WSAPoll(&pfd, 1, 0);
     if (r < 0) {
-        return net_fail();
+        code = net_fail();
+        ReleaseSRWLockExclusive(lock);
+        return code;
     }
     if (r == 0) {
+        ReleaseSRWLockExclusive(lock);
         *would_block = 1;
         return 0;
     }
     if (pfd.revents & POLLNVAL) {
+        ReleaseSRWLockExclusive(lock);
         return -(long)WSAEBADF;
     }
     got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
-    return got < 0 ? net_fail() : got;
+    code = got < 0 ? net_fail() : got;
+    ReleaseSRWLockExclusive(lock);
+    return code;
+}
+
+long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
+{
+    SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+    HANDLE h = 0;
+    DWORD avail = 0, want, got = 0;
+
+    *would_block = 0;
+    if (fd < 0) {
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    AcquireSRWLockExclusive(lock);
+    if (fd <= 2) {
+        AcquireSRWLockShared(&tables);
+        if (std_gen[fd] == gen) {
+            h = std_handle(fd);
+        }
+        ReleaseSRWLockShared(&tables);
+        if (h == INVALID_HANDLE_VALUE) {
+            h = 0;
+        }
+    } else {
+        AcquireSRWLockShared(&tables);
+        if (fd < nfiles && files[fd].handle && !files[fd].socket && files[fd].gen == gen) {
+            h = files[fd].handle;
+        }
+        ReleaseSRWLockShared(&tables);
+    }
+    if (!h) {
+        ReleaseSRWLockExclusive(lock);
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) {
+        DWORD err = GetLastError();
+
+        ReleaseSRWLockExclusive(lock);
+        if (err == ERROR_BROKEN_PIPE) {
+            return 0;
+        }
+        return -(long)err;
+    }
+    if (avail == 0) {
+        ReleaseSRWLockExclusive(lock);
+        *would_block = 1;
+        return 0;
+    }
+    want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+    if (avail < want) {
+        want = avail;
+    }
+    if (!ReadFile(h, buf, want, &got, 0)) {
+        DWORD err = GetLastError();
+
+        ReleaseSRWLockExclusive(lock);
+        if (err == ERROR_BROKEN_PIPE) {
+            return 0;
+        }
+        return -(long)err;
+    }
+    ReleaseSRWLockExclusive(lock);
+    return (long)got;
 }
 
 /* Threads. */
@@ -2682,6 +2987,7 @@ void os_init(void)
 #endif
 
 static SRWLOCK term_lock = SRWLOCK_INIT;
+static SRWLOCK term_read_lock = SRWLOCK_INIT;
 static int term_raw_active;
 static int term_is_pipe;
 static DWORD saved_in_mode;
@@ -2692,6 +2998,20 @@ static char term_utf8[4096];
 static size_t term_utf8_start;
 static size_t term_utf8_end;
 static wchar_t term_held_high;
+static wchar_t term_repeat_char;
+static DWORD term_repeat_left;
+
+static void reset_term_input_buffer(void)
+{
+    AcquireSRWLockExclusive(&term_read_lock);
+    term_utf8_start = term_utf8_end = 0;
+    term_held_high = 0;
+    term_repeat_char = 0;
+    term_repeat_left = 0;
+    ReleaseSRWLockExclusive(&term_read_lock);
+}
+
+static long drain_term_buffered(void *buf, size_t bytes, int *event);
 
 long os_term_size(int *rows, int *cols)
 {
@@ -2724,8 +3044,6 @@ long os_term_enable_raw(void)
         ReleaseSRWLockExclusive(&term_lock);
         return 0;
     }
-    term_utf8_start = term_utf8_end = 0;
-    term_held_high = 0;
     if (!hin || hin == INVALID_HANDLE_VALUE) {
         ReleaseSRWLockExclusive(&term_lock);
         return -(long)ERROR_INVALID_HANDLE;
@@ -2734,6 +3052,7 @@ long os_term_enable_raw(void)
         term_is_pipe = 1;
         term_raw_active = 1;
         ReleaseSRWLockExclusive(&term_lock);
+        reset_term_input_buffer();
         return 0;
     }
     term_is_pipe = 0;
@@ -2760,6 +3079,7 @@ long os_term_enable_raw(void)
     }
     term_raw_active = 1;
     ReleaseSRWLockExclusive(&term_lock);
+    reset_term_input_buffer();
     return 0;
 }
 
@@ -2783,9 +3103,8 @@ long os_term_disable_raw(void)
     }
     term_raw_active = 0;
     term_is_pipe = 0;
-    term_utf8_start = term_utf8_end = 0;
-    term_held_high = 0;
     ReleaseSRWLockExclusive(&term_lock);
+    reset_term_input_buffer();
     return 0;
 }
 
@@ -2806,6 +3125,38 @@ static long drain_term_utf8(void *buf, size_t bytes, int *event)
     return 0;
 }
 
+/* Drain buffered UTF-8 bytes or pending overflow key repeats under term_read_lock. */
+static long drain_term_buffered(void *buf, size_t bytes, int *event)
+{
+    if (term_utf8_start < term_utf8_end) {
+        return drain_term_utf8(buf, bytes, event);
+    }
+    if (term_repeat_left > 0) {
+        wchar_t units[1025];
+        DWORD got = 0;
+        DWORD take;
+
+        if (term_held_high) {
+            units[got++] = term_held_high;
+            term_held_high = 0;
+        }
+        take = term_repeat_left > (1024u - got) ? (1024u - got) : term_repeat_left;
+        term_repeat_left -= take;
+        while (take-- > 0) {
+            units[got++] = term_repeat_char;
+        }
+        if (got > 0 && units[got - 1] >= 0xD800 && units[got - 1] < 0xDC00) {
+            term_held_high = units[--got];
+        }
+        if (got > 0) {
+            term_utf8_start = 0;
+            term_utf8_end = to_wtf8(units, got, term_utf8);
+            return drain_term_utf8(buf, bytes, event);
+        }
+    }
+    return 0;
+}
+
 static long term_read_pipe(HANDLE hin, void *buf, size_t bytes, int64_t microseconds, int *event)
 {
     int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
@@ -2813,18 +3164,26 @@ static long term_read_pipe(HANDLE hin, void *buf, size_t bytes, int64_t microsec
     for (;;) {
         DWORD avail = 0;
 
+        /* Serialize PeekNamedPipe + ReadFile under fd_read_locks[0] (shared
+         * with ordinary stdin pipe reads) so competing readers cannot both see
+         * avail > 0 and block past their timeout. */
+        AcquireSRWLockExclusive(&fd_read_locks[0]);
         if (!PeekNamedPipe(hin, 0, 0, 0, &avail, 0)) {
-            if (GetLastError() == ERROR_BROKEN_PIPE) {
+            DWORD err = GetLastError();
+
+            ReleaseSRWLockExclusive(&fd_read_locks[0]);
+            if (err == ERROR_BROKEN_PIPE) {
                 *event = OS_TERM_EOF;
                 return 0;
             }
-            return fail();
+            return -(long)err;
         }
         if (avail > 0) {
             DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
             DWORD got = 0;
 
             if (want == 0) {
+                ReleaseSRWLockExclusive(&fd_read_locks[0]);
                 *event = OS_TERM_DATA;
                 return 0;
             }
@@ -2832,12 +3191,16 @@ static long term_read_pipe(HANDLE hin, void *buf, size_t bytes, int64_t microsec
                 want = avail;
             }
             if (!ReadFile(hin, buf, want, &got, 0)) {
-                if (GetLastError() == ERROR_BROKEN_PIPE) {
+                DWORD err = GetLastError();
+
+                ReleaseSRWLockExclusive(&fd_read_locks[0]);
+                if (err == ERROR_BROKEN_PIPE) {
                     *event = OS_TERM_EOF;
                     return 0;
                 }
-                return fail();
+                return -(long)err;
             }
+            ReleaseSRWLockExclusive(&fd_read_locks[0]);
             if (got > 0) {
                 *event = OS_TERM_DATA;
                 return (long)got;
@@ -2845,6 +3208,7 @@ static long term_read_pipe(HANDLE hin, void *buf, size_t bytes, int64_t microsec
             *event = OS_TERM_EOF;
             return 0;
         }
+        ReleaseSRWLockExclusive(&fd_read_locks[0]);
         if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
             return -(long)ERROR_OPERATION_ABORTED;
         }
@@ -2935,15 +3299,93 @@ static long term_read_console(HANDLE hin, void *buf, size_t bytes, int64_t micro
         if (nwaits == 2 && r == WAIT_OBJECT_0 + 1) {
             return -(long)ERROR_OPERATION_ABORTED;
         }
-        for (;;) {
-            INPUT_RECORD rec;
-            DWORD count = 0;
+        /* Consume already-queued console input records under term_read_lock
+         * without ever calling blocking ReadConsoleW or holding term_lock. */
+        {
+            wchar_t units[1025];
+            DWORD got = 0;
+            int have_keys = 0;
+            int saw_resize = 0;
 
-            if (!PeekConsoleInputW(hin, &rec, 1, &count) || count == 0) {
-                break;
+            AcquireSRWLockExclusive(&term_read_lock);
+            {
+                long buffered = drain_term_buffered(buf, bytes, event);
+
+                if (buffered > 0) {
+                    ReleaseSRWLockExclusive(&term_read_lock);
+                    return buffered;
+                }
             }
-            if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
-                ReadConsoleInputW(hin, &rec, 1, &count);
+            for (;;) {
+                INPUT_RECORD rec;
+                DWORD count = 0;
+
+                if (!PeekConsoleInputW(hin, &rec, 1, &count) || count == 0) {
+                    break;
+                }
+                if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
+                    if (have_keys) {
+                        /* Deliver collected keys first; leave resize queued. */
+                        break;
+                    }
+                    ReadConsoleInputW(hin, &rec, 1, &count);
+                    saw_resize = 1;
+                    break;
+                }
+                if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown &&
+                    rec.Event.KeyEvent.uChar.UnicodeChar != 0) {
+                    DWORD rep = rec.Event.KeyEvent.wRepeatCount ? rec.Event.KeyEvent.wRepeatCount : 1;
+                    DWORD room;
+
+                    if (have_keys && got + rep > 1024) {
+                        break;
+                    }
+                    if (!ReadConsoleInputW(hin, &rec, 1, &count) || count == 0) {
+                        break;
+                    }
+                    if (!have_keys) {
+                        have_keys = 1;
+                        if (term_held_high) {
+                            units[got++] = term_held_high;
+                            term_held_high = 0;
+                        }
+                    }
+                    room = 1024 - got;
+                    if (rep > room) {
+                        term_repeat_char = rec.Event.KeyEvent.uChar.UnicodeChar;
+                        term_repeat_left = rep - room;
+                        rep = room;
+                    }
+                    while (rep-- > 0) {
+                        units[got++] = rec.Event.KeyEvent.uChar.UnicodeChar;
+                    }
+                    if (term_repeat_left > 0) {
+                        break;
+                    }
+                    continue;
+                }
+                /* Discard key-up, modifier-only, focus, or menu records so waits don't spin. */
+                if (!ReadConsoleInputW(hin, &rec, 1, &count) || count == 0) {
+                    break;
+                }
+            }
+            if (have_keys) {
+                if (got > 0 && units[got - 1] >= 0xD800 && units[got - 1] < 0xDC00) {
+                    term_held_high = units[--got];
+                }
+                if (got > 0) {
+                    term_utf8_start = 0;
+                    term_utf8_end = to_wtf8(units, got, term_utf8);
+                    {
+                        long n = drain_term_utf8(buf, bytes, event);
+
+                        ReleaseSRWLockExclusive(&term_read_lock);
+                        return n;
+                    }
+                }
+            }
+            ReleaseSRWLockExclusive(&term_read_lock);
+            if (saw_resize) {
                 if (os_term_size(&rows, &cols) == 0) {
                     AcquireSRWLockExclusive(&term_lock);
                     term_last_rows = rows;
@@ -2953,49 +3395,6 @@ static long term_read_console(HANDLE hin, void *buf, size_t bytes, int64_t micro
                 *event = OS_TERM_RESIZE;
                 return 0;
             }
-            if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown &&
-                rec.Event.KeyEvent.uChar.UnicodeChar != 0) {
-                wchar_t units[1025];
-                DWORD start;
-                DWORD got = 0;
-
-                if (bytes == 0) {
-                    *event = OS_TERM_DATA;
-                    return 0;
-                }
-                AcquireSRWLockExclusive(&term_lock);
-                start = term_held_high ? 1 : 0;
-                units[0] = term_held_high;
-                if (!ReadConsoleW(hin, units + start, 1024, &got, 0)) {
-                    long code = fail();
-
-                    ReleaseSRWLockExclusive(&term_lock);
-                    return code;
-                }
-                if (got == 0) {
-                    ReleaseSRWLockExclusive(&term_lock);
-                    return -(long)ERROR_OPERATION_ABORTED;
-                }
-                got += start;
-                term_held_high = 0;
-                if (units[got - 1] >= 0xD800 && units[got - 1] < 0xDC00) {
-                    term_held_high = units[--got];
-                }
-                if (got > 0) {
-                    term_utf8_start = 0;
-                    term_utf8_end = to_wtf8(units, got, term_utf8);
-                    {
-                        long n = drain_term_utf8(buf, bytes, event);
-
-                        ReleaseSRWLockExclusive(&term_lock);
-                        return n;
-                    }
-                }
-                ReleaseSRWLockExclusive(&term_lock);
-                continue;
-            }
-            /* Discard key-up, modifier-only, focus, or menu records so waits don't spin. */
-            ReadConsoleInputW(hin, &rec, 1, &count);
         }
         if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
             *event = OS_TERM_TIMEOUT;
@@ -3013,14 +3412,19 @@ long os_term_read(void *buf, size_t bytes, int64_t microseconds, int *event)
     if (!hin || hin == INVALID_HANDLE_VALUE) {
         return -(long)ERROR_INVALID_HANDLE;
     }
-    AcquireSRWLockExclusive(&term_lock);
-    if (term_utf8_start < term_utf8_end) {
-        long n = drain_term_utf8(buf, bytes, event);
-
-        ReleaseSRWLockExclusive(&term_lock);
-        return n;
+    if (bytes == 0) {
+        *event = OS_TERM_DATA;
+        return 0;
     }
-    ReleaseSRWLockExclusive(&term_lock);
+    AcquireSRWLockExclusive(&term_read_lock);
+    {
+        long buffered = drain_term_buffered(buf, bytes, event);
+
+        ReleaseSRWLockExclusive(&term_read_lock);
+        if (buffered > 0) {
+            return buffered;
+        }
+    }
     type = GetFileType(hin);
     if (type == FILE_TYPE_PIPE) {
         return term_read_pipe(hin, buf, bytes, microseconds, event);

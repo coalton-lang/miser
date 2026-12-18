@@ -1108,10 +1108,12 @@ string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(
 at relative byte offset k, or +(k + 1) if A > B at relative byte offset k.")
     (fnv1a-bytes (object start end)
      "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.")
-    (clos-lookup-1 (cache builtins arg)
-     "Look up ARG's current wrapper in a 1-key CLOS dispatch cache; return the entry's value or NIL.")
-    (clos-lookup-2 (cache builtins arg1 arg2)
-     "Look up ARG1 and ARG2's current wrappers in a 2-key CLOS dispatch cache; return the entry's value or NIL."))
+    (clos-lookup-1 (cell builtins arg)
+     "Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL.")
+    (clos-lookup-2 (cell builtins arg1 arg2)
+     "Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL.")
+    (os-install-file (from to)
+     "Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

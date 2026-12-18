@@ -226,6 +226,10 @@ update it. Bind it to `#p""` to follow the process's current directory.
 - `truename`, `probe-file`, and `directory` resolve symbolic links.
 - `directory` with `:resolve-symlinks nil` returns the names as found.
 - `rename-file` replaces an existing destination.
+- `miser-sys:replace-file` atomically installs a regular source file at a target path
+  (`:if-exists :supersede` preserves existing mode/owner on POSIX and ACLs/attributes
+  on Windows; `:if-exists :error` fails without clobbering an existing target) and
+  never falls back to truncation.
 - `file-write-date` returns `nil` for a missing file.
 
 ### Subprocesses

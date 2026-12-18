@@ -1083,4 +1083,66 @@
           (check (= 3 (compiled-point-x point)))
           (check (compiled-point-p point))
           (check (not (compiled-point-p 3)))
-          (check (handler-case (progn (compiled-point-x 3) nil) (type-error () t))))))))
+          (check (handler-case (progn (compiled-point-x 3) nil) (type-error () t))))))
+
+    (deftest dispatch-obsolete-migration-and-non-native-wrappers
+      ;; Obsolete instance migration that installs a new method on the currently
+      ;; dispatching fixed generic function must take effect on the very first call.
+      (eval '(defclass mig-box () ((v :initarg :v :accessor mig-v))))
+      (eval '(defgeneric mig-op (x)))
+      (eval '(defmethod mig-op ((x mig-box)) (list ':old (mig-v x))))
+      (let ((inst (make-instance 'mig-box :v 10)))
+        (check (equal (mig-op inst) '(:old 10)))
+        (eval '(defclass mig-box () ((v :initarg :v :accessor mig-v)
+                                     (extra :initform 99 :accessor mig-extra))))
+        (eval '(defmethod update-instance-for-redefined-class :after
+                   ((x mig-box) added discarded plist &rest initargs)
+                 (declare (ignore added discarded plist initargs))
+                 (eval '(defmethod mig-op ((y mig-box))
+                          (list ':new (mig-v y) (mig-extra y))))))
+        (check (equal (mig-op inst) '(:new 10 99)))
+        (check (equal (mig-op inst) '(:new 10 99))))
+      ;; Migration of a later argument changing an earlier argument's class must
+      ;; not poison the dispatch cache with the earlier pre-migration class.
+      (eval '(defclass mig-a () ()))
+      (eval '(defclass mig-b () ()))
+      (eval '(defclass mig-trigger () ((target :initarg :target :accessor mig-target))))
+      (eval '(defgeneric mig-pair (x y)))
+      (eval '(defmethod mig-pair ((x mig-a) (y mig-trigger)) ':a))
+      (eval '(defmethod mig-pair ((x mig-b) (y mig-trigger)) ':b))
+      (let* ((a1 (make-instance 'mig-a))
+             (a2 (make-instance 'mig-a))
+             (trig (make-instance 'mig-trigger :target a1)))
+        ;; Warm cache before redefinition so the warm path is exercised too.
+        (check (eq (mig-pair a2 (make-instance 'mig-trigger :target a2)) ':a))
+        (eval '(defclass mig-trigger () ((target :initarg :target :accessor mig-target)
+                                         (pad :initform 1))))
+        (eval '(defmethod update-instance-for-redefined-class :after
+                   ((x mig-trigger) added discarded plist &rest initargs)
+                 (declare (ignore added discarded plist initargs))
+                 (change-class (mig-target x) 'mig-b)))
+        (check (eq (mig-pair a1 trig) ':b))
+        (check (eq (mig-pair a2 trig) ':a)))
+      ;; Direct 1-key and 2-key dispatch on array headers and conditions hits
+      ;; the cache on warm calls without re-running %MISS every call.
+      (eval '(defgeneric non-native-1 (x)))
+      (eval '(defmethod non-native-1 ((x string)) ':str))
+      (eval '(defmethod non-native-1 ((x simple-error)) ':err))
+      (eval '(defgeneric non-native-2 (x y)))
+      (eval '(defmethod non-native-2 ((x string) (y simple-error)) ':str-err))
+      (eval '(defmethod non-native-2 ((x simple-error) (y string)) ':err-str))
+      (let ((fp-str (make-array 4 :element-type 'character :fill-pointer 2
+                                  :adjustable t :initial-contents "abcd"))
+            (cond-obj (make-condition 'simple-error :format-control "boom")))
+        (check (eq (non-native-1 fp-str) ':str))
+        (check (eq (non-native-1 cond-obj) ':err))
+        (check (eq (non-native-2 fp-str cond-obj) ':str-err))
+        (check (eq (non-native-2 cond-obj fp-str) ':err-str))
+        (let ((before (miser-ext:get-bytes-consed)))
+          (dotimes (i 200)
+            (non-native-1 fp-str)
+            (non-native-1 cond-obj)
+            (non-native-2 fp-str cond-obj)
+            (non-native-2 cond-obj fp-str))
+          ;; Warm hits must not cons an effective method or arg list per call.
+          (check (< (- (miser-ext:get-bytes-consed) before) 16384)))))))

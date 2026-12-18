@@ -118,6 +118,9 @@ long os_rename_file(const char *from, const char *to);
 /* Replace the file to, giving from its permissions and, where the
  * process can, its owner. */
 long os_replace_file(const char *from, const char *to);
+/* Atomically install from at to only if to does not already exist,
+ * removing from on success and leaving both untouched if to exists. */
+long os_install_file(const char *from, const char *to);
 long os_make_directory(const char *path);
 long os_delete_directory(const char *path);
 /* Delete the directory and everything in it. Links in it, and on Windows
@@ -210,15 +213,26 @@ long os_get_socket_option(long fd, int option, int64_t *value);
 long os_shutdown(long fd, int how);
 /* Classify a negative OS error code into a MISER_SOCKET_ERROR_* kind. */
 int os_socket_error_kind(long code);
-/* True if fd is an open socket descriptor. */
-int os_is_socket(long fd);
-/* Negative OS error codes for socket timeout and interrupted wait. */
+/* Descriptor kinds for interruptible reads. */
+enum { OS_FD_OTHER = 0, OS_FD_SOCKET = 1, OS_FD_PIPE = 2 };
+/* Classify fd as a socket, pipe/FIFO, or other descriptor. */
+int os_fd_kind(long fd);
+/* Return a monotonic generation number for fd, bumped on open/close/reuse. */
+uint64_t os_fd_generation(long fd);
+/* Negative OS error codes for socket timeout, interrupted wait, and bad fd. */
 long os_timeout_error(void);
 long os_interrupted_error(void);
-/* Read from socket fd without blocking. Set *would_block to 1 and return 0 if
- * no data is currently available; otherwise set *would_block to 0 and return
- * bytes read (0 on EOF) or a negative OS error code. */
-long os_socket_read_nonblocking(long fd, void *buf, size_t bytes, int *would_block);
+long os_bad_fd_error(void);
+/* Read from socket fd without blocking if its descriptor generation still
+ * equals gen. Set *would_block to 1 and return 0 if no data is available;
+ * otherwise set *would_block to 0 and return bytes read (0 on EOF) or a
+ * negative OS error code (bad-fd if gen changed). */
+long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block);
+/* Read from pipe/FIFO fd without blocking if its descriptor generation still
+ * equals gen. Set *would_block to 1 and return 0 if no data is available;
+ * otherwise set *would_block to 0 and return bytes read (0 on EOF) or a
+ * negative OS error code (bad-fd if gen changed). */
+long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block);
 
 /* Threads, and the mutexes and condition variables that coordinate
  * them, as handles the functions that make them allocate. */
