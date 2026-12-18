@@ -5,7 +5,7 @@ index ee4c0b6..8aa442c 100644
 @@ -361,7 +361,7 @@ or results in a compilation error when this is the outermost matching construct.
  ;; the effect should last after the compilation/load
  (proclaim '(declaration optimizer))
- 
+
 -#-(or abcl clasp ecl mezzano clisp cmu
 +#-(or abcl clasp ecl mezzano miser clisp cmu
        lispworks5 lispworks6 lispworks7.0) ; hcl:define-declaration was added since LW 7.1
@@ -20,3 +20,43 @@ index ee4c0b6..8aa442c 100644
                                            lispworks5 lispworks6 lispworks7.0)
                                      (when-let ((it (trivial-cltl2:declaration-information 'optimizer env)))
                                        (symbol-optimizer it))
+diff --git a/test/level2.lisp b/test/level2.lisp
+index 3adbd3d..4062d61 100644
+--- a/test/level2.lisp
++++ b/test/level2.lisp
+@@ -683,11 +683,11 @@
+             (guard (list shader name type value)
+                    (string-equal (symbol-name shader) "shader"))))
+
+-;; on clisp, fixnum is not recognized as an instance of built-in-class
++;; CLISP reports a slot offset conflict when matching GENERIC-FUNCTION slots.
+ #-clisp
+ (progn
+ (defgeneric plus (a b))
+-(defmethod plus ((a fixnum) (b fixnum))
++(defmethod plus ((a integer) (b integer))
+   (+ a b))
+
+ (test (issue-24 :compile-at :run-time)
+diff --git a/trivia.test.asd b/trivia.test.asd
+index 5f80f94..600964b 100644
+--- a/trivia.test.asd
++++ b/trivia.test.asd
+@@ -6,7 +6,8 @@
+                         "trivia.ppcre"
+                         "trivia.quasiquote"
+                         "trivia.cffi"
+-                        "trivia.fset"
++                        ;; 17 Dec 26: FSet has no locking backend for Miser.
++                        (:feature (:not :miser) "trivia.fset")
+                         "optima")
+   :pathname "test/"
+   :components ((:file "base")
+@@ -16,6 +17,6 @@
+                (:file "ppcre")
+                (:file "quasiquote")
+                (:file "cffi")
+-               (:file "fset"))
++               (:file "fset" :if-feature (:not :miser)))
+   :serial t
+   :perform (test-op (o c) (eval (read-from-string "(5am:run! :trivia)"))))

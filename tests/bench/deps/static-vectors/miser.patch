@@ -1,20 +1,34 @@
+diff --git a/src/constructor.lisp b/src/constructor.lisp
+index 80d9f8e..ea00fa6 100644
+--- a/src/constructor.lisp
++++ b/src/constructor.lisp
+@@ -66,9 +66,11 @@ foreign memory so you must always call FREE-STATIC-VECTOR to free it."
+           (%allocate-static-vector length element-type
+                                    #+sbcl
+                                    (or alignment +default-alignment+))))
+-    (if initial-element-p
+-        (fill vector initial-element)
+-        (replace vector initial-contents))))
++    (unwind-protect-case ()
++        (if initial-element-p
++            (fill vector initial-element)
++            (replace vector initial-contents))
++      (:abort (free-static-vector vector)))))
+
+ (defmacro with-static-vectors (((var length &rest args) &rest more-clauses)
+                                &body body)
 diff --git a/src/impl-miser.lisp b/src/impl-miser.lisp
 new file mode 100644
-index 0000000..8a9ca36
+index 0000000..8e2e27b
 --- /dev/null
 +++ b/src/impl-miser.lisp
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,103 @@
 +;;;; -*- Mode: Lisp; indent-tabs-mode: nil -*-
 +;;;
 +;;; --- Miser implementation
 +;;;
 +
 +(in-package :static-vectors)
-+
-+;; Load MISER-FFI at compile and load time so standalone compiled bundles
-+;; work even without evaluating cffi.asd.
-+(eval-when (:compile-toplevel :load-toplevel :execute)
-+  (require "miser-ffi"))
 +
 +(defvar *static-vectors* (make-hash-table :test 'eq :synchronized t)
 +  "Pinned static vectors kept alive until FREE-STATIC-VECTOR releases them.")
@@ -70,8 +84,10 @@ index 0000000..8a9ca36
 +  (let ((upgraded (upgraded-array-element-type element-type)))
 +    (when (member upgraded '(nil t))
 +      (error "~S is not a specializable array element type." element-type))
++    ;; Editing a UTF-8 string can move its bytes even when the string is pinned.
++    (when (eq upgraded 'character)
++      (error "Miser cannot allocate static character vectors."))
 +    (let ((vector (make-array length :element-type upgraded)))
-+      ;; Pin immediately and keep a reference until FREE-STATIC-VECTOR.
 +      (miser-ffi:with-vector-data-pointer (ptr vector)
 +        (declare (ignore ptr))
 +        (setf (gethash vector *static-vectors*) t))
@@ -96,32 +112,42 @@ index 0000000..8a9ca36
 +                               &key (element-type ''(unsigned-byte 8))
 +                                 initial-contents initial-element)
 +                              &body body &environment env)
-+  "Bind PTR-VAR to a static vector of length LENGTH and execute BODY
-+within its dynamic extent. The vector is freed upon exit."
++  "Bind VAR to a static vector of length LENGTH and free it on exit from BODY."
 +  (declare (ignorable element-type initial-contents initial-element))
 +  (multiple-value-bind (real-element-type length type-spec)
 +      (canonicalize-args env element-type length)
-+    (let ((args (copy-list args)))
++    (let ((args (copy-list args))
++          (vector (gensym "VECTOR")))
 +      (remf args :element-type)
-+      `(let ((,var (make-static-vector ,length ,@args
-+                                       :element-type ,real-element-type)))
-+         (declare (type ,type-spec ,var))
++      `(let ((,vector (make-static-vector ,length ,@args
++                                          :element-type ,real-element-type)))
 +         (unwind-protect
-+              (locally ,@body)
-+           (when ,var (free-static-vector ,var)))))))
++              (let ((,var ,vector))
++                (declare (type ,type-spec ,var))
++                ,@body)
++           (free-static-vector ,vector))))))
 diff --git a/static-vectors.asd b/static-vectors.asd
-index 7442b28..c9f0286 100644
+index 7442b28..81b6c8d 100644
 --- a/static-vectors.asd
 +++ b/static-vectors.asd
 @@ -3,7 +3,7 @@
  #.(unless (or #+asdf3.1 (version<= "3.1" (asdf-version)))
      (error "You need ASDF >= 3.1 to load this system correctly."))
- 
+
 -#-(or abcl allegro clasp ccl cmu ecl lispworks sbcl)
 +#-(or abcl allegro clasp ccl cmu ecl lispworks miser sbcl)
  (error "static-vectors does not support this Common Lisp implementation!")
- 
+
  (defsystem :static-vectors
+@@ -11,7 +11,7 @@
+   :author "Stelian Ionescu <sionescu@cddr.org>"
+   :licence "MIT"
+   :version (:read-file-form "version.sexp")
+-  :depends-on (:alexandria :cffi)
++  :depends-on (:alexandria :cffi (:feature :miser "miser-ffi"))
+   :pathname "src/"
+   :serial t
+   :components ((:file "pkgdcl")
 @@ -23,6 +23,7 @@
                 (:file "impl-cmucl" :if-feature :cmu)
                 (:file "impl-ecl" :if-feature :ecl)

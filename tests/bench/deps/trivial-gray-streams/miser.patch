@@ -1,22 +1,19 @@
-diff --git a/trivial-gray-streams.asd b/trivial-gray-streams.asd
-index 8e19b39..9e2b453 100644
---- a/trivial-gray-streams.asd
-+++ b/trivial-gray-streams.asd
-@@ -1,5 +1,9 @@
- ;;;; -*- Mode: LISP; Base: 10; Syntax: ANSI-Common-lisp; -*-
+diff --git a/package.lisp b/package.lisp
+index 2860de4..c7b22af 100644
+--- a/package.lisp
++++ b/package.lisp
+@@ -24,6 +24,10 @@
+ (eval-when (:compile-toplevel :load-toplevel :execute)
+   (require "gray-streams"))
  
 +#+miser
 +(eval-when (:compile-toplevel :load-toplevel :execute)
 +  (require "miser-gray"))
 +
- (defsystem :trivial-gray-streams
-   :description "Compatibility layer for Gray Streams (see http://www.cliki.net/Gray%20streams)."
-   :license "MIT"
-diff --git a/package.lisp b/package.lisp
-index 2860de4..df70ea1 100644
---- a/package.lisp
-+++ b/package.lisp
-@@ -64,7 +64,8 @@
+ #+allegro
+ (eval-when (:compile-toplevel :load-toplevel :execute)
+   (unless (fboundp 'excl:stream-write-string)
+@@ -64,7 +68,8 @@
                 #+(or abcl genera) :gray-streams
                 #+mezzano :mezzano.gray
                 #+dotcl :dotcl-gray
