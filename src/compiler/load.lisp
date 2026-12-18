@@ -789,7 +789,7 @@ src/compiler/load.lisp."
     (error 'type-error
            :datum kind
            :expected-type `(member nil ,@*definition-source-kinds*)))
-  (unless miser-internal/kernel/environment:*record-definition-sources*
+  (unless miser-internal/kernel/environment:*definition-sources-enabled*
     (return-from definition-source (values nil nil)))
   (cond (kind (%definition-source-by-kind object kind))
         ((functionp object)
@@ -837,7 +837,7 @@ src/compiler/load.lisp."
         (prim:*source-position* nil)
         (reader:*source-positions* nil))
     (loop
-      (cond (source-file
+      (cond ((and source-file (miser-internal/kernel/early-macros:source-tracking-enabled-p))
              (let* ((reader:*source-positions* (make-hash-table :test 'eq))
                     (reader:*form-position* nil)
                     (form (let ((reader:*source-stream* stream))
@@ -853,9 +853,11 @@ src/compiler/load.lisp."
              (let ((form (read stream nil stream)))
                (when (eq form stream)
                  (return))
-               (let ((value (eval form)))
-                 (when print
-                   (format t "~&~S~%" value)))))))))
+               (let ((prim:*source-position* nil)
+                     (reader:*source-positions* nil))
+                 (let ((value (eval form)))
+                   (when print
+                     (format t "~&~S~%" value))))))))))
 
 #-miser-xc-host
 (defun %probe-file-not-directory (pathname)

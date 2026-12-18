@@ -2,7 +2,7 @@
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body #:*package-lock-hook*)
   (:import-from #:miser-internal/kernel/environment
-                #:*record-definition-sources* #:unwrap-source-file)
+                #:*definition-sources-enabled* #:unwrap-source-file)
   (:import-from #:miser-internal/kernel/symbols
                 #:name-hash #:package-documentation #:set-package-documentation
                 #:package-source #:set-package-source)
@@ -1093,7 +1093,7 @@ DEFPACKAGE options, and return it."
                  (add-package-local-nickname (car entry) (car (cdr entry)) package)))
               ((:documentation) (setf (documentation package t) value))
               (otherwise nil))))))
-    (when (or (not (boundp '*record-definition-sources*)) *record-definition-sources*)
+    (when (or (not (boundp '*definition-sources-enabled*)) *definition-sources-enabled*)
       (let ((file (unwrap-source-file source-file)))
         (setf (%package-source package) (and file (cons file source-position)))))
     package))

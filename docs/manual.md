@@ -357,9 +357,23 @@ time and space at run time.
 | `debug` | Information available |
 |---|---|
 | 0 | Function name and bytecode offset |
-| 1 (default) | Also the lambda list and, for files, the defining form's location |
+| 1 (default) | Also the lambda list and docstring |
 | 2 | Also the original arguments and a separate frame for tail calls |
 | 3 | Also the current expression and its visible lexical variables |
+
+`miser-ext:*source-tracking-policy*` controls whether `compile-file`, `load`,
+and `eval` record definition source locations:
+
+- `t` (default) — always record source locations, even at `debug` 0 (without
+  recording lambda lists or docstrings at `debug` 0).
+- `(debug n)` — record only when the effective `debug` quality is at least `n`
+  (`0` to `3`).
+- `nil` — never record source locations, saving space and avoiding embedded
+  source pathnames while keeping lambda lists, docstrings, and `debug` 2/3
+  frame information.
+
+To remove already-recorded source locations when saving a world or executable,
+use [stripping](#stripping).
 
 ### Data representation
 

@@ -353,7 +353,7 @@ world lacks is an uninterned symbol of the same name."
           ((typep function 'generic-function)
            (values (mop:generic-function-lambda-list function) t))
           (t (let ((info (function-debug-info function)))
-               (cond (info (values (fourth info) t))
+               (cond ((and info (listp (fourth info))) (values (fourth info) t))
                      (t (values nil nil))))))))
 
 (defun function-lambda-expression (function)

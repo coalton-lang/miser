@@ -10,7 +10,7 @@
                 #:weaken-package-tables #:weak-package-holders #:restore-package-tables)
   (:import-from #:miser-internal/kernel/early-macros #:*debug-quality-hook*)
   (:import-from #:miser-internal/kernel/environment
-                #:remove-compile-time-properties #:*record-definition-sources*)
+                #:remove-compile-time-properties #:*definition-sources-enabled*)
   (:import-from #:miser-internal/kernel/symbols
                 #:function-defined-p #:remove-documentation #:*function-documentation-hook*
                 #:*cold-string-decoder* #:package-source #:set-package-source)
@@ -607,7 +607,7 @@ that had definitions and that the program still refers to."
 
 (defun %clear-definition-sources ()
   "Remove all recorded definition sources and disable further recording."
-  (setq *record-definition-sources* nil)
+  (setq *definition-sources-enabled* nil)
   (dolist (package (list-all-packages))
     (set-package-source package nil))
   (clear-definition-sources))
@@ -615,7 +615,7 @@ that had definitions and that the program still refers to."
 (defun %call-without-definition-sources (function)
   "Call FUNCTION with all recorded definition sources temporarily removed and
 recording disabled, restoring them afterward."
-  (let ((recording *record-definition-sources*)
+  (let ((enabled *definition-sources-enabled*)
         (packages '()))
     (dolist (package (list-all-packages))
       (let ((source (package-source package)))
@@ -623,9 +623,9 @@ recording disabled, restoring them afterward."
           (push (cons package source) packages)
           (set-package-source package nil))))
     (multiple-value-bind (symbols objects handles) (take-definition-sources)
-      (setq *record-definition-sources* nil)
+      (setq *definition-sources-enabled* nil)
       (unwind-protect (funcall function)
-        (setq *record-definition-sources* recording)
+        (setq *definition-sources-enabled* enabled)
         (restore-definition-sources symbols objects handles)
         (dolist (entry packages)
           (set-package-source (car entry) (cdr entry)))))))
