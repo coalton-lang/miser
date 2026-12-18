@@ -5,6 +5,8 @@
                     (#:reader #:miser-internal/reader/reader))
   (:import-from #:miser-ext
                 #:concatenate-tapes #:invalid-tape #:abi-fingerprint #:defglobal #:definition-source
+                #:*source-tracking-translations* #:*source-lookup-translations*
+                #:resolve-source-pathname
                 #:*module-provider-functions* #:*module-directories*)
   (:export
    #:*tape-magic*
@@ -22,7 +24,8 @@
    #:decode-debug-info
    #:decode-cold-string
    #:named-function
-   #:function-debug-info)
+   #:function-debug-info
+   #:record-source-file)
   (:documentation
    "Reading tape files and debug info records, and LOAD, PROVIDE, and REQUIRE.
 
@@ -772,10 +775,318 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
     :variable :constant :symbol-macro :class :structure :condition
     :type :setf-expander :method-combination :package))
 
+(defvar *source-tracking-translations* '()
+  "An alist of (FROM . TO) directory pathname designators applied when
+COMPILE-FILE and LOAD record source locations.
+
+Each entry maps files under the directory FROM to the corresponding path under
+TO, matching structured pathname components (host, device, and directory prefix;
+case-insensitively on Windows). The longest matching directory prefix wins,
+with list order breaking ties. Both FROM and TO must be non-wild pathname
+designators; a trailing directory separator is optional.
+
+Use this in build scripts or CI to replace local checkout directories with
+portable relative directories (for example, (cons (truename \".\") #P\"myapp/\")
+or (cons (truename \".\") #P\"\")) so saved worlds and tapes do not embed
+machine-specific absolute paths. Cleared when :SOURCE-LOCATIONS is stripped.
+
+See also *SOURCE-LOOKUP-TRANSLATIONS*, RESOLVE-SOURCE-PATHNAME, and
+*SOURCE-TRACKING-POLICY*.")
+
+(defvar *source-lookup-translations* '()
+  "An alist of (FROM . TO) directory pathname designators applied by
+RESOLVE-SOURCE-PATHNAME when mapping recorded source locations to local files.
+
+Each entry has the same structure and longest-directory-prefix matching rules
+as *SOURCE-TRACKING-TRANSLATIONS*. DEFINITION-SOURCE itself continues to return
+the recorded path string verbatim; tools such as Swank pass that path through
+RESOLVE-SOURCE-PATHNAME before opening the file.
+
+For example, (push (cons #P\"src/\" #P\"/path/to/miser/src/\")
+miser-ext:*source-lookup-translations*) lets editor navigation locate Miser's
+own source files from any working directory. Cleared when :SOURCE-LOCATIONS is
+stripped.
+
+See also *SOURCE-TRACKING-TRANSLATIONS*, RESOLVE-SOURCE-PATHNAME, and
+DEFINITION-SOURCE.")
+
+(defun %case-insensitive-paths-p ()
+  #+miser-xc-host
+  (and (or (member ':windows cl:*features*) (member ':win32 cl:*features*)) t)
+  #-miser-xc-host
+  (and (member ':windows *features*) t))
+
+(defun %normalize-pathname-field (value)
+  (cond ((eq value ':unspecific) nil)
+        (t value)))
+
+(defun %path-component-equal (a b)
+  (cond ((and (stringp a) (stringp b))
+         (cond ((%case-insensitive-paths-p) (string-equal a b))
+               (t (string= a b))))
+        (t (equal a b))))
+
+(defun %pathname-host-equal (a b)
+  (let ((ha (%normalize-pathname-field a))
+        (hb (%normalize-pathname-field b)))
+    (cond ((and (stringp ha) (stringp hb)) (string-equal ha hb))
+          (t (equal ha hb)))))
+
+(defun %logical-pathname-p (pathname)
+  (typep pathname 'logical-pathname))
+
+(defun %logical-word-p (string)
+  (and (stringp string)
+       (> (length string) 0)
+       (every (lambda (ch)
+                (or (char<= #\A ch #\Z)
+                    (char<= #\a ch #\z)
+                    (char<= #\0 ch #\9)
+                    (char= ch #\-)))
+              string)))
+
+(defun %check-logical-component (value source target)
+  (when (and value (not (eq value ':unspecific)))
+    (unless (%logical-word-p value)
+      (error "Cannot translate ~S to logical pathname ~S: ~S is not a valid logical pathname word."
+             source target value)))
+  value)
+
+(defun %normalized-directory (pathname)
+  "Return PATHNAME's directory as a (:ABSOLUTE ...) or (:RELATIVE ...) list with
+redundant \".\" components removed and physical \"..\" components normalized to :UP."
+  (let ((dir (pathname-directory pathname))
+        (logical (%logical-pathname-p pathname)))
+    (cond ((consp dir)
+           (let ((parts '()))
+             (dolist (part (rest dir) (cons (first dir) (nreverse parts)))
+               (cond ((and (not logical) (equal part ".")) nil)
+                     ((and (not logical) (equal part "..")) (push ':up parts))
+                     (t (push part parts))))))
+          (logical (list ':absolute))
+          (t (list ':relative)))))
+
+(defun %has-parent-component-p (pathname)
+  (let ((dir (%normalized-directory pathname)))
+    (and (consp dir)
+         (or (member ':up (rest dir))
+             (member ':back (rest dir)))
+         t)))
+
+(defun %tail-escapes-p (tail)
+  "True if unmatched directory TAIL climbs above its starting directory via :UP or :BACK."
+  (let ((depth 0))
+    (dolist (part tail nil)
+      (cond ((member part '(:up :back))
+             (setq depth (- depth 1))
+             (when (< depth 0)
+               (return t)))
+            (t (setq depth (+ depth 1)))))))
+
+(defun %as-directory-pathname (designator entry)
+  "Parse DESIGNATOR as a non-wild directory pathname, folding any trailing name
+and type into the final directory component."
+  (unless (or (stringp designator) (pathnamep designator))
+    (error 'type-error :datum designator :expected-type '(or string pathname)))
+  (let ((path (pathname designator)))
+    (when (wild-pathname-p path)
+      (error "Source path translation ~S must use non-wild directory pathnames." entry))
+    (let ((name (%normalize-pathname-field (pathname-name path)))
+          (type (%normalize-pathname-field (pathname-type path)))
+          (dir (%normalized-directory path))
+          (logical (%logical-pathname-p path)))
+      (cond (name
+             (let* ((raw (cond (type (concatenate 'string name "." type))
+                               (t name)))
+                    (segment (cond ((and (not logical) (string= raw "..")) ':up)
+                                   (t raw)))
+                    (parts (cond ((and (not logical) (equal segment ".")) (rest dir))
+                                 (t (append (rest dir) (list segment))))))
+               (make-pathname :host (pathname-host path)
+                              :device (pathname-device path)
+                              :directory (cons (first dir) parts)
+                              :name nil :type nil :version nil)))
+            (t
+             (make-pathname :host (pathname-host path)
+                            :device (pathname-device path)
+                            :directory dir
+                            :name nil :type nil :version nil))))))
+
+(defun %directory-prefix-match-p (from-dir source-dir)
+  "True if FROM-DIR is a directory-component prefix of SOURCE-DIR whose
+remaining tail does not escape above FROM-DIR via :UP or :BACK."
+  (and (eq (first from-dir) (first source-dir))
+       (do ((f (rest from-dir) (rest f))
+            (s (rest source-dir) (rest s)))
+           ((null f) (not (%tail-escapes-p s)))
+         (when (or (null s) (not (%path-component-equal (first f) (first s))))
+           (return nil)))))
+
+(defun %translate-case (value source-logical-p target-logical-p)
+  (cond ((not (stringp value)) value)
+        ((and (not source-logical-p) target-logical-p) (string-upcase value))
+        ((and source-logical-p (not target-logical-p)) (string-downcase value))
+        (t value)))
+
+(defun %find-best-translation (source translations)
+  "Find the longest directory-prefix match for SOURCE in TRANSLATIONS without
+constructing or validating the target pathname. Return (values best-to tail-len
+from-len), or (values NIL NIL NIL) if none matched."
+  (unless (listp translations)
+    (error 'type-error :datum translations :expected-type 'list))
+  (let ((source-host (pathname-host source))
+        (source-device (%normalize-pathname-field (pathname-device source)))
+        (source-dir (%normalized-directory source))
+        (best-from-len -1)
+        (best-to nil))
+    (do ((tail translations (cdr tail)))
+        ((null tail))
+      (unless (consp tail)
+        (error 'type-error :datum translations :expected-type 'list))
+      (let ((entry (car tail)))
+        (unless (consp entry)
+          (error 'type-error :datum entry :expected-type '(cons (or string pathname) (or string pathname))))
+        (let* ((from (%as-directory-pathname (car entry) entry))
+               (to (%as-directory-pathname (cdr entry) entry))
+               (from-dir (%normalized-directory from)))
+          (when (and (%pathname-host-equal (pathname-host from) source-host)
+                     (%path-component-equal (%normalize-pathname-field (pathname-device from))
+                                            source-device)
+                     (%directory-prefix-match-p from-dir source-dir))
+            (let ((len (length (rest from-dir))))
+              (when (> len best-from-len)
+                (setq best-from-len len
+                      best-to to)))))))
+    (cond (best-to (values best-to (- (length (rest source-dir)) best-from-len) best-from-len))
+          (t (values nil nil nil)))))
+
+(defun %apply-translation (source best-to best-from-len)
+  "Build and validate the translated pathname for SOURCE given winning match
+BEST-TO and prefix length BEST-FROM-LEN."
+  (let* ((source-dir (%normalized-directory source))
+         (source-logical-p (%logical-pathname-p source))
+         (target-logical-p (%logical-pathname-p best-to))
+         (to-dir (%normalized-directory best-to))
+         (raw-tail (nthcdr best-from-len (rest source-dir)))
+         (tail (mapcar (lambda (part)
+                         (%translate-case part source-logical-p target-logical-p))
+                       raw-tail))
+         (name (%translate-case (pathname-name source)
+                                source-logical-p target-logical-p))
+         (type (%translate-case (pathname-type source)
+                                source-logical-p target-logical-p))
+         (combined (append to-dir tail))
+         (directory (cond ((and (not target-logical-p)
+                                (eq (first combined) ':relative)
+                                (null (rest combined)))
+                           nil)
+                          (t combined))))
+    (when target-logical-p
+      (dolist (part (rest combined))
+        (%check-logical-component part source best-to))
+      (%check-logical-component name source best-to)
+      (%check-logical-component type source best-to))
+    (make-pathname :host (pathname-host best-to)
+                   :device (pathname-device best-to)
+                   :directory directory
+                   :name name
+                   :type type
+                   :version (pathname-version source))))
+
+(defun %translate-source-pathname (source translations)
+  "Translate physical or logical pathname SOURCE using TRANSLATIONS, returning
+(values translated-pathname matched)."
+  (multiple-value-bind (best-to tail-len best-from-len)
+      (%find-best-translation source translations)
+    (declare (ignore tail-len))
+    (cond (best-to (values (%apply-translation source best-to best-from-len) t))
+          (t (values source nil)))))
+
+(defun %default-source-name (pathspec default-path)
+  (cond (default-path (namestring default-path))
+        ((stringp pathspec) pathspec)
+        (t (namestring pathspec))))
+
+(defun %relative-candidate (path)
+  "Return PATH made relative to *DEFAULT-PATHNAME-DEFAULTS* structurally
+(preserving name, type, and version), or NIL when not under those defaults."
+  (when (and path (not (%logical-pathname-p path)))
+    (let* ((defaults (cond ((%logical-pathname-p *default-pathname-defaults*)
+                            (ignore-errors (translate-logical-pathname *default-pathname-defaults*)))
+                           (t *default-pathname-defaults*)))
+           (dir (%normalized-directory path))
+           (def-dir (and defaults (%normalized-directory defaults))))
+      (when (and defaults
+                 (not (%logical-pathname-p defaults))
+                 (%pathname-host-equal (pathname-host path) (pathname-host defaults))
+                 (%path-component-equal (%normalize-pathname-field (pathname-device path))
+                                        (%normalize-pathname-field (pathname-device defaults)))
+                 (eq (first dir) ':absolute)
+                 (eq (first def-dir) ':absolute)
+                 (%directory-prefix-match-p def-dir dir))
+        (let* ((tail (nthcdr (length (rest def-dir)) (rest dir)))
+               (rel-dir (and tail (cons ':relative tail))))
+          (make-pathname :host (pathname-host path)
+                         :device nil
+                         :directory rel-dir
+                         :name (pathname-name path)
+                         :type (pathname-type path)
+                         :version (pathname-version path)))))))
+
+(defun record-source-file (pathspec &optional truename default-path)
+  "Return the source filename string to record for PATHSPEC (with optional
+TRUENAME and DEFAULT-PATH fallback) after applying *SOURCE-TRACKING-TRANSLATIONS*."
+  (let ((translations *source-tracking-translations*))
+    (cond ((null translations) (%default-source-name pathspec default-path))
+          (t (let* ((primary (pathname pathspec))
+                    (true-path (and truename (pathname truename)))
+                    (default (and default-path (pathname default-path)))
+                    (rel-primary (%relative-candidate primary))
+                    (rel-true (%relative-candidate true-path))
+                    (candidates
+                      (cond ((%has-parent-component-p primary)
+                             (remove nil (list rel-true primary rel-primary default true-path)))
+                            (t (remove nil (list primary rel-primary default rel-true true-path)))))
+                    (best-source nil)
+                    (best-to nil)
+                    (best-tail-len nil)
+                    (best-from-len -1))
+               (dolist (candidate candidates)
+                 (multiple-value-bind (to tail-len from-len)
+                     (%find-best-translation candidate translations)
+                   (when (and to
+                              (or (null best-tail-len)
+                                  (< tail-len best-tail-len)
+                                  (and (= tail-len best-tail-len)
+                                       (> from-len best-from-len))))
+                     (setq best-source candidate
+                           best-to to
+                           best-tail-len tail-len
+                           best-from-len from-len))))
+               (cond (best-to (namestring (%apply-translation best-source best-to best-from-len)))
+                     (t (%default-source-name pathspec default-path))))))))
+
+(defun resolve-source-pathname (file)
+  "Resolve FILE, a recorded source path string or pathname, through
+*SOURCE-LOOKUP-TRANSLATIONS* and return the resulting pathname, or NIL when
+FILE is NIL.
+
+This is a pure pathname translation and does not access the filesystem. Callers
+that open the file typically pass the result to MERGE-PATHNAMES.
+
+See also *SOURCE-LOOKUP-TRANSLATIONS*, *SOURCE-TRACKING-TRANSLATIONS*, and
+DEFINITION-SOURCE."
+  (cond ((null file) nil)
+        (t (unless (or (stringp file) (pathnamep file))
+             (error 'type-error :datum file :expected-type '(or null string pathname)))
+           (let ((path (pathname file)))
+             (cond ((null *source-lookup-translations*) path)
+                   (t (values (%translate-source-pathname path *source-lookup-translations*))))))))
+
 #-miser-xc-host
 (defun definition-source (object &optional kind)
-  "Return the source file and file position of OBJECT, or NIL and NIL if they
-are not known.
+  "Return the recorded source file string and file position of OBJECT, or NIL
+and NIL if they are not known.
 
 When KIND is NIL, OBJECT may be a function (including a generic function), a
 method, a class, a package, or a function name (a symbol or (SETF symbol),
@@ -784,7 +1095,11 @@ the kind of definition to look up: :FUNCTION, :MACRO, :GENERIC-FUNCTION,
 :METHOD, :COMPILER-MACRO, :VARIABLE, :CONSTANT, :SYMBOL-MACRO, :CLASS,
 :STRUCTURE, :CONDITION, :TYPE, :SETF-EXPANDER, :METHOD-COMBINATION, or
 :PACKAGE. Miser's own files are named from the top of its source tree, as in
-src/compiler/load.lisp."
+src/compiler/load.lisp.
+
+DEFINITION-SOURCE always returns the path as recorded (after any write-time
+*SOURCE-TRACKING-TRANSLATIONS*). Pass the returned file to
+RESOLVE-SOURCE-PATHNAME to apply *SOURCE-LOOKUP-TRANSLATIONS*."
   (when (and kind (not (member kind *definition-source-kinds*)))
     (error 'type-error
            :datum kind
@@ -899,11 +1214,12 @@ either a tape, which is known by its first bytes, or a source file. A file of
 type tape must be a tape. Return T, or NIL if the file does not exist and
 IF-DOES-NOT-EXIST is NIL. For a stream, *LOAD-PATHNAME* and *LOAD-TRUENAME*
 are those of its file, or NIL unless it is a file stream with a pathname,
-which a file stream over a descriptor need not have. An optimize proclamation
-that loading makes applies to the rest of the file or stream, and ends when
-LOAD returns. VERBOSE prints the name of a file before loading it. PRINT
-prints the value of each source form, and after loading a file, how long it
-took."
+which a file stream over a descriptor need not have. Source files record
+definition source locations according to MISER-EXT:*SOURCE-TRACKING-POLICY* and
+MISER-EXT:*SOURCE-TRACKING-TRANSLATIONS*. An optimize proclamation that loading
+makes applies to the rest of the file or stream, and ends when LOAD returns.
+VERBOSE prints the name of a file before loading it. PRINT prints the value of
+each source form, and after loading a file, how long it took."
   (let ((*package* *package*)
         (*readtable* *readtable*)
         (prim:*policy* prim:*policy*))
@@ -912,19 +1228,39 @@ took."
                                  (miser-internal/streams/streams:file-stream-pathname filespec)))
                   (*load-pathname* (and pathname (merge-pathnames pathname)))
                   (*load-truename* (and pathname (truename filespec))))
-             (%load-source filespec print (and *load-pathname* (namestring *load-pathname*)))
+             (%load-source filespec print
+                           (and pathname
+                                (record-source-file pathname *load-truename* *load-pathname*)))
              t))
           (t (let ((path (%load-path filespec)))
                (cond ((and (not if-does-not-exist) (not (probe-file path))) nil)
-                     (t (let ((*load-pathname* path)
-                              (*load-truename* (truename path))
-                              (start (get-internal-real-time)))
+                     (t (let* ((orig (pathname filespec))
+                               (orig-logical (%logical-pathname-p orig))
+                               (name (or (pathname-name orig)
+                                         (%translate-case (pathname-name path) nil orig-logical)))
+                               (type (or (pathname-type orig)
+                                         (%translate-case (pathname-type path) nil orig-logical)))
+                               (version (or (pathname-version orig) (pathname-version path)))
+                               (unmerged (cond ((and (equal name (pathname-name orig))
+                                                     (equal type (pathname-type orig))
+                                                     (equal version (pathname-version orig)))
+                                                orig)
+                                               (t (make-pathname :host (pathname-host orig)
+                                                                 :device (pathname-device orig)
+                                                                 :directory (pathname-directory orig)
+                                                                 :name name
+                                                                 :type type
+                                                                 :version version))))
+                               (*load-pathname* path)
+                               (*load-truename* (truename path))
+                               (start (get-internal-real-time)))
                           (when verbose
                             (format t "~&; loading ~A~%" (namestring path)))
                           (cond ((or (tape-file-p path) (%tape-type-p path))
                                  (read-tape path '%perform))
                                 (t (with-open-file (stream path :external-format external-format)
-                                     (%load-source stream print (namestring path)))))
+                                     (%load-source stream print
+                                                   (record-source-file unmerged *load-truename* path)))))
                           (when print
                             (%report-load path start))
                           t))))))))

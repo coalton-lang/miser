@@ -320,14 +320,18 @@ signals."
              (check (null (third info)))))
       (when (probe-file after-file)
         (delete-file after-file))))
+  (check (null miser-ext:*source-tracking-translations*))
+  (check (null miser-ext:*source-lookup-translations*))
   ;; Function lambda lists and the compiler survive level 1.
   (check (equal (multiple-value-list (miser-ext:function-lambda-list 'car)) '((list) t)))
   (check (equal (multiple-value-list (miser-ext:function-lambda-list '%documented-fn)) '((a b) t)))
   (check (equal (multiple-value-list (miser-ext:function-lambda-list '%zero-arg-fn)) '(nil t)))
   (check (= (eval '(+ 20 22)) 42))
-  ;; No docstring or source-path bytes remain in the saved world file.
+  ;; No docstring, source-path, or translation-table bytes remain in the saved world file.
   (dolist (parts '(("tests/" "stripping.lisp")
                    ("src/kernel/" "lists.lisp")
+                   ("STRIPPING-" "TRACKING-TRANSLATION-SENTINEL")
+                   ("STRIPPING-" "LOOKUP-TRANSLATION-SENTINEL")
                    ("STRIPPING-" "FN-DOC-SENTINEL")
                    ("STRIPPING-" "INLINE-DOC-SENTINEL")
                    ("STRIPPING-" "NESTED-INLINE-DOC-SENTINEL")
@@ -361,28 +365,46 @@ signals."
   (setq *level* (parse-integer level)
         *saved-file* file)
   (when (= *level* 1)
-    ;; Verify non-destructive :KEEP-SOURCE-LOCATIONS NIL scrubs source paths
-    ;; while preserving docstrings (including copied uninterned symbols) and
-    ;; leaving the running world untouched.
-    (let ((nosrc "build/stripped-0-nosrc.mir"))
-      (unwind-protect
-           (progn
-             (let ((miser-internal/kernel/hash-tables::*symbol-definition-sources* nil))
-               (miser-exe:save-the-world nosrc :level 0 :keep-source-locations nil))
-             (assert (not (%file-contains-ascii-p nosrc (concatenate 'string "tests/" "stripping.lisp"))))
-             (assert (not (%file-contains-ascii-p nosrc (concatenate 'string "src/kernel/" "lists.lisp"))))
-             (assert (%file-contains-ascii-p nosrc (concatenate 'string "STRIPPING-" "FN-DOC-SENTINEL")))
-             (assert (string= (documentation #'%documented-fn 'function)
-                              (concatenate 'string "STRIPPING-" "FN-DOC-SENTINEL")))
-             (assert (stringp (documentation *copied-documented-symbol* 'variable)))
-             (assert (stringp (documentation *plist-documented-symbol* 'variable)))
-             (assert (search (concatenate 'string "tests/" "stripping.lisp")
-                             (miser-ext:definition-source '%documented-fn))))
-        (when (probe-file nosrc)
-          (delete-file nosrc))))
-    ;; Even under dynamic bindings of internal source registries, level 1 clears global values.
-    (let ((miser-internal/kernel/hash-tables::*symbol-definition-sources* nil))
-      (miser-exe:save-the-world file :toplevel 'run-checks-level-1 :level 1 :exit t)))
+    ;; Seed translation tables with sentinel host paths to verify both
+    ;; non-destructive and level-1 stripping clear them from saved worlds.
+    (let ((track-entry (cons (concatenate 'string "/STRIPPING-" "TRACKING-TRANSLATION-SENTINEL/")
+                             #P"app/"))
+          (lookup-entry (cons #P"src/"
+                              (concatenate 'string "/STRIPPING-" "LOOKUP-TRANSLATION-SENTINEL/"))))
+      (setq miser-ext:*source-tracking-translations* (list track-entry)
+            miser-ext:*source-lookup-translations* (list lookup-entry))
+      ;; Verify non-destructive :KEEP-SOURCE-LOCATIONS NIL scrubs source paths
+      ;; and global translation tables even when dynamically bound, while
+      ;; preserving docstrings (including copied uninterned symbols) and
+      ;; leaving the running world untouched.
+      (let ((nosrc "build/stripped-0-nosrc.mir"))
+        (unwind-protect
+             (progn
+               (let ((miser-ext:*source-tracking-translations* nil)
+                     (miser-ext:*source-lookup-translations* nil)
+                     (miser-internal/kernel/hash-tables::*symbol-definition-sources* nil))
+                 (miser-exe:save-the-world nosrc :level 0 :keep-source-locations nil))
+               (assert (not (%file-contains-ascii-p nosrc (concatenate 'string "tests/" "stripping.lisp"))))
+               (assert (not (%file-contains-ascii-p nosrc (concatenate 'string "src/kernel/" "lists.lisp"))))
+               (assert (not (%file-contains-ascii-p nosrc (concatenate 'string "STRIPPING-" "TRACKING-TRANSLATION-SENTINEL"))))
+               (assert (not (%file-contains-ascii-p nosrc (concatenate 'string "STRIPPING-" "LOOKUP-TRANSLATION-SENTINEL"))))
+               (assert (%file-contains-ascii-p nosrc (concatenate 'string "STRIPPING-" "FN-DOC-SENTINEL")))
+               (assert (string= (documentation #'%documented-fn 'function)
+                                (concatenate 'string "STRIPPING-" "FN-DOC-SENTINEL")))
+               (assert (stringp (documentation *copied-documented-symbol* 'variable)))
+               (assert (stringp (documentation *plist-documented-symbol* 'variable)))
+               (assert (search (concatenate 'string "tests/" "stripping.lisp")
+                               (miser-ext:definition-source '%documented-fn)))
+               (assert (equal miser-ext:*source-tracking-translations* (list track-entry)))
+               (assert (equal miser-ext:*source-lookup-translations* (list lookup-entry))))
+          (when (probe-file nosrc)
+            (delete-file nosrc))))
+      ;; Even under dynamic bindings of the translation specials or source registries,
+      ;; level 1 clears global values.
+      (let ((miser-ext:*source-tracking-translations* nil)
+            (miser-ext:*source-lookup-translations* nil)
+            (miser-internal/kernel/hash-tables::*symbol-definition-sources* nil))
+        (miser-exe:save-the-world file :toplevel 'run-checks-level-1 :level 1 :exit t))))
   (let ((*compile-verbose* nil))
     (compile-file (%write-plugin "build/stripping-plugin.lisp")))
   (miser-debug:set-breakpoint '%instrumented-throw)

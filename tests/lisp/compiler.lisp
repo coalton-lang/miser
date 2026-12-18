@@ -1109,6 +1109,143 @@ expand-to-var~%" #\Tab) out))
             (delete-package pkg)
             (check (null (miser-ext:definition-source pkg)))))))))
 
+(deftest source-path-translations
+  (let* ((root (merge-pathnames "path-trans/" *directory*))
+         (nested (merge-pathnames "sub/deep/" root))
+         (file (merge-pathnames "mod.lisp" nested))
+         (pkg-name "MISER-TEST-PATH-TRANS-PKG"))
+    (ensure-directories-exist nested)
+    (with-open-file (out file :direction ':output :if-exists ':supersede)
+      (write-string "(defpackage #:miser-test-path-trans-pkg (:use #:cl))
+(in-package #:miser-test-path-trans-pkg)
+(defvar *pt-var* 1)
+(defun pt-fn (x) (+ x 1))
+" out))
+    (let* ((root-true (truename root))
+           (sub-true (truename (merge-pathnames "sub/" root)))
+           ;; Drop trailing slash from a directory designator to test optional slash handling.
+           (root-no-slash (let ((s (namestring root-true)))
+                            (subseq s 0 (- (length s) 1))))
+           ;; A sibling prefix sharing leading characters must not match across component boundaries.
+           (false-prefix (concatenate 'string
+                                      (subseq root-no-slash 0 (- (length root-no-slash) 1))
+                                      "/"))
+           (tape nil))
+      (unwind-protect
+           (progn
+             ;; Write-time: longest matching directory wins, trailing slash is optional,
+             ;; and translating to relative drops any Windows drive device.
+             (let ((miser-ext:*source-tracking-translations*
+                     (list (cons false-prefix (pathname "wrong/"))
+                           (cons root-no-slash (pathname "root/"))
+                           (cons sub-true (pathname "nested/")))))
+               (setq tape (compile-file file :verbose nil :print nil))
+               (load tape :verbose nil)
+               (let ((sym-fn (find-symbol "PT-FN" pkg-name))
+                     (sym-var (find-symbol "*PT-VAR*" pkg-name)))
+                 (check (equal (miser-ext:definition-source sym-fn) "nested/deep/mod.lisp"))
+                 (check (equal (miser-ext:definition-source sym-var ':variable) "nested/deep/mod.lisp"))
+                 (check (null (pathname-device (pathname (miser-ext:definition-source sym-fn)))))))
+             ;; Empty relative target (pathname "") strips the prefix cleanly during source LOAD.
+             (when (and tape (probe-file tape))
+               (delete-file tape)
+               (setq tape nil))
+             (let ((miser-ext:*source-tracking-translations*
+                     (list (cons root-true (pathname "")))))
+               (load file :verbose nil)
+               (let ((sym-fn (find-symbol "PT-FN" pkg-name))
+                     (sym-var (find-symbol "*PT-VAR*" pkg-name)))
+                 (check (equal (miser-ext:definition-source sym-fn) "sub/deep/mod.lisp"))
+                 (check (equal (miser-ext:definition-source sym-var ':variable) "sub/deep/mod.lisp"))))
+             ;; Read-time: RESOLVE-SOURCE-PATHNAME maps recorded paths back without
+             ;; changing DEFINITION-SOURCE itself; NIL passes through.
+             (check (null (miser-ext:resolve-source-pathname nil)))
+             (let ((miser-ext:*source-lookup-translations*
+                     (list (cons (pathname "sub/") (merge-pathnames "wrong/" root-true))
+                           (cons (pathname "sub/deep/") (merge-pathnames "sub/deep/" root-true))
+                           (cons "src/" (merge-pathnames "src/" (truename "."))))))
+               (let* ((recorded (miser-ext:definition-source (find-symbol "PT-FN" pkg-name)))
+                      (resolved (miser-ext:resolve-source-pathname recorded)))
+                 (check (equal recorded "sub/deep/mod.lisp"))
+                 (check (pathnamep resolved))
+                 (check (equal (truename resolved) (truename file))))
+               (check (equal (truename (miser-ext:resolve-source-pathname (miser-ext:definition-source 'car)))
+                             (truename "src/kernel/lists.lisp"))))
+             ;; Relative tracking rule works identically in LOAD (omitted type,
+             ;; inherited filename, and file streams).
+             (let* ((rel-dir (enough-namestring nested (truename ".")))
+                    (rel-no-type (concatenate 'string rel-dir "mod"))
+                    (rel-with-type (concatenate 'string rel-dir "mod.lisp")))
+               (let ((miser-ext:*source-tracking-translations*
+                       (list (cons rel-dir (pathname "rel-app/")))))
+                 (load rel-no-type :verbose nil)
+                 (check (equal (miser-ext:definition-source (find-symbol "PT-FN" pkg-name))
+                               "rel-app/mod.lisp"))
+                 (with-open-file (stream rel-with-type)
+                   (load stream :verbose nil))
+                 (check (equal (miser-ext:definition-source (find-symbol "PT-FN" pkg-name))
+                               "rel-app/mod.lisp"))
+                 (let ((*default-pathname-defaults* (merge-pathnames "mod.lisp")))
+                   (load rel-dir :verbose nil)
+                   (check (equal (miser-ext:definition-source (find-symbol "PT-FN" pkg-name))
+                                 "rel-app/mod.lisp")))))
+             ;; Parent components (:UP / "..", including literal ".." in structured pathnames)
+             ;; do not match prefixes they escape, and ".." without slash matches "../".
+             (let ((miser-ext:*source-lookup-translations*
+                     (list (cons "src/kernel/" "wrong/")
+                           (cons ".." "parent/"))))
+               (check (equal (namestring (miser-ext:resolve-source-pathname "src/kernel/../compiler/load.lisp"))
+                             "src/kernel/../compiler/load.lisp"))
+               (check (equal (namestring
+                              (miser-ext:resolve-source-pathname
+                               (make-pathname :directory '(:relative "src" "kernel" ".." "compiler")
+                                              :name "load" :type "lisp")))
+                             "src/kernel/../compiler/load.lisp"))
+               (check (equal (namestring (miser-ext:resolve-source-pathname "../hello.lisp"))
+                             "parent/hello.lisp")))
+             ;; Empty relative logical target preserves (:RELATIVE) instead of becoming absolute,
+             ;; and rejects non-logical-word physical components rather than emitting corrupt paths.
+             (setf (logical-pathname-translations "PTDEMO")
+                   (list (list "PTDEMO:**;*.*" (merge-pathnames "**/*.*" root-true))))
+             (let ((miser-ext:*source-lookup-translations*
+                     (list (cons "code/" "PTDEMO:;"))))
+               (let ((resolved (miser-ext:resolve-source-pathname "code/main.lisp")))
+                 (check (equal (pathname-directory resolved) '(:relative)))
+                 (check (equal (namestring resolved) "PTDEMO:;MAIN.LISP")))
+               (check (handler-case (progn (miser-ext:resolve-source-pathname "code/alpha_beta.lisp") nil)
+                        (error () t))))
+             (let ((miser-ext:*source-lookup-translations*
+                     (list (cons "code/" "PTDEMO:OUT.DIR"))))
+               (check (handler-case (progn (miser-ext:resolve-source-pathname "code/main.lisp") nil)
+                        (error () t))))
+             ;; Case-insensitive directory matching on Windows.
+             (when (member ':windows *features*)
+               (let ((miser-ext:*source-lookup-translations*
+                       (list (cons (pathname "SUB/DEEP/") (merge-pathnames "sub/deep/" root-true)))))
+                 (check (equal (truename (miser-ext:resolve-source-pathname "sub/deep/mod.lisp"))
+                               (truename file)))))
+             ;; Validation: non-list, bad entries, wild pathnames, and bad file arguments signal errors.
+             (check (handler-case (progn (miser-ext:resolve-source-pathname 42) nil)
+                      (type-error () t)))
+             (dolist (bad (list 42 (list 'bad) (list (cons 1 (pathname "a/"))) (list (cons (pathname "a/") 2))))
+               (check (handler-case
+                          (let ((miser-ext:*source-lookup-translations* bad))
+                            (miser-ext:resolve-source-pathname "a/b.lisp")
+                            nil)
+                        (type-error () t))))
+             (check (handler-case
+                        (let ((miser-ext:*source-lookup-translations*
+                                (list (cons (pathname "a/**/*.*") (pathname "b/**/*.*")))))
+                          (miser-ext:resolve-source-pathname "a/b.lisp")
+                          nil)
+                      (error () t))))
+        (dolist (path (list tape file))
+          (when (and path (probe-file path))
+            (delete-file path)))
+        (let ((pkg (find-package pkg-name)))
+          (when pkg
+            (delete-package pkg)))))))
+
 (deftest documentation-strings
   (check (equal (documentation '*%documented* 'variable) "A documented variable."))
   (check (equal (documentation '%documented 'function) "Return X."))

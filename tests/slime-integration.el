@@ -299,5 +299,37 @@
                  (let* ((defs (miser-slime-eval
                                '(swank:find-definitions-for-emacs "latin1-slime-fn") t))
                         (loc (cadr (car defs))))
-                   (should (equal (nth 2 loc) '(:offset 1 25)))))))))
+                   (should (equal (nth 2 loc) '(:offset 1 25)))))
+               ;; Write-time *source-tracking-translations* + read-time *source-lookup-translations*.
+               (let ((mapped-sample (expand-file-name "mapped-sample.lisp" dir)))
+                 (with-temp-file mapped-sample
+                   (set-buffer-file-coding-system 'utf-8-unix)
+                   (insert "(in-package :cl-user)\n;; mapped comment\n(defun mapped-slime-fn () 123)\n"))
+                 (miser-slime-eval
+                  `(cl:let ((miser-ext:*source-tracking-translations*
+                             (cl:list (cl:cons (cl:truename ,dir) "virtual-app/"))))
+                     (cl:load ,mapped-sample))
+                  t)
+                 (should (equal (miser-slime-eval '(miser-ext:definition-source 'cl-user::mapped-slime-fn) t)
+                                "virtual-app/mapped-sample.lisp"))
+                 (miser-slime-eval
+                  `(cl:progn
+                     (cl:setq miser-ext:*source-lookup-translations*
+                              (cl:list (cl:cons "virtual-app/" (cl:truename ,dir))))
+                     nil)
+                  t)
+                 (should (equal (miser-slime-definition-line "mapped-slime-fn")
+                                "(defun mapped-slime-fn () 123)"))
+                 ;; Logical pathname lookup target translates to a native physical file for Emacs.
+                 (miser-slime-eval
+                  `(cl:progn
+                     (cl:setf (cl:logical-pathname-translations "SLIMEMAP")
+                              (cl:list (cl:list "SLIMEMAP:**;*.*"
+                                                (cl:merge-pathnames "**/*.*" (cl:truename ,dir)))))
+                     (cl:setq miser-ext:*source-lookup-translations*
+                              (cl:list (cl:cons "virtual-app/" "SLIMEMAP:")))
+                     nil)
+                  t)
+                 (should (equal (miser-slime-definition-line "mapped-slime-fn")
+                                "(defun mapped-slime-fn () 123)")))))))
       (ignore-errors (delete-directory dir t)))))
