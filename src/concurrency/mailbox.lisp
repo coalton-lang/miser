@@ -120,8 +120,19 @@ if TIMEOUT elapses before a message arrives."
     (mt:without-interrupts
       (unwind-protect
            (progn
-             (mt:allow-with-interrupts (mt:grab-mutex lock))
-             (setq held t)
+             (setq held
+                   (cond ((null deadline)
+                          (mt:allow-with-interrupts (mt:grab-mutex lock)))
+                         ((zerop timeout)
+                          (mt:grab-mutex lock :waitp nil))
+                         (t
+                          (let ((left (- deadline (get-internal-real-time))))
+                            (cond ((<= left 0)
+                                   (mt:grab-mutex lock :waitp nil))
+                                  (t (mt:allow-with-interrupts
+                                       (mt:grab-mutex lock :timeout (/ left internal-time-units-per-second)))))))))
+             (unless held
+               (return-from receive-message (values nil nil)))
              (loop
                (when (%mailbox-head mailbox)
                  (return (values (%pop-mailbox-locked mailbox) t)))
