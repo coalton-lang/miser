@@ -682,7 +682,7 @@ int test_os_threads(void)
 /* Foreign libraries, memory, and functions. */
 
 #ifdef _WIN32
-/* Windows programs link the C library statically, without its exports. */
+/* Name the UCRT explicitly on Windows, even in a statically linked VM. */
 #define C_LIBRARY S("ucrtbase.dll")
 #else
 #define C_LIBRARY vm.nil
@@ -830,6 +830,21 @@ int test_foreign(void)
     value lib, p, q, s, buffer;
 
     test_vm_init(&th, 1 << 20);
+#ifdef _WIN32
+    {
+        /* Look up both kinds of process symbol before opening any DLL. */
+        value self = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, vm.nil));
+
+        CHECK(is_type(self, MISER_WIDETAG_FOREIGN_POINTER));
+        CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("strlen")),
+                      MISER_WIDETAG_FOREIGN_POINTER));
+        p = kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("GetCurrentProcessId")));
+        CHECK(is_type(p, MISER_WIDETAG_FOREIGN_POINTER));
+        CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, p, TYPES(1, F(U32)), VALUES(0)) == FIX(os_process_id()));
+        CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("miser_no_such_symbol")) == vm.nil);
+        CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, self) == vm.t);
+    }
+#endif
     lib = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, C_LIBRARY));
     CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("miser-no-such-library")),
                   MISER_WIDETAG_STRING));
