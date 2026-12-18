@@ -2869,10 +2869,41 @@ void *os_library_open(const char *path, char **why)
     return library;
 }
 
+/* The static VM need not already have the Universal CRT loaded. Keep
+ * one reference for the process lifetime, independent of Lisp handles. */
+static BOOL CALLBACK load_ucrt(PINIT_ONCE once, void *arg, void **module)
+{
+    (void)once;
+    (void)arg;
+    *module = LoadLibraryExW(L"ucrtbase.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return *module != 0;
+}
+
+static HMODULE kernel32;
+
+/* GetProcAddress on the program does not search its imports. Kernel32
+ * is linked into the VM and cannot go away. Search it and the UCRT,
+ * not arbitrary DLLs that happen to export the same name. */
+static FARPROC process_symbol(const char *name)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    FARPROC f = kernel32 ? GetProcAddress(kernel32, name) : 0;
+    void *ucrt;
+
+    if (!f && InitOnceExecuteOnce(&once, load_ucrt, 0, &ucrt)) {
+        f = GetProcAddress(ucrt, name);
+    }
+    return f;
+}
+
 void *os_library_symbol(void *library, const char *name)
 {
     FARPROC f = GetProcAddress(library, name);
     void *address;
+
+    if (!f && library == (void *)GetModuleHandleW(0)) {
+        f = process_symbol(name);
+    }
 
     /* ISO C has no conversion from a function pointer to void *. */
     memcpy(&address, &f, sizeof address);
@@ -3035,6 +3066,7 @@ void os_init(void)
 {
     WSADATA data;
 
+    kernel32 = GetModuleHandleW(L"kernel32.dll");
     WSAStartup(MAKEWORD(2, 2), &data);
 }
 

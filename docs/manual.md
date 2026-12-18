@@ -367,6 +367,14 @@ directly or building higher-level interfaces such as CFFI.
   (struct return), or `miser-ffi:foreign-call-var`.
   `miser-ffi:foreign-last-error` reads or sets the per-thread `errno`
   (POSIX) or `GetLastError` (Windows) captured across calls.
+- **Symbol lookup.** Pass a handle as `:library` to search only that
+  library. Keep it open while using its pointers. Without a handle,
+  `miser-ffi:foreign-symbol-pointer` searches named libraries in reverse
+  order of opening. It searches the process's global scope first on POSIX.
+  On Windows it tries the process last: the executable, `kernel32.dll`,
+  then the system `ucrtbase.dll` if available. Use the same explicit
+  library for operations that share C runtime state, such as `fopen` and
+  `fclose`.
 - **Memory and pinning.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
   and `(setf) miser-ffi:foreign-ref` manage raw memory. On Windows (`/MT`),
   `foreign-free` must only be passed pointers returned by `foreign-alloc`.
