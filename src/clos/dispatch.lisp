@@ -2,7 +2,7 @@
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-ext #:make-weak-pointer #:weak-pointer-value #:simple-program-error
                 #:make-weak-vector #:weak-vector-ref)
-  (:import-from #:miser-internal/kernel/hash-tables #:make-ephemeron)
+  (:import-from #:miser-internal/kernel/hash-tables #:make-ephemeron #:object-definition-source)
   (:import-from #:miser-internal/conditions/types #:*condition-class-names* #:find-condition-class)
   (:import-from #:miser-internal/clos/syntax #:required-args #:section-parameters #:install-method
                 #:define-generic #:clos-program-error #:cached-slot-value #:direct-method-arity-p)
@@ -483,7 +483,7 @@ of those that lost methods or dispatched on EQL specializers."
         (mop:make-method-lambda gf (mop:class-prototype class) expression nil)
       (install-method-entry gf class lambda-list specializers (compile nil form) qualifiers initargs))))
 
-(defun define-generic (name initargs create)
+(defun define-generic (name initargs create &optional source-file source-position)
   "Remove old inline methods before checking lambda-list congruence; keep free-standing methods."
   (when (and (fboundp name) (instance-of-p (fdefinition name) 'generic-function))
     (let ((old (fdefinition name)))
@@ -491,6 +491,7 @@ of those that lost methods or dispatched on EQL specializers."
         (when (eq (m-gf m) old) (remove-method old m)))))
   (let ((gf (apply #'ensure-generic-function name initargs)))
     (setf (g-inline-methods gf) (funcall create))
+    (prim:%set-object-source gf source-file source-position)
     gf))
 
 ;;; A generic function's cache cell, shared with its discriminator, holds NIL,
@@ -795,6 +796,15 @@ effective method still use a list."
   (dolist (m (c-accessors class))
     (when (m-gf m) (remove-method (m-gf m) m)))
   (setf (c-accessors class) nil)
-  (dolist (s (c-direct-slots class))
-    (dolist (name (s-readers s)) (push (%accessor class s name nil) (c-accessors class)))
-    (dolist (name (s-writers s)) (push (%accessor class s name t) (c-accessors class)))))
+  (let* ((source (object-definition-source class))
+         (file (and (consp source) (car source)))
+         (position (and (consp source) (cdr source))))
+    (dolist (s (c-direct-slots class))
+      (dolist (name (s-readers s))
+        (let ((m (%accessor class s name nil)))
+          (push m (c-accessors class))
+          (prim:%set-object-source m file position t)))
+      (dolist (name (s-writers s))
+        (let ((m (%accessor class s name t)))
+          (push m (c-accessors class))
+          (prim:%set-object-source m file position t))))))

@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/kernel/macros
   (:use #:cl #:miser-internal/kernel/primitives)
-  (:import-from #:miser-internal/kernel/early-macros #:parse-body #:macro-expander)
+  (:import-from #:miser-internal/kernel/early-macros
+                #:parse-body #:macro-expander #:source-location-arguments)
   (:documentation
    "More macros of COMMON-LISP for the kernel: iteration, case dispatch on types
 and keys, multiple values, and the definers of symbol and compiler macros.
@@ -12,10 +13,10 @@ so its expanders use only standard functions and functions defined here."))
 
 ;;;; Definers
 
-(defmacro define-symbol-macro (name expansion)
+(defmacro define-symbol-macro (name expansion &environment env)
   "Define NAME as a global symbol macro that expands to EXPANSION."
   `(eval-when (:compile-toplevel :load-toplevel :execute)
-     (%define-symbol-macro ',name ',expansion)))
+     (%define-symbol-macro ',name ',expansion ,@(source-location-arguments env))))
 
 (defmacro define-compiler-macro (name lambda-list &body body)
   "Define the compiler macro of the function NAME. Its lambda list receives the

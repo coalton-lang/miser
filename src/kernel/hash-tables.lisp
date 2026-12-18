@@ -3,7 +3,12 @@
   (:import-from #:miser-internal/kernel/defstruct #:layout-of #:layout-name #:layout-length #:find-layout)
   (:import-from #:miser-internal/conditions/types #:conditionp)
   (:import-from #:miser-internal/kernel/symbols #:name-hash)
-  (:import-from #:miser-internal/kernel/environment #:*init-global-hook*)
+  (:import-from #:miser-internal/kernel/environment
+                #:*init-global-hook*
+                #:*pending-definition-sources*
+                #:*definition-source-recorder*
+                #:*pending-source-file-handles*
+                #:*source-file-interner*)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:lock-owner #:lock-payload #:call-with-lock)
@@ -20,7 +25,12 @@
    #:call-deferring-finalizers
    #:raw-weak-vector-ref
    #:make-ephemeron
-   #:published)
+   #:published
+   #:symbol-definition-source
+   #:object-definition-source
+   #:clear-definition-sources
+   #:take-definition-sources
+   #:restore-definition-sources)
   (:documentation
    "Hash tables (chapter 18 of the standard), with weakness and custom tests,
 and weak pointers, weak vectors, ephemerons, and finalizers.
@@ -1013,3 +1023,111 @@ that are saved."
                           (remhash symbol *global-init-locks*)))))))
 
 (setq *init-global-hook* '%coordinated-init-global)
+
+;;;; Definition source registry
+
+(defvar *symbol-definition-sources* (make-hash-table :test 'eq :weakness ':key :synchronized t)
+  "Weak table mapping a symbol to an alist of (kind . (file . position)).")
+
+(defvar *object-definition-sources* (make-hash-table :test 'eq :weakness ':key :synchronized t)
+  "Weak table mapping a defining object to (file . position) or :UNKNOWN.")
+
+(defvar *source-file-handles* (make-hash-table :test 'equal :weakness ':value :synchronized t)
+  "Weak-value table mapping a source file to its mutable (file) handle.")
+
+(defun %intern-handle (file)
+  (let ((table *source-file-handles*))
+    (cond ((not (stringp file)) file)
+          ((null table) (cons nil nil))
+          (t (with-locked-hash-table (table)
+               (or (gethash file table)
+                   (setf (gethash file table) (cons file nil))))))))
+
+(defun %update-symbol-source (symbol kind file position)
+  (let ((table *symbol-definition-sources*))
+    (when table
+      (with-locked-hash-table (table)
+        (let* ((existing (gethash symbol table))
+               (drop (cond ((and file (member kind '(:variable :constant :symbol-macro)))
+                            '(:variable :constant :symbol-macro))
+                           (t (list kind))))
+               (filtered (list-remove-if (lambda (entry) (member (car entry) drop)) existing))
+               (updated (cond (file (cons (cons kind (cons file position)) filtered))
+                              (t filtered))))
+          (cond (updated (setf (gethash symbol table) updated))
+                (t (remhash symbol table))))))))
+
+(defun %update-object-source (object value)
+  (let ((table *object-definition-sources*))
+    (when table
+      (cond (value (setf (gethash object table) value))
+            (t (remhash object table))))))
+
+(defun %record-definition-source (target key kind file position)
+  (case target
+    ((:symbol) (%update-symbol-source key kind file position))
+    ((:object) (%update-object-source key file))))
+
+(defun symbol-definition-source (symbol kind)
+  "Return the recorded (file . position) for SYMBOL of KIND, or NIL."
+  (let ((table *symbol-definition-sources*))
+    (and table (cdr (assoc kind (gethash symbol table))))))
+
+(defun object-definition-source (object)
+  "Return the recorded source entry for OBJECT and true, or NIL and NIL."
+  (let ((table *object-definition-sources*))
+    (cond (table (gethash object table))
+          (t (values nil nil)))))
+
+(defun clear-definition-sources ()
+  "Clear all recorded symbol and object definition sources and source-file handles."
+  (when *symbol-definition-sources*
+    (clrhash *symbol-definition-sources*))
+  (when *object-definition-sources*
+    (clrhash *object-definition-sources*))
+  (when *source-file-handles*
+    (with-locked-hash-table (*source-file-handles*)
+      (maphash (lambda (key handle)
+                 (declare (ignore key))
+                 (rplaca handle nil))
+               *source-file-handles*)
+      (clrhash *source-file-handles*))))
+
+(defun take-definition-sources ()
+  "Detach and return the symbol, object, and source-file handle tables,
+clearing live handle cells and saving their values for RESTORE-DEFINITION-SOURCES."
+  (let ((symbols *symbol-definition-sources*)
+        (objects *object-definition-sources*)
+        (handles *source-file-handles*)
+        (saved-handles '()))
+    (when handles
+      (with-locked-hash-table (handles)
+        (maphash (lambda (key handle)
+                   (declare (ignore key))
+                   (push (cons handle (car handle)) saved-handles)
+                   (rplaca handle nil))
+                 handles)))
+    (setq *symbol-definition-sources* nil
+          *object-definition-sources* nil
+          *source-file-handles* nil)
+    (values symbols objects (cons handles saved-handles))))
+
+(defun restore-definition-sources (symbols objects handles)
+  "Restore the source tables and handle cells returned by TAKE-DEFINITION-SOURCES."
+  (dolist (entry (cdr handles))
+    (rplaca (car entry) (cdr entry)))
+  (setq *symbol-definition-sources* symbols
+        *object-definition-sources* objects
+        *source-file-handles* (car handles)))
+
+(let ((pending-handles (reverse *pending-source-file-handles*))
+      (pending (reverse *pending-definition-sources*)))
+  (setq *pending-source-file-handles* '()
+        *source-file-interner* '%intern-handle
+        *pending-definition-sources* '()
+        *definition-source-recorder* '%record-definition-source)
+  (dolist (handle pending-handles)
+    (when (car handle)
+      (setf (gethash (car handle) *source-file-handles*) handle)))
+  (dolist (entry pending)
+    (apply '%record-definition-source entry)))

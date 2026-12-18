@@ -50,6 +50,12 @@ nothing refers to but what level 3 makes weak."))
 
 (defvar *retained-special* 1
   "A special variable never dynamically bound before stripping.")
+(defvar *uninterned-source-var* 2)
+(defparameter *held-uninterned-source-var* '*uninterned-source-var*)
+(unintern '*uninterned-source-var*)
+(defun %define-after-strip ()
+  (defclass dynamic-after-strip () ())
+  (defgeneric dynamic-gf-after-strip (x)))
 (define-symbol-macro retained-symbol-macro nil)
 (miser-ext:defglobal **retained-global** 42
   "A global variable retained across stripping.")
@@ -182,6 +188,13 @@ signals."
                        (lambda () (progv '(**retained-global**) '(1) **retained-global**))))
     (check (handler-case (progn (funcall thunk) nil)
              (error () t))))
+  ;; Stripping :DEBUG-INFO removes interned and uninterned definition sources
+  ;; and keeps deferred definitions from recreating them.
+  (check (null (miser-ext:definition-source '*retained-special* ':variable)))
+  (check (null (miser-ext:definition-source *held-uninterned-source-var* ':variable)))
+  (%define-after-strip)
+  (check (null (miser-ext:definition-source 'dynamic-after-strip ':class)))
+  (check (null (miser-ext:definition-source 'dynamic-gf-after-strip ':generic-function)))
   (let ((plugin (%load-plugin))
         (package (find-package "STRIPPING-PLUGIN")))
     (check (or (null package) (not (miser-ext:package-locked-p package))))

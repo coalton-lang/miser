@@ -79,7 +79,7 @@ the offset of its record there."))
 
 (defparameter *package-slots*
   '(name nicknames use-list used-by-list local-nicknames shadowing-symbols internal-symbols
-    external-symbols documentation)
+    external-symbols documentation source)
   "The slots of a package, after its layout.")
 
 (defstruct (gobject (:constructor %make-gobject (widetag info words flags)))
@@ -96,11 +96,12 @@ tagged pointers, or :undefined-function."
   "A package being built, and the structure instance that will hold it."
   name object (nicknames '()) (use '()) (local-nicknames '()) (shadows '())
   (shadowing-imports '()) (imports '()) (interns '()) (exports '()) (documentation nil)
-  (symbols (make-hash-table :test 'equal)))
+  (source nil) (symbols (make-hash-table :test 'equal)))
 
 (defvar *objects* nil "The headered objects, in allocation order.")
 (defvar *conses* nil "The conses, in allocation order.")
 (defvar *cold* nil "The octets of the cold section.")
+(defvar *cold-strings* nil "Cold section offsets of cold strings, by text.")
 (defvar *memo* nil "The heap value of each host object already built.")
 (defvar *function-cells* nil "The heap function cells, by function name.")
 (defvar *packages* nil "The packages, latest first.")
@@ -308,7 +309,7 @@ vector."
        cell))
     (ir:function-cell (%function-cell (ir:function-cell-name object)))
     (ir:cold-string
-     (%intern-host object (%cold-record (tape:encode-cold-string (ir:cold-string-text object)))))
+     (%intern-host object (%cold-string-record (ir:cold-string-text object))))
     (assemble:template (%build-template object))))
 
 (defun %function-cell (name)
@@ -347,6 +348,13 @@ return its offset there as a fixnum word, or return NIL if OCTETS is NIL."
              (dotimes (index (length octets))
                (vector-push-extend (aref octets index) *cold*))
              (%fixnum-word offset)))))
+
+(defun %cold-string-record (string)
+  "Return the cold section offset of STRING, writing it once per distinct text."
+  (cond ((null string) *nil*)
+        (t (or (gethash string *cold-strings*)
+               (setf (gethash string *cold-strings*)
+                     (%cold-record (tape:encode-cold-string string)))))))
 
 (defun %build-template (template)
   (let* ((constants (assemble:template-constants template))
@@ -428,9 +436,12 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
   (%defpackage "COMMON-LISP-USER" '(:nicknames ("CL-USER") :use ("COMMON-LISP")))
   (%symbol ':allow-other-keys))
 
-(defun %defpackage (name options)
+(defun %defpackage (name options &optional source-file source-position)
   "Record the definition of the package NAME, with the normalized OPTIONS."
-  (let ((package (%package name)))
+  (let ((package (%package name))
+        (file (cond ((ir:cold-string-p source-file) (ir:cold-string-text source-file))
+                    (t source-file))))
+    (setf (gpackage-source package) (and file (cons file source-position)))
     (loop :for (key value) :on options :by #'cddr
           :do (case key
                 ((:nicknames) (setf (gpackage-nicknames package) value))
@@ -519,9 +530,11 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
             (svref words 6) (%list shadowing)
             (svref words 7) (%table (nreverse internal))
             (svref words 8) (%table (nreverse external))
-            (svref words 9) (%cold-record (and (gpackage-documentation package)
-                                               (tape:encode-cold-string
-                                                (gpackage-documentation package))))))))
+            (svref words 9) (%cold-string-record (gpackage-documentation package))
+            (svref words 10) (let ((source (gpackage-source package)))
+                               (cond (source (%cons (%cold-string-record (car source))
+                                                    (%value (cdr source))))
+                                     (t *nil*)))))))
 
 ;;;; Top-level operations
 
@@ -549,7 +562,9 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
 use LOAD-TIME-VALUE instead."))
     (otherwise
      (let ((name (second operation)))
-       (cond ((eq name 'prim:%defpackage) (%defpackage (third operation) (fourth operation)))
+       (cond ((eq name 'prim:%defpackage)
+              (%defpackage (third operation) (fourth operation)
+                           (fifth operation) (sixth operation)))
              ((eq name 'prim:%in-package) nil)
              ((and (eq name 'prim:%defun) (symbolp (third operation)))
               ;; Functions are defined now and macros at cold init, so a
@@ -602,6 +617,7 @@ perform the tape OPERATIONS, as a last tape would, and return the image."
   (let ((*objects* (make-array 1024 :adjustable t :fill-pointer 0))
         (*conses* (make-array 1024 :adjustable t :fill-pointer 0))
         (*cold* (make-array 4096 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+        (*cold-strings* (make-hash-table :test 'equal))
         (*memo* (make-hash-table :test 'eql))
         (*function-cells* (make-hash-table :test 'equal))
         (*packages* '())

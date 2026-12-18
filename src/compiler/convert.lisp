@@ -12,6 +12,7 @@
    #:convert-lambda
    #:*load-time-value-hook*
    #:cold-string-form-p
+   #:source-file-form-p
    #:quoted-object
    #:parse-body
    #:add-declarations
@@ -695,6 +696,7 @@ recorded about it, so that later calls of it are not open-coded."
                  ((funcall) (%convert-funcall (rest form) environment))
                  ((apply) (%convert-apply (rest form) environment))
                  ((prim:%cold-string) (%convert-cold-string form environment))
+                 ((prim:%source-file) (%convert-source-file form environment))
                  ((prim:%defun)
                   (%forget-structure-function (second form))
                   (make-call-node name (%convert-arguments (rest form) environment)))
@@ -709,10 +711,26 @@ recorded about it, so that later calls of it are not open-coded."
        (stringp (second form))
        (null (cddr form))))
 
+(defun source-file-form-p (form)
+  "True if FORM is (%source-file string), with a literal string."
+  (and (consp form)
+       (eq (first form) 'prim:%source-file)
+       (consp (rest form))
+       (stringp (second form))
+       (null (cddr form))))
+
 (defun %convert-cold-string (form environment)
   "Convert (%cold-string string): a literal string becomes a constant that the
 cold world keeps in its cold section."
   (cond ((cold-string-form-p form) (make-constant-node (make-cold-string (second form))))
+        (t (make-call-node (first form) (%convert-arguments (rest form) environment)))))
+
+(defun %convert-source-file (form environment)
+  "Convert (%source-file string): a literal filename becomes a load-time handle
+that stripping :DEBUG-INFO can clear without retaining the string."
+  (cond ((source-file-form-p form)
+         (convert `(load-time-value (prim:%intern-source-file (prim:%cold-string ,(second form))))
+                  environment))
         (t (make-call-node (first form) (%convert-arguments (rest form) environment)))))
 
 (defun %lambda-body (body)

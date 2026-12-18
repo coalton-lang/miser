@@ -1,7 +1,11 @@
 (defpackage #:miser-internal/kernel/defstruct
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-internal/kernel/early-macros #:source-location-arguments)
   (:export
    #:find-layout
+   #:structure-defined-p
+   #:typed-structure-p
+   #:*structure-class-redefined-hook*
    #:structure-constructor
    #:layout-of
    #:layout-p
@@ -143,7 +147,7 @@ STRUCTURE-OBJECT."
   (%set-layout-slot (%check-layout layout) 6 class)
   class)
 
-(miser-internal/kernel/setf::%define-setf-expander
+(miser-internal/kernel/setf::%install-setf-expander
  'layout-class (miser-internal/kernel/setf::%simple-expander '%set-layout-class))
 
 (declaim (inline layout-wrapper))
@@ -156,7 +160,7 @@ LAYOUT is not checked, so that the wrapper of an instance is two loads away."
   (%set-layout-slot (%check-layout layout) 9 wrapper)
   wrapper)
 
-(miser-internal/kernel/setf::%define-setf-expander
+(miser-internal/kernel/setf::%install-setf-expander
  'layout-wrapper (miser-internal/kernel/setf::%simple-expander '%set-layout-wrapper))
 
 (defun layout-print-function (layout)
@@ -261,7 +265,7 @@ object and a stream, or NIL."
     (%object-set-x instance (+ index 2) value)
     value))
 
-(miser-internal/kernel/setf::%define-setf-expander
+(miser-internal/kernel/setf::%install-setf-expander
  'structure-ref (miser-internal/kernel/setf::%simple-expander 'structure-set))
 
 (declaim (inline %instance-of-p))
@@ -316,9 +320,28 @@ structures that include it too."
     (cond ((%instance-of-p instance layout) (%copy-instance instance))
           (t (%structure-type-error instance layout)))))
 
+(defun %typed-copier (copy-fn)
+  "Return a distinct copier closure delegating to COPY-FN for a typed structure."
+  (lambda (object)
+    (funcall copy-fn object)))
+
 ;;;; Definition
 
-(defun %define-structure (description print-function print-object)
+(defun structure-defined-p (name)
+  "True if NAME names a structure defined by DEFSTRUCT."
+  (and (symbolp name) (get name 'structure-description) t))
+
+(defun typed-structure-p (name)
+  "True if NAME names a :TYPE LIST or :TYPE VECTOR structure defined by DEFSTRUCT."
+  (let ((description (and (symbolp name) (get name 'structure-description))))
+    (and description (getf description ':type) t)))
+
+(defvar *structure-class-redefined-hook* nil
+  "Hook called by %DEFINE-STRUCTURE with (name layout source-file source-position)
+so CLOS updates any realized structure class immediately.")
+
+(defun %define-structure (description print-function print-object
+                          &optional source-file source-position)
   "Define the structure DESCRIPTION, a property list that DEFSTRUCT makes, when
 the DEFSTRUCT form is loaded: record it, make or update its layout unless it
 has a :TYPE, and install its accessors, predicate, and copier. Return its name."
@@ -333,6 +356,16 @@ has a :TYPE, and install its accessors, predicate, and copier. Return its name."
           (if type
               description
               (list ':include include ':slots slots ':constructor (getf description ':constructor))))
+    (cond (layout
+           (%set-object-source layout source-file source-position)
+           (let ((hook (and (boundp '*structure-class-redefined-hook*)
+                            *structure-class-redefined-hook*)))
+             (cond (hook (funcall hook name layout source-file source-position))
+                   (t (let ((class (layout-class layout)))
+                        (when class
+                          (%set-object-source class source-file source-position))))))
+           (%set-definition-source name ':typed-structure nil nil))
+          (t (%set-definition-source name ':typed-structure source-file source-position)))
     (when layout
       (let ((parent (%layout-slot layout 1)))
         ;; A structure that names neither printer inherits its parent's.
@@ -345,32 +378,38 @@ has a :TYPE, and install its accessors, predicate, and copier. Return its name."
       (let ((accessor (slot-description-accessor slot))
             (index (slot-description-index slot)))
         (when (and accessor (not (%inherited-accessor-p include slot)))
-          (%defun accessor (cond (layout (%reader layout index))
-                                 (t (%typed-reader type index))))
+          (let ((reader (cond (layout (%reader layout index))
+                              (t (%typed-reader type index)))))
+            (%defun accessor reader)
+            (%set-object-source reader source-file source-position t))
           (unless (slot-description-read-only slot)
-            (%defun (list 'setf accessor)
-                    (cond (layout (%writer layout index))
-                          (t (%typed-writer type index))))))))
+            (let ((writer (cond (layout (%writer layout index))
+                                (t (%typed-writer type index)))))
+              (%defun (list 'setf accessor) writer)
+              (%set-object-source writer source-file source-position t))))))
     (when predicate
-      (%defun predicate
-              (let ((index (getf description ':name-index)))
-                (cond (layout (lambda (object) (%instance-of-p object layout)))
-                      ((eq type 'list)
-                       (lambda (object)
-                         (let ((tail object))
-                           (dotimes (i index)
-                             (setq tail (and (consp tail) (cdr tail))))
-                           (and (consp tail) (eq (car tail) name)))))
-                      (t (lambda (object)
-                           ;; A vector that holds a name has elements of type T.
-                           (and (vectorp object)
-                                (eq (array-element-type object) 't)
-                                (< index (length object))
-                                (eq (%aref1 object index) name))))))))
+      (let ((fn (let ((index (getf description ':name-index)))
+                  (cond (layout (lambda (object) (%instance-of-p object layout)))
+                        ((eq type 'list)
+                         (lambda (object)
+                           (let ((tail object))
+                             (dotimes (i index)
+                               (setq tail (and (consp tail) (cdr tail))))
+                             (and (consp tail) (eq (car tail) name)))))
+                        (t (lambda (object)
+                             ;; A vector that holds a name has elements of type T.
+                             (and (vectorp object)
+                                  (eq (array-element-type object) 't)
+                                  (< index (length object))
+                                  (eq (%aref1 object index) name))))))))
+        (%defun predicate fn)
+        (%set-object-source fn source-file source-position t)))
     (when copier
-      (%defun copier (cond (layout (%copier layout))
-                           ((eq type 'list) (fdefinition 'copy-list))
-                           (t (fdefinition 'copy-seq)))))
+      (let ((fn (cond (layout (%copier layout))
+                      ((eq type 'list) (%typed-copier #'copy-list))
+                      (t (%typed-copier #'copy-seq)))))
+        (%defun copier fn)
+        (%set-object-source fn source-file source-position t)))
     name))
 
 (defun %note-structure-functions (description)
@@ -688,7 +727,7 @@ name, perhaps in another package."
                                      (or (find (car slot) bound :test 'string=) (car slot)))
                                    slots)))))
 
-(defmacro defstruct (name-and-options &rest slot-specs)
+(defmacro defstruct (name-and-options &rest slot-specs &environment env)
   "Define a structure type, with its constructors, predicate, accessors, and
 copier, or a named list or vector representation with :TYPE. Its docstring,
 kept in the cold section, documents NAME as a structure and, without :TYPE, as
@@ -703,7 +742,8 @@ a type."
            (%note-structure-functions ',description))
          (%define-structure ',description
                             ,(%printer print-function)
-                            ,(%printer print-object))
+                            ,(%printer print-object)
+                            ,@(source-location-arguments env))
          ,@(cond (documentation
                   `((%set-documentation ',name 'structure (%cold-string ,documentation))
                     ,@(cond ((getf description ':type) '())

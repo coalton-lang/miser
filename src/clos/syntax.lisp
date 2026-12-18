@@ -1,14 +1,15 @@
 (defpackage #:miser-internal/clos/syntax
   (:use #:cl)
   (:import-from #:miser-mop #:required-args)
-  (:import-from #:miser-internal/kernel/early-macros #:section-parameters)
+  (:import-from #:miser-internal/kernel/early-macros #:section-parameters #:source-location-arguments)
+  (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
   (:import-from #:miser-ext #:simple-program-error)
   (:local-nicknames (#:mop #:miser-mop))
   (:export #:clos-program-error #:required-args #:section-parameters #:method-body-form #:standard-method-lambda
            #:method-lambda-protocol #:direct-method-arity-p
            #:next-method-call #:install-method #:define-generic #:define-short
            #:define-long #:group-methods #:effective-arguments #:effective-option-form #:cached-slot-value
-           #:cached-slot-boundp #:start-instance #:note-class)
+           #:cached-slot-boundp #:start-instance #:note-class #:set-class-source)
   (:documentation "The CLOS definition forms. All user initforms and method functions close over the definition environment."))
 
 (in-package #:miser-internal/clos/syntax)
@@ -171,7 +172,7 @@ arguments. Make the argument list only on CALL-NEXT-METHOD."
   "Return NAME. The cross-compiler does not need the classes of the files it compiles."
   name)
 
-(defmacro defclass (name supers slots &rest options)
+(defmacro defclass (name supers slots &rest options &environment env)
   "Define or redefine NAME, preserving class identity and class-allocated slots.
 At top level in a file being compiled, NAME is also a class for the rest of the
 file (NOTE-CLASS)."
@@ -182,12 +183,15 @@ file (NOTE-CLASS)."
       (when (member (car option) seen)
         (clos-program-error "Repeated class option ~S for ~S." (car option) name))
       (push (car option) seen)))
-  `(progn
-     (eval-when (:compile-toplevel) (note-class ',name))
-     (mop:ensure-class ',name :direct-superclasses ',supers
-                       :direct-slots (list ,@(mapcar '%slot-spec slots))
-                       ,@(mapcan '%class-option options)
-                       ,@(if (assoc ':default-initargs options) nil '(:direct-default-initargs nil)))))
+  (let ((args (source-location-arguments env)))
+    `(progn
+       (eval-when (:compile-toplevel) (note-class ',name))
+       (set-class-source
+        (mop:ensure-class ',name :direct-superclasses ',supers
+                          :direct-slots (list ,@(mapcar '%slot-spec slots))
+                          ,@(mapcan '%class-option options)
+                          ,@(if (assoc ':default-initargs options) nil '(:direct-default-initargs nil)))
+        ,(first args) ,(second args)))))
 
 (defun %cached-slot-form (form function object name)
   (cond ((and (consp name) (eq (car name) 'quote) (symbolp (second name)))
@@ -286,9 +290,12 @@ name SPEC names: a class name, (EQL form), or a class itself."
               (%definition-lambda name expr env)
             (when (%standard-entry-p lambda-form options ll body)
               (setq lambda-form (%direct-lambda ll body) options '(:contextual-function :direct)))
-            `(install-method ',name ',(nreverse qualifiers) (list ,@(mapcar '%specializer-form specs))
-                             ',ll ,lambda-form ,@(and doc (list ':documentation doc))
-                             ,@(mapcar (lambda (arg) `',arg) options))))))))
+            (let ((source-args (source-location-arguments env)))
+              `(%set-object-source
+                (install-method ',name ',(nreverse qualifiers) (list ,@(mapcar '%specializer-form specs))
+                                ',ll ,lambda-form ,@(and doc (list ':documentation doc))
+                                ,@(mapcar (lambda (arg) `',arg) options))
+                ,(first source-args) ,(second source-args) t))))))))
 
 (defmacro defmethod (name &rest definition &environment env)
   "Define a method with lexically scoped next-method functions of indefinite extent."
@@ -315,7 +322,8 @@ name SPEC names: a class name, (EQL form), or a class itself."
          (push (%generic-option opt) initargs))))
     `(define-generic ',name (list :lambda-list ',ll ,@(mapcan #'identity (nreverse initargs))
                                   ,@(and declarations `(:declarations ',(nreverse declarations))))
-       (lambda () (list ,@(nreverse methods))))))
+       (lambda () (list ,@(nreverse methods)))
+       ,@(source-location-arguments env))))
 
 (defun %group-spec (group)
   (let ((tail (cdr group)) (patterns nil))
@@ -377,7 +385,7 @@ name SPEC names: a class name, (EQL form), or a class itself."
                  ll (cddr ll)))
          (setf form (%argument-form gf ll form)))))))
 
-(defun %long-combination (name ll groups body)
+(defun %long-combination (name ll groups body &optional source-arguments)
   (let ((gf (gensym "GENERIC")) (opts (gensym "OPTIONS")) (methods (gensym "METHODS"))
         (args nil) (gf-var nil))
     (loop
@@ -400,15 +408,18 @@ name SPEC names: a class name, (EQL form), or a class itself."
                (let (,@(and gf-var `((,gf-var ,gf))))
                  ,(let ((builder `(block ,name ,@body)))
                     (if args (%with-arguments gf args builder) builder))))))
-         ,documentation))))
+         ,documentation ,@source-arguments))))
 
-(defmacro define-method-combination (name &rest definition)
+(defmacro define-method-combination (name &rest definition &environment env)
   "Define a short operator combination or a long effective-method form builder."
-  (cond ((or (null definition) (keywordp (first definition)))
-         `(define-short ',name ',(getf definition ':operator name)
-                        ',(getf definition ':identity-with-one-argument)
-                        ',(getf definition ':documentation)))
-        (t (%long-combination name (first definition) (second definition) (cddr definition)))))
+  (let ((source-arguments (source-location-arguments env)))
+    (cond ((or (null definition) (keywordp (first definition)))
+           `(define-short ',name ',(getf definition ':operator name)
+                          ',(getf definition ':identity-with-one-argument)
+                          ',(getf definition ':documentation)
+                          ,@source-arguments))
+          (t (%long-combination name (first definition) (second definition)
+                                (cddr definition) source-arguments)))))
 
 (defmacro with-slots (slots instance &body body)
   "Access the named slots of a single evaluation of INSTANCE as local places."

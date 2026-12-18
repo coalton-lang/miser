@@ -580,17 +580,237 @@ function that the function name FUNCTION names, or NIL if it names neither."
         (t nil)))
 
 #-miser-xc-host
-(defun definition-source (function)
-  "Return the name of the file whose compilation defined FUNCTION, a function or
-the name of a function or a macro, as COMPILE-FILE was given it, and the file
-position of the top-level form that defines it; or NIL and NIL if they are not
-known, as for a function that COMPILE or EVAL made, a generic function, or a
-function without debug info. Miser's own files are named from the top of its
-source tree, as in src/compiler/load.lisp."
-  (let* ((function (named-function function))
-         (info (and function (function-debug-info function))))
+(defun %function-name-p (object)
+  "True if OBJECT is a valid function name: a symbol or (SETF symbol)."
+  (or (symbolp object)
+      (and (consp object) (eq (car object) 'setf) (consp (cdr object))
+           (symbolp (car (cdr object))) (null (cdr (cdr object))))))
+
+#-miser-xc-host
+(defun %decode-source-file (file)
+  (cond ((integerp file) (decode-cold-string file))
+        (t file)))
+
+#-miser-xc-host
+(defun %unpack-source (entry)
+  (cond ((consp entry) (values (%decode-source-file (car entry)) (cdr entry)))
+        (t (values nil nil))))
+
+#-miser-xc-host
+(defun %template-source (function)
+  "Return the source file and position from FUNCTION's debug info, or NIL and NIL."
+  (let ((info (function-debug-info function)))
     (cond ((and info (second info)) (values (second info) (third info)))
           (t (values nil nil)))))
+
+#-miser-xc-host
+(defun %object-source (object)
+  "Return the recorded source file and position for OBJECT, or NIL and NIL."
+  (%unpack-source (miser-internal/kernel/hash-tables:object-definition-source object)))
+
+#-miser-xc-host
+(defun %object-or-template-source (function)
+  "Return source for FUNCTION from recorded object sources, or from its template
+debug info when no explicit source (including :UNKNOWN) was recorded."
+  (multiple-value-bind (entry found)
+      (miser-internal/kernel/hash-tables:object-definition-source function)
+    (cond (found (%unpack-source entry))
+          (t (%template-source function)))))
+
+#-miser-xc-host
+(defun %symbol-source (symbol kind)
+  "Return the recorded source file and position for SYMBOL of KIND, or NIL and NIL."
+  (cond ((symbolp symbol)
+         (%unpack-source (miser-internal/kernel/hash-tables:symbol-definition-source symbol kind)))
+        (t (values nil nil))))
+
+#-miser-xc-host
+(defun %package-source (package)
+  (%unpack-source (miser-internal/kernel/symbols:package-source package)))
+
+#-(or miser-xc-host miser-no-clos)
+(defun %class-object-source (class)
+  (%object-source class))
+
+#-(or miser-xc-host miser-no-clos)
+(defun %method-source (method)
+  (multiple-value-bind (entry found)
+      (miser-internal/kernel/hash-tables:object-definition-source method)
+    (cond (found (%unpack-source entry))
+          ((typep method 'miser-mop:standard-accessor-method) (values nil nil))
+          (t (let* ((code (miser-internal/clos/metaobjects:m-code method))
+                    (function (or (miser-internal/clos/metaobjects:direct-entry method)
+                                  (cond ((consp code) (car code))
+                                        (t code)))))
+               (cond ((functionp function) (%object-or-template-source function))
+                     (t (values nil nil))))))))
+
+#-miser-xc-host
+(defun %definition-source-by-kind (object kind)
+  (case kind
+    ((:function)
+     (cond ((functionp object)
+            (cond #-(or miser-xc-host miser-no-clos)
+                  ((typep object 'generic-function) (values nil nil))
+                  (t (%object-or-template-source object))))
+           ((and (%function-name-p object)
+                 (miser-internal/kernel/symbols:function-defined-p object))
+            (let ((function (fdefinition object)))
+              (cond #-(or miser-xc-host miser-no-clos)
+                    ((typep function 'generic-function) (values nil nil))
+                    (t (%object-or-template-source function)))))
+           (t (values nil nil))))
+    ((:macro)
+     (let ((function (and (symbolp object) (prim:%global-macro object))))
+       (cond (function (%object-or-template-source function))
+             (t (values nil nil)))))
+    ((:generic-function)
+     #-(or miser-xc-host miser-no-clos)
+     (cond ((typep object 'generic-function) (%object-source object))
+           ((and (%function-name-p object)
+                 (miser-internal/kernel/symbols:function-defined-p object)
+                 (typep (fdefinition object) 'generic-function))
+            (%object-source (fdefinition object)))
+           (t (values nil nil)))
+     #+(or miser-xc-host miser-no-clos)
+     (values nil nil))
+    ((:method)
+     #-(or miser-xc-host miser-no-clos)
+     (cond ((typep object 'method) (%method-source object))
+           (t (values nil nil)))
+     #+(or miser-xc-host miser-no-clos)
+     (values nil nil))
+    ((:compiler-macro)
+     (let ((function (and (%function-name-p object) (prim:%global-compiler-macro object))))
+       (cond (function (%object-or-template-source function))
+             (t (values nil nil)))))
+    ((:variable)
+     (cond ((and (symbolp object)
+                 (not (nth-value 1 (prim:%global-constant object)))
+                 (not (nth-value 1 (prim:%global-symbol-macro object))))
+            (%symbol-source object ':variable))
+           (t (values nil nil))))
+    ((:constant)
+     (cond ((and (symbolp object) (nth-value 1 (prim:%global-constant object)))
+            (%symbol-source object ':constant))
+           (t (values nil nil))))
+    ((:symbol-macro)
+     (cond ((and (symbolp object) (nth-value 1 (prim:%global-symbol-macro object)))
+            (%symbol-source object ':symbol-macro))
+           (t (values nil nil))))
+    ((:class)
+     #-(or miser-xc-host miser-no-clos)
+     (cond ((and (typep object 'class)
+                 (not (typep object 'structure-class))
+                 (not (typep object 'miser-internal/clos/classes:condition-class)))
+            (%object-source object))
+           ((symbolp object)
+            (let ((class (find-class object nil)))
+              (cond ((and class
+                          (not (typep class 'structure-class))
+                          (not (typep class 'miser-internal/clos/classes:condition-class)))
+                     (%object-source class))
+                    (t (values nil nil)))))
+           (t (values nil nil)))
+     #+(or miser-xc-host miser-no-clos)
+     (values nil nil))
+    ((:structure)
+     (cond #-(or miser-xc-host miser-no-clos)
+           ((typep object 'structure-class) (%class-object-source object))
+           ((symbolp object)
+            (cond ((miser-internal/kernel/defstruct:typed-structure-p object)
+                   (%symbol-source object ':typed-structure))
+                  ((miser-internal/kernel/defstruct:structure-defined-p object)
+                   (let ((layout (miser-internal/kernel/defstruct:find-layout object)))
+                     (cond (layout (%object-source layout))
+                           (t (values nil nil)))))
+                  (t (values nil nil))))
+           (t (values nil nil))))
+    ((:condition)
+     (cond #-(or miser-xc-host miser-no-clos)
+           ((typep object 'miser-internal/clos/classes:condition-class) (%class-object-source object))
+           ((symbolp object)
+            (let ((desc (miser-internal/conditions/types:find-condition-class object)))
+              (cond (desc (%object-source desc))
+                    (t (values nil nil)))))
+           (t (values nil nil))))
+    ((:type)
+     (let ((expander (and (symbolp object)
+                          (miser-internal/types/deftype:type-expander object))))
+       (cond (expander (%object-or-template-source expander))
+             (t (values nil nil)))))
+    ((:setf-expander)
+     (let ((expander (and (symbolp object) (miser-internal/kernel/setf:setf-expander object))))
+       (cond (expander (%object-or-template-source expander))
+             (t (values nil nil)))))
+    ((:method-combination)
+     #-(or miser-xc-host miser-no-clos)
+     (cond ((and (symbolp object)
+                 (miser-internal/clos/combination:method-combination-defined-p object))
+            (%symbol-source object ':method-combination))
+           (t (values nil nil)))
+     #+(or miser-xc-host miser-no-clos)
+     (values nil nil))
+    ((:package)
+     (let ((package (cond ((packagep object) object)
+                          ((or (stringp object) (symbolp object) (characterp object))
+                           (find-package object))
+                          (t nil))))
+       (cond (package (%package-source package))
+             (t (values nil nil)))))
+    (otherwise
+     (error 'type-error
+            :datum kind
+            :expected-type '(member nil :function :macro :generic-function :method
+                             :compiler-macro :variable :constant :symbol-macro
+                             :class :structure :condition :type :setf-expander
+                             :method-combination :package)))))
+
+#-miser-xc-host
+(defparameter *definition-source-kinds*
+  '(:function :macro :generic-function :method :compiler-macro
+    :variable :constant :symbol-macro :class :structure :condition
+    :type :setf-expander :method-combination :package))
+
+#-miser-xc-host
+(defun definition-source (object &optional kind)
+  "Return the source file and file position of OBJECT, or NIL and NIL if they
+are not known.
+
+When KIND is NIL, OBJECT may be a function (including a generic function), a
+method, a class, a package, or a function name (a symbol or (SETF symbol),
+naming a function, generic function, or macro). When KIND is given, it names
+the kind of definition to look up: :FUNCTION, :MACRO, :GENERIC-FUNCTION,
+:METHOD, :COMPILER-MACRO, :VARIABLE, :CONSTANT, :SYMBOL-MACRO, :CLASS,
+:STRUCTURE, :CONDITION, :TYPE, :SETF-EXPANDER, :METHOD-COMBINATION, or
+:PACKAGE. Miser's own files are named from the top of its source tree, as in
+src/compiler/load.lisp."
+  (when (and kind (not (member kind *definition-source-kinds*)))
+    (error 'type-error
+           :datum kind
+           :expected-type `(member nil ,@*definition-source-kinds*)))
+  (unless miser-internal/kernel/environment:*record-definition-sources*
+    (return-from definition-source (values nil nil)))
+  (cond (kind (%definition-source-by-kind object kind))
+        ((functionp object)
+         (cond #-(or miser-xc-host miser-no-clos)
+               ((typep object 'generic-function) (%object-source object))
+               (t (%object-or-template-source object))))
+        #-(or miser-xc-host miser-no-clos)
+        ((typep object 'method) (%method-source object))
+        #-(or miser-xc-host miser-no-clos)
+        ((typep object 'class) (%class-object-source object))
+        ((packagep object) (%package-source object))
+        ((%function-name-p object)
+         (cond ((miser-internal/kernel/symbols:function-defined-p object)
+                (cond #-(or miser-xc-host miser-no-clos)
+                      ((typep (fdefinition object) 'generic-function)
+                       (%definition-source-by-kind object ':generic-function))
+                      (t (%definition-source-by-kind object ':function))))
+               ((and (symbolp object) (prim:%global-macro object))
+                (%definition-source-by-kind object ':macro))
+               (t (values nil nil))))
+        (t (values nil nil))))
 
 #-miser-xc-host
 (defun %function-documentation (function)

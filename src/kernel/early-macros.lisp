@@ -9,7 +9,10 @@
    #:debug-lambda-list
    #:*package-lock-hook*
    #:check-package-lock
-   #:*destructuring-error-type*)
+   #:*destructuring-error-type*
+   #:*debug-quality-hook*
+   #:source-location-arguments
+   #:source-location-form)
   (:documentation
    "The first macros of COMMON-LISP: DEFMACRO, DEFUN, DEFPACKAGE, IN-PACKAGE, and
 the macros that the kernel needs.
@@ -39,6 +42,32 @@ package system sets it.")
 
 (defvar *source-position* nil
   "The file position of the form being compiled or loaded, or NIL.")
+
+(defvar *debug-quality-hook* nil
+  "A function of a macro environment returning its effective DEBUG optimize
+quality, or NIL before the compiler installs it.")
+
+(defun %debug-quality-positive-p (&optional environment)
+  "True if the effective DEBUG optimize quality in ENVIRONMENT is positive."
+  (let ((hook (and (boundp '*debug-quality-hook*) *debug-quality-hook*)))
+    (cond (hook (> (funcall hook environment) 0))
+          (t (let ((entry (assoc 'debug (%global-policy))))
+               (or (null entry) (> (cdr entry) 0)))))))
+
+(defun source-location-arguments (&optional environment)
+  "Return ((%source-file file) position) for the form being compiled or loaded,
+or NIL when no source file is active or DEBUG is 0 in ENVIRONMENT."
+  (let ((file (and (boundp '*source-file*) *source-file*))
+        (position (and (boundp '*source-position*) *source-position*)))
+    (cond ((and file (%debug-quality-positive-p environment))
+           (list `(%source-file ,file) position))
+          (t '()))))
+
+(defun source-location-form (name kind &optional environment)
+  "Return a form that records NAME's source location as KIND, or clears it when
+no source file is active or DEBUG is 0 in ENVIRONMENT."
+  (let ((arguments (source-location-arguments environment)))
+    `(%set-definition-source ',name ',kind ,(car arguments) ,(car (cdr arguments)))))
 
 (defun check-package-lock (operation name)
   "Call *PACKAGE-LOCK-HOOK*, if it is set, with OPERATION and NAME."
@@ -315,10 +344,11 @@ too."
     ((:documentation :size) (list (car option) (car (cdr option))))
     (otherwise nil)))
 
-(defmacro defpackage (name &rest options)
+(defmacro defpackage (name &rest options &environment env)
   "Define the package NAME."
   `(eval-when (:compile-toplevel :load-toplevel :execute)
-     (%defpackage ,(string name) ',(mapcan '%package-option options))))
+     (%defpackage ,(string name) ',(mapcan '%package-option options)
+                  ,@(source-location-arguments env))))
 
 (defmacro in-package (name)
   "Make the package NAME the current package."
@@ -337,7 +367,7 @@ documentation of the variable NAME."
          `((%set-documentation ',name 'variable (%cold-string ,documentation))))
         (t '())))
 
-(defmacro defvar (name &optional (value nil value-p) documentation)
+(defmacro defvar (name &optional (value nil value-p) documentation &environment env)
   "Proclaim NAME special and, if it has no value in the current dynamic
 environment, set it to VALUE."
   `(progn
@@ -346,25 +376,27 @@ environment, set it to VALUE."
          `((when (%unboundp (%primitive 'symbol-value ',name))
              (setq ,name ,value))))
      ,@(%variable-documentation name documentation)
+     ,(source-location-form name ':variable env)
      ',name))
 
-(defmacro defparameter (name value &optional documentation)
+(defmacro defparameter (name value &optional documentation &environment env)
   "Proclaim NAME special and set it to VALUE."
   `(progn
      (declaim (special ,name))
      (setq ,name ,value)
      ,@(%variable-documentation name documentation)
+     ,(source-location-form name ':variable env)
      ',name))
 
-(defmacro defconstant (name value &optional documentation)
+(defmacro defconstant (name value &optional documentation &environment env)
   "Define NAME as a constant with VALUE."
   `(progn
      (eval-when (:compile-toplevel :load-toplevel :execute)
-       (%defconstant ',name ,value))
+       (%defconstant ',name ,value ,@(source-location-arguments env)))
      ,@(%variable-documentation name documentation)
      ',name))
 
-(defmacro defglobal (name value &optional documentation)
+(defmacro defglobal (name value &optional documentation &environment env)
   "Define NAME as a global variable, shared by all threads and never bound
 locally or dynamically, and set it to VALUE if it is not already bound. Global
 variables cannot be declared or proclaimed special, defined as constants or
@@ -374,6 +406,7 @@ symbol macros, or made unbound."
        (%proclaim-global ',name))
      (%init-global ',name (lambda () ,value))
      ,@(%variable-documentation name documentation)
+     ,(source-location-form name ':variable env)
      ',name))
 
 ;;;; Control

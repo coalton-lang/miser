@@ -74,6 +74,6 @@ tapes, the debugger hook and switches, backtraces, the SIMPLE- condition types
 of Miser's own errors and the errors of external formats, package locks,
 package-local nicknames, weak objects, finalization, garbage collection, and
 hash table extensions, IEEE float bits and constants, per-thread float traps,
-the lambda lists and source files of functions, and how REQUIRE finds modules.
-MISER-EXE saves worlds and executables, and MISER-SYS holds the hooks of
-starting and exiting."))
+the lambda lists of functions, definition source locations, and how REQUIRE
+finds modules. MISER-EXE saves worlds and executables, and MISER-SYS holds the
+hooks of starting and exiting."))

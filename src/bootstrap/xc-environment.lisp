@@ -139,7 +139,8 @@ the host's COMMON-LISP or of MISER-XC."
   (setf (gethash name *compiler-macros*) expander)
   name)
 
-(defun prim:%define-symbol-macro (name expansion)
+(defun prim:%define-symbol-macro (name expansion &optional source-file source-position)
+  (declare (ignore source-file source-position))
   (unless (symbolp name)
     (error 'type-error :datum name :expected-type 'symbol))
   (when (prim:%global-global-p name)
@@ -149,7 +150,8 @@ the host's COMMON-LISP or of MISER-XC."
     (eval `(define-symbol-macro ,name ,expansion)))
   name)
 
-(defun prim:%defconstant (name value)
+(defun prim:%defconstant (name value &optional source-file source-position)
+  (declare (ignore source-file source-position))
   (unless (symbolp name)
     (error 'type-error :datum name :expected-type 'symbol))
   (when (prim:%global-global-p name)
@@ -194,6 +196,20 @@ the host's COMMON-LISP or of MISER-XC."
 (defun prim:%set-documentation (name doc-type documentation)
   (declare (ignore name doc-type))
   documentation)
+
+(defun prim:%set-definition-source (name kind file position)
+  (declare (ignore kind file position))
+  name)
+
+(defun prim:%set-object-source (object file position &optional unknown-if-nil)
+  (declare (ignore file position unknown-if-nil))
+  object)
+
+(defun prim:%source-file (file)
+  file)
+
+(defun prim:%intern-source-file (file)
+  file)
 
 (defun prim:%cold-string (string)
   string)
@@ -243,11 +259,12 @@ the host's COMMON-LISP or of MISER-XC."
           ((string= name "MISER-XC-USER") "COMMON-LISP-USER")
           (t name))))
 
-(defun prim:%defpackage (name options)
+(defun prim:%defpackage (name options &optional source-file source-position)
   "Define the host package that stands for the package NAME, unless it exists:
 the host has then loaded the same definition, or for a file that the host
 loads before MISER-XC exists, such as src/layout.lisp, its own version.
 OPTIONS is the plist of normalized options that Miser's DEFPACKAGE makes."
+  (declare (ignore source-file source-position))
   (let ((host-name (host:host-package-name name)))
     (unless (find-package host-name)
       (eval (host:rewrite-defpackage
