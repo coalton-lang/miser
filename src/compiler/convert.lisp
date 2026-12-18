@@ -106,8 +106,10 @@ converted, or NIL."
     (cond (entry (pushnew use (car entry)))
           (t (setf (gethash name (compilation-unit-references unit))
                    (list (list use) user
-                         (let ((file (or *compile-file-pathname* *load-pathname*)))
-                           (and file (namestring file)))))
+                         (or prim:*source-file*
+                             (let ((file (or *compile-file-pathname* *load-pathname*)))
+                               (and file (namestring file))))
+                         prim:*source-position*))
              (push name (compilation-unit-names unit))))))
 
 (defun note-function-reference (name use)

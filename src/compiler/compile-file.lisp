@@ -262,12 +262,15 @@ unit UNIT refers to that is still undefined: not defined as a function, not
 defined by the unit's code, not declared by an FTYPE proclamation, and not
 referred to only by calls that are open-coded."
   (dolist (name (reverse (convert:compilation-unit-names unit)))
-    (destructuring-bind (uses function file) (gethash name (convert:compilation-unit-references unit))
+    (destructuring-bind (uses function file position)
+        (gethash name (convert:compilation-unit-references unit))
       (unless (or (gethash name (convert:compilation-unit-definitions unit))
                   (convert:defined-function-p name)
                   (prim:%global-ftype name)
                   (every (lambda (use) (and use (codegen:primitive-function-p name use))) uses))
-        (warn 'ir:undefined-function-warning :name name :user function :file file)))))
+        (let ((codegen:*source-file* file)
+              (codegen:*source-position* position))
+          (warn 'ir:undefined-function-warning :name name :user function :file file))))))
 
 #-miser-xc-host
 (defmacro with-compilation-unit ((&key override) &body forms)

@@ -2152,3 +2152,51 @@ TO."
     (check (handler-case (progn (load damaged) nil)
              (miser-ext:invalid-tape () t)))
     (check (not (fboundp '%damaged-tape)))))
+
+(defvar *%captured-source-loc* nil)
+
+(deftest compiler-source-location-and-map-readtable
+  ;; Outside compilation, compiler-source-location returns (values nil nil).
+  (check (equal (multiple-value-list (miser-ext:compiler-source-location)) '(nil nil)))
+  ;; Inside compile-file, compiler-source-location reports file and byte offset.
+  (let ((source (%write-source "src-loc.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(eval-when (:compile-toplevel)
+  (setq *%captured-source-loc* (multiple-value-list (miser-ext:compiler-source-location))))")))
+    (setq *%captured-source-loc* nil)
+    (compile-file source)
+    (check (stringp (first *%captured-source-loc*)))
+    (check (integerp (second *%captured-source-loc*)))
+    (check (> (second *%captured-source-loc*) 0)))
+  ;; Deferred undefined-function warnings also expose compiler-source-location.
+  (let ((source (%write-source "undef-loc.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(defun %undef-loc-target () (%definitely-missing-fn 1))"))
+        (captured nil))
+    (handler-bind ((style-warning
+                     (lambda (w)
+                       (setq captured (multiple-value-list (miser-ext:compiler-source-location)))
+                       (muffle-warning w))))
+      (compile-file source))
+    (check (stringp (first captured)))
+    (check (integerp (second captured)))
+    (check (> (second captured) 0)))
+  ;; dynamic-usage returns (values used held) with positive integers.
+  (multiple-value-bind (used held) (miser-ext:dynamic-usage)
+    (check (and (integerp used) (> used 0)))
+    (check (and (integerp held) (> held 0))))
+  ;; map-readtable enumerates macro and dispatch characters without groveling.
+  (let ((rt (copy-readtable nil))
+        (seen '())
+        (hash-entry nil))
+    (set-macro-character (code-char #x03BB) (lambda (s c) (declare (ignore s c)) 'lambda) nil rt)
+    (miser-ext:map-readtable
+     (lambda (ch fn ntp disp alist)
+       (declare (ignore fn ntp))
+       (push ch seen)
+       (when (char= ch #\#)
+         (setq hash-entry (list disp alist))))
+     rt)
+    (check (member #\( seen :test 'char=))
+    (check (member #\# seen :test 'char=))
+    (check (member (code-char #x03BB) seen :test 'char=))
+    (check (first hash-entry))
+    (check (assoc #\' (second hash-entry) :test 'char=))))
