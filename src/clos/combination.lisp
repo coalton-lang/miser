@@ -6,7 +6,8 @@
                 #:define-long #:group-methods #:effective-arguments #:effective-option-form)
   (:local-nicknames (#:mop #:miser-mop))
   (:export #:combination-for #:effective-form #:effective-function #:cached-effective-function #:invoke-method
-           #:lowers-without-compiler-p #:method-combination-defined-p)
+           #:lowers-without-compiler-p #:method-combination-defined-p
+           #:clear-combination-documentation #:call-with-materialized-combination-documentation)
   (:documentation "Method combination and the precompiled effective-method closure templates."))
 
 (in-package #:miser-internal/clos/combination)
@@ -122,6 +123,33 @@ forms that only the compiler can lower."
          (or *standard* (setf *standard* (%combination name nil))))
         ((assoc name *combinations*) (%combination name options))
         (t (error "Unknown method combination ~S." name))))
+
+(defun clear-combination-documentation ()
+  "Clear docstrings recorded on method combinations."
+  (when *standard*
+    (setf (meta-documentation *standard*) nil))
+  (dolist (entry *combinations*)
+    (setf (third entry) nil)))
+
+(defun call-with-materialized-combination-documentation (decode thunk restore)
+  "Call THUNK with cold-section docstring offsets on method combinations
+decoded by DECODE, restoring them afterward if RESTORE is true."
+  (let ((saved-standard (and *standard* (raw-meta-documentation *standard*)))
+        (saved-entries '()))
+    (when (integerp saved-standard)
+      (setf (meta-documentation *standard*) (funcall decode saved-standard)))
+    (dolist (entry *combinations*)
+      (let ((doc (third entry)))
+        (when (integerp doc)
+          (when restore
+            (push (cons entry doc) saved-entries))
+          (setf (third entry) (funcall decode doc)))))
+    (unwind-protect (funcall thunk)
+      (when restore
+        (when (integerp saved-standard)
+          (setf (meta-documentation *standard*) saved-standard))
+        (dolist (pair saved-entries)
+          (setf (third (car pair)) (cdr pair)))))))
 
 (defun effective-form (gf mc methods)
   "Compute the effective method as an AMOP effective-method form."

@@ -8,25 +8,33 @@
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/packages
                 #:weaken-package-tables #:weak-package-holders #:restore-package-tables)
-  (:import-from #:miser-internal/kernel/early-macros #:*debug-quality-hook*)
+  (:import-from #:miser-internal/kernel/early-macros #:*debug-quality-hook* #:parse-body)
   (:import-from #:miser-internal/kernel/environment
-                #:remove-compile-time-properties #:*definition-sources-enabled*)
+                #:remove-compile-time-properties #:inline-expansion #:setf-inline-expansion
+                #:*definition-sources-enabled*)
   (:import-from #:miser-internal/kernel/symbols
-                #:function-defined-p #:remove-documentation #:*function-documentation-hook*
-                #:*cold-string-decoder* #:package-source #:set-package-source)
+                #:function-defined-p #:*documentation-indicators* #:remove-documentation
+                #:clear-object-documentation #:*function-documentation-hook*
+                #:*cold-string-decoder* #:package-documentation #:set-package-documentation
+                #:package-source #:set-package-source)
+  (:import-from #:miser-internal/compiler/load #:decode-cold-string)
   (:import-from #:miser-internal/kernel/repl #:program-entry #:write-world-image)
   (:import-from #:miser-internal/kernel/hash-tables
-                #:call-deferring-finalizers #:make-ephemeron
-                #:clear-definition-sources #:take-definition-sources #:restore-definition-sources)
+                #:run-pending-finalizers #:call-deferring-finalizers #:make-ephemeron
+                #:clear-definition-sources #:take-definition-sources #:restore-definition-sources
+                #:call-with-materialized-source-files
+                #:map-documented-symbols #:clear-documented-symbols)
   #-miser-no-pretty-printer
   (:import-from #:miser-internal/pprint/pprint #:dispatch-table-p #:dispatch-table-entries)
   (:import-from #:miser-internal/types/ctype #:forget-type-caches)
-  #+miser-no-clos
-  (:import-from #:miser-internal/conditions/types #:condition-type-p #:*condition-class-names*)
+  (:import-from #:miser-internal/conditions/types
+                #:clear-condition-documentation #:call-with-materialized-condition-documentation
+                #+miser-no-clos #:condition-type-p #+miser-no-clos #:*condition-class-names*)
   #-miser-no-clos
   (:import-from #:miser-internal/clos/dispatch
                 #:weaken-class-links #:restore-class-links #:weaken-methods #:restore-methods
-                #:generics-needing-compiler)
+                #:generics-needing-compiler
+                #:clear-metaobject-documentation #:call-with-materialized-metaobject-documentation)
   (:import-from #:miser-ext #:without-package-locks #:package-locked-p #:gc
                 #:make-weak-vector #:weak-vector-ref)
   (:import-from #:miser-exe #:define-executable-feature #:world-save-error)
@@ -184,17 +192,80 @@ and a stub for it that names OPTION."
                    (eq (nth-value 1 (find-symbol (symbol-name symbol) package)) ':external))
           (setq stubs (list* symbol (%stub symbol option) stubs)))))))
 
+(defun %tree-has-string-and-local-fn-p (tree)
+  "True if TREE contains both a string literal and a nested binding form that
+could hold a docstring (LAMBDA, NAMED-LAMBDA, FLET, LABELS, or MACROLET).
+Cycle-safe for circular literal data."
+  (let ((has-string nil)
+        (has-fn nil)
+        (seen (make-hash-table :test 'eq)))
+    (labels ((walk (node)
+               (loop
+                 (when (or (and has-string has-fn) (null node))
+                   (return))
+                 (cond ((stringp node)
+                        (setq has-string t)
+                        (return))
+                       ((not (consp node))
+                        (return))
+                       ((gethash node seen)
+                        (return))
+                       (t
+                        (setf (gethash node seen) t)
+                        (when (member (car node) '(lambda named-lambda flet labels macrolet))
+                          (setq has-fn t))
+                        (walk (car node))
+                        (setq node (cdr node)))))))
+      (walk tree)
+      (and has-string has-fn))))
+
+(defun %strip-inline-documentation (symbol)
+  "Remove docstrings from cached inline lambda expansions on SYMBOL. The outer
+lambda docstring is removed directly; if the remaining lambda list or body
+could still hold a nested docstring (e.g. inside FLET/LABELS/LAMBDA or defaults),
+drop the cached inline expansion so stripping never alters semantics or leaks
+nested docstrings."
+  (dolist (indicator '(inline-expansion setf-inline-expansion) symbol)
+    (let ((expression (get symbol indicator)))
+      (when (and (consp expression)
+                 (eq (car expression) 'lambda)
+                 (consp (cdr expression)))
+        (multiple-value-bind (declarations forms documentation)
+            (parse-body (cdr (cdr expression)) t)
+          (let ((rest (cons (car (cdr expression)) (append declarations forms))))
+            (cond ((%tree-has-string-and-local-fn-p rest)
+                   (remprop symbol indicator))
+                  (documentation
+                   (setf (get symbol indicator) (cons 'lambda rest))))))))))
+
 ;;; The hooks that find docstrings in debug info and the cold section go too,
 ;;; so DOCUMENTATION does not call into the compiler's packages.
 (define-executable-feature ':documentation
   :level 1
   :hook (lambda ()
+          (%set-global-value '*function-documentation-hook* nil)
+          (%set-global-value '*cold-string-decoder* nil)
           (setq *function-documentation-hook* nil
                 *cold-string-decoder* nil)
+          (clear-object-documentation)
+          (clear-condition-documentation)
+          #-miser-no-clos
+          (clear-metaobject-documentation)
           (dolist (package (list-all-packages))
-            (setf (documentation package t) nil))
-          (do-all-symbols (symbol)
-            (remove-documentation symbol))))
+            (set-package-documentation package nil))
+          (flet ((clear-symbol (symbol)
+                   (remove-documentation symbol)
+                   (%strip-inline-documentation symbol)))
+            (do-all-symbols (symbol)
+              (clear-symbol symbol))
+            (map-documented-symbols #'clear-symbol))
+          (clear-documented-symbols)))
+
+;;; Recorded definition source locations (weak tables, package source slots,
+;;; deferred source-file handles, and template source fields). Removed at
+;;; level 1 along with docstrings, or independently with :KEEP-SOURCE-LOCATIONS NIL.
+(define-executable-feature ':source-locations
+  :level 1)
 
 ;;; Removing the compiler keeps LOAD of tapes, whose package,
 ;;; MISER-INTERNAL/COMPILER/LOAD, uses no other compiler package. Code that
@@ -243,10 +314,10 @@ and a stub for it that names OPTION."
                     (fdefinition '%debug-site) #'inactive-tag
                     (fdefinition '%debug-event) #'identity)))))
 
-;;; The cold section holds the debug info of compiled functions, and the
-;;; docstrings of the functions and variables of the cold world, so the saved
-;;; world leaves it out only if both are removed. An ELF executable without
-;;; debug info also leaves out the VM's symbol table, as strip would.
+;;; Function lambda lists in debug info, and on Linux the VM's ELF symbol table.
+;;; The cold section holds template debug info, docstrings, and source files,
+;;; and is rebuilt without the omitted fields or omitted altogether when all
+;;; three are removed.
 (define-executable-feature ':debug-info
   :level 2)
 
@@ -605,8 +676,15 @@ that had definitions and that the program still refers to."
                       (push (cdr entry) names))
                     (setq index (+ index 1)))))))))
 
+(defun %global-value (symbol)
+  (%object-ref symbol ':symbol ':value))
+
+(defun %set-global-value (symbol value)
+  (%object-set symbol ':symbol ':value value))
+
 (defun %clear-definition-sources ()
   "Remove all recorded definition sources and disable further recording."
+  (%set-global-value '*definition-sources-enabled* nil)
   (setq *definition-sources-enabled* nil)
   (dolist (package (list-all-packages))
     (set-package-source package nil))
@@ -615,7 +693,7 @@ that had definitions and that the program still refers to."
 (defun %call-without-definition-sources (function)
   "Call FUNCTION with all recorded definition sources temporarily removed and
 recording disabled, restoring them afterward."
-  (let ((enabled *definition-sources-enabled*)
+  (let ((enabled (%global-value '*definition-sources-enabled*))
         (packages '()))
     (dolist (package (list-all-packages))
       (let ((source (package-source package)))
@@ -623,27 +701,89 @@ recording disabled, restoring them afterward."
           (push (cons package source) packages)
           (set-package-source package nil))))
     (multiple-value-bind (symbols objects handles) (take-definition-sources)
-      (setq *definition-sources-enabled* nil)
-      (unwind-protect (funcall function)
-        (setq *definition-sources-enabled* enabled)
-        (restore-definition-sources symbols objects handles)
-        (dolist (entry packages)
-          (set-package-source (car entry) (cdr entry)))))))
+      (%set-global-value '*definition-sources-enabled* nil)
+      (let ((*definition-sources-enabled* nil))
+        (unwind-protect (funcall function)
+          (%set-global-value '*definition-sources-enabled* enabled)
+          (restore-definition-sources symbols objects handles)
+          (dolist (entry packages)
+            (set-package-source (car entry) (cdr entry))))))))
+
+(defun %call-with-materialized-documentation (decode thunk restore)
+  "Call THUNK with cold-section docstring offsets on symbols (including
+uninterned, copied, and package-deleted symbols), packages, conditions, and
+CLOS metaobjects decoded by DECODE, restoring them afterward if RESTORE is true."
+  (let ((saved-cells '())
+        (saved-packages '()))
+    (unwind-protect
+         (progn
+           (flet ((materialize-symbol (symbol)
+                    (do ((tail (symbol-plist symbol) (cddr tail)))
+                        ((atom tail))
+                      (when (and (member (car tail) *documentation-indicators*)
+                                 (consp (cdr tail))
+                                 (integerp (cadr tail)))
+                        (when restore
+                          (push (cons (cdr tail) (cadr tail)) saved-cells))
+                        (rplaca (cdr tail) (funcall decode (cadr tail)))))))
+             (do-all-symbols (symbol)
+               (materialize-symbol symbol))
+             (map-documented-symbols #'materialize-symbol))
+           (dolist (package (list-all-packages))
+             (let ((doc (package-documentation package)))
+               (when (integerp doc)
+                 (when restore
+                   (push (cons package doc) saved-packages))
+                 (set-package-documentation package (funcall decode doc)))))
+           (call-with-materialized-condition-documentation
+            decode
+            (lambda ()
+              #+miser-no-clos (funcall thunk)
+              #-miser-no-clos (call-with-materialized-metaobject-documentation decode thunk restore))
+            restore))
+      (when restore
+        (dolist (pair saved-cells)
+          (rplaca (car pair) (cdr pair)))
+        (dolist (pair saved-packages)
+          (set-package-documentation (car pair) (cdr pair)))))))
+
+(defun %call-with-materialized-sources (decode thunk restore)
+  "Call THUNK with cold-section source-file offsets on packages, source tables,
+and source-file handles decoded by DECODE, restoring them afterward if RESTORE is
+true."
+  (let ((saved-packages '()))
+    (dolist (package (list-all-packages))
+      (let ((source (package-source package)))
+        (when (and (consp source) (integerp (car source)))
+          (when restore
+            (push (cons package source) saved-packages))
+          (set-package-source package (cons (funcall decode (car source)) (cdr source))))))
+    (unwind-protect
+         (call-with-materialized-source-files decode thunk restore)
+      (when restore
+        (dolist (pair saved-packages)
+          (set-package-source (car pair) (cdr pair)))))))
 
 (defun strip (plan toplevel)
   "Strip the running world as PLAN says, for a program that calls TOPLEVEL,
 write its report if it has one, and return the function that writes the
 image: of the native namestring of the file, the toplevel function, and the
 megabytes of control stack or NIL, it returns NIL, or why the image could not
-be written. The image leaves out the cold section if PLAN removes both debug
-info and docstrings."
+be written. The cold section is rebuilt without the fields that PLAN strips, or
+left out altogether when PLAN removes debug info, docstrings, and source
+locations."
   (let* ((options (plan-options plan))
          (kept (plan-kept plan))
-         (drop-sources (not (member ':debug-info kept)))
+         (keep-doc (member ':documentation kept))
+         (keep-src (member ':source-locations kept))
+         (keep-dbg (member ':debug-info kept))
+         (drop-sources (not keep-src))
+         (rebuild-cold (and (or (not keep-doc) (not keep-src) (not keep-dbg))
+                            (or keep-doc keep-src keep-dbg)))
          (destructive (stripping-destroys-p plan))
-         (markers (remove nil (list (unless (member ':documentation kept) ':miser-no-documentation)
-                                    (unless (or (member ':debug-info kept) (member ':documentation kept))
-                                      ':miser-no-debug-info)
+         (markers (remove nil (list (unless keep-doc ':miser-no-documentation)
+                                    (unless keep-src ':miser-no-source-locations)
+                                    (unless keep-dbg ':miser-no-debug-info)
                                     (unless (member ':compiler kept) ':miser-no-compiler)
                                     (unless (member ':debugger kept) ':miser-no-debugger)
                                     (unless (member ':exe kept) ':miser-no-exe))))
@@ -654,25 +794,45 @@ info and docstrings."
          (removed 0)
          (dropped '())
          (referred '()))
-    (without-package-locks
-      (dolist (feature (%removed plan))
-        (unless (sixth feature)
-          (%remove-feature feature)))
-      (when (and drop-sources destructive)
-        (%clear-definition-sources))
-      (when (>= (plan-level plan) 3)
-        (multiple-value-setq (deleted removed dropped referred)
-          (%shake options (member ':compiler kept) toplevel markers))))
+    (run-pending-finalizers)
+    (call-deferring-finalizers
+     (lambda ()
+       (without-package-locks
+         (dolist (feature (%removed plan))
+           (unless (sixth feature)
+             (%remove-feature feature)))
+         (when (and drop-sources destructive)
+           (%clear-definition-sources))
+         (when (>= (plan-level plan) 3)
+           (multiple-value-setq (deleted removed dropped referred)
+             (%shake options (member ':compiler kept) toplevel markers))))))
     (when (getf options ':report)
       (%report (getf options ':report) (plan-level plan) kept deleted removed dropped referred))
     (lambda (name toplevel control-stack-size)
-      (let ((problem nil))
-        (flet ((write-it ()
-                 (%call-without late-symbols stubs
-                                (lambda ()
-                                  (setq problem (write-world-image name toplevel markers
-                                                                   control-stack-size))))))
-          (cond ((and drop-sources (not destructive))
-                 (%call-without-definition-sources #'write-it))
-                (t (write-it))))
+      (let ((problem nil)
+            (cache (and rebuild-cold (or keep-doc keep-src) (make-hash-table :test 'eql))))
+        (labels ((decode (offset)
+                   (or (gethash offset cache)
+                       (setf (gethash offset cache) (decode-cold-string offset))))
+                 (write-it ()
+                   (%call-without late-symbols stubs
+                                  (lambda ()
+                                    (setq problem (write-world-image name toplevel markers
+                                                                     control-stack-size)))))
+                 (with-sources (next)
+                   (cond ((and drop-sources (not destructive))
+                          (%call-without-definition-sources next))
+                         ((and rebuild-cold keep-src)
+                          (%call-with-materialized-sources #'decode next (not destructive)))
+                         (t (funcall next))))
+                 (with-docs (next)
+                   (cond ((and rebuild-cold keep-doc)
+                          (%call-with-materialized-documentation #'decode next (not destructive)))
+                         (t (funcall next)))))
+          (run-pending-finalizers)
+          (call-deferring-finalizers
+           (lambda ()
+             (with-docs (lambda () (with-sources #'write-it))))))
+        (unless destructive
+          (run-pending-finalizers))
         problem))))

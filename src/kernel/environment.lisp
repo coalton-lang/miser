@@ -1,8 +1,14 @@
 (defpackage #:miser-internal/kernel/environment
   (:use #:cl #:miser-internal/kernel/primitives)
-  (:import-from #:miser-internal/kernel/early-macros #:check-package-lock #:%check-symbol #:%set-property)
+  (:import-from #:miser-internal/kernel/early-macros
+                #:check-package-lock #:%check-symbol #:%set-property
+                #:*definition-sources-enabled*)
   (:export
    #:remove-compile-time-properties
+   #:inline-expansion
+   #:setf-inline-expansion
+   #:*pending-inline-symbols*
+   #:*inline-symbol-recorder*
    #:*definition-sources-enabled*
    #:*pending-definition-sources*
    #:*definition-source-recorder*
@@ -171,10 +177,24 @@ signal a TYPE-ERROR if NAME is neither."
   (values (%property (%name-symbol name)
                      (%name-indicator name 'inline-expansion 'setf-inline-expansion))))
 
+(defvar *pending-inline-symbols* '()
+  "Symbols given inline expansions during cold init before weak hash tables exist.")
+
+(defvar *inline-symbol-recorder* nil
+  "Hook installed by hash-tables.lisp to track symbols holding inline expansions.")
+
+(defun %note-inline-symbol (symbol)
+  (let ((hook (and (boundp '*inline-symbol-recorder*) *inline-symbol-recorder*)))
+    (cond (hook (funcall hook symbol))
+          (t (setq *pending-inline-symbols*
+                   (cons symbol (and (boundp '*pending-inline-symbols*)
+                                     *pending-inline-symbols*)))))))
+
 (defun %set-inline-expansion (name expression)
-  (%set-property (%name-symbol name)
-                 (%name-indicator name 'inline-expansion 'setf-inline-expansion)
-                 expression)
+  (let ((symbol (%name-symbol name)))
+    (%set-property symbol (%name-indicator name 'inline-expansion 'setf-inline-expansion) expression)
+    (when expression
+      (%note-inline-symbol symbol)))
   name)
 
 (defun %global-ftype (name)
@@ -183,10 +203,6 @@ signal a TYPE-ERROR if NAME is neither."
 (defun %set-global-ftype (name type)
   (%set-property (%name-symbol name) (%name-indicator name 'ftype 'setf-ftype) type)
   name)
-
-(defvar *definition-sources-enabled* t
-  "True while definition source metadata is active. Stripping sets it to NIL
-when removing :DEBUG-INFO.")
 
 (defvar *pending-definition-sources* '()
   "Definition source updates collected during cold init before weak hash tables exist.")
@@ -203,18 +219,26 @@ when removing :DEBUG-INFO.")
 (defun %source-file (file)
   file)
 
+(defun %pending-handle (file)
+  (let ((tail (and (boundp '*pending-source-file-handles*) *pending-source-file-handles*)))
+    (loop
+      (cond ((null tail) (return nil))
+            ((eq (car (car tail)) file) (return (car tail)))
+            (t (setq tail (cdr tail)))))))
+
 (defun %intern-source-file (file)
-  "Return a mutable (file) handle for string FILE, cleared when :DEBUG-INFO is
-stripped, or FILE itself when it is NIL or a cold-section offset."
-  (cond ((not (stringp file)) file)
+  "Return a mutable (file) handle for FILE (a string or cold-section offset),
+cleared when :SOURCE-LOCATIONS is stripped, or NIL when FILE is NIL."
+  (cond ((null file) nil)
         ((or (not (boundp '*definition-sources-enabled*)) *definition-sources-enabled*)
          (let ((hook (and (boundp '*source-file-interner*) *source-file-interner*)))
            (cond (hook (funcall hook file))
-                 (t (let ((handle (cons file nil)))
-                      (setq *pending-source-file-handles*
-                            (cons handle (and (boundp '*pending-source-file-handles*)
-                                              *pending-source-file-handles*)))
-                      handle)))))
+                 (t (or (%pending-handle file)
+                        (let ((handle (cons file nil)))
+                          (setq *pending-source-file-handles*
+                                (cons handle (and (boundp '*pending-source-file-handles*)
+                                                  *pending-source-file-handles*)))
+                          handle))))))
         (t (cons nil nil))))
 
 (defun unwrap-source-file (file)

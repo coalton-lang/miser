@@ -361,14 +361,28 @@ word INDEX, such as 1, an image header's ABI fingerprint, replaced by WORD."
           :do (funcall yield))
     (check (null (funcall miser-internal/kernel/system:*other-threads-hook*)))
     (check (null (%primitive 'run-world "build/test.mir" #() nil nil)))))
+(defun %no-sources-toplevel ()
+  "Verify source locations are stripped while docstrings and lambda lists remain."
+  (sys:exit :code (cond ((and (null (miser-ext:definition-source 'car))
+                              (stringp (documentation 'car 'function))
+                              (nth-value 1 (miser-ext:function-lambda-list 'car)))
+                         0)
+                        (t 1))))
+
 (deftest stripping-needs-exit
   ;; Stripping that leaves the program unable to go on needs EXIT true, and
-  ;; signals an error, having done nothing, without it. Stripping only debug
-  ;; info and MISER-EXE, which are put back, lets the program go on.
+  ;; signals an error, having done nothing, without it. Stripping only source
+  ;; locations, debug info, and MISER-EXE, which are put back, lets the program
+  ;; go on.
   (check (handler-case (progn (exe:save-the-world (%file "stripped") :level 2) nil)
            (error () t)))
   (check (null (probe-file (%file "stripped.mir"))))
   (check (fboundp 'compile))
+  (let ((world (exe:save-the-world (%file "no-sources") :keep-source-locations nil
+                                                        :toplevel '%no-sources-toplevel)))
+    (check (equal (miser-ext:definition-source 'car) "src/kernel/lists.lisp"))
+    (check (eql (%run-world world) 0))
+    (delete-file world))
   (let ((world (exe:save-the-world (%file "light") :level 2 :keep-compiler t
                                                    :keep-debugger t :keep-documentation t
                                                    :toplevel '%other-toplevel)))

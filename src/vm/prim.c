@@ -558,7 +558,9 @@ static int save_image(struct thread *th, unsigned prim, value *args, value *resu
         if (!is_fixnum(args[2])) {
             return prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
         }
-        flags = (unsigned)(fixnum_value(args[2]) & MISER_IMAGE_OMIT_COLD);
+        flags = (unsigned)(fixnum_value(args[2]) &
+                           (MISER_IMAGE_OMIT_COLD | MISER_IMAGE_OMIT_DOCSTRINGS |
+                            MISER_IMAGE_OMIT_SOURCES | MISER_IMAGE_OMIT_LAMBDA_LISTS));
         if (!is_fixnum(args[3]) || fixnum_value(args[3]) < 0 ||
             fixnum_value(args[3]) >= INT64_C(1) << 20) {
             return prim_type_error(th, args[3], MISER_CLASS_FIXNUM);

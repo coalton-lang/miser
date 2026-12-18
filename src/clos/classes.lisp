@@ -59,6 +59,8 @@
         (s-initfunction slot) (getf initargs ':initfunction)
         (s-documentation slot) (getf initargs ':documentation)
         (s-location slot) (getf initargs ':location))
+  (when (s-documentation slot)
+    (note-documented-metaobject slot))
   slot)
 
 (defun new-slot (class initargs directp)

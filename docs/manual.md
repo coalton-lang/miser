@@ -373,7 +373,7 @@ and `eval` record definition source locations:
   frame information.
 
 To remove already-recorded source locations when saving a world or executable,
-use [stripping](#stripping).
+use [stripping](#stripping) (`:level 1` or `:keep-source-locations nil`).
 
 ### Data representation
 
@@ -503,7 +503,7 @@ setting at save time.
   levels 2 and above. Instrumented code still runs, but `step` evaluates
   its form without stopping. Unhandled errors still print a backtrace.
 - `:keep-debugger t` retains the debugger without changing whether it's
-  enabled. Keep the compiler for evaluation and debug information for
+  enabled. Keep the compiler for evaluation and `:keep-source-locations t` for
   source locations.
 
 **Stack size.** The bare VM can override the saved setting:
@@ -531,13 +531,16 @@ Stripping reduces the size of a world or executable. Levels are cumulative.
 | Level | Additional removals |
 |---|---|
 | 0 (default) | Unreachable objects only |
-| 1 | Docstrings |
+| 1 | Docstrings and source locations |
 | 2 | Compiler, interactive debugger, debug information, and `MISER-EXE` |
 | 3 | Internal and empty packages, unreferenced symbols, unused classes, conditions, generic functions, methods, and pretty-printer entries |
 | 4 (experimental) | Currently the same as level 3 |
 
 `save-executable` always exits. `save-the-world` requires `:exit t` when
-stripping anything other than debug information and `MISER-EXE`.
+stripping anything other than source locations, debug information, and `MISER-EXE`.
+Stripping docstrings, source locations, or debug information rebuilds the saved
+cold section from reachable templates without the omitted fields, and removing
+all three omits the cold section altogether.
 
 **Feature overrides.** Pass `t` to keep a feature or `nil` to remove it,
 regardless of level.
@@ -545,6 +548,7 @@ regardless of level.
 | Option | Feature |
 |---|---|
 | `:keep-documentation` | Docstrings |
+| `:keep-source-locations` | Definition source locations |
 | `:keep-compiler` | Source loading, `eval`, `compile`, and `compile-file` |
 | `:keep-debugger` | Interactive debugger and `MISER-DEBUG` facilities |
 | `:keep-debug-info` | Debug information, including the VM's symbol table on Linux |
@@ -702,8 +706,8 @@ Reduced FORMAT or use iteration in `format` without a pretty printer.
 `:ansi-cl` in `*features*`, and a `:miser-no-` entry for each omission, for
 example `:miser-no-clos`. Use `#-miser-no-clos` to guard a class definition.
 Standard symbol names are still readable; this does not imply that their
-definitions are installed. Stripping can additionally record
-`:miser-no-documentation`, `:miser-no-debug-info`, `:miser-no-exe`,
+definitions are installed. Stripping can additionally record `:miser-no-documentation`,
+`:miser-no-source-locations`, `:miser-no-debug-info`, `:miser-no-exe`,
 `:miser-no-compiler` and `:miser-no-debugger`. A removed facility may have
 an error-signaling stub, so `fboundp` is not a stripping test.
 

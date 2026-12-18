@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/clos/metaobjects
   (:use #:cl #:miser-internal/clos/storage)
-  (:import-from #:miser-ext #:make-weak-pointer #:weak-pointer-value)
+  (:import-from #:miser-ext #:make-weak-pointer #:weak-pointer-value #:with-locked-hash-table)
+  (:import-from #:miser-internal/kernel/primitives #:%object-ref)
   (:import-from #:miser-internal/kernel/symbols #:*cold-string-decoder*)
   (:import-from #:miser-internal/conditions/types #:conditionp #:condition-class-of
                 #:condition-class-clos-class #:condition-class-name)
@@ -20,7 +21,9 @@
    #:g-declarations #:g-profile #:g-cache #:g-inline-methods
    #:m-code #:m-function #:direct-entry #:call-method-function #:set-method-function
    #:m-specializers #:m-qualifiers #:m-gf #:m-lambda-list #:m-slot
-   #:e-object #:mc-name #:mc-options #:meta-documentation)
+   #:e-object #:mc-name #:mc-options #:has-meta-documentation-p
+   #:raw-meta-documentation #:meta-documentation
+   #:note-documented-metaobject #:map-documented-metaobjects #:clear-documented-metaobjects)
   (:documentation "The fixed prefix of the kernel metaobjects."))
 
 (in-package #:miser-internal/clos/metaobjects)
@@ -225,18 +228,56 @@ compiled defines at compile time."
         ((instance-of-p object 'mop:slot-definition) 's-documentation)
         (t nil)))
 
+(defun has-meta-documentation-p (object)
+  "True if OBJECT currently has a CLOS metaobject documentation slot."
+  (and (%doc-field object) t))
+
+(defun raw-meta-documentation (object)
+  "Return the raw documentation slot of OBJECT (a string, cold-section offset, or NIL)."
+  (let ((field (%doc-field object)))
+    (and field (funcall field object))))
+
 (defun meta-documentation (object)
   "Read the documentation string of a class, method, generic function, combination or slot.
 Miser's own may keep it as the offset of a string record in the image's cold section."
-  (let* ((field (%doc-field object))
-         (documentation (and field (funcall field object))))
+  (let ((documentation (raw-meta-documentation object)))
     (cond ((integerp documentation)
            (and *cold-string-decoder* (funcall *cold-string-decoder* documentation)))
           (t documentation))))
 
+(defvar *documented-metaobjects* (make-hash-table :test 'eq :weakness ':key :synchronized t)
+  "Weak table of CLOS metaobjects that have received documentation, so detached
+methods, slots, or classes are still found when clearing or materializing docs.")
+
+(defun note-documented-metaobject (object)
+  "Record OBJECT weakly in the global *DOCUMENTED-METAOBJECTS* table."
+  (let ((table (%object-ref '*documented-metaobjects* ':symbol ':value)))
+    (when table
+      (with-locked-hash-table (table)
+        (setf (gethash object table) t))))
+  object)
+
+(defun map-documented-metaobjects (function)
+  "Call FUNCTION on each live metaobject recorded in the global *DOCUMENTED-METAOBJECTS*."
+  (let ((table (%object-ref '*documented-metaobjects* ':symbol ':value)))
+    (when table
+      (with-locked-hash-table (table)
+        (maphash (lambda (object present)
+                   (declare (ignore present))
+                   (funcall function object))
+                 table)))))
+
+(defun clear-documented-metaobjects ()
+  "Clear the global weak table of documented CLOS metaobjects."
+  (let ((table (%object-ref '*documented-metaobjects* ':symbol ':value)))
+    (when table
+      (clrhash table))))
+
 (defun (setf meta-documentation) (value object)
   (let ((field (%doc-field object)))
     (unless field (error "No documentation slot for ~S." object))
+    (when value
+      (note-documented-metaobject object))
     (funcall (fdefinition (list 'setf field)) value object)))
 
 (defun allocate-raw (class)

@@ -5,10 +5,13 @@
   (:import-from #:miser-internal/streams/streams #:flush-standard-streams)
   (:import-from #:miser-internal/kernel/system
                 #:*other-threads-hook* #:*system-init-functions* #:*system-save-functions*)
+  (:import-from #:miser-internal/kernel/hash-tables
+                #:call-deferring-finalizers #:run-pending-finalizers)
   (:import-from #:miser-internal/kernel/repl #:%interact)
   (:import-from #:miser-internal/ext/executables #:write-program)
   (:import-from #:miser-internal/ext/stripping
                 #:plan-stripping #:plan-keeps-p #:stripping-destroys-p #:check-plan #:strip)
+  (:import-from #:miser-ext #:gc)
   (:import-from #:miser-exe
                 #:save-the-world #:world-pathname #:world-save-error #:save-executable #:run-world
                 #:world-run-error #:*save-hooks*)
@@ -101,22 +104,38 @@ SAVE-THE-WORLD does, stripped as PLAN says."
     (check-plan plan)
     (%call-hooks save-hooks)
     (%call-hooks *system-save-functions*)
-    (let ((writer (strip plan toplevel)))
-      (finish-output *standard-output*)
-      (finish-output *error-output*)
-      (flush-standard-streams)
-      (let ((problem (cond (runtime (%write-program name toplevel control-stack-size
-                                                    writer runtime
-                                                    (not (plan-keeps-p plan ':debug-info))))
-                           (t (funcall writer name toplevel control-stack-size)))))
-        (when (or problem (not exit))
-          (%call-hooks *system-init-functions*)
-          (when run-hooks
-            (setq init-hooks *init-hooks*)
-            (%call-hooks init-hooks)))
-        (when problem
-          (error 'world-save-error :format-control "The world ~A cannot be saved: ~A"
-                                   :format-arguments (list name problem)))))
+    ;; Run pending user finalizers before stripping, then verify no hook or
+    ;; finalizer spawned another thread before deferring further finalizers.
+    (gc :full t)
+    (let ((others (and *other-threads-hook* (funcall *other-threads-hook*))))
+      (when others
+        (%call-hooks *system-init-functions*)
+        (when run-hooks
+          (setq init-hooks *init-hooks*)
+          (%call-hooks init-hooks))
+        (error 'world-save-error
+               :format-control "The world ~A cannot be saved while other threads run: ~S"
+               :format-arguments (list name others))))
+    (let ((problem
+            (call-deferring-finalizers
+             (lambda ()
+               (let ((writer (strip plan toplevel)))
+                 (finish-output *standard-output*)
+                 (finish-output *error-output*)
+                 (flush-standard-streams)
+                 (cond (runtime (%write-program name toplevel control-stack-size
+                                                writer runtime
+                                                (not (plan-keeps-p plan ':debug-info))))
+                       (t (funcall writer name toplevel control-stack-size))))))))
+      (when (or problem (not exit))
+        (run-pending-finalizers)
+        (%call-hooks *system-init-functions*)
+        (when run-hooks
+          (setq init-hooks *init-hooks*)
+          (%call-hooks init-hooks)))
+      (when problem
+        (error 'world-save-error :format-control "The world ~A cannot be saved: ~A"
+                                 :format-arguments (list name problem))))
     (let ((truename (truename pathname)))
       (when verbose
         (format t "~&; saved world ~A (~:D bytes) in ~,2F sec; "
@@ -146,9 +165,9 @@ gets a control stack of CONTROL-STACK-SIZE megabytes, or of 224 megabytes if
 that is NIL. Finalizers registered with :DONT-SAVE are not saved.
 
 LEVEL, from 0 to 4, strips the world of what a program may not need first:
-level 1 removes docstrings; level 2 also the compiler, except for loading
-tapes, the interactive debugger and MISER-DEBUG facilities, debug info, and
-MISER-EXE. An unhandled error still reports a backtrace and exits.
+level 1 removes docstrings and source locations; level 2 also the compiler,
+except for loading tapes, the interactive debugger and MISER-DEBUG facilities,
+debug info, and MISER-EXE. An unhandled error still reports a backtrace and exits.
 Levels 3 and 4 also remove Miser's
 implementation packages, symbols that nothing refers to, packages left with no
 symbols of their own, the classes, condition types, and generic functions that
@@ -156,10 +175,11 @@ nothing refers to but each other, and the methods and pretty-printer entries
 for classes and EQL specializers that nothing else refers to.
 Each feature that DEFINE-EXECUTABLE-FEATURE defines has an option, :KEEP-
 followed by its name, which keeps the feature if true and removes it if false,
-whatever the level: :KEEP-DOCUMENTATION, :KEEP-COMPILER, :KEEP-DEBUGGER,
-:KEEP-DEBUG-INFO, and :KEEP-EXE. The world leaves out
-the cold section, which holds the debug info and docstrings of compiled
-functions, if it loses both. At level 3, KEEP-PACKAGES, KEEP-SYMBOLS,
+whatever the level: :KEEP-DOCUMENTATION, :KEEP-SOURCE-LOCATIONS, :KEEP-COMPILER,
+:KEEP-DEBUGGER, :KEEP-DEBUG-INFO, and :KEEP-EXE. Stripping docstrings, source
+locations, or debug info rebuilds the cold section without the omitted fields
+from reachable templates, and removing all three omits the cold section
+altogether. At level 3, KEEP-PACKAGES, KEEP-SYMBOLS,
 KEEP-FUNCTIONS, and KEEP-CLASSES, lists of names or T for all of a kind, keep
 packages, and symbols that nothing refers to, and KEEP-ALL-METHODS, if true,
 every generic function, method, class, and condition type. DROP-PACKAGES, a
@@ -169,8 +189,9 @@ and COMMON-LISP-USER, and the definitions of their symbols, as libraries that
 the program needs only to be built; it needs level 3 or 4. REPORT names a file
 to write a summary of what was removed to, with the dropped definitions that
 the program still refers to and the number of symbols that each package keeps.
-Stripping that removes more than debug info and MISER-EXE leaves the program
-unable to go on, so it needs EXIT true, and signals an error otherwise.
+Stripping that removes more than source locations, debug info, and MISER-EXE
+leaves the program unable to go on, so it needs EXIT true, and signals an error
+otherwise.
 
 If RUN-HOOKS is true, call *SAVE-HOOKS* before stripping and saving, and,
 unless EXIT is true, *INIT-HOOKS* after, to redo what they undid; Miser's own

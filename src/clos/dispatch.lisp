@@ -10,6 +10,7 @@
                     (#:comb #:miser-internal/clos/combination) (#:prim #:miser-internal/kernel/primitives))
   (:export #:weaken-class-links #:restore-class-links #:weaken-methods #:restore-methods
            #:generics-needing-compiler
+           #:clear-metaobject-documentation #:call-with-materialized-metaobject-documentation
            #:method-keys #:initialize-method #:install-method-entry #:standard-construction-p
            #:standard-ensure-generic #:initialize-generic #:standard-add #:standard-remove #:standard-find-method
            #:applicable #:applicable-classes #:effective-method-function #:discriminator #:warm-dispatch
@@ -111,6 +112,71 @@ the dispatch cache has not met calls one."
                     (unless (comb:lowers-without-compiler-p (g-combination gf))
                       (push gf generics))))
     generics))
+
+(defun %map-documented-metaobjects (function)
+  "Call FUNCTION once on every live class, slot definition, generic function,
+method (including inline and detached methods), and method combination."
+  (let ((seen (make-hash-table :test 'eq)))
+    (labels ((visit (object)
+               (when (and object (not (gethash object seen)))
+                 (setf (gethash object seen) t)
+                 (current-wrapper object)
+                 (when (has-meta-documentation-p object)
+                   (funcall function object))))
+             (visit-class (class)
+               (when (and class (not (gethash class seen)))
+                 (setf (gethash class seen) t)
+                 (current-wrapper class)
+                 (when (has-meta-documentation-p class)
+                   (funcall function class))
+                 (when (instance-of-p class 'class)
+                   (dolist (slot (c-direct-slots class))
+                     (visit slot))
+                   (let ((wrapper (c-wrapper class)))
+                     (when wrapper
+                       (dolist (slot (wrapper-slots wrapper))
+                         (visit slot))))
+                   (dolist (sub (c-subs class))
+                     (visit-class sub))))))
+      (maphash (lambda (name class)
+                 (declare (ignore name))
+                 (visit-class class))
+               *classes*)
+      (map-generics (lambda (gf)
+                      (visit gf)
+                      (when (instance-of-p gf 'generic-function)
+                        (dolist (method (g-methods gf))
+                          (visit method))
+                        (dolist (method (g-inline-methods gf))
+                          (visit method))
+                        (visit (g-combination gf)))))
+      (map-documented-metaobjects #'visit))))
+
+(defun clear-metaobject-documentation ()
+  "Clear docstrings recorded on all live CLOS metaobjects and method combinations."
+  (%map-documented-metaobjects (lambda (object)
+                                 (setf (meta-documentation object) nil)))
+  (clear-documented-metaobjects)
+  (comb:clear-combination-documentation))
+
+(defun call-with-materialized-metaobject-documentation (decode thunk restore)
+  "Call THUNK with cold-section docstring offsets on CLOS metaobjects and method
+combinations decoded by DECODE, restoring them afterward if RESTORE is true."
+  (let ((saved '()))
+    (unwind-protect
+         (progn
+           (%map-documented-metaobjects
+            (lambda (object)
+              (let ((doc (raw-meta-documentation object)))
+                (when (integerp doc)
+                  (when restore
+                    (push (cons object doc) saved))
+                  (setf (meta-documentation object) (funcall decode doc))))))
+           (comb:call-with-materialized-combination-documentation decode thunk restore))
+      (when restore
+        (dolist (pair saved)
+          (when (has-meta-documentation-p (car pair))
+            (setf (meta-documentation (car pair)) (cdr pair))))))))
 
 (defun %held-methods (gf)
   "Return ephemerons through which GF holds each of its methods only while GF and
