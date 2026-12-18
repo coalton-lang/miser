@@ -72,7 +72,10 @@
    #:%set-global-policy
    ;; The variable of the proclaimed optimize qualities, which COMPILE-FILE
    ;; and LOAD bind.
-   #:*policy*)
+   #:*policy*
+   ;; The source file and position of the form being compiled or loaded.
+   #:*source-file*
+   #:*source-position*)
   (:documentation
    "Names that the compiler, the kernel, and the bootstrap agree on.
 

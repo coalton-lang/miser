@@ -1,11 +1,13 @@
 (defpackage #:miser-internal/compiler/eval
   (:use #:cl)
+  (:import-from #:miser-internal/reader/reader #:*source-positions* #:*source-stream*)
   (:local-nicknames (#:ir #:miser-internal/compiler/ir)
                     (#:env #:miser-internal/compiler/env)
                     (#:convert #:miser-internal/compiler/convert)
                     (#:compile-file #:miser-internal/compiler/compile-file)
                     (#:assemble #:miser-internal/compiler/assemble)
-                    (#:load #:miser-internal/compiler/load))
+                    (#:load #:miser-internal/compiler/load)
+                    (#:prim #:miser-internal/kernel/primitives))
   (:documentation
    "EVAL and COMPILE.
 
@@ -58,7 +60,10 @@ with constant and variable arguments."
 
 (defun %eval (form environment)
   "Evaluate FORM in ENVIRONMENT, which binds only macros and symbol macros."
-  (let ((form (macroexpand form environment)))
+  (let* ((prim:*source-position*
+           (or (and *source-positions* (gethash form *source-positions*))
+               prim:*source-position*))
+         (form (macroexpand form environment)))
     (cond ((symbolp form) (symbol-value form))
           ((atom form) form)
           (t (case (first form)
@@ -151,7 +156,12 @@ unit, unless one is in progress, in which NAME counts as defined."
                 (unless macrop
                   (convert:note-function-definition name))
                 (cond ((functionp definition) definition)
-                      (definition (%function (compile-file:compile-template definition name)))
+                      (definition
+                       (let ((prim:*source-file* nil)
+                             (prim:*source-position* nil)
+                             (*source-positions* nil)
+                             (*source-stream* nil))
+                         (%function (compile-file:compile-template definition name))))
                       (macrop (macro-function name))
                       (t (fdefinition name))))))))
     (cond ((null name) nil)

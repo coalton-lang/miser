@@ -34,6 +34,12 @@ standard ones."))
 signals an error if the definition violates a package lock, or NIL. The
 package system sets it.")
 
+(defvar *source-file* nil
+  "The name of the source file being compiled or loaded, or NIL.")
+
+(defvar *source-position* nil
+  "The file position of the form being compiled or loaded, or NIL.")
+
 (defun check-package-lock (operation name)
   "Call *PACKAGE-LOCK-HOOK*, if it is set, with OPERATION and NAME."
   ;; Definitions run at cold init before the DEFVAR above.
