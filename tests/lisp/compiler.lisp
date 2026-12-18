@@ -925,12 +925,20 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
                                                                     parameters))
                                          (list ,@parameters)))
                          (%numbers 255))
-                  (append (%numbers 255) (make-list 45 :initial-element 7))))
-    ;; A function keeps its parameters in its registers, which limits them.
-    (check (%signals program-error
-             (compile nil `(lambda ,(mapcar (lambda (i) (make-symbol (format nil "P~D" i)))
-                                            (%numbers lambda-parameters-limit))
-                             nil))))))
+                  (append (%numbers 255) (make-list 45 :initial-element 7))))))
+
+(deftest lambda-parameter-limit
+  (let* ((count (1- lambda-parameters-limit))
+         (parameters (loop :repeat count :collect (gensym))))
+    (check (%signals program-error (compile nil `(lambda (,@parameters extra) nil))))
+    (check (= (apply (compile nil `(lambda (,@parameters &aux (extra 42))
+                                     (declare (ignore ,@parameters))
+                                     extra))
+                     (make-list count))
+              42))
+    (dolist (section '(&optional &key))
+      (check (%signals program-error
+               (compile nil `(lambda (,@(rest parameters) ,section (x nil supplied-p)) nil)))))))
 
 (defstruct (%vertex (:constructor %make-vertex (x y))) x (y 0 :read-only t))
 

@@ -1295,12 +1295,16 @@ MULTIPLE-VALUE-BIND makes and which accepts and ignores extra values, else NIL."
   "Miser's LAMBDA-PARAMETERS-LIMIT, in the cross-compiler too.")
 
 (defun %check-parameter-count (lambda-list)
-  "Signal a PROGRAM-ERROR if LAMBDA-LIST has LAMBDA-PARAMETERS-LIMIT parameters
-or more."
+  "Count parameter names, including supplied-p variables but not &AUX bindings.
+Signal a PROGRAM-ERROR if there are LAMBDA-PARAMETERS-LIMIT or more."
   (let ((count 0))
     (dolist (item lambda-list)
+      (when (eq item '&aux)
+        (return))
       (unless (member item lambda-list-keywords)
-        (setq count (+ count 1))))
+        (incf count)
+        (when (and (consp item) (third item))
+          (incf count))))
     (when (>= count +lambda-parameters-limit+)
       (error 'simple-program-error
              :format-control "A lambda list has ~D parameters, but fewer than ~D are allowed."
