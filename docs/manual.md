@@ -109,6 +109,28 @@ The default provider searches `miser-ext:*module-directories*`, starting
 with `modules` next to the executable if present. In each directory it
 tries `name.tape` before `name.lisp`, using the lowercase module name.
 
+**Quicklisp.** The [client from Git](https://github.com/quicklisp/quicklisp-client)
+supports Miser, but the published installer and the client it downloads
+don't yet. With a Miser release, clone the client into a new directory
+and load it:
+
+```
+git clone -c core.autocrlf=false https://github.com/quicklisp/quicklisp-client.git quicklisp
+miser -i -l quicklisp/setup.lisp
+```
+
+The Git option keeps a stray carriage return out of Quicklisp's HTTP
+`User-Agent` header on Windows. The first load downloads the distribution
+indexes into the checkout. At the REPL, try `(ql:quickload "cl-ppcre")`.
+
+For later REPL sessions, repeat the `miser` command or set `MISER_PRELOAD`
+to the absolute path of `quicklisp/setup.lisp`. Miser doesn't automatically
+read the `.miserrc` that `ql:add-to-init-file` writes.
+
+With a source build, run `sbcl --script tools/libraries.lisp asdf` once.
+Each time you start `build/miser`, pass `-l build/libraries/miser-asdf/asdf.lisp`
+before `-l quicklisp/setup.lisp`.
+
 ### Compiling files
 
 `compile-file` writes a **tape** (`.tape`) containing the compiled code.
