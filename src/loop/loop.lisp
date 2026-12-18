@@ -221,18 +221,25 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
          (step (cond ((%accept "BY") (%take))
                      (t '(function cdr))))
          (next (gensym "LIST"))
-         (value (gensym "ELEMENT")))
-    (values
-     (list (list cursor source) (list function step))
-     '() '()
-     (list
-      (%plan (list (%check `(,(if on-p 'atom 'endp) ,cursor))
-                   (list value (if on-p cursor `(car ,cursor))))
-             (%pattern-pairs pattern type value))
-      (%plan (list (list next `(funcall ,function ,cursor))
-                   (%check `(,(if on-p 'atom 'endp) ,next))
-                   (list value (if on-p next `(car ,next))))
-             (cons (list cursor next) (%pattern-pairs pattern type value)))))))
+         (value (gensym "ELEMENT"))
+         (pairs (%pattern-pairs pattern type value))
+         ;; The terminating atom is itself a tail. A simple ON variable
+         ;; takes it with the rest of the parallel step, before the test.
+         (simple-on-p (and on-p pattern (symbolp pattern)))
+         (checks (when simple-on-p
+                   (list `(when (atom ,cursor) (go ,*finish*))))))
+    (flet ((bindings (tail)
+             (cond (simple-on-p (list (list value tail)))
+                   (on-p (list (%check `(atom ,tail)) (list value tail)))
+                   (t (list (%check `(endp ,tail)) (list value `(car ,tail)))))))
+      (values
+       (list (list cursor source) (list function step))
+       '() '()
+       (list
+        (%plan (bindings cursor) pairs checks)
+        (%plan (cons (list next `(funcall ,function ,cursor)) (bindings next))
+               (cons (list cursor next) pairs)
+               checks))))))
 
 (defun %across (pattern type)
   (let ((source (%take))
