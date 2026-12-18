@@ -36,10 +36,10 @@ index 1a96d8b..a5026d6 100644
  
 diff --git a/apiv1/impl-miser.lisp b/apiv1/impl-miser.lisp
 new file mode 100644
-index 0000000..7ff00c8
+index 0000000..4e19acd
 --- /dev/null
 +++ b/apiv1/impl-miser.lisp
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,172 @@
 +;;;; -*- indent-tabs-mode: nil -*-
 +
 +#|
@@ -176,6 +176,7 @@ index 0000000..7ff00c8
 +(deftype semaphore ()
 +  'miser-thread:semaphore)
 +
++;; Miser limits semaphore counts to MOST-POSITIVE-FIXNUM.
 +(defun make-semaphore (&key name (count 0))
 +  (miser-thread:make-semaphore :name name :count count))
 +
@@ -251,10 +252,10 @@ index e9a8d16..0e6f1bc 100644
    (with-lock-held ((%semaphore-lock semaphore))
      (if (plusp (%semaphore-counter semaphore))
 diff --git a/apiv2/atomics.lisp b/apiv2/atomics.lisp
-index 0328b17..97f554e 100644
+index 0328b17..668009a 100644
 --- a/apiv2/atomics.lisp
 +++ b/apiv2/atomics.lisp
-@@ -22,10 +22,24 @@
+@@ -22,12 +22,43 @@
               (eql ,tmp (mp:compare-and-swap ,place ,tmp ,new))))
    #+genera `(sys:store-conditional (scl:locf ,place) ,old ,new)
    #+lispworks `(system:compare-and-swap ,place ,old ,new)
@@ -265,6 +266,8 @@ index 0328b17..97f554e 100644
 +                      (eq ,tmp-old
 +                          (miser-thread:compare-and-swap ,place ,tmp-old ,tmp-new)))
 +                     (t
++                      ;; Miser's CAS compares by EQ. For equal but distinct
++                      ;; bignums, retry with the exact object read from PLACE.
 +                      (loop
 +                        (let ((,cur ,place))
 +                          (unless (= ,cur ,tmp-old)
@@ -279,46 +282,47 @@ index 0328b17..97f554e 100644
 +  #-(or allegro ccl clasp cmu ecl genera lispworks miser sbcl)
    (signal-not-implemented 'atomic-cas))
  
++#+miser
++(defmacro %atomic-add (place delta)
++  ;; Miser's native atomic arithmetic wraps at fixnum width. Retry the
++  ;; unsigned 64-bit update if another thread changes PLACE before the swap.
++  (with-gensyms (amount old sum new)
++    `(let ((,amount ,delta))
++       (loop
++         (let* ((,old ,place)
++                (,sum (+ ,old ,amount))
++                (,new (if (and (typep ,sum 'fixnum) (>= ,sum 0))
++                          ,sum
++                          (logand ,sum #xFFFFFFFFFFFFFFFF))))
++           (when (eq (miser-thread:compare-and-swap ,place ,old ,new) ,old)
++             (return ,new)))))))
++
  (defmacro atomic-decf (place &optional (delta 1))
-@@ -37,8 +51,17 @@
+   (declare (ignorable place delta))
+   #+allegro `(excl:decf-atomic ,place ,delta)
+@@ -37,8 +68,9 @@
    #+ecl `(- (mp:atomic-decf ,place ,delta) ,delta)
    #+genera `(process:atomic-decf ,place ,delta)
    #+lispworks `(system:atomic-decf ,place ,delta)
-+  #+miser (with-gensyms (tmp-delta old diff new)
-+            `(let ((,tmp-delta ,delta))
-+               (loop
-+                 (let* ((,old ,place)
-+                        (,diff (- ,old ,tmp-delta))
-+                        (,new (cond ((and (typep ,diff 'fixnum) (>= ,diff 0)) ,diff)
-+                                    (t (logand ,diff #xFFFFFFFFFFFFFFFF)))))
-+                   (when (eq (miser-thread:compare-and-swap ,place ,old ,new) ,old)
-+                     (return ,new))))))
++  #+miser `(%atomic-add ,place (- ,delta))
    #+sbcl `(- (sb-ext:atomic-decf ,place ,delta) ,delta)
 -  #-(or allegro ccl clasp cmu ecl genera lispworks sbcl)
 +  #-(or allegro ccl clasp cmu ecl genera lispworks miser sbcl)
    (signal-not-implemented 'atomic-decf))
  
  (defmacro atomic-incf (place &optional (delta 1))
-@@ -50,8 +73,17 @@
+@@ -50,8 +82,9 @@
    #+ecl `(+ (mp:atomic-incf ,place ,delta) ,delta)
    #+genera `(process:atomic-incf ,place ,delta)
    #+lispworks `(system:atomic-incf ,place ,delta)
-+  #+miser (with-gensyms (tmp-delta old sum new)
-+            `(let ((,tmp-delta ,delta))
-+               (loop
-+                 (let* ((,old ,place)
-+                        (,sum (+ ,old ,tmp-delta))
-+                        (,new (cond ((and (typep ,sum 'fixnum) (>= ,sum 0)) ,sum)
-+                                    (t (logand ,sum #xFFFFFFFFFFFFFFFF)))))
-+                   (when (eq (miser-thread:compare-and-swap ,place ,old ,new) ,old)
-+                     (return ,new))))))
++  #+miser `(%atomic-add ,place ,delta)
    #+sbcl `(+ (sb-ext:atomic-incf ,place ,delta) ,delta)
 -  #-(or allegro ccl clasp cmu ecl genera lispworks sbcl)
 +  #-(or allegro ccl clasp cmu ecl genera lispworks miser sbcl)
    (signal-not-implemented 'atomic-incf))
  
  (deftype %atomic-integer-value ()
-@@ -65,7 +97,7 @@
+@@ -65,7 +98,7 @@
  increment, decrement and swap.
  The counter is a machine word: 32/64 bits depending on CPU."
  
@@ -327,7 +331,7 @@ index 0328b17..97f554e 100644
    (cell (make-array 1 :element-type t))
    #+(or amilisp clisp cmu sbcl)
    (cell 0 :type %atomic-integer-value)
-@@ -76,16 +108,16 @@ The counter is a machine word: 32/64 bits depending on CPU."
+@@ -76,16 +109,16 @@ The counter is a machine word: 32/64 bits depending on CPU."
    (print-unreadable-object (aint stream :type t :identity t)
      (format stream "~S" (atomic-integer-value aint))))
  
@@ -362,10 +366,10 @@ index 994f1fc..3f219bd 100644
               :initarg :length
 diff --git a/apiv2/impl-miser.lisp b/apiv2/impl-miser.lisp
 new file mode 100644
-index 0000000..30718a6
+index 0000000..6c36644
 --- /dev/null
 +++ b/apiv2/impl-miser.lisp
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,231 @@
 +;;;; -*- indent-tabs-mode: nil -*-
 +
 +(in-package :bordeaux-threads-2)
@@ -514,6 +518,7 @@ index 0000000..30718a6
 +(deftype semaphore ()
 +  'miser-thread:semaphore)
 +
++;; Miser limits semaphore counts to MOST-POSITIVE-FIXNUM.
 +(defun %make-semaphore (name count)
 +  (miser-thread:make-semaphore :name name :count count))
 +
@@ -531,25 +536,62 @@ index 0000000..30718a6
 +;;; Condition variables
 +;;;
 +
-+(deftype condition-variable ()
-+  'miser-thread:waitqueue)
++(defstruct (condition-variable
++            (:constructor %make-condition-variable (name))
++            (:predicate nil)
++            (:copier nil))
++  name
++  (lock (miser-thread:make-mutex) :read-only t)
++  (waiters nil))
 +
-+(defun %make-condition-variable (name)
-+  (miser-thread:make-waitqueue :name name))
++;; Miser's native condition-notify broadcasts. Give each waiter its own
++;; semaphore and keep it on the list until it consumes the notification.
++(defstruct (condition-waiter (:copier nil))
++  (semaphore (miser-thread:make-semaphore) :read-only t)
++  (notified-p nil))
++
++(defun %notify-waiters (waiters &key all)
++  (dolist (waiter waiters)
++    (unless (condition-waiter-notified-p waiter)
++      (setf (condition-waiter-notified-p waiter) t)
++      (miser-thread:signal-semaphore (condition-waiter-semaphore waiter))
++      (unless all (return)))))
 +
 +(defun %condition-wait (cv lock timeout)
++  (check-type cv condition-variable)
 +  (check-type lock miser-thread:mutex)
-+  (let ((success (miser-thread:condition-wait cv lock :timeout timeout)))
-+    (unless success
-+      (miser-thread:without-interrupts
-+        (miser-thread:grab-mutex lock :waitp t)))
-+    success))
++  (unless (miser-thread:holding-mutex-p lock)
++    (bt-error "The lock ~S is not held by the current thread." lock))
++  (let ((waiter (make-condition-waiter))
++        (notified nil))
++    (miser-thread:without-interrupts
++      (miser-thread:with-mutex ((condition-variable-lock cv))
++        (push waiter (condition-variable-waiters cv))
++        (miser-thread:release-mutex lock :if-not-owner ':error))
++      (unwind-protect
++           (setf notified
++                 (miser-thread:with-local-interrupts
++                   (%wait-on-semaphore (condition-waiter-semaphore waiter) timeout)))
++        (miser-thread:with-mutex ((condition-variable-lock cv))
++          (let ((waiters (condition-variable-waiters cv)))
++            ;; Pass a cancelled notification only to an older waiter, never
++            ;; to one that arrived after the notification.
++            (when (and (not notified) (condition-waiter-notified-p waiter))
++              (%notify-waiters (cdr (member waiter waiters))))
++            (setf (condition-variable-waiters cv) (delete waiter waiters :count 1))))
++        (miser-thread:grab-mutex lock)))))
 +
 +(defun %condition-notify (cv)
-+  (miser-thread:condition-notify cv))
++  (check-type cv condition-variable)
++  (miser-thread:without-interrupts
++    (miser-thread:with-mutex ((condition-variable-lock cv))
++      (%notify-waiters (condition-variable-waiters cv)))))
 +
 +(defun %condition-broadcast (cv)
-+  (miser-thread:condition-broadcast cv))
++  (check-type cv condition-variable)
++  (miser-thread:without-interrupts
++    (miser-thread:with-mutex ((condition-variable-lock cv))
++      (%notify-waiters (shiftf (condition-variable-waiters cv) nil) :all t))))
 +
 +
 +;;;

@@ -1,6 +1,26 @@
+diff --git a/README.md b/README.md
+index 2dcfba8..587d908 100644
+--- a/README.md
++++ b/README.md
+@@ -22,10 +22,11 @@ sockets access to the broadest of Common Lisp implementations as possible.
+ 12. [Symbolics Lisp Machine (Genera)](https://www.symbolics.biz/)
+ 13. [LispWorks](https://www.lispworks.com/products/lispworks.html)
+ 14. [Mezzano](https://github.com/froggey/Mezzano)
+-15. [MKCL](https://mkcl.common-lisp.dev/)
+-16. [MOCL](https://github.com/Wukix/mocl-example-lisp-contacts-ios)
+-17. [SBCL](https://www.sbcl.org/)
+-18. [Scieneer CL](https://www.liquisearch.com/scieneer_common_lisp)
++15. [Miser](https://github.com/coalton-lang/miser)
++16. [MKCL](https://mkcl.common-lisp.dev/)
++17. [MOCL](https://github.com/Wukix/mocl-example-lisp-contacts-ios)
++18. [SBCL](https://www.sbcl.org/)
++19. [Scieneer CL](https://www.liquisearch.com/scieneer_common_lisp)
+
+ If your favorite Common Lisp is missing from the above list, please contact
+ usocket-devel@common-lisp.net (or [GitHub]()) and submit a request.  Please include
 diff --git a/backend/miser.lisp b/backend/miser.lisp
 new file mode 100644
-index 0000000..783fe59
+index 0000000..d9238af
 --- /dev/null
 +++ b/backend/miser.lisp
 @@ -0,0 +1,340 @@
@@ -18,10 +38,9 @@ index 0000000..783fe59
 +(defun handle-condition (condition &optional (socket nil) (host-or-ip nil))
 +  "Map MISER-SOCKET conditions (including stream I/O socket errors) to
 +USOCKET conditions."
-+  (cond
-+    ((typep condition '(or socket-condition ns-condition))
-+     condition)
-+    ((typep condition 'miser-socket:socket-error)
++  (typecase condition
++    ((or socket-condition ns-condition) condition)
++    (miser-socket:socket-error
 +     (let ((host (or host-or-ip
 +                     (and (typep condition 'miser-socket:name-resolution-error)
 +                          (miser-socket:name-resolution-error-host condition)))))
@@ -77,16 +96,17 @@ index 0000000..783fe59
 +         ((:no-recovery)
 +          (error 'ns-no-recovery-error :socket socket :host-or-ip host))
 +         (otherwise
-+          (cond ((typep condition 'miser-socket:name-resolution-error)
-+                 (error 'ns-unknown-error
-+                        :socket socket
-+                        :host-or-ip host
-+                        :real-error condition))
-+                (t
-+                 (error 'unknown-error
-+                        :socket socket
-+                        :real-error condition
-+                        :errno (or (miser-socket:socket-error-code condition) 0))))))))))
++          (typecase condition
++            (miser-socket:name-resolution-error
++             (error 'ns-unknown-error
++                    :socket socket
++                    :host-or-ip host
++                    :real-error condition))
++            (t
++             (error 'unknown-error
++                    :socket socket
++                    :real-error condition
++                    :errno (or (miser-socket:socket-error-code condition) 0))))))))))
 +
 +(defun %miser-resolve-candidates (host)
 +  "Resolve a USOCKET host specification to an ordered list of candidate IP byte
@@ -469,21 +489,19 @@ index 6c76e68..8ca1fb0 100644
      () ; unknown
      #+sbcl
 diff --git a/usocket.asd b/usocket.asd
-index 47989d1..91336ad 100644
+index 47989d1..b24d4a3 100644
 --- a/usocket.asd
 +++ b/usocket.asd
-@@ -4,6 +4,10 @@
- 
- (in-package :asdf)
- 
-+#+(and miser (not usocket-iolib))
-+(eval-when (:compile-toplevel :load-toplevel :execute)
-+  (require "miser-socket"))
-+
- ;;; NOTE: the key "art" here is, no need to recompile any file when switching
- ;;; between a native backend and IOlib backend. -- Chun Tian (binghe)
- 
-@@ -81,6 +85,9 @@
+@@ -24,6 +24,8 @@
+                   :sb-bsd-sockets)
+                  (:feature (:and :dotcl (:not :usocket-iolib))
+                   :dotcl-bsd-sockets)
++                 (:feature (:and :miser (:not :usocket-iolib))
++                  "miser-socket")
+                  (:feature :usocket-iolib
+                   :iolib))
+     :components ((:file "package")
+@@ -81,6 +83,9 @@
                                 (:file "mezzano"
                                  :if-feature (:and :mezzano
                                                    (:not :usocket-iolib)))
