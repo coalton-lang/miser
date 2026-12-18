@@ -123,13 +123,14 @@ The Git option keeps a stray carriage return out of Quicklisp's HTTP
 `User-Agent` header on Windows. The first load downloads the distribution
 indexes into the checkout. At the REPL, try `(ql:quickload "cl-ppcre")`.
 
-For later REPL sessions, repeat the `miser` command or set `MISER_PRELOAD`
-to the absolute path of `quicklisp/setup.lisp`. Miser doesn't automatically
-read the `.miserrc` that `ql:add-to-init-file` writes.
+For later REPL sessions, repeat the `miser` command above.
 
-With a source build, run `sbcl --script tools/libraries.lisp asdf` once.
-Each time you start `build/miser`, pass `-l build/libraries/miser-asdf/asdf.lisp`
-before `-l quicklisp/setup.lisp`.
+> [!IMPORTANT]
+> Miser does **not** automatically read the `.miserrc` file that
+> `(ql:add-to-init-file)` writes. To load Quicklisp whenever you start
+> the REPL, set `MISER_PRELOAD` to the absolute path of `quicklisp/setup.lisp`.
+> If you already ran `(ql:add-to-init-file)`, you can point `MISER_PRELOAD`
+> at `.miserrc` instead.
 
 ### Compiling files
 
