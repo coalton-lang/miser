@@ -212,6 +212,9 @@ the image to the trailer.")
 
     ;; Images.
     (image-omit-cold 1 "WRITE-IMAGE flag: write an empty cold section.")
+    (image-omit-docstrings 2 "WRITE-IMAGE flag: omit docstrings from template debug info and rebuild the cold section.")
+    (image-omit-sources 4 "WRITE-IMAGE flag: omit source locations from template debug info and rebuild the cold section.")
+    (image-omit-lambda-lists 8 "WRITE-IMAGE flag: omit lambda lists from template debug info and rebuild the cold section.")
 
     ;; Foreign types. The integer types are in the order of the widetags
     ;; of the vectors that hold them.

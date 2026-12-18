@@ -2521,6 +2521,229 @@ static int image_checks(void)
     return 0;
 }
 
+static int bytes_contain(const char *haystack, size_t n, const char *needle)
+{
+    size_t len = strlen(needle), i;
+
+    if (len == 0 || len > n) {
+        return 0;
+    }
+    for (i = 0; i <= n - len; i++) {
+        if (memcmp(haystack + i, needle, len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static value make_u8(const unsigned char *data, size_t len)
+{
+    value v = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, len));
+
+    memcpy(obj(v) + 1, data, len);
+    return v;
+}
+
+static value make_noop_template(value debug_info)
+{
+    struct assembler a;
+    value fn;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_FIXNUM, 0);
+    I(RETURN);
+    fn = asm_end(&a, 1);
+    obj(fn)[MISER_TEMPLATE_DEBUG_INFO] = debug_info;
+    return fn;
+}
+
+/* Build a version-1 debug-info u8-vector from pre-encoded datum slices. */
+static value make_debug_record(const unsigned char *d0, size_t n0,
+                               const unsigned char *d1, size_t n1,
+                               const unsigned char *d2, size_t n2,
+                               const unsigned char *d3, size_t n3,
+                               const unsigned char *d4, size_t n4)
+{
+    unsigned char buf[512];
+    size_t body = 1 + n0 + n1 + n2 + n3 + n4;
+    size_t pos = 0;
+    size_t rem = body;
+
+    do {
+        unsigned char b = (unsigned char)(rem & 0x7F);
+
+        rem >>= 7;
+        if (rem) {
+            b |= 0x80;
+        }
+        buf[pos++] = b;
+    } while (rem);
+    buf[pos++] = 1;
+    memcpy(buf + pos, d0, n0); pos += n0;
+    memcpy(buf + pos, d1, n1); pos += n1;
+    memcpy(buf + pos, d2, n2); pos += n2;
+    memcpy(buf + pos, d3, n3); pos += n3;
+    memcpy(buf + pos, d4, n4); pos += n4;
+    return make_u8(buf, pos);
+}
+
+/* Selective cold-section rebuilding and scrubbing: heap u8-vectors and
+ * loaded cold-section fixnums, 0-arg and unavailable lambda lists,
+ * bignum/cons datums, and empty-record elision. */
+static int cold_rebuild_checks(void)
+{
+    static const unsigned char nil_d[] = {0};
+    static const unsigned char name0[] = {3, 2, 'F', '0'};
+    static const unsigned char name1[] = {3, 2, 'F', '1'};
+    static const unsigned char name2[] = {3, 2, 'F', '2'};
+    static const unsigned char name3[] = {3, 2, 'F', '3'};
+    static const unsigned char file0[] = {5, 14, 's','e','c','r','e','t','/','f','0','.','l','i','s','p'};
+    static const unsigned char file1[] = {5, 14, 's','e','c','r','e','t','/','f','1','.','l','i','s','p'};
+    static const unsigned char file2[] = {5, 14, 's','e','c','r','e','t','/','f','2','.','l','i','s','p'};
+    static const unsigned char file3[] = {5, 14, 's','e','c','r','e','t','/','f','3','.','l','i','s','p'};
+    static const unsigned char pos0[] = {4, 42};
+    static const unsigned char pos1[] = {4, 7};
+    static const unsigned char pos2[] = {4, 1};
+    static const unsigned char pos3[] = {4, 2};
+    /* Lambda list: ((X . <128-bit bignum>) . NIL), exercising cons + >64-bit signed varint. */
+    static const unsigned char ll0[] = {
+        1, 1, 3, 1, 'X',
+        4, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+           0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
+        0
+    };
+    static const unsigned char unavail[] = {
+        2, 7, 'K','E','Y','W','O','R','D', 11, 'U','N','A','V','A','I','L','A','B','L','E'
+    };
+    static const unsigned char doc0[] = {5, 13, 's','e','c','r','e','t',' ','d','o','c',' ','f','0'};
+    static const unsigned char doc3[] = {5, 13, 's','e','c','r','e','t',' ','d','o','c',' ','f','3'};
+    value vec, *r, main;
+    char *raw;
+    size_t n = 0;
+
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    vec = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4));
+    r = obj(vec);
+    r[1] = make_noop_template(make_debug_record(name0, sizeof name0, file0, sizeof file0,
+                                                pos0, sizeof pos0, ll0, sizeof ll0,
+                                                doc0, sizeof doc0));
+    r[2] = make_noop_template(make_debug_record(name1, sizeof name1, file1, sizeof file1,
+                                                pos1, sizeof pos1, nil_d, sizeof nil_d,
+                                                nil_d, sizeof nil_d));
+    r[3] = make_noop_template(make_debug_record(name2, sizeof name2, file2, sizeof file2,
+                                                pos2, sizeof pos2, unavail, sizeof unavail,
+                                                nil_d, sizeof nil_d));
+    r[4] = make_noop_template(make_debug_record(name3, sizeof name3, file3, sizeof file3,
+                                                pos3, sizeof pos3, unavail, sizeof unavail,
+                                                doc3, sizeof doc3));
+    vm.roots[MISER_ROOT_LISP_ROOTS] = vec;
+    main = make_noop_template(vm.nil);
+
+    /* Level-1 style rebuild from heap u8-vectors: strip docstrings and sources. */
+    CHECK(primitive(MISER_PRIM_WRITE_IMAGE, text(IMAGE_FILE), main,
+                    FIX(MISER_IMAGE_OMIT_DOCSTRINGS | MISER_IMAGE_OMIT_SOURCES), FIX(0)) == FIX(0));
+    raw = slurp(IMAGE_FILE, &n);
+    CHECK(raw && !bytes_contain(raw, n, "secret/f0.lisp") && !bytes_contain(raw, n, "secret/f1.lisp") &&
+          !bytes_contain(raw, n, "secret/f2.lisp") && !bytes_contain(raw, n, "secret/f3.lisp") &&
+          !bytes_contain(raw, n, "secret doc f0") && !bytes_contain(raw, n, "secret doc f3"));
+    free(raw);
+
+    /* Save a level-0 baseline with all 4 records in the cold section. */
+    CHECK(primitive(MISER_PRIM_WRITE_IMAGE, text(RESAVED_FILE), main, FIX(0), FIX(0)) == FIX(0));
+    end();
+
+    /* Load the Level-1 image: T0 and T1 keep lambda-list records; T2 and T3 become NIL. */
+    vm_init();
+    vm.heap.stress = 0;
+    CHECK(load(IMAGE_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+    th = &the_thread;
+    kept_list = root();
+    r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+    CHECK(is_fixnum(obj(r[1])[MISER_TEMPLATE_DEBUG_INFO]));
+    CHECK(is_fixnum(obj(r[2])[MISER_TEMPLATE_DEBUG_INFO]));
+    CHECK(obj(r[3])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    CHECK(obj(r[4])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    CHECK(vm.image.cold_bytes > 0);
+
+    /* Re-save from loaded cold-section fixnums omitting lambda lists -> 0-byte cold section. */
+    CHECK(primitive(MISER_PRIM_WRITE_IMAGE, text(MOVED_FILE),
+                    vm.roots[MISER_ROOT_INITIAL_FUNCTION],
+                    FIX(MISER_IMAGE_OMIT_LAMBDA_LISTS), FIX(0)) == FIX(0));
+    end();
+    vm_init();
+    vm.heap.stress = 0;
+    CHECK(load(MOVED_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+    th = &the_thread;
+    kept_list = root();
+    r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+    CHECK(vm.image.cold_bytes == 0);
+    CHECK(obj(r[1])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    CHECK(obj(r[2])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    end();
+
+    /* Load the Level-0 image (fixnum offsets into vm.image.cold) and test selective flags. */
+    vm_init();
+    vm.heap.stress = 0;
+    CHECK(load(RESAVED_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+    th = &the_thread;
+    kept_list = root();
+
+    /* Omit sources only: keep docstrings and lambda lists, drop T2 (only had file + :UNAVAILABLE). */
+    CHECK(primitive(MISER_PRIM_WRITE_IMAGE, text(IMAGE_FILE),
+                    vm.roots[MISER_ROOT_INITIAL_FUNCTION],
+                    FIX(MISER_IMAGE_OMIT_SOURCES), FIX(0)) == FIX(0));
+    raw = slurp(IMAGE_FILE, &n);
+    CHECK(raw && !bytes_contain(raw, n, "secret/f0.lisp") && !bytes_contain(raw, n, "secret/f3.lisp") &&
+          bytes_contain(raw, n, "secret doc f0") && bytes_contain(raw, n, "secret doc f3"));
+    free(raw);
+
+    /* Omit docstrings and lambda lists: keep sources only, zero docstrings. */
+    CHECK(primitive(MISER_PRIM_WRITE_IMAGE, text(MOVED_FILE),
+                    vm.roots[MISER_ROOT_INITIAL_FUNCTION],
+                    FIX(MISER_IMAGE_OMIT_DOCSTRINGS | MISER_IMAGE_OMIT_LAMBDA_LISTS),
+                    FIX(0)) == FIX(0));
+    raw = slurp(MOVED_FILE, &n);
+    CHECK(raw && !bytes_contain(raw, n, "secret doc f0") && !bytes_contain(raw, n, "secret doc f3") &&
+          bytes_contain(raw, n, "secret/f0.lisp") && bytes_contain(raw, n, "secret/f2.lisp"));
+    free(raw);
+
+    /* All three omit bits together act like MISER_IMAGE_OMIT_COLD. */
+    CHECK(primitive(MISER_PRIM_WRITE_IMAGE, text(PROGRAM_FILE),
+                    vm.roots[MISER_ROOT_INITIAL_FUNCTION],
+                    FIX(MISER_IMAGE_OMIT_DOCSTRINGS | MISER_IMAGE_OMIT_SOURCES |
+                        MISER_IMAGE_OMIT_LAMBDA_LISTS),
+                    FIX(0)) == FIX(0));
+    end();
+
+    vm_init();
+    vm.heap.stress = 0;
+    CHECK(load(IMAGE_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+    th = &the_thread;
+    kept_list = root();
+    r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+    CHECK(is_fixnum(obj(r[1])[MISER_TEMPLATE_DEBUG_INFO]));
+    CHECK(is_fixnum(obj(r[2])[MISER_TEMPLATE_DEBUG_INFO]));
+    CHECK(obj(r[3])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    CHECK(is_fixnum(obj(r[4])[MISER_TEMPLATE_DEBUG_INFO]));
+    end();
+
+    vm_init();
+    vm.heap.stress = 0;
+    CHECK(load(PROGRAM_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+    th = &the_thread;
+    kept_list = root();
+    r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+    CHECK(vm.image.cold_bytes == 0);
+    CHECK(obj(r[1])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    CHECK(obj(r[2])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    CHECK(obj(r[3])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    CHECK(obj(r[4])[MISER_TEMPLATE_DEBUG_INFO] == vm.nil);
+    end();
+    return 0;
+}
+
 /* The image checks, without the files that an earlier run left, and
  * leaving none, even when they fail. */
 int test_image(void)
@@ -2530,6 +2753,11 @@ int test_image(void)
     remove_image_files();
     failed = image_checks();
     end();
+    if (!failed) {
+        remove_image_files();
+        failed = cold_rebuild_checks();
+        end();
+    }
     remove_image_files();
     return failed;
 }

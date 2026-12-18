@@ -11,6 +11,7 @@
    #:check-package-lock
    #:*destructuring-error-type*
    #:*debug-quality-hook*
+   #:*definition-sources-enabled*
    #:source-tracking-enabled-p
    #:source-tracking-for-debug-p
    #:source-location-arguments
@@ -51,7 +52,8 @@ Set or bind this to NIL or '(DEBUG n) to omit source locations from newly
 compiled code, tapes, and definitions to save space and avoid embedding
 source pathnames. Lambda lists, docstrings, and DEBUG 2/3 frame information
 continue to follow the DEBUG optimize quality. To remove already-recorded
-source locations when saving a world or executable, use stripping.")
+source locations when saving a world or executable, strip :SOURCE-LOCATIONS
+(level 1 or higher, or :KEEP-SOURCE-LOCATIONS NIL).")
 
 (defvar *source-file* nil
   "The name of the source file being compiled or loaded, or NIL.")
@@ -59,9 +61,16 @@ source locations when saving a world or executable, use stripping.")
 (defvar *source-position* nil
   "The file position of the form being compiled or loaded, or NIL.")
 
+(defvar *definition-sources-enabled* t
+  "True while definition source metadata is active. Stripping sets it to NIL
+when removing :SOURCE-LOCATIONS.")
+
 (defvar *debug-quality-hook* nil
   "A function of a macro environment returning its effective DEBUG optimize
 quality, or NIL before the compiler installs it.")
+
+(defun %definition-sources-enabled-p ()
+  (or (not (boundp '*definition-sources-enabled*)) *definition-sources-enabled*))
 
 (defun %debug-quality (&optional environment)
   "Return the effective DEBUG optimize quality in ENVIRONMENT (default 1)."
@@ -90,21 +99,25 @@ quality, or NIL before the compiler installs it.")
                     :expected-type '(or boolean (cons (eql debug) (cons (integer 0 3) null))))))))
 
 (defun source-tracking-enabled-p ()
-  "Validate *SOURCE-TRACKING-POLICY* and return true unless it is NIL."
-  (not (null (%source-tracking-threshold))))
+  "Validate *SOURCE-TRACKING-POLICY* and return true unless it is NIL or
+definition sources have been stripped."
+  (and (%definition-sources-enabled-p)
+       (not (null (%source-tracking-threshold)))))
 
 (defun source-tracking-for-debug-p (debug-quality)
-  "True if *SOURCE-TRACKING-POLICY* records source locations at DEBUG-QUALITY."
-  (let ((threshold (%source-tracking-threshold)))
-    (and threshold (>= debug-quality threshold))))
+  "True if *SOURCE-TRACKING-POLICY* records source locations at DEBUG-QUALITY
+and definition sources have not been stripped."
+  (and (%definition-sources-enabled-p)
+       (let ((threshold (%source-tracking-threshold)))
+         (and threshold (>= debug-quality threshold)))))
 
 (defun source-location-arguments (&optional environment)
   "Return ((%source-file file) position) for the form being compiled or loaded,
-or NIL when no source file is active or *SOURCE-TRACKING-POLICY* disables
-recording in ENVIRONMENT."
+or NIL when no source file is active, definition sources are disabled, or
+*SOURCE-TRACKING-POLICY* disables recording in ENVIRONMENT."
   (let ((file (and (boundp '*source-file*) *source-file*))
         (position (and (boundp '*source-position*) *source-position*))
-        (threshold (%source-tracking-threshold)))
+        (threshold (and (%definition-sources-enabled-p) (%source-tracking-threshold))))
     (cond ((and file threshold
                 (or (= threshold 0)
                     (>= (%debug-quality environment) threshold)))

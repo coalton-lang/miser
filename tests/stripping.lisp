@@ -4,12 +4,13 @@
 ;;;; then:   build/miser-vm FILE x --y, or FILE x --y if FORMAT is executable
 ;;;;
 ;;;; The first command compiles a small plug-in to build/stripping-plugin.tape
-;;;; and saves RUN-CHECKS to FILE stripped at LEVEL, 2 or 3, in FORMAT: world,
+;;;; and saves checks to FILE stripped at LEVEL (1, 2, or 3), in FORMAT: world,
 ;;;; by default, with SAVE-THE-WORLD, or executable, with SAVE-EXECUTABLE; at
 ;;;; level 3 it drops the package STRIPPING-DROPPED. The stripped program
-;;;; checks what a program without the compiler must still do, what level 3
-;;;; removes, and that its arguments are x and --y, prints each failed check,
-;;;; and exits with status 0 if there was none.
+;;;; checks what a stripped program must still do, what stripping removes
+;;;; (including cold-section scrubbing at level 1 and tree-shaking at level 3),
+;;;; and that its arguments are x and --y, prints each failed check, and exits
+;;;; with status 0 if there was none.
 
 (defpackage #:miser-internal/tests/stripping
   (:use #:cl)
@@ -50,6 +51,55 @@ nothing refers to but what level 3 makes weak."))
 
 (defvar *retained-special* 1
   "A special variable never dynamically bound before stripping.")
+(defvar *documented-var* 1 "STRIPPING-VAR-DOC-SENTINEL")
+(defun %documented-fn (a b)
+  "STRIPPING-FN-DOC-SENTINEL"
+  (+ a b))
+(defun %zero-arg-fn ()
+  "STRIPPING-ZERO-DOC-SENTINEL"
+  7)
+(defun %override-doc-fn (x) x)
+(setf (documentation #'%override-doc-fn 'function) "STRIPPING-OVERRIDE-DOC-SENTINEL")
+(defclass documented-class ()
+  ((slot :documentation "STRIPPING-SLOT-DOC-SENTINEL"))
+  (:documentation "STRIPPING-CLASS-DOC-SENTINEL"))
+(define-condition documented-condition (error)
+  ((cslot :documentation "STRIPPING-CSLOT-DOC-SENTINEL"))
+  (:documentation "STRIPPING-COND-DOC-SENTINEL"))
+(defgeneric documented-gf (x)
+  (:documentation "STRIPPING-GF-DOC-SENTINEL"))
+(defmethod documented-gf ((x integer))
+  "STRIPPING-METHOD-DOC-SENTINEL"
+  (+ x 1))
+(declaim (inline %inline-documented-fn))
+(defun %inline-documented-fn (x)
+  "STRIPPING-INLINE-DOC-SENTINEL"
+  (flet ((local (y)
+           "STRIPPING-NESTED-INLINE-DOC-SENTINEL"
+           (+ y 1)))
+    (local x)))
+(defgeneric inline-method-gf (x)
+  (:method ((x integer))
+    "STRIPPING-OLD-INLINE-METHOD-DOC-SENTINEL"
+    x))
+(defmethod inline-method-gf ((x integer))
+  (+ x 2))
+(defparameter *detached-documented-method*
+  (let ((method (defmethod documented-gf ((x string))
+                  "STRIPPING-DETACHED-METHOD-DOC-SENTINEL"
+                  x)))
+    (remove-method #'documented-gf method)
+    method))
+(defclass redefined-doc-slot (miser-mop:standard-direct-slot-definition) ())
+(defparameter *redefined-doc-instance*
+  (make-instance 'redefined-doc-slot :name 'x :documentation "STRIPPING-REDEFINED-SLOT-DOC"))
+(defclass redefined-doc-slot () ())
+(defparameter *copied-documented-symbol*
+  (copy-symbol 'miser-ext:*module-directories* t))
+(defparameter *plist-documented-symbol*
+  (let ((sym (make-symbol "PLIST-DOC")))
+    (setf (symbol-plist sym) (copy-list (symbol-plist 'miser-ext:*module-directories*)))
+    sym))
 (defvar *uninterned-source-var* 2)
 (defparameter *held-uninterned-source-var* '*uninterned-source-var*)
 (unintern '*uninterned-source-var*)
@@ -74,6 +124,9 @@ nothing refers to but what level 3 makes weak."))
 
 (defvar *level* nil
   "The level the program was stripped at.")
+
+(defvar *saved-file* nil
+  "The path to the saved world file for raw byte checks at level 1.")
 
 (defvar *save-error* nil
   "The error that saving signaled, since stripping removes the compiler that
@@ -188,8 +241,14 @@ signals."
                        (lambda () (progv '(**retained-global**) '(1) **retained-global**))))
     (check (handler-case (progn (funcall thunk) nil)
              (error () t))))
-  ;; Stripping :DEBUG-INFO removes interned and uninterned definition sources
-  ;; and keeps deferred definitions from recreating them.
+  ;; Stripping removes interned and uninterned definition sources, docstrings,
+  ;; and debug info, and keeps deferred definitions from recreating sources.
+  (check (member ':miser-no-documentation *features*))
+  (check (member ':miser-no-source-locations *features*))
+  (check (member ':miser-no-debug-info *features*))
+  (check (null (documentation #'wrapped 'function)))
+  (check (null (documentation (find-class 'documented-class) t)))
+  (check (equal (multiple-value-list (miser-ext:function-lambda-list '%documented-fn)) '(nil nil)))
   (check (null (miser-ext:definition-source '*retained-special* ':variable)))
   (check (null (miser-ext:definition-source *held-uninterned-source-var* ':variable)))
   (%define-after-strip)
@@ -205,6 +264,89 @@ signals."
   (format t "~D failed checks at level ~D.~%" *failures* *level*)
   (miser-sys:exit :code (cond ((= *failures* 0) 0) (t 1))))
 
+(defun %file-contains-ascii-p (path needle)
+  "True if the file at PATH contains the ASCII bytes of NEEDLE."
+  (let ((target (make-array (length needle) :element-type '(unsigned-byte 8))))
+    (dotimes (i (length needle))
+      (setf (aref target i) (char-code (char needle i))))
+    (with-open-file (stream path :element-type '(unsigned-byte 8))
+      (let* ((size (file-length stream))
+             (bytes (make-array size :element-type '(unsigned-byte 8))))
+        (read-sequence bytes stream)
+        (not (null (search target bytes)))))))
+
+(defun run-checks-level-1 ()
+  "Run the checks of a level-1 stripped program, including raw binary leak checks."
+  (check (equal (miser-sys:program-arguments) '("x" "--y")))
+  (check (member ':miser-no-documentation *features*))
+  (check (member ':miser-no-source-locations *features*))
+  (check (not (member ':miser-no-debug-info *features*)))
+  (check (not (member ':miser-no-compiler *features*)))
+  (check (not (member ':miser-no-debugger *features*)))
+  (check (not (member ':miser-no-exe *features*)))
+  ;; All docstrings are cleared.
+  (check (null (documentation 'car 'function)))
+  (check (null (documentation #'%documented-fn 'function)))
+  (check (null (documentation #'%override-doc-fn 'function)))
+  (check (null (documentation '*documented-var* 'variable)))
+  (check (null (documentation (find-package "MISER-INTERNAL/TESTS/STRIPPING") t)))
+  (check (null (documentation (find-class 'documented-class) t)))
+  (check (null (documentation (find-class 'standard-object) t)))
+  (check (null (documentation #'documented-gf 'function)))
+  (check (null (documentation #'wrapped 'function)))
+  (check (null (documentation *detached-documented-method* t)))
+  (check (null (documentation *copied-documented-symbol* 'variable)))
+  (check (null (documentation *plist-documented-symbol* 'variable)))
+  ;; All source locations are cleared and deferred/new definitions stay stripped.
+  (check (null (miser-ext:definition-source 'car)))
+  (check (null (miser-ext:definition-source '%documented-fn)))
+  (check (null (miser-ext:definition-source '*documented-var* ':variable)))
+  (check (null (miser-ext:definition-source *held-uninterned-source-var* ':variable)))
+  (check (null (miser-ext:definition-source (find-package "MISER-INTERNAL/TESTS/STRIPPING") ':package)))
+  (check (null (miser-ext:definition-source 'documented-class ':class)))
+  (check (null (miser-ext:definition-source 'documented-gf ':generic-function)))
+  (%define-after-strip)
+  (check (null (miser-ext:definition-source 'dynamic-after-strip ':class)))
+  (check (null (miser-ext:definition-source 'dynamic-gf-after-strip ':generic-function)))
+  (let ((after-file "build/stripping-after-l1.lisp"))
+    (unwind-protect
+         (progn
+           (with-open-file (out after-file :direction ':output :if-exists ':supersede)
+             (write-line "(in-package #:miser-internal/tests/stripping)" out)
+             (write-line "(defun %defined-after-l1 (x) x)" out))
+           (load after-file)
+           (let ((info (miser-internal/compiler/load:function-debug-info #'%defined-after-l1)))
+             (check (null (second info)))
+             (check (null (third info)))))
+      (when (probe-file after-file)
+        (delete-file after-file))))
+  ;; Function lambda lists and the compiler survive level 1.
+  (check (equal (multiple-value-list (miser-ext:function-lambda-list 'car)) '((list) t)))
+  (check (equal (multiple-value-list (miser-ext:function-lambda-list '%documented-fn)) '((a b) t)))
+  (check (equal (multiple-value-list (miser-ext:function-lambda-list '%zero-arg-fn)) '(nil t)))
+  (check (= (eval '(+ 20 22)) 42))
+  ;; No docstring or source-path bytes remain in the saved world file.
+  (dolist (parts '(("tests/" "stripping.lisp")
+                   ("src/kernel/" "lists.lisp")
+                   ("STRIPPING-" "FN-DOC-SENTINEL")
+                   ("STRIPPING-" "INLINE-DOC-SENTINEL")
+                   ("STRIPPING-" "NESTED-INLINE-DOC-SENTINEL")
+                   ("STRIPPING-" "OLD-INLINE-METHOD-DOC-SENTINEL")
+                   ("STRIPPING-" "DETACHED-METHOD-DOC-SENTINEL")
+                   ("STRIPPING-" "REDEFINED-SLOT-DOC")
+                   ("STRIPPING-" "ZERO-DOC-SENTINEL")
+                   ("STRIPPING-" "OVERRIDE-DOC-SENTINEL")
+                   ("STRIPPING-" "VAR-DOC-SENTINEL")
+                   ("STRIPPING-" "CLASS-DOC-SENTINEL")
+                   ("STRIPPING-" "SLOT-DOC-SENTINEL")
+                   ("STRIPPING-" "COND-DOC-SENTINEL")
+                   ("STRIPPING-" "CSLOT-DOC-SENTINEL")
+                   ("STRIPPING-" "GF-DOC-SENTINEL")
+                   ("STRIPPING-" "METHOD-DOC-SENTINEL")))
+    (check (not (%file-contains-ascii-p *saved-file* (concatenate 'string (car parts) (cadr parts))))))
+  (format t "~D failed checks at level ~D.~%" *failures* *level*)
+  (miser-sys:exit :code (cond ((= *failures* 0) 0) (t 1))))
+
 (defun %write-plugin (file)
   "Write the forms of *PLUGIN* to FILE, and return FILE."
   (let ((*package* (find-package '#:miser-internal/tests/stripping)))
@@ -216,7 +358,31 @@ signals."
   file)
 
 (destructuring-bind (level file &optional (format "world")) (miser-sys:program-arguments)
-  (setq *level* (parse-integer level))
+  (setq *level* (parse-integer level)
+        *saved-file* file)
+  (when (= *level* 1)
+    ;; Verify non-destructive :KEEP-SOURCE-LOCATIONS NIL scrubs source paths
+    ;; while preserving docstrings (including copied uninterned symbols) and
+    ;; leaving the running world untouched.
+    (let ((nosrc "build/stripped-0-nosrc.mir"))
+      (unwind-protect
+           (progn
+             (let ((miser-internal/kernel/hash-tables::*symbol-definition-sources* nil))
+               (miser-exe:save-the-world nosrc :level 0 :keep-source-locations nil))
+             (assert (not (%file-contains-ascii-p nosrc (concatenate 'string "tests/" "stripping.lisp"))))
+             (assert (not (%file-contains-ascii-p nosrc (concatenate 'string "src/kernel/" "lists.lisp"))))
+             (assert (%file-contains-ascii-p nosrc (concatenate 'string "STRIPPING-" "FN-DOC-SENTINEL")))
+             (assert (string= (documentation #'%documented-fn 'function)
+                              (concatenate 'string "STRIPPING-" "FN-DOC-SENTINEL")))
+             (assert (stringp (documentation *copied-documented-symbol* 'variable)))
+             (assert (stringp (documentation *plist-documented-symbol* 'variable)))
+             (assert (search (concatenate 'string "tests/" "stripping.lisp")
+                             (miser-ext:definition-source '%documented-fn))))
+        (when (probe-file nosrc)
+          (delete-file nosrc))))
+    ;; Even under dynamic bindings of internal source registries, level 1 clears global values.
+    (let ((miser-internal/kernel/hash-tables::*symbol-definition-sources* nil))
+      (miser-exe:save-the-world file :toplevel 'run-checks-level-1 :level 1 :exit t)))
   (let ((*compile-verbose* nil))
     (compile-file (%write-plugin "build/stripping-plugin.lisp")))
   (miser-debug:set-breakpoint '%instrumented-throw)

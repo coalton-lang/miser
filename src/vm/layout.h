@@ -221,6 +221,12 @@
 #define MISER_NO_BINDING_MARKER 37
 /* WRITE-IMAGE flag: write an empty cold section. */
 #define MISER_IMAGE_OMIT_COLD 1
+/* WRITE-IMAGE flag: omit docstrings from template debug info and rebuild the cold section. */
+#define MISER_IMAGE_OMIT_DOCSTRINGS 2
+/* WRITE-IMAGE flag: omit source locations from template debug info and rebuild the cold section. */
+#define MISER_IMAGE_OMIT_SOURCES 4
+/* WRITE-IMAGE flag: omit lambda lists from template debug info and rebuild the cold section. */
+#define MISER_IMAGE_OMIT_LAMBDA_LISTS 8
 /* Foreign type: an unsigned 8-bit integer. */
 #define MISER_FOREIGN_TYPE_U8 0
 /* Foreign type: a signed 8-bit integer. */

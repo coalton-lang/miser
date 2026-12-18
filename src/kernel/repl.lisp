@@ -291,6 +291,18 @@ returns, or when EXIT is called."
 (defconstant +image-omit-cold+ #.(miser-internal/layout:constant-value 'miser-internal/layout::image-omit-cold)
   "The IMAGE- flag that leaves the cold section out of an image.")
 
+(defconstant +image-omit-docstrings+
+  #.(miser-internal/layout:constant-value 'miser-internal/layout::image-omit-docstrings)
+  "The IMAGE- flag that omits docstrings from template debug info and rebuilds the cold section.")
+
+(defconstant +image-omit-sources+
+  #.(miser-internal/layout:constant-value 'miser-internal/layout::image-omit-sources)
+  "The IMAGE- flag that omits source locations from template debug info and rebuilds the cold section.")
+
+(defconstant +image-omit-lambda-lists+
+  #.(miser-internal/layout:constant-value 'miser-internal/layout::image-omit-lambda-lists)
+  "The IMAGE- flag that omits lambda lists from template debug info and rebuilds the cold section.")
+
 (defun %save-image (name entry markers control-stack-size)
   "Write the image without the arguments, directory or features of this process.
 The image writer saves global symbol values, not dynamic bindings. REINITIALIZE
@@ -302,7 +314,13 @@ sets these values in the new process."
            (saved (mapcar #'global symbols))
            (platform (global '*platform-features*))
            (features (remove-if (lambda (feature) (member feature platform)) (global '*features*)))
-           (flags (if (member ':miser-no-debug-info markers) +image-omit-cold+ 0)))
+           (no-doc (member ':miser-no-documentation markers))
+           (no-src (member ':miser-no-source-locations markers))
+           (no-dbg (member ':miser-no-debug-info markers))
+           (flags (cond ((and no-doc no-src no-dbg) +image-omit-cold+)
+                        (t (logior (if no-doc +image-omit-docstrings+ 0)
+                                   (if no-src +image-omit-sources+ 0)
+                                   (if no-dbg +image-omit-lambda-lists+ 0))))))
       (dolist (marker markers)
         (pushnew marker features))
       (when (member ':miser-no-compiler features)
@@ -328,9 +346,11 @@ calls TOPLEVEL, a function designator, and exits when it returns."
 sets up the process and calls TOPLEVEL, a function designator, and exits when
 it returns, with a control stack of CONTROL-STACK-SIZE megabytes, or the VM's
 default if it is NIL. MARKERS names stripped facilities to record in
-*FEATURES*; :MISER-NO-DEBUG-INFO also omits the cold section. Return
-NIL, or a string that says why the image could not be written. Saving changes
-nothing in the heap, so the program can go on."
+*FEATURES*; :MISER-NO-DOCUMENTATION, :MISER-NO-SOURCE-LOCATIONS, and
+:MISER-NO-DEBUG-INFO scrub their fields when rebuilding the cold section, and
+all three together omit the cold section. Return NIL, or a string that says why
+the image could not be written. Saving changes nothing in the heap, so the
+program can go on."
   (let ((code (call-saving
                (lambda ()
                  (%save-image name (program-entry toplevel) markers (or control-stack-size 0))))))

@@ -834,6 +834,11 @@ struct list {
     size_t count, capacity;
 };
 
+struct byte_buf {
+    unsigned char *bytes;
+    size_t count, capacity;
+};
+
 struct entry {
     uintptr_t key;      /* an object's address, or 0 */
     uint64_t offset;    /* its offset in its segment of the new image */
@@ -847,6 +852,9 @@ static struct {
     struct list weak_vectors;       /* in the order found */
     struct list records;            /* debug-info for the cold section, in order */
     uint64_t records_bytes, records_written;
+    struct byte_buf rebuilt_cold;   /* rebuilt cold section when scrubbing */
+    struct list rebuilt_infos;      /* per-template debug-info values when rebuilding */
+    size_t rebuilt_index;
     struct entry *table;
     size_t mask;
     value *copy;                    /* the object being written */
@@ -857,6 +865,10 @@ static struct {
     int failed;
     long error;                     /* the system's code for the failure */
     int omit_cold;
+    int omit_docstrings;
+    int omit_sources;
+    int omit_lambda_lists;
+    int rebuild_cold;
     uint64_t control_stack_mb;
     unsigned char buffer[65536];
 } sv;
@@ -983,9 +995,11 @@ static void scan_object(value *p)
     object_shape(p, &s);
     for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
         if (record_word(p, w, i)) {
-            sv.records_bytes += header_info(obj(p[i])[0]);
-            if (add(&sv.records, p[i]) != 0) {
-                sv.failed = 1;
+            if (!sv.omit_cold && !sv.rebuild_cold) {
+                sv.records_bytes += header_info(obj(p[i])[0]);
+                if (add(&sv.records, p[i]) != 0) {
+                    sv.failed = 1;
+                }
             }
         } else if (strong_word(p, &s, i)) {
             place(p[i]);
@@ -1086,13 +1100,300 @@ static void order(struct list *l)
             continue;
         }
         offset += object_words(p) * WORD_BYTES;
-        if (record_word(p, header_widetag(p[0]), MISER_TEMPLATE_DEBUG_INFO)) {
+        if (!sv.omit_cold && !sv.rebuild_cold &&
+            record_word(p, header_widetag(p[0]), MISER_TEMPLATE_DEBUG_INFO)) {
             sv.records.items[sv.records.count++] = p[MISER_TEMPLATE_DEBUG_INFO];
         }
     }
     free(l->items);
     l->items = ordered;
     l->capacity = l->count;
+}
+
+/* Rebuilding the cold section when stripping a subset of template debug-info
+ * fields (docstrings, source locations, or lambda lists). Each surviving
+ * template's debug-info record is parsed from the loaded image's cold section
+ * or from its heap byte vector, rewritten without the omitted fields, and
+ * appended to sv.rebuilt_cold; records with no kept fields become NIL. */
+
+static int buf_reserve(struct byte_buf *b, size_t need)
+{
+    size_t cap;
+    unsigned char *bytes;
+
+    if (need > SIZE_MAX - b->count) {
+        return 0;
+    }
+    if (b->count + need <= b->capacity) {
+        return 1;
+    }
+    cap = b->capacity ? b->capacity : 4096;
+    while (cap < b->count + need) {
+        if (cap > SIZE_MAX / 2) {
+            cap = b->count + need;
+            break;
+        }
+        cap *= 2;
+    }
+    bytes = realloc(b->bytes, cap);
+    if (!bytes) {
+        return 0;
+    }
+    b->bytes = bytes;
+    b->capacity = cap;
+    return 1;
+}
+
+static int buf_put(struct byte_buf *b, const void *data, size_t len)
+{
+    if (!len) {
+        return 1;
+    }
+    if (!buf_reserve(b, len)) {
+        return 0;
+    }
+    memcpy(b->bytes + b->count, data, len);
+    b->count += len;
+    return 1;
+}
+
+static int buf_put_varint(struct byte_buf *b, uint64_t value)
+{
+    unsigned char tmp[10];
+    size_t n = 0;
+
+    do {
+        unsigned char byte = (unsigned char)(value & 0x7F);
+
+        value >>= 7;
+        if (value) {
+            byte |= 0x80;
+        }
+        tmp[n++] = byte;
+    } while (value);
+    return buf_put(b, tmp, n);
+}
+
+/* Read an unsigned LEB128 varint within [*at, end); return 1 on success. */
+static int read_varint(const unsigned char *buf, size_t *at, size_t end, uint64_t *out)
+{
+    uint64_t value = 0;
+    unsigned shift = 0;
+
+    while (*at < end) {
+        unsigned char byte = buf[(*at)++];
+
+        if (shift >= 64 || (shift == 63 && (byte & 0x7F) > 1)) {
+            return 0;
+        }
+        value |= (uint64_t)(byte & 0x7F) << shift;
+        if (byte < 128) {
+            *out = value;
+            return 1;
+        }
+        shift += 7;
+    }
+    return 0;
+}
+
+/* Skip a LEB128 varint of arbitrary byte length (such as a bignum). */
+static int skip_varint(const unsigned char *buf, size_t *at, size_t end)
+{
+    while (*at < end) {
+        if (buf[(*at)++] < 128) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Skip one debug-info datum starting at *at within end; return 1 on success. */
+static int skip_datum(const unsigned char *buf, size_t *at, size_t end)
+{
+    size_t need = 1;
+
+    while (need > 0) {
+        unsigned char tag;
+        uint64_t len;
+
+        if (*at >= end) {
+            return 0;
+        }
+        tag = buf[(*at)++];
+        need--;
+        switch (tag) {
+        case 0: /* NIL */
+        case 7: /* unrepresentable object */
+            break;
+        case 1: /* cons: car and cdr */
+            if (need > SIZE_MAX - 2) {
+                return 0;
+            }
+            need += 2;
+            break;
+        case 2: /* interned symbol: package string and symbol string */
+            if (!read_varint(buf, at, end, &len) || len > end - *at) {
+                return 0;
+            }
+            *at += (size_t)len;
+            if (!read_varint(buf, at, end, &len) || len > end - *at) {
+                return 0;
+            }
+            *at += (size_t)len;
+            break;
+        case 3: /* uninterned symbol: name string */
+        case 5: /* string */
+            if (!read_varint(buf, at, end, &len) || len > end - *at) {
+                return 0;
+            }
+            *at += (size_t)len;
+            break;
+        case 4: /* signed integer (possibly bignum) */
+        case 6: /* character code */
+            if (!skip_varint(buf, at, end)) {
+                return 0;
+            }
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Rewrite a version-1 debug-info record at src[0..src_len) into
+ * sv.rebuilt_cold, dropping omitted fields, and set *out to the new cold
+ * offset or vm.nil when no kept field remains. Return 1 on success. */
+static int rewrite_debug_info(const unsigned char *src, size_t src_len, value *out)
+{
+    static const unsigned char nil_datum = 0;
+    static const unsigned char object_datum = 7;
+    static const unsigned char version = 1;
+    size_t pos = 0, end, d_start[5], d_end[5];
+    const unsigned char *part[5];
+    size_t part_len[5];
+    uint64_t body_len, new_body_len;
+    size_t offset;
+    int k, has_source, has_lambda_list, has_doc;
+
+    if (!read_varint(src, &pos, src_len, &body_len) || body_len > src_len - pos) {
+        failure(os_invalid());
+        return 0;
+    }
+    end = pos + (size_t)body_len;
+    if (pos >= end || src[pos++] != version) {
+        failure(os_invalid());
+        return 0;
+    }
+    for (k = 0; k < 5; k++) {
+        d_start[k] = pos;
+        if (!skip_datum(src, &pos, end)) {
+            failure(os_invalid());
+            return 0;
+        }
+        d_end[k] = pos;
+    }
+    if (pos != end) {
+        failure(os_invalid());
+        return 0;
+    }
+    has_source = !sv.omit_sources && src[d_start[1]] != 0;
+    has_lambda_list = !sv.omit_lambda_lists && (src[d_start[3]] == 0 || src[d_start[3]] == 1);
+    has_doc = !sv.omit_docstrings && src[d_start[4]] != 0;
+    if (!has_source && !has_lambda_list && !has_doc) {
+        *out = vm.nil;
+        return 1;
+    }
+    part[0] = src + d_start[0];
+    part_len[0] = d_end[0] - d_start[0];
+    if (sv.omit_sources) {
+        part[1] = &nil_datum;
+        part_len[1] = 1;
+        part[2] = &nil_datum;
+        part_len[2] = 1;
+    } else {
+        part[1] = src + d_start[1];
+        part_len[1] = d_end[1] - d_start[1];
+        part[2] = src + d_start[2];
+        part_len[2] = d_end[2] - d_start[2];
+    }
+    if (sv.omit_lambda_lists) {
+        part[3] = &object_datum;
+        part_len[3] = 1;
+    } else {
+        part[3] = src + d_start[3];
+        part_len[3] = d_end[3] - d_start[3];
+    }
+    if (sv.omit_docstrings) {
+        part[4] = &nil_datum;
+        part_len[4] = 1;
+    } else {
+        part[4] = src + d_start[4];
+        part_len[4] = d_end[4] - d_start[4];
+    }
+    new_body_len = 1;
+    for (k = 0; k < 5; k++) {
+        new_body_len += part_len[k];
+    }
+    offset = sv.rebuilt_cold.count;
+    if (!buf_put_varint(&sv.rebuilt_cold, new_body_len) ||
+        !buf_put(&sv.rebuilt_cold, &version, 1)) {
+        sv.failed = 1;
+        return 0;
+    }
+    for (k = 0; k < 5; k++) {
+        if (!buf_put(&sv.rebuilt_cold, part[k], part_len[k])) {
+            sv.failed = 1;
+            return 0;
+        }
+    }
+    if (offset > (uint64_t)MISER_MOST_POSITIVE_FIXNUM) {
+        failure(os_invalid());
+        return 0;
+    }
+    *out = make_fixnum((int64_t)offset);
+    return 1;
+}
+
+static void build_rebuilt_cold(void)
+{
+    size_t i;
+
+    for (i = 0; i < sv.objects.count && !sv.failed; i++) {
+        value *p = obj(sv.objects.items[i]);
+        value info, out = vm.nil;
+
+        if (header_widetag(p[0]) != MISER_WIDETAG_TEMPLATE) {
+            continue;
+        }
+        info = p[MISER_TEMPLATE_DEBUG_INFO];
+        if (info == vm.nil) {
+            out = vm.nil;
+        } else if (is_fixnum(info)) {
+            int64_t off = fixnum_value(info);
+
+            if (off < 0 || (uint64_t)off >= vm.image.cold_bytes) {
+                failure(os_invalid());
+                return;
+            }
+            if (!rewrite_debug_info((const unsigned char *)vm.image.cold + (size_t)off,
+                                    vm.image.cold_bytes - (size_t)off, &out)) {
+                return;
+            }
+        } else if (is_type(info, MISER_WIDETAG_U8_VECTOR)) {
+            if (!rewrite_debug_info((const unsigned char *)(obj(info) + 1),
+                                    (size_t)header_info(obj(info)[0]), &out)) {
+                return;
+            }
+        } else {
+            failure(os_invalid());
+            return;
+        }
+        if (add(&sv.rebuilt_infos, out) != 0) {
+            sv.failed = 1;
+            return;
+        }
+    }
 }
 
 static void flush(void)
@@ -1165,6 +1466,8 @@ static size_t write_object(value *p)
         q[MISER_FOREIGN_POINTER_ADDRESS] = 0;
     } else if (w == MISER_WIDETAG_TEMPLATE && sv.omit_cold) {
         q[MISER_TEMPLATE_DEBUG_INFO] = vm.nil;
+    } else if (w == MISER_WIDETAG_TEMPLATE && sv.rebuild_cold) {
+        q[MISER_TEMPLATE_DEBUG_INFO] = sv.rebuilt_infos.items[sv.rebuilt_index++];
     } else if (record_word(p, w, MISER_TEMPLATE_DEBUG_INFO)) {
         q[MISER_TEMPLATE_DEBUG_INFO] =
             make_fixnum((int64_t)(vm.image.cold_bytes + sv.records_written));
@@ -1208,7 +1511,11 @@ static void write_image(void)
     h[MISER_IMAGE_HEADER_CARDS_FILE_OFFSET] = cards_offset;
     h[MISER_IMAGE_HEADER_CARDS_COUNT] = cards;
     h[MISER_IMAGE_HEADER_COLD_FILE_OFFSET] = cards_offset + 4 * cards;
-    h[MISER_IMAGE_HEADER_COLD_BYTES] = sv.omit_cold ? 0 : vm.image.cold_bytes + sv.records_bytes;
+    h[MISER_IMAGE_HEADER_COLD_BYTES] = sv.omit_cold
+                                           ? 0
+                                           : sv.rebuild_cold
+                                                 ? sv.rebuilt_cold.count
+                                                 : vm.image.cold_bytes + sv.records_bytes;
     h[MISER_IMAGE_HEADER_CONTROL_STACK_SIZE] = sv.control_stack_mb;
     h[MISER_IMAGE_HEADER_ROOT_COUNT] = MISER_ROOT_COUNT;
     for (i = 0; i < MISER_ROOT_COUNT; i++) {
@@ -1240,13 +1547,15 @@ static void write_image(void)
         put(words, sizeof words);
     }
     put(starts, cards * sizeof *starts);
-    if (!sv.omit_cold) {
+    if (sv.rebuild_cold) {
+        put(sv.rebuilt_cold.bytes, sv.rebuilt_cold.count);
+    } else if (!sv.omit_cold) {
         put(vm.image.cold, vm.image.cold_bytes);
-    }
-    for (i = 0; !sv.omit_cold && i < sv.records.count; i++) {
-        value *r = obj(sv.records.items[i]);
+        for (i = 0; i < sv.records.count; i++) {
+            value *r = obj(sv.records.items[i]);
 
-        put(r + 1, header_info(r[0]));
+            put(r + 1, header_info(r[0]));
+        }
     }
     flush();
     free(starts);
@@ -1262,6 +1571,14 @@ long image_save(const char *path, value function, unsigned flags, uint64_t contr
     memset(&sv, 0, sizeof sv);
     sv.fd = -1;
     sv.omit_cold = (flags & MISER_IMAGE_OMIT_COLD) != 0;
+    sv.omit_docstrings = (flags & MISER_IMAGE_OMIT_DOCSTRINGS) != 0;
+    sv.omit_sources = (flags & MISER_IMAGE_OMIT_SOURCES) != 0;
+    sv.omit_lambda_lists = (flags & MISER_IMAGE_OMIT_LAMBDA_LISTS) != 0;
+    if (sv.omit_docstrings && sv.omit_sources && sv.omit_lambda_lists) {
+        sv.omit_cold = 1;
+    }
+    sv.rebuild_cold = !sv.omit_cold &&
+                      (sv.omit_docstrings || sv.omit_sources || sv.omit_lambda_lists);
     sv.control_stack_mb = control_stack_mb;
     sv.base = vm.image.preferred_base ? vm.image.preferred_base : DEFAULT_BASE;
     memcpy(sv.roots, vm.roots, sizeof sv.roots);
@@ -1275,6 +1592,9 @@ long image_save(const char *path, value function, unsigned flags, uint64_t contr
             sv.records.count = 0;
             order(&sv.objects);
             order(&sv.conses);
+        }
+        if (sv.rebuild_cold && !sv.failed) {
+            build_rebuilt_cold();
         }
     }
     if (!sv.failed) {
@@ -1318,6 +1638,8 @@ long image_save(const char *path, value function, unsigned flags, uint64_t contr
     free(sv.conses.items);
     free(sv.weak_vectors.items);
     free(sv.records.items);
+    free(sv.rebuilt_cold.bytes);
+    free(sv.rebuilt_infos.items);
     free(sv.table);
     free(sv.copy);
     return status;

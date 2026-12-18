@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/kernel/symbols
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf)
-  (:import-from #:miser-internal/kernel/environment #:%name-symbol #:%property)
+  (:import-from #:miser-internal/kernel/environment
+                #:%name-symbol #:%property #:inline-expansion #:setf-inline-expansion)
   (:import-from #:miser-ext #:symbol-global-value)
   (:import-from #:miser-internal/kernel/early-macros #:check-package-lock)
   (:import-from #:miser-internal/kernel/setf #:%get-setf-expansion)
@@ -15,7 +16,11 @@
    #:unencapsulate
    #:*function-documentation-hook*
    #:*cold-string-decoder*
+   #:*documentation-indicators*
+   #:*pending-documented-symbols*
+   #:*documented-symbol-recorder*
    #:remove-documentation
+   #:clear-object-documentation
    #:package-documentation
    #:set-package-documentation
    #:package-source
@@ -53,9 +58,20 @@ src/kernel/packages.lisp defines, access."))
   (check-type symbol symbol)
   (%object-ref symbol ':symbol ':plist))
 
+(defun %plist-has-documentation-p (plist)
+  (when (boundp '*documentation-indicators*)
+    (do ((tail plist (cddr tail)))
+        ((atom tail) nil)
+      (when (or (member (car tail) *documentation-indicators*)
+                (eq (car tail) 'inline-expansion)
+                (eq (car tail) 'setf-inline-expansion))
+        (return t)))))
+
 (defun %set-symbol-plist (symbol plist)
   (check-type symbol symbol)
   (%object-set symbol ':symbol ':plist plist)
+  (when (%plist-has-documentation-p plist)
+    (%note-documented-symbol symbol))
   plist)
 
 (defsetf symbol-plist %set-symbol-plist)
@@ -301,23 +317,49 @@ symbol or (setf symbol), of DOC-TYPE is kept."
 offset of a record of it in the cold section."
   string)
 
+(defvar *pending-documented-symbols* '()
+  "Symbols given documentation during cold init before weak hash tables exist.")
+
+(defvar *documented-symbol-recorder* nil
+  "Hook installed by hash-tables.lisp to record documented symbols weakly.")
+
+(defun %note-documented-symbol (symbol)
+  (let ((hook (and (boundp '*documented-symbol-recorder*) *documented-symbol-recorder*)))
+    (cond (hook (funcall hook symbol))
+          (t (setq *pending-documented-symbols*
+                   (cons symbol (and (boundp '*pending-documented-symbols*)
+                                     *pending-documented-symbols*)))))))
+
 (defun %set-documentation (name doc-type documentation)
   "Set the documentation of NAME of DOC-TYPE to DOCUMENTATION, a string, the
 offset of a string in the cold section, or NIL, and return DOCUMENTATION."
   (multiple-value-bind (symbol indicator) (%documentation-place name doc-type)
-    (cond (documentation (setf (get symbol indicator) documentation))
+    (cond (documentation
+           (setf (get symbol indicator) documentation)
+           (%note-documented-symbol symbol))
           (t (remprop symbol indicator)))
     documentation))
 
+(defvar *documentation-indicators*
+  '(%variable-documentation %function-documentation
+    %compiler-macro-documentation %setf-documentation %type-documentation
+    %structure-documentation %method-combination-documentation
+    %documentation %setf-function-documentation
+    %setf-compiler-macro-documentation)
+  "The symbol property indicators under which documentation is kept.")
+
 (defun remove-documentation (symbol)
   "Remove all documentation kept in SYMBOL's property list, and return SYMBOL."
-  (dolist (indicator '(%variable-documentation %function-documentation
-                       %compiler-macro-documentation %setf-documentation %type-documentation
-                       %structure-documentation %method-combination-documentation
-                       %documentation %setf-function-documentation
-                       %setf-compiler-macro-documentation))
-    (remprop symbol indicator))
+  (dolist (indicator *documentation-indicators*)
+    (loop
+      (unless (remprop symbol indicator)
+        (return))))
   symbol)
+
+(defun clear-object-documentation ()
+  "Clear function documentation overrides recorded in *OBJECT-DOCUMENTATION*."
+  (%object-set '*object-documentation* ':symbol ':value nil)
+  (setq *object-documentation* nil))
 
 (defun %function-documentation (function)
   (multiple-value-bind (documentation found)
@@ -387,7 +429,9 @@ COPY-PROPERTIES, its value, function, and a copy of its property list."
     (when copy-properties
       (%object-set copy ':symbol ':value (%primitive 'symbol-value symbol))
       (%object-set copy ':symbol ':function (%object-ref symbol ':symbol ':function))
-      (%object-set copy ':symbol ':plist (copy-list (symbol-plist symbol))))
+      (%object-set copy ':symbol ':plist (copy-list (symbol-plist symbol)))
+      (when (%plist-has-documentation-p (symbol-plist copy))
+        (%note-documented-symbol copy)))
     copy))
 
 (defvar *gensym-counter* 0

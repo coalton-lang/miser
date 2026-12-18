@@ -39,7 +39,9 @@
    #:condition-slot-makunbound
    #:report-condition
    #:print-condition
-   #:coerce-to-condition)
+   #:coerce-to-condition
+   #:clear-condition-documentation
+   #:call-with-materialized-condition-documentation)
   (:documentation
    "Condition types (sections 9.1.1 and 9.1.2 of the standard): DEFINE-CONDITION,
 MAKE-CONDITION, the standard condition types and their readers, and the
@@ -81,7 +83,7 @@ EFFECTIVE, its effective slots as MAKE-CONDITION uses them, with the value of
   (slots '() :read-only t)
   (default-initargs '() :read-only t)
   (report nil :read-only t)
-  (documentation nil :read-only t)
+  (documentation nil)
   (clos-class nil)
   (effective nil))
 
@@ -101,7 +103,7 @@ initform. ALLOCATION is :INSTANCE or :CLASS, and SHARED holds the value of a
   (writers '() :read-only t)
   (allocation ':instance :read-only t)
   (type t :read-only t)
-  (documentation nil :read-only t)
+  (documentation nil)
   (shared (%unbound-marker)))
 
 (defstruct (%condition (:constructor %make-condition (class slots))
@@ -144,6 +146,41 @@ If ERRORP is true, signal a type error instead of returning NIL."
 in which they were first defined, and return NIL."
   (dolist (name (revappend *condition-class-names* '()) nil)
     (funcall function (find-condition-class name))))
+
+(defun clear-condition-documentation ()
+  "Clear docstrings recorded on all condition type and condition slot descriptions."
+  (dolist (name *condition-class-names*)
+    (let ((description (find-condition-class name)))
+      (when description
+        (setf (condition-class-documentation description) nil)
+        (dolist (slot (condition-class-slots description))
+          (setf (condition-slot-documentation slot) nil))))))
+
+(defun call-with-materialized-condition-documentation (decode thunk restore)
+  "Call THUNK with cold-section docstring offsets on condition descriptions
+decoded by DECODE, restoring them afterward if RESTORE is true."
+  (let ((saved-classes '())
+        (saved-slots '()))
+    (dolist (name *condition-class-names*)
+      (let ((description (find-condition-class name)))
+        (when description
+          (let ((doc (condition-class-documentation description)))
+            (when (integerp doc)
+              (when restore
+                (push (cons description doc) saved-classes))
+              (setf (condition-class-documentation description) (funcall decode doc))))
+          (dolist (slot (condition-class-slots description))
+            (let ((doc (condition-slot-documentation slot)))
+              (when (integerp doc)
+                (when restore
+                  (push (cons slot doc) saved-slots))
+                (setf (condition-slot-documentation slot) (funcall decode doc))))))))
+    (unwind-protect (funcall thunk)
+      (when restore
+        (dolist (pair saved-classes)
+          (setf (condition-class-documentation (car pair)) (cdr pair)))
+        (dolist (pair saved-slots)
+          (setf (condition-slot-documentation (car pair)) (cdr pair)))))))
 
 (defun condition-type-p (type)
   "True if TYPE designates a condition type."

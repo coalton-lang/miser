@@ -112,8 +112,8 @@ environment variable MISER_VERSION, or dev without it, as the VM's is."))
                             `((:call miser-internal/kernel/system:reinitialize)
                               (:call miser-exe:save-the-world ,world :exit t
                                      ,@(when *strip-p*
-                                         '(:keep-documentation nil :keep-debug-info nil
-                                           :keep-exe nil))))))))
+                                         '(:keep-documentation nil :keep-source-locations nil
+                                           :keep-debug-info nil :keep-exe nil))))))))
   (cond (*subset*
          (require :asdf)
          (let ((vm #+(or win32 windows) "build/miser-vm.exe"

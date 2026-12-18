@@ -214,9 +214,11 @@ test-lisp: build/miser-vm
 	$(SBCL) --script tests/lisp/build.lisp
 	./build/miser-vm --control-stack-size 16 build/test.mir
 
-# Save a program stripped at level 2 as a world, and at level 3 as an
+# Save a program stripped at levels 1 and 2 as worlds, and at level 3 as an
 # executable, and run what was saved.
 test-stripping: build/miser-vm build/miser
+	./build/miser tests/stripping.lisp 1 build/stripped-1.mir
+	./build/miser-vm build/stripped-1.mir x --y
 	./build/miser tests/stripping.lisp 2 build/stripped-2.mir
 	./build/miser-vm build/stripped-2.mir x --y
 	./build/miser tests/stripping.lisp 3 build/stripped-3 executable

@@ -2,13 +2,16 @@
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/kernel/defstruct #:layout-of #:layout-name #:layout-length #:find-layout)
   (:import-from #:miser-internal/conditions/types #:conditionp)
-  (:import-from #:miser-internal/kernel/symbols #:name-hash)
+  (:import-from #:miser-internal/kernel/symbols
+                #:name-hash #:*pending-documented-symbols* #:*documented-symbol-recorder*)
   (:import-from #:miser-internal/kernel/environment
                 #:*init-global-hook*
                 #:*pending-definition-sources*
                 #:*definition-source-recorder*
                 #:*pending-source-file-handles*
-                #:*source-file-interner*)
+                #:*source-file-interner*
+                #:*pending-inline-symbols*
+                #:*inline-symbol-recorder*)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:lock-owner #:lock-payload #:call-with-lock)
@@ -30,7 +33,10 @@
    #:object-definition-source
    #:clear-definition-sources
    #:take-definition-sources
-   #:restore-definition-sources)
+   #:restore-definition-sources
+   #:call-with-materialized-source-files
+   #:map-documented-symbols
+   #:clear-documented-symbols)
   (:documentation
    "Hash tables (chapter 18 of the standard), with weakness and custom tests,
 and weak pointers, weak vectors, ephemerons, and finalizers.
@@ -256,8 +262,8 @@ linear probing then walks."
         (t (values (%address-hash object) t))))
 
 (defun %eql-hash (object)
-  (cond ((and (numberp object) (not (%typep object ':fixnum)))
-         (values (%number-hash object) nil))
+  (cond ((%typep object ':fixnum) (%eq-hash object))
+        ((numberp object) (values (%number-hash object) nil))
         (t (%eq-hash object))))
 
 (defun %integer-hash (integer)
@@ -984,11 +990,15 @@ that are saved."
         (%set-slot table epoch -1))))
   (setq *address-tables* '()
         *address-table-count* 0)
-  (let ((all *finalizers*)
+  (let ((all (%object-ref '*finalizers* ':symbol ':value))
         (*running-finalizers* t))
-    (setq *finalizers* (list-remove-if (lambda (entry) (cdr (cdr entry))) all))
+    (%object-set '*finalizers* ':symbol ':value
+                 (list-remove-if (lambda (entry)
+                                   (or (cdr (cdr entry))
+                                       (not (nth-value 1 (weak-pointer-value (car entry))))))
+                                 all))
     (unwind-protect (funcall function)
-      (setq *finalizers* all))))
+      (%object-set '*finalizers* ':symbol ':value all))))
 
 ;;;; Coordinated global variable initialization
 
@@ -1035,16 +1045,22 @@ that are saved."
 (defvar *source-file-handles* (make-hash-table :test 'equal :weakness ':value :synchronized t)
   "Weak-value table mapping a source file to its mutable (file) handle.")
 
+(defun %global-registry (symbol)
+  (%object-ref symbol ':symbol ':value))
+
+(defun %set-global-registry (symbol value)
+  (%object-set symbol ':symbol ':value value))
+
 (defun %intern-handle (file)
-  (let ((table *source-file-handles*))
-    (cond ((not (stringp file)) file)
+  (let ((table (%global-registry '*source-file-handles*)))
+    (cond ((null file) nil)
           ((null table) (cons nil nil))
           (t (with-locked-hash-table (table)
                (or (gethash file table)
                    (setf (gethash file table) (cons file nil))))))))
 
 (defun %update-symbol-source (symbol kind file position)
-  (let ((table *symbol-definition-sources*))
+  (let ((table (%global-registry '*symbol-definition-sources*)))
     (when table
       (with-locked-hash-table (table)
         (let* ((existing (gethash symbol table))
@@ -1058,7 +1074,7 @@ that are saved."
                 (t (remhash symbol table))))))))
 
 (defun %update-object-source (object value)
-  (let ((table *object-definition-sources*))
+  (let ((table (%global-registry '*object-definition-sources*)))
     (when table
       (cond (value (setf (gethash object table) value))
             (t (remhash object table))))))
@@ -1081,24 +1097,27 @@ that are saved."
 
 (defun clear-definition-sources ()
   "Clear all recorded symbol and object definition sources and source-file handles."
-  (when *symbol-definition-sources*
-    (clrhash *symbol-definition-sources*))
-  (when *object-definition-sources*
-    (clrhash *object-definition-sources*))
-  (when *source-file-handles*
-    (with-locked-hash-table (*source-file-handles*)
-      (maphash (lambda (key handle)
-                 (declare (ignore key))
-                 (rplaca handle nil))
-               *source-file-handles*)
-      (clrhash *source-file-handles*))))
+  (let ((symbols (%global-registry '*symbol-definition-sources*))
+        (objects (%global-registry '*object-definition-sources*))
+        (handles (%global-registry '*source-file-handles*)))
+    (when symbols
+      (clrhash symbols))
+    (when objects
+      (clrhash objects))
+    (when handles
+      (with-locked-hash-table (handles)
+        (maphash (lambda (key handle)
+                   (declare (ignore key))
+                   (rplaca handle nil))
+                 handles)
+        (clrhash handles)))))
 
 (defun take-definition-sources ()
-  "Detach and return the symbol, object, and source-file handle tables,
+  "Detach and return the global symbol, object, and source-file handle tables,
 clearing live handle cells and saving their values for RESTORE-DEFINITION-SOURCES."
-  (let ((symbols *symbol-definition-sources*)
-        (objects *object-definition-sources*)
-        (handles *source-file-handles*)
+  (let ((symbols (%global-registry '*symbol-definition-sources*))
+        (objects (%global-registry '*object-definition-sources*))
+        (handles (%global-registry '*source-file-handles*))
         (saved-handles '()))
     (when handles
       (with-locked-hash-table (handles)
@@ -1107,27 +1126,100 @@ clearing live handle cells and saving their values for RESTORE-DEFINITION-SOURCE
                    (push (cons handle (car handle)) saved-handles)
                    (rplaca handle nil))
                  handles)))
-    (setq *symbol-definition-sources* nil
-          *object-definition-sources* nil
-          *source-file-handles* nil)
+    (%set-global-registry '*symbol-definition-sources* nil)
+    (%set-global-registry '*object-definition-sources* nil)
+    (%set-global-registry '*source-file-handles* nil)
     (values symbols objects (cons handles saved-handles))))
 
 (defun restore-definition-sources (symbols objects handles)
-  "Restore the source tables and handle cells returned by TAKE-DEFINITION-SOURCES."
+  "Restore the global source tables and handle cells returned by TAKE-DEFINITION-SOURCES."
   (dolist (entry (cdr handles))
     (rplaca (car entry) (cdr entry)))
-  (setq *symbol-definition-sources* symbols
-        *object-definition-sources* objects
-        *source-file-handles* (car handles)))
+  (%set-global-registry '*symbol-definition-sources* symbols)
+  (%set-global-registry '*object-definition-sources* objects)
+  (%set-global-registry '*source-file-handles* (car handles)))
+
+(defun call-with-materialized-source-files (decode thunk restore)
+  "Call THUNK with cold-section source-file offsets in the global definition
+source tables and handles decoded by DECODE, restoring them afterward if
+RESTORE is true."
+  (let ((saved '())
+        (symbols (%global-registry '*symbol-definition-sources*))
+        (objects (%global-registry '*object-definition-sources*))
+        (handles (%global-registry '*source-file-handles*)))
+    (flet ((materialize (cell)
+             (when (and (consp cell) (integerp (car cell)))
+               (when restore
+                 (push (cons cell (car cell)) saved))
+               (rplaca cell (funcall decode (car cell))))))
+      (when symbols
+        (with-locked-hash-table (symbols)
+          (maphash (lambda (symbol alist)
+                     (declare (ignore symbol))
+                     (dolist (entry alist)
+                       (materialize (cdr entry))))
+                   symbols)))
+      (when objects
+        (with-locked-hash-table (objects)
+          (maphash (lambda (object entry)
+                     (declare (ignore object))
+                     (materialize entry))
+                   objects)))
+      (when handles
+        (with-locked-hash-table (handles)
+          (maphash (lambda (key handle)
+                     (declare (ignore key))
+                     (materialize handle))
+                   handles))))
+    (unwind-protect (funcall thunk)
+      (when restore
+        (dolist (pair saved)
+          (rplaca (car pair) (cdr pair)))))))
+
+(defvar *documented-symbols* (make-hash-table :test 'eq :weakness ':key :synchronized t)
+  "Weak table tracking symbols that hold documentation properties, including
+uninterned, copied, and package-deleted symbols.")
+
+(defun %record-documented-symbol (symbol)
+  (let ((table (%global-registry '*documented-symbols*)))
+    (when table
+      (with-locked-hash-table (table)
+        (setf (gethash symbol table) t)))))
+
+(defun map-documented-symbols (function)
+  "Call FUNCTION on each live symbol tracked in the global *DOCUMENTED-SYMBOLS*."
+  (let ((table (%global-registry '*documented-symbols*)))
+    (when table
+      (with-locked-hash-table (table)
+        (maphash (lambda (symbol present)
+                   (declare (ignore present))
+                   (funcall function symbol))
+                 table)))))
+
+(defun clear-documented-symbols ()
+  "Clear the global weak table of documented symbols."
+  (let ((table (%global-registry '*documented-symbols*)))
+    (when table
+      (clrhash table))))
 
 (let ((pending-handles (reverse *pending-source-file-handles*))
-      (pending (reverse *pending-definition-sources*)))
+      (pending (reverse *pending-definition-sources*))
+      (pending-docs (reverse *pending-documented-symbols*))
+      (pending-inline (reverse *pending-inline-symbols*)))
   (setq *pending-source-file-handles* '()
         *source-file-interner* '%intern-handle
         *pending-definition-sources* '()
-        *definition-source-recorder* '%record-definition-source)
+        *definition-source-recorder* '%record-definition-source
+        *pending-documented-symbols* '()
+        *documented-symbol-recorder* '%record-documented-symbol
+        *pending-inline-symbols* '()
+        *inline-symbol-recorder* '%record-documented-symbol)
   (dolist (handle pending-handles)
     (when (car handle)
       (setf (gethash (car handle) *source-file-handles*) handle)))
   (dolist (entry pending)
-    (apply '%record-definition-source entry)))
+    (apply '%record-definition-source entry))
+  (dolist (symbol pending-docs)
+    (%record-documented-symbol symbol))
+  (dolist (symbol pending-inline)
+    (%record-documented-symbol symbol)))
