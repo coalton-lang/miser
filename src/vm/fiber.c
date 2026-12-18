@@ -157,10 +157,11 @@ static struct fiber *fiber_own(struct thread *th)
 }
 
 /* A fiber with stacks of its own, the register stack of the given bytes,
- * on which callee is about to be called with the one argument. It is
+ * on which callee is about to be called with the one argument, and the
+ * floating-point traps of th, which starts it. It is
  * running, so that no thread takes it up but the one that loads it. Return
  * 0 if there is no more room or no memory. */
-static struct fiber *fiber_start(value callee, size_t bytes, value argument)
+static struct fiber *fiber_start(struct thread *th, value callee, size_t bytes, value argument)
 {
     struct fiber *f = fiber_take();
     struct context *c;
@@ -189,6 +190,7 @@ static struct fiber *fiber_start(value callee, size_t bytes, value argument)
     c->csp = c->ctl.base;
     c->pc = template_code(template_of(callee));
     c->cleanup_depth = 0;
+    c->float_traps = th->float_traps;
     f->fn = callee;
     atomic_store(&f->state, FIBER_RUNNING);
     return f;
@@ -242,7 +244,7 @@ static int exchange_stack(struct thread *th, value cell, value v, value *result)
         return PRIM_OK;
     }
     if (fresh) {
-        to = fiber_start(callee, size == vm.nil ? FIBER_STACK : (size_t)fixnum_value(size), v);
+        to = fiber_start(th, callee, size == vm.nil ? FIBER_STACK : (size_t)fixnum_value(size), v);
         if (!to) {
             *result = make_fixnum(MISER_EXCHANGE_NO_MEMORY);
             return PRIM_OK;

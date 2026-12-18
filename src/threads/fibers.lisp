@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/threads/fibers
   (:use #:cl #:miser-internal/kernel/primitives)
   ;; *CURRENT-THREAD* is defined there, and a thread holds its main fiber.
-  (:import-from #:miser-internal/threads/threads #:thread-fiber)
+  (:import-from #:miser-internal/threads/threads #:thread-fiber #:%abort-thread)
   (:import-from #:miser-internal/kernel/setf #:vm-root)
   (:import-from #:miser-internal/compiler/target #:*exchange-failures*)
   (:import-from #:miser-internal/conditions/signals #:*handler-clusters*)
@@ -78,6 +78,8 @@ a thread's own stacks.")
   (return-fiber nil)
   ;; The cell that holds the fiber's stacks while it is new or runnable.
   (cell nil)
+  ;; The serious condition that ended the fiber, or %ABORT-THREAD, for the
+  ;; fiber it returns to.
   (escape-condition nil)
   (pin-count 0)
   ;; The image root RELOCATION-COUNTER when the fiber was made. A saved world
@@ -289,19 +291,26 @@ Return that fiber."
   "The function of the stacks of FIBER, called with the message of the switch
 that starts it. Call the function of FIBER, give its values to the fiber that
 resumed it last, or keep the serious condition that left it for that fiber to
-signal, and end FIBER by switching there. This never returns."
+signal, and end FIBER by switching there. ABORT-THREAD throws to a tag of the
+thread's own stacks, which FIBER cannot reach, so catch it and leave the fiber
+it returns to to throw again. This never returns."
   (let ((*fiber* fiber)
         (*handler-clusters* '())
         (*restart-clusters* '()))
     (%settle (fiber-cell fiber) message)
-    (let* ((values (handler-case (multiple-value-list
-                                  (progn (%deliver-pending fiber)
-                                         (funcall (fiber-function fiber))))
-                     ;; Not only errors: a fiber is most likely to end by
-                     ;; using up its stack, which is a storage condition.
-                     (serious-condition (condition)
-                       (setf (fiber-escape-condition fiber) condition)
-                       '())))
+    (let* ((values (block run
+                     (catch '%abort-thread
+                       (return-from run
+                         (handler-case (multiple-value-list
+                                        (progn (%deliver-pending fiber)
+                                               (funcall (fiber-function fiber))))
+                           ;; Not only errors: a fiber is most likely to end by
+                           ;; using up its stack, which is a storage condition.
+                           (serious-condition (condition)
+                             (setf (fiber-escape-condition fiber) condition)
+                             '()))))
+                     (setf (fiber-escape-condition fiber) '%abort-thread)
+                     '()))
            (target (fiber-return-fiber fiber))
            (status (%take target))
            (code nil))
@@ -427,7 +436,9 @@ returns to FROM. Return the values that the switch back to FROM delivers."
         (let ((condition (fiber-escape-condition previous)))
           (when condition
             (setf (fiber-escape-condition previous) nil)
-            (error condition)))
+            (if (eq condition '%abort-thread)
+                (throw '%abort-thread nil)
+                (error condition))))
         (%deliver-pending from)
         (values-list (cdr message))))))
 

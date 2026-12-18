@@ -74,6 +74,7 @@ struct region {
 /* What a thread runs on: its three stacks and the registers that point
  * into them. A thread holds one, and so does each suspended fiber, so
  * that EXCHANGE-STACK swaps them whole and the collector marks one shape.
+ * The floating-point traps go with it, as bindings do.
  * The accumulator and the function are apart: a suspended fiber has no
  * accumulator, and a thread's function is atomic. */
 #define CONTEXT_FIELDS                                                    \
@@ -85,7 +86,8 @@ struct region {
     struct stack regs, binds, ctl;                                        \
     /* While any unwind-protect cleanup runs, safepoints leave interrupts \
      * and finalizers pending. */                                         \
-    size_t cleanup_depth;
+    size_t cleanup_depth;                                                 \
+    unsigned float_traps;
 
 struct context {
     CONTEXT_FIELDS
@@ -114,7 +116,6 @@ struct thread {
     value trap_args[3];
     struct region small, medium, conses;
     atomic_int pending;
-    unsigned float_traps;
     int exit_code;
     /* The last characters found in non-ASCII strings, most recent first,
      * as (string, layout, character index, byte offset), where layout is

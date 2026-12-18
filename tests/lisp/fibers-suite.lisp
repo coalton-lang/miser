@@ -471,6 +471,45 @@ saved with is released there, and it can make and run fibers of its own."
       (mf:with-fiber (fiber (lambda () 1))
         (check (eq (handler-case (mf:resume-fiber fiber) (error (c) c)) interrupt))))))
 
+(defun %quotient (x y)
+  (handler-case (/ x y)
+    (division-by-zero () ':trapped)))
+
+(defun fiber-float-traps ()
+  ;; The traps that a fiber masks are masked while it runs, and no longer.
+  (mf:with-fiber-thread ()
+    (mf:with-fiber (fiber (lambda ()
+                            (miser-ext:with-float-traps-masked (:divide-by-zero)
+                              (mf:yield-fiber (%quotient 1.0 0.0))
+                              (%quotient 1.0 0.0))))
+      (check (not (eq (mf:resume-fiber fiber) ':trapped)))
+      (check (eq (%quotient 1.0 0.0) ':trapped))
+      (check (not (eq (mf:resume-fiber fiber) ':trapped)))
+      (check (eq (%quotient 1.0 0.0) ':trapped)))
+    ;; A new fiber starts with the traps of the fiber that starts it.
+    (miser-ext:with-float-traps-masked (:divide-by-zero)
+      (mf:with-fiber (fiber (lambda () (%quotient 1.0 0.0)))
+        (check (not (eq (mf:resume-fiber fiber) ':trapped)))))))
+
+(defun fiber-thread-abort ()
+  ;; A thread that is aborted in a fiber ends, and unwinds the fiber and the
+  ;; fibers that it returns to.
+  (let* ((unwound '())
+         (thread (mt:make-thread
+                  (lambda ()
+                    (mf:with-fiber-thread ()
+                      (mf:with-fiber (outer (lambda ()
+                                              (mf:with-fiber (inner (lambda ()
+                                                                      (unwind-protect (mt:abort-thread)
+                                                                        (push ':inner unwound))))
+                                                (unwind-protect (mf:resume-fiber inner)
+                                                  (push ':outer unwound)))))
+                        (unwind-protect (mf:resume-fiber outer)
+                          (push ':thread unwound))))
+                    ':returned))))
+    (check (eq (mt:join-thread thread :default ':aborted) ':aborted))
+    (check (equal unwound '(:thread :outer :inner)))))
+
 (defun run-fiber-suite ()
   (stack-exchange)
   (fiber-basics)
@@ -482,6 +521,8 @@ saved with is released there, and it can make and run fibers of its own."
   (fiber-interrupts)
   (fiber-errors-escape-before-interrupts)
   (fiber-pinning)
+  (fiber-float-traps)
+  (fiber-thread-abort)
   (fibers-need-a-current-fiber)
   (fiber-stack-exhaustion)
   (fiber-default-stack)
