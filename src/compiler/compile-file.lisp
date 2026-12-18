@@ -319,31 +319,39 @@ compiling; PRINT prints how long compiling took and the size of the tape."
           (tape:*load-form-compiler* '%load-form-template)
           #-(or miser-xc-host miser-no-clos) (miser-internal/clos/metaobjects:*compile-time-classes* '())
           (environment (env:augment-environment nil)))
-      (handler-bind ((warning (lambda (condition)
-                                (setf warnings-p t)
-                                (unless (typep condition 'style-warning)
-                                  (setf failure-p t)))))
-        (call-with-compilation-unit
-         (lambda ()
-           (with-open-file (stream input-file :external-format external-format)
-             (loop
-               (cond ((source-tracking-enabled-p)
-                      (let* ((*source-positions* (make-hash-table :test 'eq))
-                             (*form-position* nil)
-                             (form (let ((*source-stream* stream)) (read stream nil stream))))
-                        (when (eq form stream)
-                          (return))
-                        (let ((codegen:*source-position*
-                                (or (gethash form *source-positions*) *form-position*)))
-                          (%process form environment nil))))
-                     (t
-                      (let ((form (read stream nil stream)))
-                        (when (eq form stream)
-                          (return))
-                        (let ((codegen:*source-position* nil)
-                              (*source-positions* nil))
-                          (%process form environment nil)))))))
-           (tape:write-tape output (reverse *operations*))))))
+      (flet ((observe-warning (condition)
+               (setf warnings-p t)
+               (unless (typep condition 'style-warning)
+                 (setf failure-p t)))
+             (run ()
+               (call-with-compilation-unit
+                (lambda ()
+                  (with-open-file (stream input-file :external-format external-format)
+                    (loop
+                      (cond ((source-tracking-enabled-p)
+                             (let* ((*source-positions* (make-hash-table :test 'eq))
+                                    (*form-position* nil)
+                                    (form (let ((*source-stream* stream)) (read stream nil stream))))
+                               (when (eq form stream)
+                                 (return))
+                               (let ((codegen:*source-position*
+                                       (or (gethash form *source-positions*) *form-position*)))
+                                 (%process form environment nil))))
+                            (t
+                             (let ((form (read stream nil stream)))
+                               (when (eq form stream)
+                                 (return))
+                               (let ((codegen:*source-position* nil)
+                                     (*source-positions* nil))
+                                 (%process form environment nil)))))))
+                  (tape:write-tape output (reverse *operations*))))))
+        #-miser-xc-host
+        (let ((miser-internal/conditions/signals:*warning-observers*
+                (cons #'observe-warning miser-internal/conditions/signals:*warning-observers*)))
+          (run))
+        #+miser-xc-host
+        (handler-bind ((warning #'observe-warning))
+          (run))))
     (when print
       (%report-compilation input-file output start))
     (values (truename output) warnings-p failure-p)))
