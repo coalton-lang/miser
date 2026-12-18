@@ -145,7 +145,12 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
   (dolist (entry layout:*primitives*)
     (%define stream (format nil "MISER_PRIM_~A_ARGS" (%c-name (first entry)))
              (length (second entry))))
-  (%write-name-list stream "MISER_PRIMITIVE_LIST" layout:*primitives*))
+  (%write-name-list stream "MISER_PRIMITIVE_LIST" layout:*primitives*)
+  (format stream "~%/* What EXCHANGE-STACK returns when it makes no exchange. */~%")
+  (let ((number 0))
+    (dolist (entry layout:*exchange-failures*)
+      (%define stream (format nil "MISER_EXCHANGE_~A" (%c-name (first entry)))
+               (format nil "(~D)" (decf number)) (second entry)))))
 
 (defun %write-layout-header (stream)
   (format stream "~A~%~%#ifndef MISER_LAYOUT_H~%#define MISER_LAYOUT_H~%~%" *banner*)

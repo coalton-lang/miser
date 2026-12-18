@@ -162,7 +162,7 @@ endif
 # on-demand modules in build/modules/.
 SOCKET_SRC := src/ext/miser-socket.lisp src/sockets/conditions.lisp src/sockets/addresses.lisp src/sockets/sockets.lisp
 MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape \
-           build/modules/miser-ffi.tape build/modules/miser-socket.tape build/modules/miser-prof.tape
+           build/modules/miser-fiber.tape build/modules/miser-ffi.tape build/modules/miser-socket.tape build/modules/miser-prof.tape
 
 release: build/miser $(MODULES) $(MODULES:.tape=.asd)
 
@@ -178,6 +178,9 @@ build/modules/miser-gray.tape: build/miser-vm build/miser.mir src/ext/miser-gray
 
 build/modules/miser-thread.tape: build/miser-vm build/miser.mir src/ext/miser-thread.lisp src/threads/threads.lisp tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-thread.lisp src/threads/threads.lisp
+
+build/modules/miser-fiber.tape: build/miser-vm build/miser.mir build/modules/miser-thread.tape src/ext/miser-fiber.lisp src/threads/fibers.lisp tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-fiber.lisp src/threads/fibers.lisp
 
 build/modules/miser-ffi.tape: build/miser-vm build/miser.mir src/ext/miser-ffi.lisp src/ext/ffi.lisp tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-ffi.lisp src/ext/ffi.lisp

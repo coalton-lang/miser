@@ -71,32 +71,51 @@ struct region {
 
 /* The interpreter keeps acc, fn, fp, and pc in local variables and
  * stores them here before anything that can collect or trap. */
+/* What a thread runs on: its three stacks and the registers that point
+ * into them. A thread holds one, and so does each suspended fiber, so
+ * that EXCHANGE-STACK swaps them whole and the collector marks one shape.
+ * The floating-point traps go with it, as bindings do.
+ * The accumulator and the function are apart: a suspended fiber has no
+ * accumulator, and a thread's function is atomic. */
+#define CONTEXT_FIELDS                                                    \
+    value *fp;                                                            \
+    value *sp;                                                            \
+    const unsigned char *pc;                                              \
+    value *bsp;         /* top of the binding stack */                    \
+    value *csp;         /* top of the control stack */                    \
+    struct stack regs, binds, ctl;                                        \
+    /* While any unwind-protect cleanup runs, safepoints leave interrupts \
+     * and finalizers pending. */                                         \
+    size_t cleanup_depth;                                                 \
+    unsigned float_traps;
+
+struct context {
+    CONTEXT_FIELDS
+};
+
 struct thread {
     value acc;
     _Atomic value fn;    /* THREAD-FRAMES samples just this word before stopping */
-    value *fp;
-    value *sp;
-    const unsigned char *pc;
+    /* The context, whole as th->context and by field as th->sp. */
+    union {
+        struct context context;
+        struct {
+            CONTEXT_FIELDS
+        };
+    };
     unsigned nargs;
     unsigned mv_count;
     value *mv_buf;      /* values after the first */
-    value *bsp;         /* top of the binding stack */
-    value *csp;         /* top of the control stack */
     /* The control stack entries that no exit can reach, which belong to
      * the code that called the foreign function now calling back. */
     size_t exit_floor;
     unsigned callbacks;     /* foreign functions now calling back */
     int64_t foreign_errno;  /* errno / GetLastError saved across foreign calls */
-    struct stack regs, binds, ctl;
     unsigned nhandles;
     value handles[THREAD_HANDLES];
     value trap_args[3];
     struct region small, medium, conses;
     atomic_int pending;
-    unsigned float_traps;
-    /* While any unwind-protect cleanup runs, safepoints leave interrupts
-     * and finalizers pending. */
-    size_t cleanup_depth;
     int exit_code;
     /* The last characters found in non-ASCII strings, most recent first,
      * as (string, layout, character index, byte offset), where layout is
@@ -117,7 +136,40 @@ struct thread {
     /* Scratch for a sampling stop, not GC roots. */
     value sampled_fn;              /* last saved function at the request, or 0 if none */
     int64_t sample_us;             /* request time, then delay to the poll */
+    /* The fiber that the thread runs, or 0. */
+    struct fiber *fiber;
+    /* The usable bytes of the register stack the thread started with,
+     * which a thread it makes gets, whatever fiber makes it. */
+    size_t stack_bytes;
 };
+
+/* A fiber: a context that a thread takes up and puts down with
+ * EXCHANGE-STACK. A fiber that runs has lent its context to its thread,
+ * so that only a suspended fiber holds one here. A main fiber stands for
+ * the stacks a thread started with. Lisp sees a suspended fiber as its id,
+ * a fixnum, in the cell that EXCHANGE-STACK left it in. Fibers are never
+ * freed, only reused, so a stale id finds a fiber, if not the one it
+ * named. */
+enum { FIBER_FREE, FIBER_SUSPENDED, FIBER_RUNNING };
+
+struct fiber {
+    atomic_int state;
+    int id;
+    int main;
+    struct thread *owner;   /* the thread that runs it, or ran it last */
+    struct context context;
+    value fn;
+    struct fiber *next_free;
+};
+
+#define FIBER_CHUNK 256
+#define FIBER_CHUNKS 4096
+
+/* True if no thread runs f, so that f holds its stacks and registers. */
+static inline int fiber_parked(struct fiber *f)
+{
+    return atomic_load(&f->state) == FIBER_SUSPENDED;
+}
 
 /* Heap memory. */
 
@@ -219,6 +271,12 @@ struct vm {
     value *callbacks;             /* the functions that foreign callbacks call */
     size_t callback_count, callback_capacity;
     void *callback_list;          /* the callbacks, which ffi.c frees */
+    /* The fibers, FIBER_CHUNK to a chunk, of which fiber_count have been
+     * given an id, and those to reuse. The world lock guards making a
+     * chunk, the count, and the list; a chunk, once made, stays. */
+    struct fiber *fiber_chunks[FIBER_CHUNKS];
+    size_t fiber_count;
+    struct fiber *free_fibers;
 };
 
 extern struct vm vm;
@@ -435,6 +493,14 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
                 value *result);
 /* The thread that last called vm_call on this system thread, or 0. */
 struct thread *vm_current_thread(void);
+/* The reserve zones of a register stack and of the other two, in bytes. */
+#define REGISTER_RESERVE ((size_t)64 * 1024)
+#define SMALL_RESERVE ((size_t)16 * 1024)
+/* Reserve a stack of the given bytes and reserve zone; return 0, or -1 if
+ * there is no address space. */
+int stack_init(struct stack *s, size_t bytes, size_t reserve);
+/* Release the memory of s, if it has any, and clear it. */
+void stack_free(struct stack *s);
 enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
 /* Make the count words of s from from usable, committing them. Return
  * STACK_OVERFLOW if they pass the limit, which opens the reserve
@@ -442,12 +508,26 @@ enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
 int stack_reach(struct stack *s, value *from, size_t count);
 /* Return the committed words of s well above top to the system. */
 void stack_trim(struct stack *s, value *top);
+/* The template or closure that a call of f runs, or 0 if f is not
+ * callable or names an undefined function. */
+value defined_callable(value f);
+
+/* fiber.c */
+/* Fiber number i, or 0 if no fiber has that number yet. */
+struct fiber *fiber_at(size_t i);
+/* The thread th ends, or gives up its main fiber. */
+void fiber_thread_exit(struct thread *th);
+void fibers_free(void);
+int fiber_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_trap(double result, double x, double y, int division, unsigned mask);
 void print_value(int fd, value v);
 
 /* prim.c */
 #define PRIM_OK (-1)
 #define PRIM_EXIT (-2)
+/* EXCHANGE-STACK changed the thread's stacks and registers: the
+ * interpreter reads them again instead of taking a result. */
+#define PRIM_SWITCH (-3)
 extern const unsigned char prim_arg_counts[];
 /* Run primitive prim; return PRIM_OK with the result in *result,
  * PRIM_EXIT, or a trap number with its arguments in th->trap_args. */

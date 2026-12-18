@@ -88,7 +88,9 @@ for no reason."
   (id nil)
   (values '())
   (ready nil)
-  (deferred nil))
+  (deferred nil)
+  ;; The fiber that stands for the thread's own stacks, for MISER-FIBER.
+  (fiber nil))
 
 (%set-documentation 'threadp 'function (%cold-string "True if OBJECT is a thread."))
 (%set-documentation 'thread-name 'function

@@ -10,6 +10,7 @@
    #:opcode-operands
    #:+short-store-base+
    #:wide-form
+   #:*exchange-failures*
    #:operand-size
    #:operand-signed-p
    #:named-entry
@@ -186,6 +187,10 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
 (defun primitive (name)
   "Return the number of the C primitive NAME."
   (%position name *primitives* "primitive"))
+
+(defglobal *exchange-failures* '#.(mapcar 'first layout:*exchange-failures*)
+  "Why EXCHANGE-STACK makes no exchange. It then returns -1 minus the position of
+the reason.")
 
 (defglobal *object-slots*
   '#.(mapcar (lambda (entry)

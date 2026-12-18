@@ -137,6 +137,16 @@ for arithmetic slow paths and for entry into the condition system. On
 fixnum overflow, for instance, `ADD` traps to a Lisp function whose
 bignum result becomes the value of the instruction.
 
+**Fibers.** A thread can exchange the stacks it runs on for others.
+`EXCHANGE-STACK` suspends the three stacks and the registers into a cell
+and continues the stacks that the cell held, or starts new ones for a
+function there, passing a value across. `RELEASE-STACK` frees suspended
+stacks. Since calls do not recurse in C, the exchange only swaps the
+stack descriptors and the registers of the thread. A thread's own stacks
+keep their special bindings in place; other stacks take theirs with them.
+The collector marks suspended stacks as it marks a thread's. `MISER-FIBER`
+is written in Lisp with these two primitives.
+
 ## Storage management
 
 A Lisp value is a tagged 64-bit word. Pointers are tagged machine

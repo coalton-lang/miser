@@ -830,14 +830,28 @@ static void sweep(int trim)
 
 /* Mark the roots of thread t, and make it start its allocation regions
  * and its string cache afresh. */
+/* Mark the stacks of a context, up to their tops. */
+static void mark_context(const struct context *c)
+{
+    mark_range(c->regs.base, (size_t)(c->sp - c->regs.base));
+    mark_range(c->binds.base, (size_t)(c->bsp - c->binds.base));
+    mark_range(c->ctl.base, (size_t)(c->csp - c->ctl.base));
+}
+
+/* Return what the stacks of a context committed well above their tops. */
+static void trim_context(struct context *c)
+{
+    stack_trim(&c->regs, c->sp);
+    stack_trim(&c->binds, c->bsp);
+    stack_trim(&c->ctl, c->csp);
+}
+
 static void mark_thread(struct thread *t)
 {
     heap_reset_regions(t);
     /* A string that dies could leave its address to another. */
     t->string_cache[0].string = t->string_cache[1].string = 0;
-    mark_range(t->regs.base, (size_t)(t->sp - t->regs.base));
-    mark_range(t->binds.base, (size_t)(t->bsp - t->binds.base));
-    mark_range(t->ctl.base, (size_t)(t->csp - t->ctl.base));
+    mark_context(&t->context);
     mark(t->acc);
     mark(t->fn);
     if (t->mv_count > 1) {
@@ -846,6 +860,21 @@ static void mark_thread(struct thread *t)
     mark_range(t->handles, t->nhandles);
     if (vm.tls_count) {
         mark_range(t->tls + 1, vm.tls_count);
+    }
+}
+
+/* Mark the roots of the fibers that no thread runs, whose stacks and
+ * registers their threads do not hold. */
+static void mark_fibers(void)
+{
+    struct fiber *f;
+    size_t i;
+
+    for (i = 0; (f = fiber_at(i)) != 0; i++) {
+        if (fiber_parked(f)) {
+            mark_context(&f->context);
+            mark(f->fn);
+        }
     }
 }
 
@@ -889,6 +918,8 @@ static void verify_cards(void)
 static void collect(struct thread *th, int trim)
 {
     struct thread *t;
+    struct fiber *f;
+    size_t i;
     int64_t start = os_real_time(), now, cycle, elapsed;
     size_t allocated = vm.heap.allocated, before = vm.heap.live + vm.heap.allocated;
     size_t target;
@@ -909,6 +940,7 @@ static void collect(struct thread *th, int trim)
             mark_thread(t);
         }
     }
+    mark_fibers();
     if (!gc.image_marks) {
         scan_cards();
     }
@@ -941,9 +973,12 @@ static void collect(struct thread *th, int trim)
     }
     for (t = vm.threads; t; t = t->next) {
         if (t->state != THREAD_EXITED) {
-            stack_trim(&t->regs, t->sp);
-            stack_trim(&t->binds, t->bsp);
-            stack_trim(&t->ctl, t->csp);
+            trim_context(&t->context);
+        }
+    }
+    for (i = 0; (f = fiber_at(i)) != 0; i++) {
+        if (fiber_parked(f)) {
+            trim_context(&f->context);
         }
     }
     now = os_real_time();

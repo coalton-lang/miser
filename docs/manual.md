@@ -94,8 +94,8 @@ Common Lisp don't yet have upstream support for Miser.
 
 ASDF finds the shipped [extension systems](#extensions) automatically.
 In an `.asd` file, name them in `:depends-on`, for example
-`:depends-on ("miser-socket")`. The `miser-prof` system also loads
-`miser-thread`. Without ASDF, `(require "miser-socket")` still works.
+`:depends-on ("miser-socket")`. The `miser-fiber` and `miser-prof` systems
+also load `miser-thread`. Without ASDF, `(require "miser-socket")` still works.
 Load an extension before reading forms that refer to its package.
 
 If you move `miser`, keep the `modules` directory next to it. Release
@@ -209,6 +209,7 @@ for deviations from the standard and known issues.
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
 | `MISER-THREAD` | ASDF system `miser-thread` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
+| `MISER-FIBER` | ASDF system `miser-fiber` | Fibers: cooperatively scheduled stacks that a thread switches between. Loads `miser-thread` |
 | `MISER-SOCKET` | ASDF system `miser-socket` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
 | `MISER-FFI` | ASDF system `miser-ffi` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
 | `MISER-PROF` | ASDF system `miser-prof` | [Statistical profiling](#statistical-profiling) |

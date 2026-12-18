@@ -187,9 +187,8 @@ static void thread_main(void *arg)
 static int make_thread(struct thread *th, value function, value *result)
 {
     struct thread *t;
-    /* The normal capacity, even if an overflow handler has opened the reserve. */
-    size_t stack_bytes = ((size_t)(th->regs.end - th->regs.base) - th->regs.reserve)
-                         * WORD_BYTES;
+    /* The capacity the thread started with, whatever fiber it runs. */
+    size_t stack_bytes = th->stack_bytes;
     void *handle = 0;
     long code;
     int64_t id;
