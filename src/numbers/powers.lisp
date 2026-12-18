@@ -32,6 +32,10 @@ number uses SQRT."))
                                                (float 0 (realpart base))))
                       (t 1))))
     (when (minusp exponent)
+      ;; Squaring a rounded reciprocal compounds its error. Use POW when
+      ;; conversion to the base's format cannot lose the exponent's parity.
+      (when (and (floatp base) (<= (integer-length exponent) (float-digits base)))
+        (return-from integer-power (prim:%primitive 'float-pow base (float exponent base))))
       (setq base (/ 1 base) exponent (- exponent)))
     (loop
       (when (zerop exponent) (return result))
