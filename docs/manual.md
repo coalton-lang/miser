@@ -210,6 +210,7 @@ for deviations from the standard and known issues.
 | `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
 | `MISER-THREAD` | ASDF system `miser-thread` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
 | `MISER-SOCKET` | ASDF system `miser-socket` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
+| `MISER-TERM` | ASDF system `miser-term` | [Terminal](#terminal) raw mode, dimensions, timed raw input with resize notification, and Unicode display widths |
 | `MISER-FFI` | ASDF system `miser-ffi` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
 | `MISER-PROF` | ASDF system `miser-prof` | [Statistical profiling](#statistical-profiling) |
 
@@ -281,6 +282,28 @@ port the operating system assigned:
 
 `miser-socket:tcp-accept` returns a socket with a character stream
 attached by default. Use `miser-socket:socket-stream` to get the stream.
+
+### Terminal
+
+`miser-term:with-raw-mode` puts standard input into raw mode (VT
+processing on Windows, `termios` on POSIX) and restores the previous
+terminal state on unwind or exit. `miser-term:terminal-size` returns
+`(values rows cols)` or `nil` when not attached to a terminal, and
+`miser-term:read-bytes` waits with a timeout for raw bytes while
+reporting terminal resizes (`SIGWINCH` on POSIX, console resize events
+on Windows) as `:resize`.
+
+```lisp
+(require "miser-term")
+(miser-term:with-raw-mode ()
+  (let ((buf (make-array 64 :element-type '(unsigned-byte 8))))
+    (multiple-value-bind (n status) (miser-term:read-bytes buf :timeout 0.1)
+      (format t "status=~S bytes=~D~%" status n))))
+```
+
+`miser-term:combining-char-p`, `miser-term:char-display-width`, and
+`miser-term:string-display-width` report terminal cell widths for
+Unicode characters and strings.
 
 ### Foreign function interface
 

@@ -50,6 +50,8 @@ static const char *signature(unsigned prim)
         return "..";
     case MISER_PRIM_OS_RANDOM_BYTES:
         return "...";
+    case MISER_PRIM_OS_TERM_READ:
+        return "....";
     case MISER_PRIM_OS_RENAME_FILE:
     case MISER_PRIM_OS_REPLACE_FILE:
         return "ss";
@@ -89,6 +91,9 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_EXECUTABLE_PATH:
     case MISER_PRIM_OS_PROCESS_ID:
     case MISER_PRIM_IMAGE_ARGUMENTS:
+    case MISER_PRIM_OS_TERM_ENABLE_RAW:
+    case MISER_PRIM_OS_TERM_DISABLE_RAW:
+    case MISER_PRIM_OS_TERM_SIZE:
         return "";
     default:
         return 0;
@@ -957,6 +962,72 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         os_error_message((long)fixnum_value(args[0]), machine[0], sizeof machine[0]);
         status = string_result(th, machine[0], result);
         break;
+    case MISER_PRIM_OS_TERM_ENABLE_RAW:
+        *result = make_fixnum(os_term_enable_raw());
+        break;
+    case MISER_PRIM_OS_TERM_DISABLE_RAW:
+        *result = make_fixnum(os_term_disable_raw());
+        break;
+    case MISER_PRIM_OS_TERM_SIZE: {
+        int rows = 0, cols = 0;
+
+        code = os_term_size(&rows, &cols);
+        if (code < 0) {
+            *result = vm.nil;
+        } else {
+            *result = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2);
+            if (!*result) {
+                status = prim_heap_error(th, 3 * WORD_BYTES);
+                break;
+            }
+            obj(*result)[1] = make_fixnum(rows);
+            obj(*result)[2] = make_fixnum(cols);
+        }
+        break;
+    }
+    case MISER_PRIM_OS_TERM_READ: {
+        unsigned char *bytes;
+        size_t length;
+        value holder;
+        int64_t timeout_us = -1;
+        int event = OS_TERM_TIMEOUT;
+
+        if (args[3] != vm.nil) {
+            if (!is_fixnum(args[3]) || fixnum_value(args[3]) < 0) {
+                status = prim_type_error(th, args[3], MISER_CLASS_FIXNUM);
+                break;
+            }
+            timeout_us = fixnum_value(args[3]);
+        }
+        status = byte_range(th, args[0], args[1], args[2], 1, &bytes, &length, &holder);
+        if (status == PRIM_OK) {
+            status = enter_safe_holding(th, holder);
+        }
+        if (status != PRIM_OK) {
+            break;
+        }
+        code = os_term_read(bytes, length, timeout_us, &event);
+        leave_safe_holding(th);
+        if (code < 0) {
+            if (os_error_kind(code) == OS_ERROR_INTERRUPTED) {
+                *result = make_cons(th, vm.nil, vm.nil);
+                if (!*result) {
+                    status = prim_heap_error(th, 2 * WORD_BYTES);
+                }
+            } else {
+                *result = make_fixnum(code);
+            }
+        } else if (event == OS_TERM_DATA) {
+            *result = make_fixnum(code);
+        } else if (event == OS_TERM_EOF) {
+            *result = make_fixnum(0);
+        } else if (event == OS_TERM_RESIZE) {
+            *result = vm.t;
+        } else {
+            *result = vm.nil;
+        }
+        break;
+    }
     }
     free(path);
     free(other);

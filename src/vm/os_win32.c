@@ -2576,6 +2576,382 @@ void os_init(void)
     WSAStartup(MAKEWORD(2, 2), &data);
 }
 
+/* Terminal control and raw byte input. */
+
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+
+static SRWLOCK term_lock = SRWLOCK_INIT;
+static int term_raw_active;
+static int term_is_pipe;
+static DWORD saved_in_mode;
+static DWORD saved_out_mode;
+static int term_last_rows;
+static int term_last_cols;
+static char term_utf8[4096];
+static size_t term_utf8_start;
+static size_t term_utf8_end;
+static wchar_t term_held_high;
+
+long os_term_size(int *rows, int *cols)
+{
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+
+    if (!hout || hout == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(hout, &info)) {
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    {
+        int r = (int)(info.srWindow.Bottom - info.srWindow.Top + 1);
+        int c = (int)(info.srWindow.Right - info.srWindow.Left + 1);
+
+        if (r <= 0 || c <= 0) {
+            return -(long)ERROR_INVALID_HANDLE;
+        }
+        *rows = r;
+        *cols = c;
+    }
+    return 0;
+}
+
+long os_term_enable_raw(void)
+{
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+
+    AcquireSRWLockExclusive(&term_lock);
+    if (term_raw_active) {
+        ReleaseSRWLockExclusive(&term_lock);
+        return 0;
+    }
+    term_utf8_start = term_utf8_end = 0;
+    term_held_high = 0;
+    if (!hin || hin == INVALID_HANDLE_VALUE) {
+        ReleaseSRWLockExclusive(&term_lock);
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    if (GetFileType(hin) == FILE_TYPE_PIPE) {
+        term_is_pipe = 1;
+        term_raw_active = 1;
+        ReleaseSRWLockExclusive(&term_lock);
+        return 0;
+    }
+    term_is_pipe = 0;
+    if (!GetConsoleMode(hin, &saved_in_mode)) {
+        long code = fail();
+
+        ReleaseSRWLockExclusive(&term_lock);
+        return code;
+    }
+    if (hout && hout != INVALID_HANDLE_VALUE) {
+        GetConsoleMode(hout, &saved_out_mode);
+    }
+    if (!SetConsoleMode(hin, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT)) {
+        long code = fail();
+
+        ReleaseSRWLockExclusive(&term_lock);
+        return code;
+    }
+    if (hout && hout != INVALID_HANDLE_VALUE) {
+        SetConsoleMode(hout, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+    if (os_term_size(&term_last_rows, &term_last_cols) != 0) {
+        term_last_rows = term_last_cols = 0;
+    }
+    term_raw_active = 1;
+    ReleaseSRWLockExclusive(&term_lock);
+    return 0;
+}
+
+long os_term_disable_raw(void)
+{
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+
+    AcquireSRWLockExclusive(&term_lock);
+    if (!term_raw_active) {
+        ReleaseSRWLockExclusive(&term_lock);
+        return 0;
+    }
+    if (!term_is_pipe) {
+        if (hin && hin != INVALID_HANDLE_VALUE) {
+            SetConsoleMode(hin, saved_in_mode);
+        }
+        if (hout && hout != INVALID_HANDLE_VALUE) {
+            SetConsoleMode(hout, saved_out_mode);
+        }
+    }
+    term_raw_active = 0;
+    term_is_pipe = 0;
+    term_utf8_start = term_utf8_end = 0;
+    term_held_high = 0;
+    ReleaseSRWLockExclusive(&term_lock);
+    return 0;
+}
+
+static long drain_term_utf8(void *buf, size_t bytes, int *event)
+{
+    size_t avail = term_utf8_end - term_utf8_start;
+    size_t take = avail < bytes ? avail : bytes;
+
+    if (take > 0) {
+        memcpy(buf, term_utf8 + term_utf8_start, take);
+        term_utf8_start += take;
+        if (term_utf8_start == term_utf8_end) {
+            term_utf8_start = term_utf8_end = 0;
+        }
+        *event = OS_TERM_DATA;
+        return (long)take;
+    }
+    return 0;
+}
+
+static long term_read_pipe(HANDLE hin, void *buf, size_t bytes, int64_t microseconds, int *event)
+{
+    int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
+
+    for (;;) {
+        DWORD avail = 0;
+
+        if (!PeekNamedPipe(hin, 0, 0, 0, &avail, 0)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) {
+                *event = OS_TERM_EOF;
+                return 0;
+            }
+            return fail();
+        }
+        if (avail > 0) {
+            DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+            DWORD got = 0;
+
+            if (want == 0) {
+                *event = OS_TERM_DATA;
+                return 0;
+            }
+            if (avail < want) {
+                want = avail;
+            }
+            if (!ReadFile(hin, buf, want, &got, 0)) {
+                if (GetLastError() == ERROR_BROKEN_PIPE) {
+                    *event = OS_TERM_EOF;
+                    return 0;
+                }
+                return fail();
+            }
+            if (got > 0) {
+                *event = OS_TERM_DATA;
+                return (long)got;
+            }
+            *event = OS_TERM_EOF;
+            return 0;
+        }
+        if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
+            return -(long)ERROR_OPERATION_ABORTED;
+        }
+        if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
+            *event = OS_TERM_TIMEOUT;
+            return 0;
+        }
+        {
+            DWORD slice = 5;
+
+            if (microseconds > 0) {
+                int64_t rem_ms = (deadline - os_real_time() + 999) / 1000;
+
+                if (rem_ms <= 0) {
+                    *event = OS_TERM_TIMEOUT;
+                    return 0;
+                }
+                if (rem_ms < (int64_t)slice) {
+                    slice = (DWORD)rem_ms;
+                }
+            }
+            if (my_interrupt()) {
+                if (WaitForSingleObject(my_interrupt(), slice) == WAIT_OBJECT_0) {
+                    return -(long)ERROR_OPERATION_ABORTED;
+                }
+            } else {
+                Sleep(slice);
+            }
+        }
+    }
+}
+
+static long term_read_console(HANDLE hin, void *buf, size_t bytes, int64_t microseconds, int *event)
+{
+    int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
+
+    for (;;) {
+        int rows = 0, cols = 0;
+        HANDLE waits[2];
+        DWORD nwaits = 1;
+        DWORD wait_ms;
+        DWORD r;
+
+        if (os_term_size(&rows, &cols) == 0) {
+            int resized = 0;
+
+            AcquireSRWLockExclusive(&term_lock);
+            if (term_raw_active && term_last_rows > 0 && term_last_cols > 0 &&
+                (rows != term_last_rows || cols != term_last_cols)) {
+                term_last_rows = rows;
+                term_last_cols = cols;
+                resized = 1;
+            }
+            ReleaseSRWLockExclusive(&term_lock);
+            if (resized) {
+                *event = OS_TERM_RESIZE;
+                return 0;
+            }
+        }
+        waits[0] = hin;
+        if (my_interrupt()) {
+            waits[1] = my_interrupt();
+            nwaits = 2;
+        }
+        if (microseconds < 0) {
+            wait_ms = INFINITE;
+        } else if (microseconds == 0) {
+            wait_ms = 0;
+        } else {
+            int64_t rem = deadline - os_real_time();
+
+            if (rem <= 0) {
+                wait_ms = 0;
+            } else if (rem / 1000 >= INFINITE - 1) {
+                wait_ms = INFINITE - 1;
+            } else {
+                wait_ms = (DWORD)((rem + 999) / 1000);
+            }
+        }
+        r = WaitForMultipleObjects(nwaits, waits, FALSE, wait_ms);
+        if (r == WAIT_FAILED) {
+            return fail();
+        }
+        if (r == WAIT_TIMEOUT) {
+            *event = OS_TERM_TIMEOUT;
+            return 0;
+        }
+        if (nwaits == 2 && r == WAIT_OBJECT_0 + 1) {
+            return -(long)ERROR_OPERATION_ABORTED;
+        }
+        for (;;) {
+            INPUT_RECORD rec;
+            DWORD count = 0;
+
+            if (!PeekConsoleInputW(hin, &rec, 1, &count) || count == 0) {
+                break;
+            }
+            if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
+                ReadConsoleInputW(hin, &rec, 1, &count);
+                if (os_term_size(&rows, &cols) == 0) {
+                    AcquireSRWLockExclusive(&term_lock);
+                    term_last_rows = rows;
+                    term_last_cols = cols;
+                    ReleaseSRWLockExclusive(&term_lock);
+                }
+                *event = OS_TERM_RESIZE;
+                return 0;
+            }
+            if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown &&
+                rec.Event.KeyEvent.uChar.UnicodeChar != 0) {
+                wchar_t units[1025];
+                DWORD start;
+                DWORD got = 0;
+
+                if (bytes == 0) {
+                    *event = OS_TERM_DATA;
+                    return 0;
+                }
+                AcquireSRWLockExclusive(&term_lock);
+                start = term_held_high ? 1 : 0;
+                units[0] = term_held_high;
+                if (!ReadConsoleW(hin, units + start, 1024, &got, 0)) {
+                    long code = fail();
+
+                    ReleaseSRWLockExclusive(&term_lock);
+                    return code;
+                }
+                if (got == 0) {
+                    ReleaseSRWLockExclusive(&term_lock);
+                    return -(long)ERROR_OPERATION_ABORTED;
+                }
+                got += start;
+                term_held_high = 0;
+                if (units[got - 1] >= 0xD800 && units[got - 1] < 0xDC00) {
+                    term_held_high = units[--got];
+                }
+                if (got > 0) {
+                    term_utf8_start = 0;
+                    term_utf8_end = to_wtf8(units, got, term_utf8);
+                    {
+                        long n = drain_term_utf8(buf, bytes, event);
+
+                        ReleaseSRWLockExclusive(&term_lock);
+                        return n;
+                    }
+                }
+                ReleaseSRWLockExclusive(&term_lock);
+                continue;
+            }
+            /* Discard key-up, modifier-only, focus, or menu records so waits don't spin. */
+            ReadConsoleInputW(hin, &rec, 1, &count);
+        }
+        if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
+            *event = OS_TERM_TIMEOUT;
+            return 0;
+        }
+    }
+}
+
+long os_term_read(void *buf, size_t bytes, int64_t microseconds, int *event)
+{
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    DWORD type;
+
+    if (!hin || hin == INVALID_HANDLE_VALUE) {
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    AcquireSRWLockExclusive(&term_lock);
+    if (term_utf8_start < term_utf8_end) {
+        long n = drain_term_utf8(buf, bytes, event);
+
+        ReleaseSRWLockExclusive(&term_lock);
+        return n;
+    }
+    ReleaseSRWLockExclusive(&term_lock);
+    type = GetFileType(hin);
+    if (type == FILE_TYPE_PIPE) {
+        return term_read_pipe(hin, buf, bytes, microseconds, event);
+    }
+    if (GetConsoleMode(hin, &mode)) {
+        return term_read_console(hin, buf, bytes, microseconds, event);
+    }
+    {
+        DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+        DWORD got = 0;
+
+        if (!ReadFile(hin, buf, want, &got, 0)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) {
+                *event = OS_TERM_EOF;
+                return 0;
+            }
+            return fail();
+        }
+        if (got > 0) {
+            *event = OS_TERM_DATA;
+            return (long)got;
+        }
+        *event = OS_TERM_EOF;
+        return 0;
+    }
+}
+
 #else
 
 typedef int os_win32_placeholder;

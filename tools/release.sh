@@ -218,6 +218,13 @@ package() {
         cat build/package/socket.log >&2
         die "cannot compile MISER-SOCKET"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-term.tape" \
+           src/ext/miser-term.lisp src/term/term.lisp \
+           > build/package/term.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-term.tape" ]; then
+        cat build/package/term.log >&2
+        die "cannot compile MISER-TERM"
+    fi
     case "$platform" in
         linux-*-musl) libc=musl ;;
         linux-*-glibc) libc=glibc ;;
@@ -247,7 +254,7 @@ check() {
     mkdir -p build/check
     miser=build/check/miser
     expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape "
-    for module in miser-ffi miser-gray miser-prof miser-socket miser-thread; do
+    for module in miser-ffi miser-gray miser-prof miser-socket miser-term miser-thread; do
         expected="${expected}modules/$module.asd modules/$module.tape "
     done
     expected="${expected}toolkit/cl.mir toolkit/miser-vm$exe "
