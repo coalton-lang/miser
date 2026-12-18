@@ -149,7 +149,24 @@
         (check (= 11 (slot-value fresh 'value))))
       (check (= 4 (slot-value object 'value)))
       (setf (slot-value object 'tag) 'new)
-      (check (eq 'new (extended-record-tag object)))))
+      (check (eq 'new (extended-record-tag object))))
+    ;; Structure-backed built-in system classes keep their registered BUILT-IN-CLASS.
+    (check (eq (class-of *readtable*) (find-class 'readtable)))
+    (check (eq (class-of *package*) (find-class 'package)))
+    (check (eq (class-of (make-hash-table)) (find-class 'hash-table)))
+    (check (eq (class-of (pathname "a")) (find-class 'pathname)))
+    (check (eq (class-of *random-state*) (find-class 'random-state)))
+    (restart-case
+        (check (eq (class-of (find-restart 'sys-class-probe)) (find-class 'restart)))
+      (sys-class-probe ()))
+    (check (member (find-class 'stream) (mop:class-precedence-list (class-of *standard-output*))))
+    (check (member (find-class 'stream)
+                   (mop:class-precedence-list (class-of (make-string-input-stream "")))))
+    (defgeneric sys-class-dispatch (x))
+    (defmethod sys-class-dispatch ((x readtable)) ':readtable)
+    (defmethod sys-class-dispatch ((x stream)) ':stream)
+    (check (eq ':readtable (sys-class-dispatch *readtable*)))
+    (check (eq ':stream (sys-class-dispatch *standard-output*))))
 
   (deftest printing-instances
     (defclass printable () ())
