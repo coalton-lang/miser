@@ -1229,8 +1229,10 @@ static long check_regular_source(const wchar_t *a)
 
 static volatile LONG replace_backup_seq;
 
-/* ".miser-bak.", the process ID, a dot, and the sequence number. */
-#define REPLACE_SUFFIX_MAX (11 + 10 + 1 + 10)
+static const wchar_t replace_prefix[] = L".miser-bak.";
+/* The prefix, the process ID, a dot, and the sequence number. */
+#define REPLACE_PREFIX_LENGTH (sizeof replace_prefix / sizeof *replace_prefix - 1)
+#define REPLACE_BACKUP_MAX (REPLACE_PREFIX_LENGTH + 10 + 1 + 10)
 
 static wchar_t *append_ulong_w(wchar_t *p, unsigned long v)
 {
@@ -1248,42 +1250,50 @@ static wchar_t *append_ulong_w(wchar_t *p, unsigned long v)
     return p;
 }
 
-static wchar_t *make_replace_backup_name(const wchar_t *b)
+/* Keep the drive and directory, but not the target's last component:
+ * it may already be as long as the file system permits. */
+static long make_replace_backup_name(const wchar_t *target, wchar_t **name)
 {
-    size_t blen = wcslen(b);
-    wchar_t *backup = malloc((blen + REPLACE_SUFFIX_MAX + 1) * sizeof *backup);
+    size_t directory = 0, i;
+    wchar_t *backup, *sequence;
+    long code = -(long)ERROR_FILE_EXISTS;
     int attempt;
 
-    if (!backup) {
-        return 0;
+    for (i = 0; target[i]; i++) {
+        if (target[i] == L'\\' || target[i] == L'/' || (i == 1 && target[i] == L':')) {
+            directory = i + 1;
+        }
     }
+    backup = malloc((directory + REPLACE_BACKUP_MAX + 1) * sizeof *backup);
+    if (!backup) {
+        return os_no_memory();
+    }
+    memcpy(backup, target, directory * sizeof *backup);
+    memcpy(backup + directory, replace_prefix, sizeof replace_prefix);
+    sequence = append_ulong_w(backup + directory + REPLACE_PREFIX_LENGTH, GetCurrentProcessId());
+    *sequence++ = L'.';
     for (attempt = 0; attempt < 16; attempt++) {
-        unsigned long seq = (unsigned long)InterlockedIncrement(&replace_backup_seq);
-        wchar_t *p = backup;
-
-        memcpy(p, b, blen * sizeof *b);
-        p += blen;
-        memcpy(p, L".miser-bak.", 11 * sizeof *p);
-        p += 11;
-        p = append_ulong_w(p, (unsigned long)GetCurrentProcessId());
-        *p++ = L'.';
-        p = append_ulong_w(p, seq);
-        if (GetFileAttributesW(backup) == INVALID_FILE_ATTRIBUTES &&
-            GetLastError() == ERROR_FILE_NOT_FOUND) {
-            return backup;
+        append_ulong_w(sequence, (unsigned long)InterlockedIncrement(&replace_backup_seq));
+        if (GetFileAttributesW(backup) == INVALID_FILE_ATTRIBUTES) {
+            code = fail();
+            if (code == -(long)ERROR_FILE_NOT_FOUND) {
+                *name = backup;
+                return 0;
+            }
+            break;
         }
     }
     free(backup);
-    return 0;
+    return code;
 }
 
 static long replace_with_backup(const wchar_t *a, const wchar_t *b)
 {
-    wchar_t *backup = make_replace_backup_name(b);
-    long code;
+    wchar_t *backup;
+    long code = make_replace_backup_name(b, &backup);
 
-    if (!backup) {
-        return -(long)ERROR_NOT_ENOUGH_MEMORY;
+    if (code) {
+        return code;
     }
     if (ReplaceFileW(b, a, backup, 0, 0, 0)) {
         DeleteFileW(backup);
@@ -1306,7 +1316,7 @@ static long replace_with_backup(const wchar_t *a, const wchar_t *b)
 long os_replace_file(const char *from, const char *to)
 {
     wchar_t *a = wide_path(from, 0);
-    wchar_t *b = wide_path(to, REPLACE_SUFFIX_MAX);
+    wchar_t *b = wide_path(to, REPLACE_BACKUP_MAX);
     long code;
 
     if (!a || !b) {

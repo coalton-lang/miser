@@ -252,7 +252,9 @@ update it. Bind it to `#p""` to follow the process's current directory.
 - `miser-sys:replace-file` atomically installs a regular source file at a target path
   (`:if-exists :supersede` preserves existing mode/owner on POSIX and ACLs/attributes
   on Windows; `:if-exists :error` fails without clobbering an existing target) and
-  never falls back to truncation.
+  never falls back to truncation. On Windows, its temporary backup has a
+  short name in the target directory, so the target's file name need not
+  leave room for a suffix.
 - `file-write-date` returns `nil` for a missing file.
 
 On Windows, file operations accept paths longer than `MAX_PATH` without
