@@ -300,9 +300,10 @@ return from a nested argument expression."
     (progv-node (%gen-progv node context))
     (the-node (%gen-the node context))
     (ltv-node
-     (%emit ':lda-const (%constant (ltv-node-cell node)))
-     (%emit ':cell-ref)
-     (%single-value-done context))))
+     (let ((cell (ltv-node-cell node)))
+       (%emit ':lda-const (%constant (if (consp cell) (car cell) cell)))
+       (%emit ':cell-ref)
+       (%single-value-done context)))))
 
 (defun %global-call-p (node name count)
   (and (call-node-p node)

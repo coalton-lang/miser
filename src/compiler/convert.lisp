@@ -619,7 +619,7 @@ of one list, without making a closure, binding its parameter afresh for each."
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %sequence-scan-safe-p (environment)
     (notany (lambda (operator) (lookup-function environment operator))
-            '(function lambda let block return-from tagbody go when unless if progn setq
+            '(function lambda flet locally let block return-from tagbody go when unless if progn setq
               car cdr listp funcall))))
 
 (define-compiler-macro find-if (&whole form &rest arguments &environment environment)
@@ -634,21 +634,25 @@ of one list, without making a closure, binding its parameter afresh for each."
          (done (make-symbol "DONE"))
          (next (make-symbol "NEXT")))
     (cond (expression
-           `(let ((,seq ,(second arguments)))
-              (if (listp ,seq)
-                  (block ,done
-                    (let ((,tail ,seq))
-                      (tagbody
-                       ,next
-                         (when ,tail
-                           (let ((,elt (car ,tail)))
-                             (when (,expression ,elt)
-                               (return-from ,done ,elt)))
-                           (setq ,tail (cdr ,tail))
-                           (go ,next)))
-                      nil))
-                  (locally (declare (notinline find-if))
-                    (find-if ,(first arguments) ,seq)))))
+           (let ((pred (make-symbol "PRED"))
+                 (arg (make-symbol "ARG")))
+             `(flet ((,pred ,@(rest expression)))
+                (declare (inline ,pred))
+                (let ((,seq ,(second arguments)))
+                  (if (listp ,seq)
+                      (block ,done
+                        (let ((,tail ,seq))
+                          (tagbody
+                           ,next
+                             (when ,tail
+                               (let ((,elt (car ,tail)))
+                                 (when (,pred ,elt)
+                                   (return-from ,done ,elt)))
+                               (setq ,tail (cdr ,tail))
+                               (go ,next)))
+                          nil))
+                      (locally (declare (notinline find-if))
+                        (find-if (lambda (,arg) (,pred ,arg)) ,seq)))))))
           (t
            (let ((fn (make-symbol "FN")))
              `(let ((,fn ,(first arguments))
@@ -680,21 +684,25 @@ of one list, without making a closure, binding its parameter afresh for each."
          (done (make-symbol "DONE"))
          (next (make-symbol "NEXT")))
     (cond (expression
-           `(let ((,seq ,(second arguments)))
-              (if (listp ,seq)
-                  (block ,done
-                    (let ((,tail ,seq))
-                      (tagbody
-                       ,next
-                         (when ,tail
-                           (let ((,val (,expression (car ,tail))))
-                             (when ,val
-                               (return-from ,done ,val)))
-                           (setq ,tail (cdr ,tail))
-                           (go ,next)))
-                      nil))
-                  (locally (declare (notinline some))
-                    (some ,(first arguments) ,seq)))))
+           (let ((pred (make-symbol "PRED"))
+                 (arg (make-symbol "ARG")))
+             `(flet ((,pred ,@(rest expression)))
+                (declare (inline ,pred))
+                (let ((,seq ,(second arguments)))
+                  (if (listp ,seq)
+                      (block ,done
+                        (let ((,tail ,seq))
+                          (tagbody
+                           ,next
+                             (when ,tail
+                               (let ((,val (,pred (car ,tail))))
+                                 (when ,val
+                                   (return-from ,done ,val)))
+                               (setq ,tail (cdr ,tail))
+                               (go ,next)))
+                          nil))
+                      (locally (declare (notinline some))
+                        (some (lambda (,arg) (,pred ,arg)) ,seq)))))))
           (t
            (let ((fn (make-symbol "FN")))
              `(let ((,fn ,(first arguments))
@@ -725,20 +733,24 @@ of one list, without making a closure, binding its parameter afresh for each."
          (done (make-symbol "DONE"))
          (next (make-symbol "NEXT")))
     (cond (expression
-           `(let ((,seq ,(second arguments)))
-              (if (listp ,seq)
-                  (block ,done
-                    (let ((,tail ,seq))
-                      (tagbody
-                       ,next
-                         (when ,tail
-                           (unless (,expression (car ,tail))
-                             (return-from ,done nil))
-                           (setq ,tail (cdr ,tail))
-                           (go ,next)))
-                      t))
-                  (locally (declare (notinline every))
-                    (every ,(first arguments) ,seq)))))
+           (let ((pred (make-symbol "PRED"))
+                 (arg (make-symbol "ARG")))
+             `(flet ((,pred ,@(rest expression)))
+                (declare (inline ,pred))
+                (let ((,seq ,(second arguments)))
+                  (if (listp ,seq)
+                      (block ,done
+                        (let ((,tail ,seq))
+                          (tagbody
+                           ,next
+                             (when ,tail
+                               (unless (,pred (car ,tail))
+                                 (return-from ,done nil))
+                               (setq ,tail (cdr ,tail))
+                               (go ,next)))
+                          t))
+                      (locally (declare (notinline every))
+                        (every (lambda (,arg) (,pred ,arg)) ,seq)))))))
           (t
            (let ((fn (make-symbol "FN")))
              `(let ((,fn ,(first arguments))
@@ -1354,15 +1366,18 @@ tail position, if the policy is safe."
 (defun %convert-load-time-value (form environment)
   (cond ((null *load-time-value-hook*) (convert (second form) nil))
         ((null *inline-actions*) (funcall *load-time-value-hook* (second form) environment))
-        (t (let ((node (make-ltv-node nil)))
+        (t (let* ((box (list nil))
+                  (node (make-ltv-node box)))
              ;; Neither emit a tape operation nor evaluate FORM for an
-             ;; expansion that a later recursive call may discard.
+             ;; expansion that a later recursive call may discard. Share BOX
+             ;; across any COPY-STRUCTURE clones made under high DEBUG.
              (%after-inlining
               (lambda ()
                 (let ((value (funcall *load-time-value-hook* (second form) environment)))
-                  (setf (ltv-node-cell node)
+                  (setf (car box)
                         (etypecase value
-                          (ltv-node (ltv-node-cell value))
+                          (ltv-node (let ((cell (ltv-node-cell value)))
+                                      (if (consp cell) (car cell) cell)))
                           (constant-node (make-cell (constant-node-value value))))))))
              node))))
 
