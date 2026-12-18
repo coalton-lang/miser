@@ -725,6 +725,21 @@ static double test_rect_sum(struct test_rect r)
     return (double)(r.a.x + r.b.x) + r.a.y + r.b.y;
 }
 
+#ifndef MISER_NO_FFI
+static int test_variadic_sum(struct test_tiny initial, int count, ...)
+{
+    int sum = initial.a + initial.b;
+    va_list ap;
+
+    va_start(ap, count);
+    while (count-- > 0) {
+        sum += va_arg(ap, int);
+    }
+    va_end(ap);
+    return sum;
+}
+#endif
+
 static value fn_pointer(void (*f)(void))
 {
     uint64_t addr = 0;
@@ -925,6 +940,25 @@ int test_foreign(void)
         CHECK(!P(MISER_PRIM_FOREIGN_CALL_STRUCT, 5, fn_tiny, sig_tiny, vm.nil, VALUES(1, tiny_in),
                  vm.nil) &&
               trap == MISER_TRAP_FOREIGN_VALUE_ERROR);
+        {
+            enum { count = 32 };
+            value fn = fn_pointer((void (*)(void))test_variadic_sum);
+            value sig = kept(alloc_object(&th, MISER_WIDETAG_SIMPLE_VECTOR, 3 + count));
+            value args = kept(alloc_object(&th, MISER_WIDETAG_SIMPLE_VECTOR, 2 + count));
+            int i;
+
+            obj(sig)[1] = F(S32);
+            obj(sig)[2] = tiny_t;
+            obj(sig)[3] = F(S32);
+            obj(args)[1] = tiny_in;
+            obj(args)[2] = FIX(count);
+            for (i = 1; i <= count; i++) {
+                obj(sig)[3 + i] = F(S32);
+                obj(args)[2 + i] = FIX(i);
+            }
+            CHECK(P(MISER_PRIM_FOREIGN_CALL_STRUCT, 5, fn, sig, FIX(2), args, vm.nil) ==
+                  FIX(0x12 + 0x34 + count * (count + 1) / 2));
+        }
         {
             value pa = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(sizeof(struct test_pair))));
             value pb = kept(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX(sizeof(struct test_pair))));

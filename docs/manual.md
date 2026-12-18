@@ -315,9 +315,11 @@ directly or building higher-level interfaces such as CFFI.
   and keeps it live across its body.
 - **Callbacks, structs by value, and `libffi`.** Dynamic builds link
   `libffi` by default (`:miser-ffi-full` in `*features*`), supporting
-  arbitrary signatures up to 32 arguments, `single-float`, variadic calls,
-  passing and returning C structs by value, and
-  `miser-ffi:make-foreign-callback`. Callbacks live for the process
+  `single-float`, variadic calls, passing and returning C structs by value,
+  and `miser-ffi:make-foreign-callback`. Signatures must have fewer than
+  `call-arguments-limit` arguments. Use `miser-ffi:foreign-call-vector` or
+  `miser-ffi:foreign-call-var-vector` when the pointer and signature would
+  put the Lisp call over that limit. Callbacks live for the process
   lifetime, must be entered on a thread currently inside `foreign-call`,
   and cannot unwind across C frames. Builds without `:miser-ffi-full` use
   a fixed signature table without `float`, varargs, structs by value, or
