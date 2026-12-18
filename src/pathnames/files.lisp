@@ -9,6 +9,7 @@
   (:import-from #:miser-internal/pathnames/wild #:component-match-p)
   (:import-from #:miser-ext #:simple-file-error #:finalize #:cancel-finalization)
   (:import-from #:miser-sys #:delete-directory #:replace-file)
+  (:export #:*supersede-in-place*)
   (:documentation
    "Files (chapter 20 of the standard) and OPEN, on the system interface.
 
@@ -125,6 +126,10 @@ NAME, and the native name of the new file; or NIL if it cannot be made."
                 ((< fd 0) (return nil))
                 (t (return (values fd target other)))))))))
 
+(defvar *supersede-in-place* nil
+  "When true, OPEN with :IF-EXISTS :SUPERSEDE or :NEW-VERSION truncates an
+existing file in place instead of staging a replacement file to rename on CLOSE.")
+
 (defun %open-existing (name pathname flags if-exists kind)
   "Open the existing file NAME, of the OS-STAT KIND, for output with the
 OS-OPEN FLAGS as IF-EXISTS says. Return the descriptor, or an error code, and
@@ -140,7 +145,7 @@ takes."
          (values fd if-exists name backup))))
     ((:supersede :new-version)
      (multiple-value-bind (fd target other)
-         (when (eql kind 0)
+         (when (and (not *supersede-in-place*) (eql kind 0))
            ;; Only a file that could be written is superseded.
            (%primitive 'os-close (%check (%primitive 'os-open name +open-output+) pathname "open"))
            (%open-replacement name flags))

@@ -160,4 +160,18 @@ output, without carriage returns or a final newline."
       (check (sys:process-kill process))
       (check (eql (sys:process-wait process) 15))
       (check (eq (sys:process-status process) ':signaled))
-      (check (sys:process-close process)))))
+      (check (sys:process-close process)))
+    ;; Redirecting :OUTPUT / :ERROR to an existing file with :SUPERSEDE and
+    ;; :WAIT NIL must truncate in place rather than staging a replacement that
+    ;; conflicts while the child still holds the descriptor open.
+    (let ((log (%file "existing-async.log")))
+      (with-open-file (out log :direction ':output :if-exists ':supersede)
+        (write-line "stale content" out))
+      (let* ((cmd (cond ((%windows-p) "ping -n 2 127.0.0.1 >nul & echo fresh 1>&2")
+                        (t "sleep 0.1; echo fresh 1>&2")))
+             (process (sys:run-program cmd :error log :if-error-exists ':supersede :wait nil)))
+        (check (eql (sys:process-wait process) 0))
+        (check (sys:process-close process)))
+      (with-open-file (in log)
+        (check (equal (string-trim '(#\Return #\Space) (read-line in)) "fresh")))
+      (check (delete-file log)))))
