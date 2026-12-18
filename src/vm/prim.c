@@ -382,6 +382,265 @@ static int replace_bytes(struct thread *th, value *args, value *result)
     return PRIM_OK;
 }
 
+/* COMPARE-BYTES: (a a-start a-end b b-start b-end). */
+static int compare_bytes(struct thread *th, value *args, value *result)
+{
+    value holder_a, holder_b;
+    unsigned char *a, *b;
+    size_t len_a, len_b, common;
+    int status = byte_range(th, args[0], args[1], args[2], 0, &a, &len_a, &holder_a);
+
+    if (status != PRIM_OK) {
+        return status;
+    }
+    status = byte_range(th, args[3], args[4], args[5], 0, &b, &len_b, &holder_b);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    common = len_a < len_b ? len_a : len_b;
+    if (common > 0 && memcmp(a, b, common) != 0) {
+        size_t i;
+
+        for (i = 0; i < common; i++) {
+            if (a[i] != b[i]) {
+                int64_t k = (int64_t)i + 1;
+
+                *result = make_fixnum(a[i] < b[i] ? -k : k);
+                return PRIM_OK;
+            }
+        }
+    }
+    if (len_a == len_b) {
+        *result = make_fixnum(0);
+    } else {
+        int64_t k = (int64_t)common + 1;
+
+        *result = make_fixnum(len_a < len_b ? -k : k);
+    }
+    return PRIM_OK;
+}
+
+/* FNV1A-BYTES: (object start end). */
+static int fnv1a_bytes(struct thread *th, value *args, value *result)
+{
+    value holder;
+    unsigned char *bytes;
+    size_t length, i;
+    uint32_t hash = 2166136261u;
+    int status = byte_range(th, args[0], args[1], args[2], 0, &bytes, &length, &holder);
+
+    if (status != PRIM_OK) {
+        return status;
+    }
+    for (i = 0; i < length; i++) {
+        hash = (hash ^ bytes[i]) * 16777619u;
+    }
+    *result = make_fixnum((int64_t)hash);
+    return PRIM_OK;
+}
+
+/* Return the current (non-obsolete) CLOS wrapper of V, or vm.nil if V needs
+ * the Lisp slow path (array header, obsolete instance, unfinalized class). */
+static value clos_current_wrapper(value v, value builtins)
+{
+    value w;
+
+    if (is_headered(v)) {
+        unsigned tag = widetag_of(v);
+
+        if (tag == MISER_WIDETAG_STANDARD_INSTANCE) {
+            w = word_load(&obj(v)[MISER_STANDARD_INSTANCE_WRAPPER]);
+        } else if (tag == MISER_WIDETAG_STRUCTURE_INSTANCE) {
+            value layout = word_load(&obj(v)[MISER_STRUCTURE_INSTANCE_LAYOUT]);
+
+            if (!is_type(layout, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
+                header_info(obj(layout)[0]) <= MISER_LAYOUT_WRAPPER_SLOT) {
+                return vm.nil;
+            }
+            w = word_load(&obj(layout)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_WRAPPER_SLOT]);
+        } else if (tag == MISER_WIDETAG_FUNCALLABLE_INSTANCE) {
+            w = word_load(&obj(v)[MISER_FUNCALLABLE_INSTANCE_WRAPPER]);
+        } else if (tag == MISER_WIDETAG_ARRAY_HEADER) {
+            return vm.nil;
+        } else {
+            size_t idx = v == vm.nil ? 0u : (size_t)tag;
+
+            if (!is_type(builtins, MISER_WIDETAG_SIMPLE_VECTOR) ||
+                idx >= header_info(obj(builtins)[0])) {
+                return vm.nil;
+            }
+            w = word_load(&obj(builtins)[1 + idx]);
+        }
+    } else {
+        size_t code;
+
+        if (is_cons(v)) {
+            code = MISER_TYPE_CODE_CONS;
+        } else if (is_fixnum(v)) {
+            code = MISER_TYPE_CODE_FIXNUM;
+        } else if (is_flonum(v)) {
+            code = MISER_TYPE_CODE_FLONUM;
+        } else if (is_character(v)) {
+            code = MISER_TYPE_CODE_CHARACTER;
+        } else if (is_single_float(v)) {
+            code = MISER_TYPE_CODE_SINGLE_FLOAT;
+        } else {
+            return vm.nil;
+        }
+        if (!is_type(builtins, MISER_WIDETAG_SIMPLE_VECTOR) ||
+            code >= header_info(obj(builtins)[0])) {
+            return vm.nil;
+        }
+        w = word_load(&obj(builtins)[1 + code]);
+    }
+    if (!is_type(w, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
+        header_info(obj(w)[0]) <= MISER_WRAPPER_HASH_SLOT ||
+        word_load(&obj(w)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_SUCCESSOR_SLOT]) != vm.nil) {
+        return vm.nil;
+    }
+    return w;
+}
+
+/* CLOS-LOOKUP-1: (cache builtins arg). */
+static int clos_lookup_1(value *args, value *result)
+{
+    value cache = args[0];
+    value builtins = args[1];
+    value k1;
+
+    if (cache == vm.nil) {
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    k1 = clos_current_wrapper(args[2], builtins);
+    if (k1 == vm.nil) {
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    if (is_cons(cache)) {
+        value keys = car(cache);
+
+        *result = (is_cons(keys) && car(keys) == k1) ? cdr(cache) : vm.nil;
+        return PRIM_OK;
+    }
+    if (is_type(cache, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        size_t len = (size_t)header_info(obj(cache)[0]);
+
+        if (len != 0 && (len & (len - 1)) == 0) {
+            value hv = word_load(&obj(k1)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
+
+            if (is_fixnum(hv)) {
+                size_t mask = len - 1;
+                size_t start = (size_t)(uint64_t)fixnum_value(hv) & mask;
+                size_t i = start;
+                value *slots = obj(cache) + 1;
+
+                for (;;) {
+                    value entry = word_load(&slots[i]);
+
+                    if (entry == vm.nil) {
+                        break;
+                    }
+                    if (is_cons(entry)) {
+                        value keys = car(entry);
+
+                        if (is_cons(keys) && car(keys) == k1) {
+                            *result = cdr(entry);
+                            return PRIM_OK;
+                        }
+                    }
+                    i = (i + 1) & mask;
+                    if (i == start) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    *result = vm.nil;
+    return PRIM_OK;
+}
+
+/* CLOS-LOOKUP-2: (cache builtins arg1 arg2). */
+static int clos_lookup_2(value *args, value *result)
+{
+    value cache = args[0];
+    value builtins = args[1];
+    value k1, k2;
+
+    if (cache == vm.nil) {
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    k1 = clos_current_wrapper(args[2], builtins);
+    if (k1 == vm.nil) {
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    k2 = clos_current_wrapper(args[3], builtins);
+    if (k2 == vm.nil) {
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    if (is_cons(cache)) {
+        value keys = car(cache);
+
+        if (is_cons(keys) && car(keys) == k1) {
+            value rest = cdr(keys);
+
+            if (is_cons(rest) && car(rest) == k2) {
+                *result = cdr(cache);
+                return PRIM_OK;
+            }
+        }
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    if (is_type(cache, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        size_t len = (size_t)header_info(obj(cache)[0]);
+
+        if (len != 0 && (len & (len - 1)) == 0) {
+            value hv1 = word_load(&obj(k1)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
+            value hv2 = word_load(&obj(k2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
+
+            if (is_fixnum(hv1) && is_fixnum(hv2)) {
+                uint64_t h1 = (uint64_t)fixnum_value(hv1);
+                uint64_t h2 = (uint64_t)fixnum_value(hv2);
+                size_t mask = len - 1;
+                size_t start = (size_t)(h1 ^ (7u * h2)) & mask;
+                size_t i = start;
+                value *slots = obj(cache) + 1;
+
+                for (;;) {
+                    value entry = word_load(&slots[i]);
+
+                    if (entry == vm.nil) {
+                        break;
+                    }
+                    if (is_cons(entry)) {
+                        value keys = car(entry);
+
+                        if (is_cons(keys) && car(keys) == k1) {
+                            value rest = cdr(keys);
+
+                            if (is_cons(rest) && car(rest) == k2) {
+                                *result = cdr(entry);
+                                return PRIM_OK;
+                            }
+                        }
+                    }
+                    i = (i + 1) & mask;
+                    if (i == start) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    *result = vm.nil;
+    return PRIM_OK;
+}
+
 /* SHA256: (object start end). The digest is computed before the vector
  * for it is allocated, which can collect. */
 static int sha256_prim(struct thread *th, value *args, value *result)
@@ -757,6 +1016,14 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return transfer(th, prim == MISER_PRIM_READ_BYTES, args, result);
     case MISER_PRIM_REPLACE_BYTES:
         return replace_bytes(th, args, result);
+    case MISER_PRIM_COMPARE_BYTES:
+        return compare_bytes(th, args, result);
+    case MISER_PRIM_FNV1A_BYTES:
+        return fnv1a_bytes(th, args, result);
+    case MISER_PRIM_CLOS_LOOKUP_1:
+        return clos_lookup_1(args, result);
+    case MISER_PRIM_CLOS_LOOKUP_2:
+        return clos_lookup_2(args, result);
     case MISER_PRIM_SHA256:
         return sha256_prim(th, args, result);
     case MISER_PRIM_EXIT:

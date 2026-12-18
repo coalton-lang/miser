@@ -1399,6 +1399,7 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'symbolp 1 (%gen-class ':symbol)) (list 'functionp 1 (%gen-class ':function))
         (list 'characterp 1 (%gen-class ':character))
         (list 'integerp 1 (%gen-class ':integer))
+        (list 'numberp 1 (%gen-class ':number))
         (list 'simple-vector-p 1 (%gen-class ':simple-vector))
         (list 'simple-string-p 1 (%gen-class ':simple-string))
         (list 'atom 1 '%gen-atom)

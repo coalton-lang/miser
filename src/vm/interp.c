@@ -535,6 +535,10 @@ static int typep_class(value v, unsigned class)
                (is_type(v, MISER_WIDETAG_ARRAY_HEADER) && header_info(obj(v)[0]) == 1);
     case MISER_CLASS_HEADERED:
         return is_headered(v);
+    case MISER_CLASS_NUMBER:
+        return is_fixnum(v) || is_single_float(v) || is_flonum(v) ||
+               (is_headered(v) && header_widetag(obj(v)[0]) >= MISER_WIDETAG_DOUBLE_FLOAT &&
+                header_widetag(obj(v)[0]) <= MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT);
     default:
         return 0;
     }

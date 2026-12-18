@@ -61,6 +61,15 @@ signals, or NIL if it signals none."
 
 (deftest searching
   (check (eql (find 2 '(1 2 3)) 2))
+  (check (null (find 2 '())))
+  (check (equal (find 'b '((a . 1) (b . 2) (c . 3)) :key #'car :test #'eq) '(b . 2)))
+  (check (equal (find "hi" '((1 . "no") (2 . "HI")) :key #'cdr :test #'string-equal) '(2 . "HI")))
+  (check (eql (position "hi" '((1 . "no") (2 . "HI")) :key 'cdr :test 'string-equal) 1))
+  (check (null (position 'z '() :test #'eq)))
+  (check (handler-case (progn (find 9 '(1 2 . 3) :test #'=) nil)
+           (type-error (condition) (eql 3 (type-error-datum condition)))))
+  (check (handler-case (progn (position 9 '(1 2 . 3) :test #'=) nil)
+           (type-error (condition) (eql 3 (type-error-datum condition)))))
   (check (eql (find #\λ "aλb") #\λ))
   (check (null (find 4 #(1 2 3))))
   (check (eql (position #\b "abcb" :from-end t) 3))
