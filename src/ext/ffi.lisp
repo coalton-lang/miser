@@ -73,7 +73,6 @@ and C callbacks."))
 (defconstant +type-void+ 11)
 
 (defconstant +cap-libffi+ 1)
-(defconstant +max-arguments+ 32)
 
 (defparameter *type-names*
   #(:uint8 :int8 :uint16 :int16 :uint32 :int32 :uint64 :int64 :float :double :pointer :void)
@@ -460,11 +459,12 @@ search the current process and then all currently open libraries."
   "Build a signature for FOREIGN-CALL, FOREIGN-CALL-INTO, FOREIGN-CALL-VAR, and
 MAKE-FOREIGN-CALLBACK from RETURN-TYPE and the list ARG-TYPES. Returns a
 u8-vector when all types are scalars or pointers, or a simple vector when any
-type is a (:STRUCT ...) descriptor."
+type is a (:STRUCT ...) descriptor. ARG-TYPES must have fewer than
+CALL-ARGUMENTS-LIMIT elements."
   (unless (listp arg-types)
     (error 'type-error :datum arg-types :expected-type 'list))
   (let ((count (list-length arg-types)))
-    (when (or (null count) (> count +max-arguments+))
+    (when (or (null count) (>= count call-arguments-limit))
       (error 'unsupported-foreign-type :datum arg-types))
     (let* ((ret (%encode-type return-type t))
            (encoded-args (mapcar (lambda (type) (%encode-type type nil)) arg-types))

@@ -309,6 +309,34 @@ callbacks, and world-save invalidation."))
              (miser-ffi:foreign-library-error () t)))))
 "))
 
+(deftest ffi-long-signatures
+  (require "miser-ffi")
+  (%eval-in-package "
+(let ((types (make-list call-arguments-limit :initial-element ':int)))
+  (check (handler-case (progn (miser-ffi:make-foreign-signature ':int types) nil)
+           (miser-ffi:unsupported-foreign-type (c)
+             (eq types (miser-ffi:unsupported-foreign-type-datum c))))))
+(when (miser-ffi:foreign-callbacks-supported-p)
+  (dolist (n '(32 33 257))
+    (let* ((types (make-list n :initial-element ':int))
+           (sig (miser-ffi:make-foreign-signature ':int types))
+           (args (loop :for i :below n :collect (- i 10)))
+           (callback-sig (copy-seq sig))
+           (callback (miser-ffi:make-foreign-callback
+                      (lambda (&rest received) (if (equal received args) 1 0)) callback-sig)))
+      ;; The callback retains its own copy of the signature.
+      (setf (aref callback-sig n) 255)
+      (check (handler-case (progn (apply #'miser-ffi:foreign-call callback callback-sig args) nil)
+               (miser-ffi:unsupported-foreign-type (c)
+                 (eq callback-sig (miser-ffi:unsupported-foreign-type-datum c)))))
+      (check (= (apply #'miser-ffi:foreign-call callback sig args) 1))
+      (let ((vector (coerce args 'simple-vector)))
+        (setf (svref vector (1- n)) 'bad)
+        (check (handler-case (progn (miser-ffi:foreign-call-vector callback sig vector) nil)
+                 (miser-ffi:foreign-value-error (c)
+                   (eq 'bad (miser-ffi:foreign-value-error-value c)))))))))
+"))
+
 (defvar *saved-pointer* nil)
 (defvar *saved-library* nil)
 
