@@ -16,9 +16,9 @@
 
 ;; A synchronous slime-eval enters a recursive edit on an unexpected stop.
 ;; Keep every request bounded, including compilation and frame inspection.
-(defun miser-slime-eval (form &optional thread)
+(defun miser-slime-eval (form &optional thread package)
   (let (response)
-    (slime-rex () (form "CL-USER" (or thread slime-current-thread))
+    (slime-rex () (form (or package "CL-USER") (or thread slime-current-thread))
       ((:ok value) (setq response (cons :ok value)))
       ((:abort condition) (setq response (cons :abort condition))))
     (miser-slime-wait (lambda () response))
@@ -142,3 +142,162 @@
            (sldb-abort))
          (miser-slime-wait (lambda () (not (buffer-live-p miser-slime-debugger))))
          (should (eql 42 (miser-slime-eval '(cl:+ 20 22) :repl-thread))))))))
+
+(defun miser-slime-definition-line (name &optional package)
+  "Look up NAME through Swank and return the text at its target location."
+  (let* ((defs (miser-slime-eval `(swank:find-definitions-for-emacs ,name) t package))
+         (loc (and defs (cadr (car defs)))))
+    (should defs)
+    (should (eq :location (car loc)))
+    (save-window-excursion
+      (slime-goto-source-location loc)
+      (buffer-substring-no-properties (point) (line-end-position)))))
+
+(ert-deftest miser-slime-find-definitions ()
+  (let* ((dir (make-temp-file "miser-slime-defs-" t))
+         (sample (expand-file-name "sample.lisp" dir))
+         (source "(in-package :cl-user)
+
+;; Comment before variable
+(defvar *sample-count* 0)
+;; Comment before class
+(defclass sample-item ()
+  ((name :reader sample-item-name)))
+;; Comment before structure
+(defstruct sample-record value)
+;; Comment before generic function
+(defgeneric sample-value (item))
+;; Comment before method
+(defmethod sample-value ((item sample-item))
+  (sample-item-name item))
+
+;; A comment before the definition
+(defun sample-function () 42)
+"))
+    (unwind-protect
+        (progn
+          (with-temp-file sample
+            (set-buffer-file-coding-system 'utf-8-unix)
+            (insert source))
+          ;; 1. Compiled and loaded with C-c C-k, then C-c C-c from a buffer.
+          (miser-slime-call-with-session
+           (lambda ()
+             (let ((result (miser-slime-eval
+                            `(swank:compile-file-for-emacs ,sample t) t)))
+               (should (slime-compilation-result.successp result))
+               (miser-slime-eval
+                `(swank:load-file ,(slime-compilation-result.faslfile result)) t))
+             (should (equal (miser-slime-definition-line "*sample-count*")
+                            "(defvar *sample-count* 0)"))
+             (should (equal (miser-slime-definition-line "sample-item")
+                            "(defclass sample-item ()"))
+             (should (equal (miser-slime-definition-line "sample-item-name")
+                            "(defclass sample-item ()"))
+             (should (equal (miser-slime-definition-line "sample-record")
+                            "(defstruct sample-record value)"))
+             (should (equal (miser-slime-definition-line "sample-record-value")
+                            "(defstruct sample-record value)"))
+             (should (equal (miser-slime-definition-line "sample-function")
+                            "(defun sample-function () 42)"))
+             (let ((gf-defs (miser-slime-eval
+                             '(swank:find-definitions-for-emacs "sample-value") t)))
+               (should (= 2 (length gf-defs)))
+               (dolist (def gf-defs)
+                 (should (eq :location (car (cadr def))))))
+             (dolist (expr '("#'sample-value"
+                             "#'sample-item-name"
+                             "(find-class 'sample-item)"
+                             "(make-instance 'sample-item)"
+                             "(make-sample-record :value 1)"))
+               (let ((loc (miser-slime-eval
+                           `(swank:find-source-location-for-emacs '(:string ,expr "CL-USER")) t)))
+                 (should (eq :location (car loc)))))
+
+             ;; C-c C-c (swank:compile-string-for-emacs) on non-function definitions
+             ;; and a commented function in an editor buffer.
+             (with-temp-buffer
+               (rename-buffer "*miser-slime-defs-scratch*" t)
+               (let ((buf-src ";; Buffer comment\n(defvar *buf-var* 1)\n(defclass buf-class () ())\n(defstruct buf-rec x)\n(defgeneric buf-gf (a))\n;; Comment before buf-fn\n(defun buf-fn () 7)\n"))
+                 (insert buf-src)
+                 (let ((res (miser-slime-eval
+                             `(swank:compile-string-for-emacs
+                               ,buf-src ,(buffer-name) '((:position 1)) nil nil)
+                             t)))
+                   (should (slime-compilation-result.successp res)))
+                 (should (equal (miser-slime-definition-line "*buf-var*")
+                                "(defvar *buf-var* 1)"))
+                 (should (equal (miser-slime-definition-line "buf-class")
+                                "(defclass buf-class () ())"))
+                 (should (equal (miser-slime-definition-line "buf-rec")
+                                "(defstruct buf-rec x)"))
+                 (should (equal (miser-slime-definition-line "buf-gf")
+                                "(defgeneric buf-gf (a))"))
+                 (should (equal (miser-slime-definition-line "buf-fn")
+                                "(defun buf-fn () 7)"))))))
+
+          ;; 2. Fresh session: source LOAD via C-c C-l (swank:load-file) without compiling,
+          ;; plus CRLF + multibyte UTF-8 navigation and package-local nicknames.
+          (let ((tape (concat (file-name-sans-extension sample) ".tape"))
+                (crlf-sample (expand-file-name "crlf-sample.lisp" dir))
+                (nick-sample (expand-file-name "nick-sample.lisp" dir)))
+            (when (file-exists-p tape) (delete-file tape))
+            (with-temp-file crlf-sample
+              (set-buffer-file-coding-system 'utf-8-dos)
+              (insert "(in-package :cl-user)\n")
+              (dotimes (_ 55)
+                (insert ";; λ multibyte CRLF line\n"))
+              (insert "(defvar *crlf-var* 1)\n(defclass crlf-class () ())\n;; λ before fn\n(defun crlf-fn () 99)\n"))
+            (with-temp-file nick-sample
+              (set-buffer-file-coding-system 'utf-8-unix)
+              (insert "(defpackage #:slime-global-shadow (:use #:cl))\n")
+              (insert "(defpackage #:slime-local-target (:use #:cl))\n")
+              (insert "(defpackage #:slime-nick-host (:use #:cl)\n")
+              (insert "  (:local-nicknames (#:slime-global-shadow #:slime-local-target)))\n"))
+            (miser-slime-call-with-session
+             (lambda ()
+               (miser-slime-eval `(swank:load-file ,sample) t)
+               (should (equal (miser-slime-definition-line "*sample-count*")
+                              "(defvar *sample-count* 0)"))
+               (should (equal (miser-slime-definition-line "sample-item")
+                              "(defclass sample-item ()"))
+               (should (equal (miser-slime-definition-line "sample-record")
+                              "(defstruct sample-record value)"))
+               (should (equal (miser-slime-definition-line "sample-function")
+                              "(defun sample-function () 42)"))
+               (let ((gf-defs (miser-slime-eval
+                               '(swank:find-definitions-for-emacs "sample-value") t)))
+                 (should (= 2 (length gf-defs)))
+                 (dolist (def gf-defs)
+                   (should (eq :location (car (cadr def))))))
+               ;; CRLF + multibyte UTF-8 file navigation after 55 CRLF lines.
+               (miser-slime-eval `(swank:load-file ,crlf-sample) t)
+               (should (equal (miser-slime-definition-line "*crlf-var*")
+                              "(defvar *crlf-var* 1)"))
+               (should (equal (miser-slime-definition-line "crlf-class")
+                              "(defclass crlf-class () ())"))
+               (should (equal (miser-slime-definition-line "crlf-fn")
+                              "(defun crlf-fn () 99)"))
+               ;; Package-local nickname resolves in *buffer-package*, not ambient *package*.
+               (miser-slime-eval `(swank:load-file ,nick-sample) t)
+               (should (equal (miser-slime-definition-line "slime-global-shadow" "SLIME-NICK-HOST")
+                              "(defpackage #:slime-local-target (:use #:cl))"))
+               ;; BOM-less UTF-16LE and Latin-1 files return exact character offsets through Swank.
+               (let ((utf16-sample (expand-file-name "utf16-sample.lisp" dir))
+                     (latin1-sample (expand-file-name "latin1-sample.lisp" dir)))
+                 (with-temp-file utf16-sample
+                   (set-buffer-file-coding-system 'utf-16le-unix)
+                   (insert "(in-package :cl-user)\n;; comment\n(defun utf16-slime-fn () 1)\n"))
+                 (miser-slime-eval `(cl:load ,utf16-sample :external-format ':utf-16le) t)
+                 (let* ((defs (miser-slime-eval
+                               '(swank:find-definitions-for-emacs "utf16-slime-fn") t))
+                        (loc (cadr (car defs))))
+                   (should (equal (nth 2 loc) '(:offset 1 33))))
+                 (with-temp-file latin1-sample
+                   (set-buffer-file-coding-system 'iso-latin-1-unix)
+                   (insert "(in-package :cl-user)\n;\u00e9\n(defun latin1-slime-fn () 1)\n"))
+                 (miser-slime-eval `(cl:load ,latin1-sample :external-format ':latin-1) t)
+                 (let* ((defs (miser-slime-eval
+                               '(swank:find-definitions-for-emacs "latin1-slime-fn") t))
+                        (loc (cadr (car defs))))
+                   (should (equal (nth 2 loc) '(:offset 1 25)))))))))
+      (ignore-errors (delete-directory dir t)))))
