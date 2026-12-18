@@ -1,5 +1,9 @@
 # Miser
 
+<a href="https://discord.gg/cPb6Bc4xAH">
+  <img alt="Discord" src="https://img.shields.io/discord/888196168067199046?logo=discord" />
+</a>
+
 Miser is an economical 64-bit implementation of the full ANSI Common Lisp standard. The compiler,
 standard library, and runtime need nothing beyond the operating system's standard C library, and occupy
 about 3 MB of disk and 3 MB of memory.
