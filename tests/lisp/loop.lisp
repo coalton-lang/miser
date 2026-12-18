@@ -9,6 +9,8 @@
   (check (equal (loop :for i :downfrom 5 :above -1 :by 2 :collect i) '(5 3 1)))
   (check (equal (loop :for x :in '(1 2 3) :for y := (* 2 x) :collect y) '(2 4 6)))
   (check (equal (loop :for tail :on '(1 2 . 3) :collect tail) '((1 2 . 3) (2 . 3))))
+  (check (null (loop :for tail :on '(1 2) :finally (return tail))))
+  (check (eql (loop :for tail :on '(1 2 . 3) :finally (return tail)) 3))
   (check (equal (loop :for (a nil b) :in '((1 2 3) (4)) :collect (list a b))
                 '((1 3) (4 nil))))
   (check (equal (loop :for a := 0 :then b :and b := 1 :then (+ a b)
