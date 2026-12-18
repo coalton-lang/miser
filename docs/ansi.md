@@ -49,6 +49,7 @@ These two places depart from the standard on purpose. The runner disables the ma
 
 These go beyond what the standard requires, without contradicting it.
 
+- **Character names.** [CLHS 13.1.7](https://www.lispworks.com/documentation/HyperSpec/Body/13_ag.htm) requires `Newline` and `Space`. Miser also supports all six semi-standard names: `Backspace`, `Tab`, `Linefeed`, `Page`, `Return`, and `Rubout`. The reader and NAME-CHAR additionally accept `Nul`, `Null`, `Bell`, `Bs`, `Lf`, `Vt`, `Ff`, `Cr`, `Escape`, `Esc`, `Sp`, `Delete`, and `Del`, as well as hexadecimal codes in the forms `Uxxxx` and `U+xxxx`. For example, `#\Vt` and `#\U+0B` both denote vertical tab.
 - **MAKE-INSTANCE makes conditions.** `(make-instance 'some-condition :initarg value)` calls MAKE-CONDITION when the class is a condition class. The standard leaves this undefined; Coalton's DEFINE-EXCEPTION depends on it.
 - **SUBTYPEP accepts undefined types.** When an argument names no type, as when a macro asks about a type that its own file defines later, SUBTYPEP returns `NIL, NIL` unless the answer does not depend on that type, as for `(subtypep 'x 'x)` or `(subtypep 'x t)`. The standard leaves this undefined, since the arguments must be type specifiers; Coalton's match compiler depends on it. TYPEP still signals an error for an undefined type.
 

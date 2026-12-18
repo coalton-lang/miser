@@ -12,9 +12,12 @@ hexadecimal, name any character."))
 
 (in-package #:miser-internal/kernel/character-names)
 
+;; CLHS 13.1.7 requires Newline and Space. Backspace, Tab, Linefeed, Page,
+;; Return, and Rubout are semi-standard. All other names, including the
+;; hexadecimal forms Uxxxx and U+xxxx, are Miser extensions.
 (defparameter *names*
   '((0 "Nul" "Null") (7 "Bell") (8 "Backspace" "Bs") (9 "Tab")
-    (10 "Newline" "Linefeed" "Lf") (12 "Page" "Ff") (13 "Return" "Cr")
+    (10 "Newline" "Linefeed" "Lf") (11 "Vt") (12 "Page" "Ff") (13 "Return" "Cr")
     (27 "Escape" "Esc") (32 "Space" "Sp") (127 "Rubout" "Delete" "Del"))
   "The codes of the named characters, each with its names.")
 
