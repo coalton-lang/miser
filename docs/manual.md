@@ -736,10 +736,10 @@ Reduced FORMAT and keeps every other feature of Miser Complete:
 
 ### Optional features
 
-In a [December 2026 development build](https://github.com/coalton-lang/miser/pull/42),
-Complete took 2.916 MiB unstripped and 1.953 MiB stripped. MicroCL took
-2.273 MiB unstripped and 1.472 MiB stripped. These are `.mir` file sizes,
-excluding the VM and on-demand modules.
+In a December 2026 development build, Complete took 2.916 MiB unstripped
+and 1.953 MiB stripped. MicroCL took 2.273 MiB unstripped and 1.472 MiB
+stripped. These are `.mir` file sizes, excluding the VM and on-demand
+modules.
 
 The table shows **savings in KiB** from disabling one feature at a time in
 Complete. The savings overlap, so don't add the rows.
