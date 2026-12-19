@@ -216,6 +216,30 @@
     (check (string= "ordinary" (prin1-to-string (make-instance 'printable))))
     (check (string= "callable" (prin1-to-string (make-instance 'printable-function)))))
 
+  (deftest print-object-on-built-ins
+    (let ((*print-circle* t)
+          (shared (list 'none)))
+      (dolist (object (list 'none nil '(some none) 42 #\a "abc" (vector shared shared)
+                            #'identity *package* *random-state* (pathname "a")))
+        (check (string= (write-to-string object :pretty nil)
+                        (with-output-to-string (stream)
+                          (check (eql object (print-object object stream)))))))))
+
+  (deftest pretty-printer-delegating-to-print-object
+    (let ((*print-pprint-dispatch* (copy-pprint-dispatch nil))
+          (cycle (list 1)))
+      (setf (cdr cycle) cycle)
+      (set-pprint-dispatch 'cons (lambda (stream object) (print-object object stream)))
+      (let ((back (read-from-string (write-to-string cycle :pretty t :circle t))))
+        (check (eql 1 (car back)))
+        (check (eq back (cdr back))))))
+
+  (deftest printing-direct-subclass-of-t
+    (defclass direct-subclass (t) ())
+    (let ((object (allocate-instance (find-class 'direct-subclass))))
+      (check (handler-case (progn (write-to-string object :readably t) nil)
+               (print-not-readable (c) (eq object (print-not-readable-object c)))))))
+
   (deftest generic-documentation
     (defclass documented () () (:documentation "Class"))
     (defgeneric (setf documented) (value object) (:documentation "Writer"))
