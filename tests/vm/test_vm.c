@@ -2153,7 +2153,8 @@ static void put_le(unsigned char *p, uint64_t word, int bytes)
  * the image file's bytes, and the trailer.
  * Format p makes a plain program; w, e, and m the headers that say where
  * the image is in a PE, ELF, or Mach-O file, which then go on with bytes
- * that stand for a signature, so that the trailer is not at the end. */
+ * that stand for a signature, so that the trailer is not at the end.
+ * W and E use PE32 and ELF32 instead of PE32+ and ELF64. */
 static int embed(const char *program, const char *image, char format)
 {
     size_t n = 0;
@@ -2167,29 +2168,38 @@ static int embed(const char *program, const char *image, char format)
     put_le(trailer + 8, n, 8);
     if (ok && format == 'p') {
         memcpy(h, "not a VM", 8);
-    } else if (ok && format == 'w') {
+    } else if (ok && (format == 'w' || format == 'W')) {
+        unsigned char *optional = h + 64 + 24;
+        unsigned char *directories = optional + (format == 'W' ? 96 : 112);
+
         memcpy(h, "MZ", 2);
         put_le(h + 0x3C, 64, 4);
         memcpy(h + 64, "PE\0\0", 4);
-        put_le(h + 64 + 24, 0x20B, 2);
-        put_le(h + 64 + 24 + 108, 16, 4);
-        put_le(h + 64 + 24 + 144, segment + section, 4);
-        put_le(h + 64 + 24 + 148, 8, 4);
-    } else if (ok && format == 'e') {
-        memcpy(h, "\177ELF\2\1", 6);
-        put_le(h + 0x28, 1024, 8);
-        put_le(h + 0x3A, 64, 2);
-        put_le(h + 0x3C, 3, 2);
-        put_le(h + 0x3E, 1, 2);
+        put_le(optional, format == 'W' ? 0x10B : 0x20B, 2);
+        put_le(directories - 4, 16, 4);
+        put_le(directories + 32, segment + section, 4);
+        put_le(directories + 36, 8, 4);
+    } else if (ok && (format == 'e' || format == 'E')) {
+        int narrow = format == 'E';
+        int width = narrow ? 4 : 8;
+        unsigned stride = narrow ? 40 : 64;
+        unsigned offset = narrow ? 0x10 : 0x18;
+        unsigned char *names = h + 1024 + stride, *note = names + stride;
+
+        memcpy(h, narrow ? "\177ELF\1\1" : "\177ELF\2\1", 6);
+        put_le(h + (narrow ? 0x20 : 0x28), 1024, width);
+        put_le(h + (narrow ? 0x2E : 0x3A), stride, 2);
+        put_le(h + (narrow ? 0x30 : 0x3C), 3, 2);
+        put_le(h + (narrow ? 0x32 : 0x3E), 1, 2);
         memcpy(h + 512, "\0.shstrtab\0.note.miser", 23);
-        put_le(h + 1024 + 64, 1, 4);
-        put_le(h + 1024 + 64 + 4, 3, 4);
-        put_le(h + 1024 + 64 + 0x18, 512, 8);
-        put_le(h + 1024 + 64 + 0x20, 23, 8);
-        put_le(h + 1024 + 128, 11, 4);
-        put_le(h + 1024 + 128 + 4, 7, 4);
-        put_le(h + 1024 + 128 + 0x18, segment, 8);
-        put_le(h + 1024 + 128 + 0x20, section, 8);
+        put_le(names, 1, 4);
+        put_le(names + 4, 3, 4);
+        put_le(names + offset, 512, width);
+        put_le(names + offset + width, 23, width);
+        put_le(note, 11, 4);
+        put_le(note + 4, 7, 4);
+        put_le(note + offset, segment, width);
+        put_le(note + offset + width, section, width);
     } else if (ok && format == 'm') {
         put_le(h, 0xFEEDFACF, 4);
         put_le(h + 16, 1, 4);
@@ -2503,7 +2513,9 @@ static int image_checks(void)
     CHECK(!image_embedded(os_open("no-such-file", MISER_OPEN_INPUT), &start));
     CHECK(finds(MOVED_FILE, RESAVED_FILE, 'p'));
     CHECK(finds(MOVED_FILE, RESAVED_FILE, 'w'));
+    CHECK(finds(MOVED_FILE, RESAVED_FILE, 'W'));
     CHECK(finds(MOVED_FILE, RESAVED_FILE, 'e'));
+    CHECK(finds(MOVED_FILE, RESAVED_FILE, 'E'));
     CHECK(finds(MOVED_FILE, RESAVED_FILE, 'm'));
     fd = os_open(PROGRAM_FILE, MISER_OPEN_INPUT);
     CHECK(image_embedded(fd, &start) && start == MISER_SEGMENT_ALIGNMENT);
