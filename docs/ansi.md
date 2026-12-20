@@ -110,6 +110,14 @@ handler in the same `handler-bind` before looking outside it. This follows
 the [macro description](https://www.lispworks.com/documentation/HyperSpec/Body/m_handle.htm)
 rather than [CLHS 9.1.4](https://www.lispworks.com/documentation/HyperSpec/Body/09_ad.htm).
 
+**Mixed `loop` termination tests.** [CLHS 6.1.1.5.3](https://www.lispworks.com/documentation/HyperSpec/Body/06_aaec.htm)
+allows multiple tests. Neither it nor [CLHS 6.1.4](https://www.lispworks.com/documentation/HyperSpec/Body/06_ad.htm)
+says which default takes precedence when `thereis` (`nil`) appears with
+`always` or `never` (`t`). Miser signals a `style-warning` at macroexpansion.
+Like SBCL and Clozure CL, it defaults to `t` in either clause order.
+The first of these tests to end the loop still returns immediately, skipping
+`finally`. On normal termination a `return` in `finally` overrides the default.
+
 **Structure redefinition.** An incompatible `defstruct` redefinition signals
 a continuable error. The `continue` restart installs a new layout, so existing
 instances no longer have that type. If the slot count is unchanged, Miser
