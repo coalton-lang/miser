@@ -271,14 +271,15 @@ and the paths used to change directories, start programs, or load libraries.
 decompresses it. Both accept an octet vector or read a binary input stream
 to EOF. By default they return a new octet vector.
 
-All three formats use DEFLATE. Choose `:format` to match the file or
-protocol, and use the same setting in both directions.
+Choose `:format` to match the file or protocol, and use the same setting in
+both directions.
 
 | `:format` | Use it for |
 |---|---|
 | `:raw` (default) | Bare DEFLATE data, as used inside ZIP entries (not whole `.zip` files). |
 | `:zlib` | HTTP responses with `Content-Encoding: deflate` and other data in zlib format. |
 | `:gzip` | `.gz` files and HTTP responses with `Content-Encoding: gzip`. |
+| `:lz4` | `.lz4` files and fast LZ4 frame streams. |
 
 To process a large file without holding it all in memory, pass a binary
 output stream as `:destination`. Both functions leave your streams open.
