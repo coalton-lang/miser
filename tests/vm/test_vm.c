@@ -2244,13 +2244,7 @@ static int card_dirty(value *slot)
 /* Load the image at offset start of the file at path, as main does. */
 static int load(const char *path, uint64_t start)
 {
-    long fd = os_open(path, MISER_OPEN_INPUT);
-    int status = image_load(fd, path, start);
-
-    if (fd >= 0) {
-        os_close(fd);
-    }
-    return status;
+    return image_load(os_open(path, MISER_OPEN_INPUT), path, start);
 }
 
 /* Whether loading fails, rather than crashing, for the image of n bytes
@@ -2436,6 +2430,21 @@ static int image_checks(void)
     again = slurp(IMAGE_FILE, &m);
     CHECK(saved && again && m == n && memcmp(saved, again, n) == 0);
     free(again);
+    /* Loading takes the descriptor. A Windows delete-on-close file
+     * must stay open through the last use of the mapped cold section. */
+    end();
+    vm_init();
+    fd = os_open_temporary_file();
+    CHECK(fd > 2 && os_write(fd, saved, n) == (long)n);
+    CHECK(image_load(fd, "<file stream>", 0) == 0);
+#ifdef _WIN32
+    CHECK(os_file_size(fd) == (int64_t)n);
+#else
+    CHECK(os_file_size(fd) < 0);
+#endif
+    CHECK(vm.image.cold_bytes == 5 && memcmp(vm.image.cold, "debug", 5) == 0);
+    image_unload();
+    CHECK(os_file_size(fd) < 0);
     for (relocate = 1; relocate >= 0; relocate--) {
         struct assembler a;
 
@@ -2507,7 +2516,7 @@ static int image_checks(void)
         fd = os_open(MOVED_FILE, MISER_OPEN_INPUT);
         CHECK(image_embedded(fd, &start));
     }
-    CHECK(image_load(fd, PROGRAM_FILE, start) == 0 && os_close(fd) == 0);
+    CHECK(image_load(fd, PROGRAM_FILE, start) == 0);
     CHECK(vm.image.control_stack_bytes == (size_t)12 << 20);
     CHECK(thread_init(&the_thread, 1 << 20) == 0);
     th = &the_thread;

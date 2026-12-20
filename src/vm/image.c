@@ -714,7 +714,7 @@ int image_read_profile(const char *path)
     return 0;
 }
 
-int image_load(long fd, const char *path, uint64_t start)
+static int map_image(long fd, const char *path, uint64_t start)
 {
     struct image *im = &vm.image;
     uint64_t h[MISER_IMAGE_HEADER_WORDS];
@@ -782,6 +782,18 @@ int image_load(long fd, const char *path, uint64_t start)
     return 0;
 }
 
+int image_load(long fd, const char *path, uint64_t start)
+{
+    int status = map_image(fd, path, start);
+
+    if (status == 0 && os_mapping_needs_fd(fd)) {
+        vm.image.backing_fd = fd;
+    } else if (fd >= 0) {
+        os_close(fd);
+    }
+    return status;
+}
+
 void image_unload(void)
 {
     struct image *im = &vm.image;
@@ -795,6 +807,9 @@ void image_unload(void)
     }
     if (im->cold_map) {
         os_unmap_file(im->cold_map, im->cold_map_bytes);
+    }
+    if (im->backing_fd) {
+        os_close(im->backing_fd);
     }
     if (im->cards) {
         os_release((void *)im->cards, im->cards_bytes);

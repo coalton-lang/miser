@@ -689,6 +689,12 @@ void os_unmap_file(void *p, size_t bytes)
     munmap(p, bytes);
 }
 
+int os_mapping_needs_fd(long fd)
+{
+    (void)fd;
+    return 0;
+}
+
 size_t os_map_alignment(void)
 {
     return os_page_size();
@@ -1086,6 +1092,60 @@ void os_sleep(int64_t microseconds)
 static pthread_mutex_t process_lock = PTHREAD_MUTEX_INITIALIZER;
 
 extern char **environ;
+
+/* The process lock protects both TMPDIR and the interval before
+ * FD_CLOEXEC is set on a file made by mkstemp. */
+static long temporary_file(const char *directory)
+{
+    static const char suffix[] = "miser-XXXXXX";
+    size_t n = strlen(directory);
+    char *name;
+    int fd;
+
+#ifdef O_TMPFILE
+    fd = open(directory, O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        return fd;
+    }
+#endif
+    name = malloc(n + 1 + sizeof suffix);
+    if (!name) {
+        return -ENOMEM;
+    }
+    memcpy(name, directory, n);
+    if (name[n - 1] != '/') {
+        name[n++] = '/';
+    }
+    memcpy(name + n, suffix, sizeof suffix);
+    fd = mkstemp(name);
+    if (fd < 0 || unlink(name) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        long error = fail();
+
+        if (fd >= 0) {
+            close(fd);
+        }
+        free(name);
+        return error;
+    }
+    free(name);
+    return fd;
+}
+
+long os_open_temporary_file(void)
+{
+    const char *directory;
+    long fd;
+
+    pthread_mutex_lock(&process_lock);
+    directory = getenv("TMPDIR");
+    fd = temporary_file(directory && *directory ? directory : "/tmp");
+    pthread_mutex_unlock(&process_lock);
+    if (fd >= 0) {
+        bump_fd_generation(fd);
+        note_fd_kind(fd, FD_CACHE_UNKNOWN);
+    }
+    return fd;
+}
 
 static void close_on_exec(int fd)
 {
