@@ -301,21 +301,17 @@ integers A and B, returning -1, 0, or 1."
   (%chain ':greater-equal number more))
 
 (defun %extreme (direction number more)
-  (rep:check-real number)
-  (let ((result number) (format (if (floatp number) (rep:kind number) 0)))
-    (dolist (x more)
-      (rep:check-real x)
-      (when (eql (compare2 x result) direction) (setq result x))
-      (when (and (floatp x) (> (rep:kind x) format))
-        (setq format (rep:kind x))))
-    (if (eql format 0) result (rep:to-float result format))))
+  (let ((result (rep:check-real number)))
+    (dolist (x more result)
+      (when (eql (compare2 x result) direction)
+        (setq result x)))))
 
 (defun min (number &rest more)
-  "Return the least argument, with float contagion."
+  "Return the least argument unchanged, choosing the first on ties."
   (%extreme -1 number more))
 
 (defun max (number &rest more)
-  "Return the greatest argument, with float contagion."
+  "Return the greatest argument unchanged, choosing the first on ties."
   (%extreme 1 number more))
 
 (defun zerop (number)

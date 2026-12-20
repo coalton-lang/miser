@@ -83,12 +83,16 @@
   (check (/= 1 2 3))
   (check (not (/= 1 2 1f0)))
   (check (> 9007199254740993 9007199254740992d0))
-  (check (= (min 3 2f0 (/ 1 3)) (float (/ 1 3))))
-  (check (eql (rep:kind (max 7 2f0 3d0)) 3))
   (check (= (abs (/ -7 9)) (/ 7 9)))
   (check (= (signum -3d0) -1d0))
   (check (oddp (+ (ash 1 90) 1)))
   (check (evenp (ash 1 90))))
+
+(deftest min-and-max
+  (check (eql (min 3 2f0 1/3) 1/3))
+  (check (eql (max 7 2f0 3d0) 7))
+  (check (eql (min 3d0 2f0 2d0) 2f0))
+  (check (eql (max 3.5f0 2.5d0) 3.5f0)))
 
 (deftest complex-arithmetic
   (let ((a (complex (/ 2 3) (/ -7 5))) (b (complex (/ -3 7) (/ 5 11))))
