@@ -1932,6 +1932,15 @@ int test_index_limits(void)
     CHECK_RESULT(call(info, 1, keep(make_cons(th, FIX(1), FIX(2)))), FIX(MISER_CLASS_HEADERED));
     CHECK_RESULT(call(headered, 1, s), vm.t);
     CHECK_RESULT(call(headered, 1, make_character('a')), vm.nil);
+#if SIZE_MAX == UINT32_MAX
+    /* The length fits, but the byte count doesn't. Report it without wrapping. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_HEAP_EXHAUSTED, asm_end(&a, 1));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(ALLOCATE_VECTOR, MISER_WIDETAG_SIMPLE_VECTOR); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(INT64_C(1) << 29)), FIX((INT64_C(1) << 32) + 8));
+#endif
     end();
     return 0;
 }
@@ -2310,6 +2319,11 @@ static int check_malformed(const char *image, size_t n)
     CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET,
                    (uint64_t)0 - MISER_SEGMENT_ALIGNMENT, 8));
     CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_COLD_BYTES, UINT64_MAX, 8));
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_COLD_BYTES,
+                   h[MISER_IMAGE_HEADER_COLD_BYTES] + (UINT64_C(1) << 32), 8));
+#if PTRDIFF_MAX == INT32_MAX
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_CONTROL_STACK_SIZE, 2048, 8));
+#endif
     CHECK(rejected(image, n, n, WORD_BYTES * (MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_NIL),
                    h[MISER_IMAGE_HEADER_PREFERRED_BASE] + h[MISER_IMAGE_HEADER_OBJECTS_BYTES] + 3,
                    8));
@@ -2321,6 +2335,8 @@ static int check_malformed(const char *image, size_t n)
                    h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_INITIAL_FUNCTION] + WORD_BYTES, 8));
     CHECK(rejected(image, n, n, (size_t)function + WORD_BYTES * MISER_TEMPLATE_BYTECODE_LENGTH,
                    FIX(-3), 8));
+    CHECK(rejected(image, n, n, (size_t)function,
+                   header + (UINT64_C(1) << (32 + MISER_HEADER_INFO_SHIFT)), 8));
     return 0;
 }
 

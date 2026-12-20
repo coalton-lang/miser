@@ -140,7 +140,6 @@ _Noreturn void vm_fatal(const char *message)
  * back after a collection. */
 
 #define STACK_STEP ((size_t)64 * 1024)
-#define REGISTER_RESERVE ((size_t)64 * 1024)
 #define SMALL_STACK ((size_t)16 * 1024 * 1024)
 #define SMALL_RESERVE ((size_t)16 * 1024)
 
@@ -153,7 +152,7 @@ static int stack_init(struct stack *s, size_t bytes, size_t reserve)
 {
     size_t page = os_page_size();
     size_t total = (bytes + reserve + page - 1) / page * page;
-    value *p = os_reserve(total, page);
+    value *p = total < bytes || total > PTRDIFF_MAX ? 0 : os_reserve(total, page);
 
     if (!p) {
         return -1;
@@ -179,7 +178,7 @@ int stack_reach(struct stack *s, value *from, size_t count)
     size_t need = (size_t)(from - s->base) + count;
     int status = STACK_OK;
 
-    if (need > (size_t)(s->end - s->base)) {
+    if (need < count || need > (size_t)(s->end - s->base)) {
         return STACK_EXHAUSTED;
     }
     if (need > (size_t)(s->limit - s->base)) {
@@ -676,7 +675,7 @@ static int fixnum_arithmetic(unsigned op, value a, value b, value *result)
 static const unsigned char *byte_data(value v, size_t *bytes)
 {
     if (is_type(v, MISER_WIDETAG_U8_VECTOR)) {
-        *bytes = header_info(obj(v)[0]);
+        *bytes = header_length(obj(v)[0]);
         return (const unsigned char *)(obj(v) + 1);
     }
     if (is_type(v, MISER_WIDETAG_STRING)) {
@@ -983,7 +982,7 @@ static int structure_of(value v, value name, size_t *slots)
         if (!is_type(inherits, MISER_WIDETAG_SIMPLE_VECTOR)) {
             return 0;
         }
-        n = header_info(obj(inherits)[0]);
+        n = header_length(obj(inherits)[0]);
         for (i = 0; i < n; i++) {
             e = layout_slots(obj(inherits)[1 + i]);
             if (e && e[MISER_LAYOUT_NAME_SLOT] == name) {
@@ -994,7 +993,7 @@ static int structure_of(value v, value name, size_t *slots)
             return 0;
         }
     }
-    n = header_info(obj(v)[0]);
+    n = header_length(obj(v)[0]);
     length = is_fixnum(l[MISER_LAYOUT_LENGTH_SLOT]) ? fixnum_value(l[MISER_LAYOUT_LENGTH_SLOT]) : 0;
     *slots = length <= 0 ? 0 : (uint64_t)length < n ? (size_t)length : n;
     return 1;
@@ -1039,7 +1038,7 @@ static int can_forward_rest(value *tp, size_t fixed)
         return 0;
     }
     rest = obj(template_constants(tp)[code[1]])[3];
-    return is_fixnum(rest) && (size_t)fixnum_value(rest) <= fixed;
+    return is_fixnum(rest) && (uint64_t)fixnum_value(rest) <= fixed;
 }
 
 /* A simple or numeric vector with a valid index. As an unsigned word a
@@ -1945,8 +1944,9 @@ static int run(struct thread *th, value fn)
             b = alloc_object(th, op, (uint64_t)fixnum_value(acc));
             if (!b) {
                 /* The bytes it would take, even if no header can say so. */
-                count = (size_t)layout_bytes(op, (uint64_t)fixnum_value(acc));
-                goto exhausted;
+                uint64_t bytes = layout_bytes(op, (uint64_t)fixnum_value(acc));
+
+                TRAP1(MISER_TRAP_HEAP_EXHAUSTED, make_fixnum((int64_t)bytes));
             }
             acc = b;
             continue;
@@ -2056,7 +2056,7 @@ static int run(struct thread *th, value fn)
                 continue;
             }
             if (op && immediate_element(op, (const unsigned char *)(obj(f) + 1),
-                                        acc >> MISER_FIXNUM_TAG_BITS, &b)) {
+                                        (size_t)(acc >> MISER_FIXNUM_TAG_BITS), &b)) {
                 acc = b;
                 continue;
             }
@@ -2078,7 +2078,7 @@ static int run(struct thread *th, value fn)
                 continue;
             }
             if (op && element_store(op, (unsigned char *)(obj(f) + 1),
-                                    a >> MISER_FIXNUM_TAG_BITS, acc)) {
+                                    (size_t)(a >> MISER_FIXNUM_TAG_BITS), acc)) {
                 continue;
             }
             SAVE();
@@ -2153,7 +2153,7 @@ static int run(struct thread *th, value fn)
         size_t req = (size_t)fixnum_value(desc[1]);
         size_t opt = (size_t)fixnum_value(desc[2]);
         size_t rest = desc[3] != nil;
-        size_t nkeys = desc[4] != nil ? (header_info(desc[0]) - 5 - opt) / 2 : 0;
+        size_t nkeys = desc[4] != nil ? (header_length(desc[0]) - 5 - opt) / 2 : 0;
         const value *defaults = desc + 6;
         size_t size = template_frame_size(tp);
         size_t top = nargs > size ? nargs : size;

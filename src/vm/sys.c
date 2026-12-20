@@ -215,7 +215,7 @@ static int spawn(struct thread *th, value *args, value *result)
         if (!is_type(program, MISER_WIDETAG_SIMPLE_VECTOR) || !header_info(obj(program)[0])) {
             return prim_type_error(th, program, MISER_CLASS_SIMPLE_VECTOR);
         }
-        n = header_info(obj(program)[0]);
+        n = header_length(obj(program)[0]);
         status = check_strings(th, program, n);
         if (status != PRIM_OK) {
             return status;
@@ -225,7 +225,7 @@ static int spawn(struct thread *th, value *args, value *result)
         if (!is_type(environment, MISER_WIDETAG_SIMPLE_VECTOR)) {
             return prim_type_error(th, environment, MISER_CLASS_SIMPLE_VECTOR);
         }
-        count = header_info(obj(environment)[0]);
+        count = header_length(obj(environment)[0]);
         status = check_strings(th, environment, count);
         if (status != PRIM_OK) {
             return status;
@@ -296,7 +296,7 @@ static int spawn(struct thread *th, value *args, value *result)
  * and the port; return 0 if the port is out of range. */
 static int address_of(value v, value port, struct os_address *a)
 {
-    a->length = header_info(obj(v)[0]);
+    a->length = header_length(obj(v)[0]);
     memcpy(a->bytes, obj(v) + 1, a->length);
     a->port = (int)(fixnum_value(port) & 0xFFFF);
     return fixnum_value(port) >= 0 && fixnum_value(port) <= 0xFFFF;
@@ -424,7 +424,7 @@ static int wait_for_input(struct thread *th, value *args, value *result)
     if (!is_type(fds, MISER_WIDETAG_SIMPLE_VECTOR)) {
         return prim_type_error(th, fds, MISER_CLASS_SIMPLE_VECTOR);
     }
-    n = header_info(obj(fds)[0]);
+    n = header_length(obj(fds)[0]);
     for (i = 0; i < n; i++) {
         if (small(obj(fds)[1 + i]) < 0) {
             return prim_type_error(th, obj(fds)[1 + i], MISER_CLASS_FIXNUM);
@@ -593,13 +593,13 @@ static int run_world(struct thread *th, value *args, value *result)
     if (!is_type(arguments, MISER_WIDETAG_SIMPLE_VECTOR)) {
         return prim_type_error(th, arguments, MISER_CLASS_SIMPLE_VECTOR);
     }
-    n = header_info(obj(arguments)[0]);
+    n = header_length(obj(arguments)[0]);
     status = check_strings(th, arguments, n);
     if (status != PRIM_OK) {
         return status;
     }
     if (stack != vm.nil && (!is_fixnum(stack) || fixnum_value(stack) <= 0 ||
-                            fixnum_value(stack) >= INT64_C(1) << 20)) {
+                            !valid_stack_size((uint64_t)fixnum_value(stack)))) {
         return prim_type_error(th, stack, MISER_CLASS_FIXNUM);
     }
     world_lock();
