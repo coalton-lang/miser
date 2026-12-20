@@ -5,7 +5,7 @@
   (:import-from #:miser-internal/streams/streams #:flush-standard-streams #:file-stream-pathname)
   (:import-from #:miser-internal/streams/fd #:file-stream-p #:file-stream-fd)
   (:import-from #:miser-internal/kernel/system
-                #:*other-threads-hook* #:*system-init-functions* #:*system-save-functions*)
+                #:*other-threads-hook* #:*pointer-bytes* #:*system-init-functions* #:*system-save-functions*)
   (:import-from #:miser-internal/kernel/hash-tables
                 #:call-deferring-finalizers #:run-pending-finalizers)
   (:import-from #:miser-internal/kernel/repl #:%interact)
@@ -45,9 +45,10 @@ pathname designator: FILE-PATH, with the type mir if it has none."
 
 (defun %check-stack-size (control-stack-size)
   "Return CONTROL-STACK-SIZE, which must be NIL or a number of megabytes."
-  (unless (or (null control-stack-size)
-              (and (integerp control-stack-size) (< 0 control-stack-size (expt 2 20))))
-    (error 'type-error :datum control-stack-size :expected-type '(or null (integer 1 (1048576)))))
+  (let ((limit (if (= *pointer-bytes* 4) 2048 (expt 2 20))))
+    (unless (or (null control-stack-size)
+                (and (integerp control-stack-size) (< 0 control-stack-size limit)))
+      (error 'type-error :datum control-stack-size :expected-type `(or null (integer 1 (,limit))))))
   control-stack-size)
 
 (defun %executable-path ()
@@ -162,8 +163,8 @@ exit with status 0; otherwise return the world's truename, and the program
 goes on. The world starts by setting up the process, which calls *INIT-HOOKS*,
 and then calls TOPLEVEL, a function of no arguments, which runs the REPL by
 default; it exits when TOPLEVEL returns or EXIT is called. Its main thread
-gets a control stack of CONTROL-STACK-SIZE megabytes, or of 224 megabytes if
-that is NIL. Finalizers registered with :DONT-SAVE are not saved.
+gets a control stack of CONTROL-STACK-SIZE megabytes, or the running VM's
+default if that is NIL. Finalizers registered with :DONT-SAVE are not saved.
 
 LEVEL, from 0 to 4, strips the world of what a program may not need first:
 level 1 removes docstrings and source locations; level 2 also the compiler,

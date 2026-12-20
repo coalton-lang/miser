@@ -11,9 +11,11 @@
  * visible under -std=c11, before any header is included. glibc before
  * 2.19, which releases are built against, knows _DEFAULT_SOURCE by its
  * parts: POSIX.1-2008 and _BSD_SOURCE. */
-/* Make GNU accept4 visible on Linux under -std=c11. */
+/* Make GNU accept4 visible and keep file offsets and times wide on Linux. */
 #ifdef __linux__
 #define _GNU_SOURCE
+#define _FILE_OFFSET_BITS 64
+#define _TIME_BITS 64
 #endif
 #define _DEFAULT_SOURCE
 #ifdef __linux__
@@ -95,9 +97,13 @@ static void *reserve_pages(void *at, size_t bytes, int flags)
 void *os_reserve(size_t bytes, size_t align)
 {
     size_t extra = align > os_page_size() ? align : 0;
-    char *p = reserve_pages(0, bytes + extra, 0);
+    char *p;
     size_t head;
 
+    if (bytes > SIZE_MAX - extra) {
+        return 0;
+    }
+    p = reserve_pages(0, bytes + extra, 0);
     if (p == MAP_FAILED) {
         return 0;
     }
@@ -2223,9 +2229,19 @@ void os_machine(char *os, char *arch, char *host, size_t size)
         os[i] = (char)tolower((unsigned char)u.sysname[i]);
     }
     os[i] = 0;
+#if defined(__i386__)
+    snprintf(arch, size, "x86");
+#elif defined(__arm__)
+    snprintf(arch, size, "arm");
+#elif defined(__wasm32__)
+    snprintf(arch, size, "wasm32");
+#elif defined(__wasm64__)
+    snprintf(arch, size, "wasm64");
+#else
     snprintf(arch, size, "%s",
              strcmp(u.machine, "x86_64") == 0 || strcmp(u.machine, "amd64") == 0 ? "x86-64"
              : strcmp(u.machine, "aarch64") == 0 ? "arm64" : u.machine);
+#endif
     snprintf(host, size, "%s", u.nodename);
 }
 

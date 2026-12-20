@@ -140,7 +140,8 @@ bignum result becomes the value of the instruction.
 ## Storage management
 
 A Lisp value is a tagged 64-bit word. Pointers are tagged machine
-addresses. Fixnums, characters, and single-floats are immediate. Most
+addresses, zero-extended on a 32-bit VM. All heap objects start on an
+eight-byte boundary. Fixnums, characters, and single-floats are immediate. Most
 double-floats of moderate magnitude also fit in one word by exploiting
 redundant exponent bits. The remaining doubles are boxed. Strings use
 UTF-8, with direct indexing for ASCII strings.
@@ -151,8 +152,11 @@ Collection reclaims unmarked lines within blocks and releases empty
 blocks without reserving space for a second copy of the live heap.
 
 The [image loader](../src/vm/image.c) maps the saved heap copy-on-write.
-At its preferred address the image needs no relocation. Docstrings and
-debug information occupy a separate, demand-paged section.
+At its preferred address the image needs no relocation. A 32-bit VM
+cannot map the standard world at its saved address of 64 GiB. It checks
+that the sections fit, maps the world elsewhere and relocates the tagged
+pointers. Saving uses the original address, not the relocated one.
+Docstrings and debug information occupy a separate, demand-paged section.
 
 Ordinary collections treat image objects as live. A write barrier marks
 the cards of the image modified since loading. Only these cards can hold
