@@ -310,6 +310,7 @@ static unsigned char *read_new(long fd, uint64_t size, uint64_t offset, uint64_t
 static int pe_section(long fd, uint64_t size, uint64_t *from, uint64_t *end)
 {
     unsigned char dos[64], nt[24 + 152];
+    const unsigned char *directories;
     uint64_t pe;
 
     if (os_read_file(fd, 0, dos, sizeof dos) != 0 || dos[0] != 'M' || dos[1] != 'Z') {
@@ -317,44 +318,62 @@ static int pe_section(long fd, uint64_t size, uint64_t *from, uint64_t *end)
     }
     pe = le32(dos + 0x3C);
     if (!in_file(pe, sizeof nt, size) || os_read_file(fd, pe, nt, sizeof nt) != 0 ||
-        memcmp(nt, "PE\0\0", 4) != 0 || le16(nt + 24) != 0x20B || le32(nt + 24 + 108) <= 4 ||
-        le32(nt + 24 + 148) == 0) {
+        memcmp(nt, "PE\0\0", 4) != 0 || (le16(nt + 24) != 0x10B && le16(nt + 24) != 0x20B)) {
+        return 0;
+    }
+    directories = nt + 24 + (le16(nt + 24) == 0x10B ? 96 : 112);
+    if (le32(directories - 4) <= 4 || le32(directories + 36) == 0) {
         return 0;
     }
     *from = 0;
-    *end = le32(nt + 24 + 144);
+    *end = le32(directories + 32);
     return *end <= size;
+}
+
+static uint64_t elf_word(const unsigned char *p, unsigned width)
+{
+    return width == 4 ? le32(p) : le64(p);
 }
 
 /* ELF: the SHT_NOTE section .note.miser. */
 static int elf_section(long fd, uint64_t size, uint64_t *from, uint64_t *end)
 {
     unsigned char e[64], *sh, *names = 0;
+    const unsigned char *fields;
     uint64_t names_bytes = 0;
-    unsigned count, i;
+    unsigned width, stride, offset, count, i;
     int found = 0;
 
-    if (os_read_file(fd, 0, e, sizeof e) != 0 || memcmp(e, "\177ELF\2\1", 6) != 0 ||
-        le16(e + 0x3A) != 64 || le16(e + 0x3E) >= le16(e + 0x3C)) {
+    if (os_read_file(fd, 0, e, sizeof e) != 0 || memcmp(e, "\177ELF", 4) != 0 ||
+        (e[4] != 1 && e[4] != 2) || e[5] != 1) {
         return 0;
     }
-    count = le16(e + 0x3C);
-    sh = read_new(fd, size, le64(e + 0x28), (uint64_t)count * 64);
+    width = e[4] == 1 ? 4 : 8;
+    stride = width == 4 ? 40 : 64;
+    offset = width == 4 ? 0x10 : 0x18;  /* sh_offset, followed by sh_size */
+    fields = e + (width == 4 ? 0x2E : 0x3A);  /* e_shentsize, e_shnum, e_shstrndx */
+    count = le16(fields + 2);
+    if (le16(fields) != stride || le16(fields + 4) >= count) {
+        return 0;
+    }
+    sh = read_new(fd, size, elf_word(e + (width == 4 ? 0x20 : 0x28), width), count * stride);
     if (sh) {
-        const unsigned char *s = sh + 64 * le16(e + 0x3E);
+        const unsigned char *s = sh + stride * le16(fields + 4);
 
-        names_bytes = le64(s + 0x20);
-        names = read_new(fd, size, le64(s + 0x18), names_bytes);
+        names_bytes = elf_word(s + offset + width, width);
+        names = read_new(fd, size, elf_word(s + offset, width), names_bytes);
     }
     for (i = 0; names && i < count && !found; i++) {
-        const unsigned char *s = sh + 64 * i;
+        const unsigned char *s = sh + stride * i;
         uint64_t name = le32(s), name_end = name + sizeof ".note.miser";
 
         if (le32(s + 4) == 7 && name_end <= names_bytes &&
             memcmp(names + name, ".note.miser", sizeof ".note.miser") == 0) {
-            *from = le64(s + 0x18);
-            *end = *from + le64(s + 0x20);
-            found = in_file(*from, le64(s + 0x20), size);
+            uint64_t bytes = elf_word(s + offset + width, width);
+
+            *from = elf_word(s + offset, width);
+            *end = *from + bytes;
+            found = in_file(*from, bytes, size);
         }
     }
     free(names);
