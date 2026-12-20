@@ -225,10 +225,12 @@ enabled. Neither is `equal` to the pathname obtained by reading it back
   `floating-point-underflow`. The CLHS leaves this choice to the
   implementation. The suite flags these tests with a note (`exp.error.8`
   through `exp.error.11`, `expt.error.8` through `expt.error.11`).
-- Given a fixnum and a float, `max` and `min` can return a float even when
-  the comparison selects the fixnum. The CLHS explicitly permits this
-  conversion (`max.2`, `min.2`). The `max` method combination also applies
-  float contagion (`defgeneric-method-combination.max.5`).
+- In the run above, `max` and `min` converted the selected fixnum to a
+  float (`max.2`, `min.2`). This also affected the `max` method combination
+  (`defgeneric-method-combination.max.5`). Miser now returns the selected
+  argument unchanged, even when mixing rationals and floats or different
+  float formats. The [CLHS](https://www.lispworks.com/documentation/HyperSpec/Body/f_max_m.htm)
+  permits either choice.
 - `vector-push-extend` grows a displaced vector to 10 elements where the
   test expects exactly 9. The `extension` argument specifies a minimum
   increase, not an exact one (`vector-push-extend.24`).
