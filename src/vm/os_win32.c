@@ -3147,10 +3147,11 @@ void os_machine(char *os, char *arch, char *host, size_t size)
     DWORD n = 256;
     char *s;
 
-    GetNativeSystemInfo(&info);
+    GetSystemInfo(&info);
     snprintf(os, size, "windows");
     snprintf(arch, size, "%s",
              info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? "x86-64"
+             : info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL ? "x86"
              : info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? "arm64" : "unknown");
     s = GetComputerNameExW(ComputerNameDnsHostname, name, &n) ? narrow(name) : 0;
     snprintf(host, size, "%s", s ? s : "");

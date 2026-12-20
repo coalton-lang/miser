@@ -407,22 +407,27 @@ directly or building higher-level interfaces such as CFFI.
 - **Types.** All supported foreign type designators resolve at runtime for
   the running VM:
   - Fixed-width: `:uint8`, `:int8`, `:uint16`, `:int16`, `:uint32`, `:int32`,
-    `:uint64`, `:int64`, `:float`, `:double`, `:pointer`, and `:void` (return
+    `:uint64`, `:int64`, `:float`, `:double`, and `:void` (return
     type only).
   - Standard C: `:char`, `:signed-char`, `:unsigned-char`, `:short`,
     `:unsigned-short`, `:int`, `:unsigned-int`, `:long`, `:unsigned-long`,
     `:long-long`, `:unsigned-long-long`, `:size-t`, `:ssize-t`, `:intptr-t`,
-    `:uintptr-t`, `:ptrdiff-t`, and `:wchar-t`.
+    `:uintptr-t`, `:ptrdiff-t`, `:pointer`, and `:wchar-t`.
   - Aggregates: `(:struct field...)` and `(:array element count)` (for
     fixed-size arrays inside a struct).
 
   Use `miser-ffi:foreign-type-size` and `miser-ffi:foreign-type-alignment`
-  rather than hardcoding platform sizes in portable worlds.
+  rather than hardcoding platform sizes in portable worlds. For example,
+  `:pointer` and `:size-t` take four bytes on a 32-bit VM. `:int64` and
+  `:double` still take eight, but may have four-byte alignment.
 - **Libraries and calls.** `miser-ffi:open-foreign-library` opens a shared
   library (or `nil` for the current process), `miser-ffi:foreign-symbol-pointer`
   resolves a symbol, and `miser-ffi:make-foreign-signature` prepares a
   signature for `miser-ffi:foreign-call`, `miser-ffi:foreign-call-into`
   (struct return), or `miser-ffi:foreign-call-var`.
+  Calls use the platform's default C calling convention. On 32-bit x86
+  Windows, call `__stdcall` functions (including `WINAPI` functions)
+  through a `__cdecl` wrapper.
   `miser-ffi:foreign-last-error` reads or sets the per-thread `errno`
   (POSIX) or `GetLastError` (Windows) captured across calls.
 - **Symbol lookup.** Pass a handle as `:library` to search only that
@@ -448,12 +453,14 @@ directly or building higher-level interfaces such as CFFI.
   lifetime, must be entered on a thread currently inside `foreign-call`,
   and cannot unwind across C frames. Builds without `:miser-ffi-full` use
   a fixed signature table without `float`, varargs, structs by value, or
-  callbacks; static musl builds cannot load shared libraries (no
+  callbacks. On 32-bit VMs this table cannot pass or return 64-bit
+  integers. Static musl builds cannot load shared libraries (no
   `:miser-ffi-libraries`).
 - **Saved worlds.** Saving a world zeroes every `miser-ffi:foreign-pointer`
   address in the image and marks saved `miser-ffi:foreign-library` handles
   closed when the world restarts. Reopen libraries from
-  `miser-sys:*init-hooks*`.
+  `miser-sys:*init-hooks*`. Rebuild signatures that use platform-dependent
+  types there too: a signature records the types of the VM that made it.
 
 ## Performance
 
@@ -623,7 +630,7 @@ signs macOS executables ad hoc. Linux executables can be stripped with
 |---|---|---|
 | `:toplevel FUNCTION` | Both | Call FUNCTION with no arguments. Exit when it returns. |
 | `:level N` | Both | Set the [stripping level](#stripping) (0 to 4, default 0). |
-| `:control-stack-size N` | Both | Reserve N MB for the main thread's control stack (default 224). |
+| `:control-stack-size N` | Both | Reserve N MB for the main thread's control stack (default 224 on a 64-bit VM, 16 on a 32-bit VM). |
 | `:report FILE` | Both | Write a stripping report to FILE. |
 | `:exit t` | `save-the-world` | Exit instead of returning the file's truename. |
 | `:run-hooks nil` | `save-the-world` | Skip the save and init hooks during the save. |
@@ -647,7 +654,9 @@ setting at save time.
   source locations.
 
 **Stack size.** The bare VM can override the saved setting:
-`miser-vm --control-stack-size 32 work.mir`.
+`miser-vm --control-stack-size 32 work.mir`. On a 32-bit VM the largest
+setting is 2047 MB. Each individual mapping must be smaller than 2 GiB,
+including the one that holds both the world's objects and its conses.
 
 ### Save and startup hooks
 
@@ -897,12 +906,16 @@ and `(lisp-implementation-version)` report the build version:
 |---|---|
 | All | `:miser`, `:common-lisp`, `:64-bit`, `:little-endian`, `:ieee-floating-point`, `:package-local-nicknames`, `:unicode` |
 | Miser Complete | `:ansi-cl` (see [implementation subsets](#implementation-subsets) for subset flags) |
-| Architecture | `:x86-64` or `:arm64` |
+| Architecture | `:x86-64`, `:arm64`, `:x86`, `:arm`, `:wasm32`, or `:wasm64` |
+| Emscripten | `:unix`, `:emscripten` |
 | Windows | `:win32`, `:windows` |
 | Linux | `:unix`, `:linux` |
 | macOS | `:unix`, `:bsd`, `:darwin` |
 | BSD | `:unix`, `:bsd`, and one of `:freebsd`, `:netbsd`, `:openbsd` |
 | FFI | `:miser-ffi-libraries` (dynamic library loading), `:miser-ffi-full` (arbitrary signatures, `float`, varargs, structs by value, callbacks) |
+
+`:64-bit` describes the Lisp word, not the native pointer. It remains
+present on a 32-bit VM.
 
 ### API compatibility
 
