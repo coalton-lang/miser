@@ -911,6 +911,8 @@
         (let ((object (new i)))
           (check (eql i (slot-value object 'local)))
           (check (eq 'shared (slot-value object 'public)))))
+      ;; A collection during the measurement would count unused region space.
+      (miser-ext:gc)
       (let ((before (miser-ext:get-bytes-consed)))
         (dotimes (i 200) (new i))
         ;; A warm call needs only the instance and its slots, not initarg lists.
