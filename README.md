@@ -4,7 +4,7 @@
   <img alt="Discord" src="https://img.shields.io/discord/888196168067199046?logo=discord" />
 </a>
 
-Miser is an economical 64-bit implementation of the full ANSI Common Lisp standard. The compiler,
+Miser is an economical implementation of the full ANSI Common Lisp standard. The compiler,
 standard library, and runtime need nothing beyond the operating system's standard C library, and occupy
 about 3 MB of disk and 3 MB of memory.
 
@@ -156,6 +156,30 @@ A build reports the version `dev` unless the environment variable
 `set MISER_VERSION=0.1.0` before `build.bat`; the VM and the world must be
 built with the same one.
 
+### 32-bit builds
+
+> [!IMPORTANT]
+> 32-bit builds are **experimental**. The VM uses 32-bit native pointers,
+> but Lisp words remain 64 bits wide and object layouts are unchanged.
+> The 32-bit and 64-bit VMs from the same release can load each other's
+> worlds and tapes.
+
+Both builds require a little-endian target. A 32-bit VM relocates the
+standard world at startup and has less address space, so a large world
+that runs on a 64-bit VM may not fit.
+
+For example, on x86-64 Linux with GCC multilib and 32-bit libffi installed,
+run this from the repository root with an empty `build/` directory:
+
+```sh
+make CFLAGS="-O2 -m32 -msse2 -mfpmath=sse" release
+build/miser -e '(print (machine-type))'
+```
+
+Pass `FFI=0` to build without libffi. When cross-compiling, build just
+`build/miser-vm` with the target compiler and copy `build/miser.mir` from
+a native `make release-world` of the same sources.
+
 ### Testing
 
 `make test` runs the C VM tests. With SBCL installed, `make test-lisp`
@@ -178,17 +202,17 @@ Run the [ANSI conformance suite](docs/ansi.md) with `make ansi-test` or
 
 ### WebAssembly
 
-To run the bare VM under Node.js with WebAssembly memory64 (tested with
-Emscripten 4.0.20 and Node.js 26), build the world natively first. Miser
-requires 64-bit pointers, so Emscripten's default wasm32 target won't work.
+To run the bare VM under Node.js, build the world natively and the VM
+with Emscripten (tested with Emscripten 4.0.20 and Node.js 26):
 
 ```sh
 make release-world
-emcc -O2 -std=c11 -DMISER_NO_FFI -sMEMORY64=1 -sALLOW_MEMORY_GROWTH \
-    -sSTACK_SIZE=2MB -sNODERAWFS src/vm/*.c -o build/miser.js
-node build/miser.js --control-stack-size 16 build/miser.mir -e '(print (+ 20 22))'
+make wasm
+node build/miser.js build/miser.mir -e '(print (+ 20 22))'
 ```
 
-This single-threaded build uses Node's filesystem directly. The smaller
-Lisp stack matters because WebAssembly allocates the entire reservation
-up front and cannot return individual pages to the host.
+`make wasm` builds wasm32 by default. For wasm64, use
+`make wasm LDFLAGS=-sMEMORY64=1` and pass `--control-stack-size 16` before
+the world name. WebAssembly allocates the entire stack reservation up
+front and cannot return individual pages to the host. Both builds are
+single-threaded and use Node's filesystem directly, not a browser's.
