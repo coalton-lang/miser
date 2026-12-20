@@ -185,8 +185,7 @@ including infinities and NaNs; the cross-compiler's host makes finite ones."
 
 #-miser-xc-host
 (defun miser-object (kind &optional object index value bytecode debug-info)
-  "Make or patch an object for READ-TAPE. Take the operands in registers:
-loading a structure patches every saved slot with a separate call."
+  "Make or patch an object for READ-TAPE, taking the operands in registers."
   (case kind
     ((:template)
      (let* ((name object) (frame-size index) (constants value)
@@ -194,6 +193,16 @@ loading a structure patches every saved slot with a separate call."
        (when debug-info
          (prim:%object-set template ':template ':debug-info debug-info))
        template))
+    ((:structure)
+     (let* ((name object) (size index) (storage value)
+            (layout (miser-internal/kernel/defstruct:find-layout name t))
+            (length (miser-internal/kernel/defstruct:layout-length layout)))
+       (unless (= size length)
+         (error "The saved size of structure ~S does not match its layout." name))
+       ;; Genesis supplies prefilled storage. Otherwise %ALLOCATE sets the slots to NIL.
+       (let ((instance (or storage (prim:%allocate ':structure-instance length))))
+         (prim:%object-set instance ':structure-instance ':layout layout)
+         instance)))
     ((:cell)
      (let ((cell (prim:%allocate ':value-cell 0)))
        (prim:%object-set cell ':value-cell ':value object)
@@ -201,15 +210,6 @@ loading a structure patches every saved slot with a separate call."
     ((:function-cell) (prim:%function-cell object))
     ((:unbound-marker) (prim:%unbound-marker))
     ((:cold-string) object)
-    ((:structure)
-     (let* ((name object) (size index) (storage value)
-            (layout (miser-internal/kernel/defstruct:find-layout name t)))
-       (unless (= size (miser-internal/kernel/defstruct:layout-length layout))
-         (error "The saved size of structure ~S does not match its layout." name))
-       (cond (storage ; Genesis already allocated and filled the slots.
-              (prim:%object-set storage ':structure-instance ':layout layout)
-              storage)
-             (t (miser-internal/kernel/objects:allocate-structure name)))))
     ((:patch)
      (cond ((= (prim:%type-code object) #.(target:widetag ':value-cell))
             (prim:%object-set object ':value-cell ':value value))
@@ -350,9 +350,20 @@ tape's file in turn."
          (readtable *readtable*)
          (policy prim:*policy*))
     (labels ((uint ()
-               (multiple-value-bind (value next) (%read-uint bytes position)
-                 (setf position next)
-                 value))
+               ;; Most operands fit in one or two octets. Read any remaining
+               ;; high bits with the general varint reader.
+               (let ((low (%octet bytes position)))
+                 (incf position)
+                 (if (< low 128)
+                     low
+                     (let* ((high (%octet bytes position))
+                            (value (logior (logand low 127) (ash (logand high 127) 7))))
+                       (incf position)
+                       (if (< high 128)
+                           value
+                           (multiple-value-bind (rest next) (%read-uint bytes position)
+                             (setf position next)
+                             (logior value (ash rest 14))))))))
              (octets ()
                (let* ((length (uint))
                       (octets (subseq bytes position (+ position length))))
@@ -375,7 +386,24 @@ tape's file in turn."
                    (let ((top stack))
                      (setq stack (cdr top))
                      (setf (cdr top) items)
-                     (setq items top))))))
+                     (setq items top)))))
+             (underflow ()
+               ;; POP-N likewise requires a cons for every item.
+               (error 'type-error :datum nil :expected-type 'cons))
+             (pop-item ()
+               (unless stack (underflow))
+               (pop stack))
+             (pop-vector (count)
+               ;; Each item required at least one byte. Reject impossible
+               ;; counts before allocating storage for them.
+               (when (> count position) (underflow))
+               (let ((vector #+miser-xc-host (make-array count)
+                             #-miser-xc-host (prim:%allocate-vector ':simple-vector count)))
+                 (do ((i (1- count) (1- i)))
+                     ((minusp i) vector)
+                   (setf (svref vector i) (pop-item))))))
+      ;; Keep POSITION and STACK in registers rather than in captured cells.
+      (declare (inline uint octets text pop-n pop-item pop-vector))
       (loop
         (setf position (%tape-header-end bytes position path))
         (loop
@@ -383,10 +411,20 @@ tape's file in turn."
                  (operation (and (< code operation-count) (svref operations code))))
             (incf position)
             (case operation
-              ((:end) (return))
               ((:ref) (push (svref table (uint)) stack))
-              ((:save) (save (first stack)))
               ((:nil) (push nil stack))
+              ((:save) (save (first stack)))
+              ((:structure) (push (funcall make ':structure (pop stack) (uint)) stack))
+              ((:slots)
+               (let* ((instance (svref table (uint)))
+                      (items (pop-n (uint))))
+                 (cond #-miser-xc-host
+                       ((and (eq make 'miser-object) (prim:%typep instance ':structure))
+                        (dolist (value items)
+                          (miser-internal/kernel/defstruct:structure-set instance (uint) value)))
+                       (t (dolist (value items)
+                            (funcall make ':patch instance (uint) value))))))
+              ((:list) (push (pop-n (uint)) stack))
               ((:t) (push t stack))
               ((:integer) (multiple-value-bind (value next) (%read-sint bytes position)
                             (setf position next)
@@ -407,17 +445,15 @@ tape's file in turn."
               ((:symbol) (push (values (intern (text) (pop stack))) stack))
               ((:uninterned) (push (make-symbol (text)) stack))
               ((:cons) (let ((items (pop-n 2))) (push (cons (first items) (second items)) stack)))
-              ((:list) (push (pop-n (uint)) stack))
               ((:list*) (push (apply 'list* (pop-n (1+ (uint)))) stack))
-              ((:vector) (let ((items (pop-n (uint))))
-                           (push (make-array (length items) :initial-contents items) stack)))
+              ((:vector) (push (pop-vector (uint)) stack))
               ((:template)
                (let* ((frame-size (uint))
-                      (items (pop-n (1+ (uint))))
+                      (constants (pop-vector (uint)))
+                      (name (pop-item))
                       (bytecode (octets))
                       (debug-info (octets)))
-                 (push (funcall make ':template (first items) frame-size
-                                (make-array (length (rest items)) :initial-contents (rest items))
+                 (push (funcall make ':template name frame-size constants
                                 bytecode (and (plusp (length debug-info)) debug-info))
                        stack)))
               ((:unbound-marker) (push (funcall make ':unbound-marker) stack))
@@ -435,15 +471,12 @@ tape's file in turn."
                                 stack)))
               ((:pathname) (push (%make-pathname (pop-n 6)) stack))
               ((:cold-string) (push (funcall make ':cold-string (text)) stack))
-              ((:structure) (push (funcall make ':structure (pop stack) (uint)) stack))
-              ((:slots) (let ((instance (svref table (uint))))
-                          (dolist (value (pop-n (uint)))
-                            (funcall make ':patch instance (uint) value))))
               ((:hash-table) (push (apply '%make-hash-table-constant (pop-n 6)) stack))
               ((:entries) (let ((hash-table (svref table (uint))))
                             (do ((items (pop-n (* 2 (uint))) (cddr items)))
                                 ((null items))
                               (setf (gethash (first items) hash-table) (second items)))))
+              ((:end) (return))
               (otherwise (error "Bad tape operation at ~D in ~A." (1- position) path)))))
         (when (= position (length bytes))
           (return))
