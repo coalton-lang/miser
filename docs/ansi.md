@@ -105,6 +105,16 @@ the CLOS metaobject protocol, threads, and the FFI, see the
 
 ## Implementation choices
 
+**Generic function keywords.** As [CLHS 7.6.5](https://www.lispworks.com/documentation/HyperSpec/Body/07_fe.htm)
+specifies, `&key` on the generic function or any method enables keyword
+checking, even if that method is not applicable. Only the generic function
+and the applicable methods contribute keyword names. `&rest` alone
+contributes none. When all applicable methods take `&rest` without `&key`,
+the `program-error` for unrecognized keywords offers an `accept-keywords`
+restart. It passes the original arguments unchanged for this call only.
+To forward arbitrary keywords, use `&rest options &key &allow-other-keys`
+on the forwarding method.
+
 **Handler order.** When a handler declines, Miser tries the next applicable
 handler in the same `handler-bind` before looking outside it. This follows
 the [macro description](https://www.lispworks.com/documentation/HyperSpec/Body/m_handle.htm)

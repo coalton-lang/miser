@@ -671,14 +671,35 @@ Return FUNCTION."
         (when (eq (cas-car cell cache new) cache)
           (return function))))))
 
-(defun %check-keys (name plist keys)
+(defun %rest-keyword-error (name keys)
+  (restart-case
+      (error 'simple-program-error
+             :format-control "Invalid keyword~A ~S to ~S.~%  ~
+                              &KEY on the generic function or any method enables keyword checking.~%  ~
+                              &REST alone adds no keyword names. To forward arbitrary keywords,~%  ~
+                              use &REST OPTIONS &KEY &ALLOW-OTHER-KEYS."
+             :format-arguments (list (if (cdr keys) "s" "")
+                                     (if (cdr keys) keys (car keys)) name))
+    (accept-keywords ()
+      :report "Pass the original arguments unchanged for this call only.")))
+
+(defun %check-keys (name plist keys rest-only-p)
   (when (oddp (length plist))
     (error 'simple-program-error :format-control "Odd keyword arguments to ~S." :format-arguments (list name)))
   (unless (getf plist ':allow-other-keys)
-    (do ((tail plist (cddr tail))) ((null tail))
-      (unless (or (eq (car tail) ':allow-other-keys) (member (car tail) keys))
-        (error 'simple-program-error :format-control "Invalid keyword ~S to ~S."
-               :format-arguments (list (car tail) name))))))
+    (do ((tail plist (cddr tail))
+         (unknown '()))
+        ((null tail)
+         (when unknown (%rest-keyword-error name (nreverse unknown))))
+      (let ((key (car tail)))
+        (cond ((or (eq key ':allow-other-keys) (member key keys)))
+              ((and rest-only-p (symbolp key)) (pushnew key unknown))
+              (t (error 'simple-program-error :format-control "Invalid keyword ~S to ~S."
+                        :format-arguments (list key name))))))))
+
+(defun %rest-only-method-p (method)
+  (let ((ll (m-lambda-list method)))
+    (and (member '&rest ll) (not (member '&key ll)))))
 
 (defun %keyword-checker (gf methods fn)
   (let ((ll (g-lambda-list gf)))
@@ -690,9 +711,10 @@ Return FUNCTION."
           (t
            (let ((start (+ (length (g-indices gf)) (length (section-parameters ll '&optional))))
                  (keys (append (method-keys ll)
-                               (mapcan (lambda (m) (method-keys (m-lambda-list m))) methods))))
+                               (mapcan (lambda (m) (method-keys (m-lambda-list m))) methods)))
+                 (rest-only-p (every #'%rest-only-method-p methods)))
              (lambda (args)
-               (%check-keys (g-name gf) (nthcdr start args) keys)
+               (%check-keys (g-name gf) (nthcdr start args) keys rest-only-p)
                (funcall fn args)))))))
 
 (defvar *building-context* nil
