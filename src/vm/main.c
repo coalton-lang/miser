@@ -146,7 +146,6 @@ int main(int argc, char **argv)
         vm.argv = argv;
         vm.first_argument = i;
         status = image_load(file, path, start);
-        os_close(file);
         free(path);
         if (status != 0) {
             return 1;

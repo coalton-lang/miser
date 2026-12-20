@@ -307,6 +307,57 @@ with the rest of the arguments, and a control stack of 16 megabytes."
     (exe:run-world (parse-native-namestring (car arguments)) :arguments (cdr arguments)
                                                              :control-stack-size 16)))
 
+(defun %run-temporary-world-toplevel ()
+  "Run a temporary copy of the world named by the first argument."
+  (let* ((arguments (sys:program-arguments))
+         (bytes (%file-bytes (first arguments)))
+         (last (1- (length bytes))))
+    (with-open-stream (file (sys:open-temporary-file :element-type '(unsigned-byte 8)))
+      ;; Leave the last byte buffered and the stream positioned at EOF.
+      (write-sequence bytes file :end last)
+      (write-byte (aref bytes last) file)
+      (exe:run-world file :arguments (rest arguments) :control-stack-size 16))))
+
+(defun %rejects-world-p (file)
+  (handler-case (progn (exe:run-world file) nil)
+    (exe:world-run-error () t)))
+
+(defun %reopen-toplevel ()
+  "Restart this world from an open file and check that its name survives."
+  (let ((name (second sys:*command-line*))
+        (arguments (sys:program-arguments)))
+    (cond ((equal arguments '("reopen"))
+           (with-open-file (file (parse-native-namestring name) :element-type '(unsigned-byte 8))
+             (read-byte file)
+             (exe:run-world file :arguments (list name))))
+          (t (assert (equal arguments (list name)))))))
+
+(deftest running-an-open-named-world
+  (let ((world (exe:save-the-world (%file "reopen") :toplevel '%reopen-toplevel)))
+    (check (eql (%run (%primitive 'os-executable-path) (native-namestring world) "reopen") 0))
+    (delete-file world)))
+
+(defun %check-temporary-world-failure (bytes)
+  ;; A failed check must leave the stream open and at its old position,
+  ;; even if a hook changed the world after the first check.
+  (with-open-stream (file (sys:open-temporary-file :element-type '(unsigned-byte 8)))
+    (write-byte 0 file)
+    (check (%rejects-world-p file))
+    (check (eql (file-position file) 1))
+    (file-position file ':start)
+    (write-sequence bytes file)
+    (let ((sys:*exit-hooks* (list (lambda ()
+                                    (file-position file ':start)
+                                    (write-byte 0 file)))))
+      (check (%rejects-world-p file)))
+    (check (eql (file-position file) 1))
+    (file-position file ':start)
+    (check (zerop (read-byte file)))
+    ;; A check must preserve both the read-ahead buffer and its position.
+    (check (%rejects-world-p file))
+    (check (eql (file-position file) 1))
+    (check (= (read-byte file) (aref bytes 1)))))
+
 (defun %file-with-word (from to index word)
   "Copy the file whose native namestring is FROM to TO with its little-endian
 word INDEX, such as 1, an image header's ABI fingerprint, replaced by WORD."
@@ -331,23 +382,34 @@ word INDEX, such as 1, an image header's ABI fingerprint, replaced by WORD."
          (repl (native-namestring (exe:save-the-world (%file "repl"))))
          (runner (native-namestring (exe:save-the-world (%file "runner")
                                                         :toplevel '%run-world-toplevel)))
+         (temporary (native-namestring
+                     (exe:save-the-world (%file "temporary") :toplevel '%run-temporary-world-toplevel)))
          (alien (%file-with-word named (%file "alien.mir")
                                  1 12345)))
     (check (eql (%run vm runner named "--x" "y") 0))
     (check (eql (%run vm repl named "--x" "y") 0))
     (check (> (%depth vm runner small) (* 3 (%depth vm small))))
-    (check (handler-case (progn (exe:run-world (%file "missing")) nil) (exe:world-run-error () t)))
-    (check (handler-case (progn (exe:run-world alien) nil) (exe:world-run-error () t)))
+    ;; Switch into a temporary world, then out of it to a named one.
+    (check (eql (%run vm temporary runner named "--x" "y") 0))
+    (check (> (%depth vm temporary small) (* 3 (%depth vm small))))
+    (check (%rejects-world-p *standard-input*))
+    (check (%rejects-world-p (%file "missing")))
+    (check (%rejects-world-p alien))
+    ;; If a hook closes an open world file, do not reopen it by name.
+    (with-open-file (file (parse-native-namestring named) :element-type '(unsigned-byte 8))
+      (let ((sys:*exit-hooks* (list (lambda () (close file)))))
+        (check (%rejects-world-p file))
+        (check (not (open-stream-p file)))))
     ;; A world cut short is found out before anything is given up.
     (let ((bytes (%file-bytes named)))
+      (%check-temporary-world-failure bytes)
       (with-open-file (output (%file "short.mir") :direction ':output
                                                   :element-type '(unsigned-byte 8)
                                                   :if-exists ':supersede)
         (write-sequence bytes output :end (floor (length bytes) 2)))
-      (check (handler-case (progn (exe:run-world (%file "short.mir")) nil)
-               (exe:world-run-error () t)))
+      (check (%rejects-world-p (%file "short.mir")))
       (delete-file (%file "short.mir")))
-    (dolist (file (list named small repl runner))
+    (dolist (file (list named small repl runner temporary))
       (delete-file (parse-native-namestring file)))
     (delete-file alien)))
 
@@ -360,7 +422,7 @@ word INDEX, such as 1, an image header's ABI fingerprint, replaced by WORD."
     (loop :while (funcall alive-p thread)
           :do (funcall yield))
     (check (null (funcall miser-internal/kernel/system:*other-threads-hook*)))
-    (check (null (%primitive 'run-world "build/test.mir" #() nil nil)))))
+    (check (null (%primitive 'run-world "build/test.mir" nil #() nil nil)))))
 (defun %no-sources-toplevel ()
   "Verify source locations are stripped while docstrings and lambda lists remain."
   (sys:exit :code (cond ((and (null (miser-ext:definition-source 'car))

@@ -255,6 +255,11 @@ update it. Bind it to `#p""` to follow the process's current directory.
   on Windows; `:if-exists :error` fails without clobbering an existing target) and
   never falls back to truncation.
 - `file-write-date` returns `nil` for a missing file.
+- `miser-sys:open-temporary-file` returns a seekable input/output stream
+  with no Lisp pathname. As with `open`, `:element-type` defaults to
+  `character` and `:external-format` to `:default`. For octets, pass
+  `:element-type '(unsigned-byte 8)`. Use `with-open-stream` to close it.
+  The system reclaims the file when the last handle and mapping are released.
 
 On Windows, you can use file paths of 260 characters or more without
 changing system settings. Windows still limits individual names in a path

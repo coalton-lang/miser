@@ -187,6 +187,7 @@ struct heap {
 struct image {
     char *base;                   /* where the object segment is mapped */
     int copied;                   /* if it was read into memory instead */
+    long backing_fd;              /* kept until unmapping, or 0 */
     uint64_t preferred_base;      /* where it was meant to be, and saving puts it */
     size_t objects_bytes;
     size_t conses_offset;
@@ -649,10 +650,9 @@ int image_embedded(long fd, uint64_t *start);
  * objects in a mapping of its own; if not, store why not in why, of size
  * bytes. */
 int image_check(long fd, uint64_t start, char *why, size_t bytes);
-/* Load the image at offset start of the file open on fd, or fail if fd
- * is negative, reading and mapping only through fd, which may then be
- * closed. Return 0, or print why not, naming the file path, and return
- * -1. */
+/* Load the image at offset start of the file open on fd, taking ownership
+ * of fd even on failure. Return 0, or print why not, naming the file path,
+ * and return -1. */
 int image_load(long fd, const char *path, uint64_t start);
 void image_unload(void);
 /* Write the objects reachable from the roots to an image file at path

@@ -1008,10 +1008,11 @@ and make MASK the mask, unless MASK is NIL.")
     (cleanup-depth () "Return the current thread's cleanup depth.")
     (set-cleanup-depth (depth)
      "Make the fixnum DEPTH, at least 0, the current thread's cleanup depth, and return DEPTH.")
-    (run-world (path arguments control-stack-size start)
-     "Check that the file named by the string PATH, or PATH with .mir added, holds a world that
-this VM runs, and return NIL if it does, or a string that says why not. If START is true and it
-does, replace the running world with that one instead of returning: unload the image, and call
+    (run-world (path fd arguments control-stack-size start)
+     "Check the world file open on FD, or if FD is NIL, the file named by the string PATH or
+PATH with .mir added. Return NIL if this VM can run it, or a string that says why not, leaving
+FD open at its original position. If START is true and the world can run, instead of returning,
+take ownership of the file, use PATH for its name on the command line, unload the image, and call
 the initial function of the new world, whose program arguments are the strings of the simple
 vector ARGUMENTS, with a control stack of the fixnum CONTROL-STACK-SIZE megabytes, or the
 world's own if it is NIL. Only the main thread, with no other thread running, can do this.")
@@ -1113,7 +1114,10 @@ at relative byte offset k, or +(k + 1) if A > B at relative byte offset k.")
     (clos-lookup-2 (cell builtins arg1 arg2)
      "Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL.")
     (os-install-file (from to)
-     "Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0."))
+     "Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0.")
+    (os-open-temporary-file ()
+     "Return a new temporary file descriptor open for reading and writing, or a negative error code.
+The system removes the file when its last handle and mapping are gone."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

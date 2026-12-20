@@ -468,6 +468,39 @@ int test_os_delete_tree(void)
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 #define LONG_DIRECTORY LONG_ROOT "/" SEGMENT "/" SEGMENT
 
+/* The selected directory must be used even when its path is long. A
+ * missing directory must not silently send the file to the default. */
+static int temporary_file_checks(void)
+{
+#ifdef _WIN32
+    const char *key = "TMP";
+#else
+    const char *key = "TMPDIR";
+    struct stat st;
+#endif
+    char *saved = os_getenv(key);
+    long missing, file;
+    value entries;
+
+    CHECK(os_setenv(key, LONG_DIRECTORY "/missing") == 0);
+    missing = os_open_temporary_file();
+    CHECK(os_setenv(key, LONG_DIRECTORY) == 0);
+    file = os_open_temporary_file();
+    CHECK(os_setenv(key, saved) == 0);
+    free(saved);
+    CHECK(missing < 0 && file > 2);
+#ifdef _WIN32
+    entries = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(LONG_DIRECTORY));
+    CHECK(is_type(entries, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(entries)[0]) == 1);
+#else
+    CHECK(fstat((int)file, &st) == 0 && st.st_nlink == 0);
+#endif
+    CHECK(os_close(file) == 0);
+    entries = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(LONG_DIRECTORY));
+    CHECK(is_type(entries, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(entries)[0]) == 0);
+    return 0;
+}
+
 int test_os_long_paths(void)
 {
     value fd, v;
@@ -477,6 +510,7 @@ int test_os_long_paths(void)
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT "/" SEGMENT)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_DIRECTORY)) == FIX(0));
+    CHECK(temporary_file_checks() == 0);
     fd = P(MISER_PRIM_OS_OPEN, 2, S(LONG_DIRECTORY "/a.txt"),
            FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
     CHECK(is_fixnum(fd) && fixnum_value(fd) > 2);

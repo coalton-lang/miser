@@ -225,6 +225,11 @@
         (write-string (format nil "one~%two~%") server)
         (finish-output server)
         (check (string= (read-line client) "one"))
+        ;; Rejecting a socket as a world file must not transmit its buffer.
+        (write-string "unsent" client)
+        (check (handler-case (progn (miser-exe:run-world client) nil)
+                 (miser-exe:world-run-error () t)))
+        (clear-output client)
         (write-line "reply" client)
         (finish-output client)
         (check (string= (read-line client) "two"))
