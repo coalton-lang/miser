@@ -8,8 +8,8 @@
  *
  * A world is code that the VM trusts: loading checks the header and that the
  * sections lie within the file, and walks the objects, checking their
- * structure, only when it must relocate them, or before RUN-WORLD or
- * --relayout commits to a world, so that a damaged file is rejected.
+ * structure, on a 32-bit VM, when it must relocate them, or before
+ * RUN-WORLD or --relayout commits to a world.
  *
  * Saving lays out the objects reachable from the roots in the order a
  * breadth-first traversal finds them, then writes them there, so that
@@ -188,6 +188,9 @@ static const void *map_section(long fd, uint64_t offset, size_t bytes, void **ma
 {
     uint64_t at = offset / os_map_alignment() * os_map_alignment();
 
+    if (offset - at + bytes > PTRDIFF_MAX) {
+        return 0;
+    }
     *map_bytes = (size_t)(offset - at) + bytes;
     *map = os_map_file(fd, at, *map_bytes, 0);
     return *map ? (const char *)*map + (offset - at) : 0;
@@ -490,6 +493,7 @@ static const char *read_header(long fd, uint64_t start, uint64_t *h, struct imag
                                struct extents *e, char *why, size_t bytes)
 {
     int64_t length = fd < 0 ? -1 : os_file_size(fd);
+    const uint64_t max_span = PTRDIFF_MAX;
     uint64_t size, base;
     const char *problem;
 
@@ -501,30 +505,41 @@ static const char *read_header(long fd, uint64_t start, uint64_t *h, struct imag
     if (problem) {
         return problem;
     }
+    /* File offsets and saved addresses stay 64-bit. Byte distances
+     * within each mapping must fit in ptrdiff_t. Objects and conses
+     * share a single mapping. */
+    if (h[MISER_IMAGE_HEADER_OBJECTS_BYTES] > max_span ||
+        h[MISER_IMAGE_HEADER_CONSES_OFFSET] > max_span ||
+        h[MISER_IMAGE_HEADER_CONSES_BYTES] > max_span - h[MISER_IMAGE_HEADER_CONSES_OFFSET] ||
+        h[MISER_IMAGE_HEADER_CARDS_COUNT] > max_span / sizeof *im->starts ||
+        h[MISER_IMAGE_HEADER_COLD_BYTES] > max_span) {
+        return "image too large for this VM";
+    }
+    if (!valid_stack_size(h[MISER_IMAGE_HEADER_CONTROL_STACK_SIZE])) {
+        return "invalid control stack size";
+    }
     size = (uint64_t)length;
     base = h[MISER_IMAGE_HEADER_PREFERRED_BASE];
     e->objects = start + h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET];
     e->starts = start + h[MISER_IMAGE_HEADER_CARDS_FILE_OFFSET];
     e->cold = start + h[MISER_IMAGE_HEADER_COLD_FILE_OFFSET];
     im->preferred_base = base;
-    im->objects_bytes = h[MISER_IMAGE_HEADER_OBJECTS_BYTES];
-    im->conses_offset = h[MISER_IMAGE_HEADER_CONSES_OFFSET];
-    im->conses_bytes = h[MISER_IMAGE_HEADER_CONSES_BYTES];
-    im->starts_count = h[MISER_IMAGE_HEADER_CARDS_COUNT];
-    im->cold_bytes = h[MISER_IMAGE_HEADER_COLD_BYTES];
-    im->control_stack_bytes =
-        h[MISER_IMAGE_HEADER_CONTROL_STACK_SIZE] < ((uint64_t)1 << 20)
-            ? (size_t)h[MISER_IMAGE_HEADER_CONTROL_STACK_SIZE] * 1024 * 1024 : 0;
+    im->objects_bytes = (size_t)h[MISER_IMAGE_HEADER_OBJECTS_BYTES];
+    im->conses_offset = (size_t)h[MISER_IMAGE_HEADER_CONSES_OFFSET];
+    im->conses_bytes = (size_t)h[MISER_IMAGE_HEADER_CONSES_BYTES];
+    im->starts_count = (size_t)h[MISER_IMAGE_HEADER_CARDS_COUNT];
+    im->cold_bytes = (size_t)h[MISER_IMAGE_HEADER_COLD_BYTES];
+    im->control_stack_bytes = (size_t)h[MISER_IMAGE_HEADER_CONTROL_STACK_SIZE] * 1024 * 1024;
     im->span = im->conses_bytes ? im->conses_offset + im->conses_bytes : im->objects_bytes;
     if (base % MISER_SEGMENT_ALIGNMENT || start % WORD_BYTES ||
         h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET] % MISER_SEGMENT_ALIGNMENT ||
         im->conses_offset % MISER_CARD_BYTES || im->objects_bytes % WORD_BYTES ||
         im->conses_bytes % (2 * WORD_BYTES) || e->starts % 4 || !im->span ||
         (im->conses_bytes && im->conses_offset < im->objects_bytes) ||
-        (im->conses_bytes && im->span < im->conses_offset) || base + im->span < base ||
+        base + im->span < base ||
         e->objects < start || e->starts < start || e->cold < start ||
         !in_file(e->objects, im->span, size) ||
-        im->starts_count < (im->objects_bytes + MISER_CARD_BYTES - 1) / MISER_CARD_BYTES ||
+        im->starts_count < ((uint64_t)im->objects_bytes + MISER_CARD_BYTES - 1) / MISER_CARD_BYTES ||
         im->starts_count > size / sizeof *im->starts ||
         !in_file(e->starts, im->starts_count * sizeof *im->starts, size) ||
         !in_file(e->cold, im->cold_bytes, size) ||
@@ -627,7 +642,7 @@ static value *profile_original;
 
 static void profile_mark(uint64_t *bits, const void *p)
 {
-    uintptr_t at = (uintptr_t)p - (uintptr_t)vm.image.base;
+    size_t at = image_offset(p);
 
     if (bits && at < vm.image.span) {
         bits[at / WORD_BYTES / 64] |= (uint64_t)1 << (at / WORD_BYTES % 64);
@@ -752,7 +767,9 @@ static int map_image(long fd, const char *path, uint64_t start)
         }
     }
     base = im->preferred_base;
-    im->base = map_objects(fd, e.objects, im->span, (void *)(uintptr_t)base, &im->copied);
+    im->base = map_objects(fd, e.objects, im->span,
+                           base <= UINTPTR_MAX - (im->span - 1) ? (void *)(uintptr_t)base : 0,
+                           &im->copied);
     if (!im->base) {
         return fail(path, "cannot map the image");
     }
@@ -770,18 +787,19 @@ static int map_image(long fd, const char *path, uint64_t start)
             return fail(path, "cannot map the cold section");
         }
     }
-    im->cards_count = (im->span + MISER_CARD_BYTES - 1) / MISER_CARD_BYTES;
+    im->cards_count = 1 + (im->span - 1) / MISER_CARD_BYTES;
     im->cards_bytes = (im->cards_count + page - 1) / page * page;
     im->cards = (atomic_uchar *)os_reserve(im->cards_bytes, page);
     if (!im->cards || os_commit((void *)im->cards, im->cards_bytes) != 0) {
         return fail(path, "cannot allocate the card table");
     }
     delta = (uint64_t)(uintptr_t)im->base - base;
+    /* A narrow VM must also check that object lengths fit its indices,
+     * even for a world whose preferred address happens to be available. */
+    if ((delta || sizeof(size_t) < WORD_BYTES) && !check_objects(im, base, h)) {
+        return fail(path, "malformed object segment");
+    }
     if (delta) {
-        /* Relocation walks the objects, which are checked first. */
-        if (!check_objects(im, base, h)) {
-            return fail(path, "malformed object segment");
-        }
         relocate(im, base, delta);
     }
     for (i = 0; i < MISER_ROOT_COUNT; i++) {
@@ -1088,7 +1106,7 @@ static int profile_bit(const uint64_t *bits, size_t i)
  * 1 if it read the object, and 0 otherwise. */
 static int temperature(const value *p, size_t words)
 {
-    size_t at = (size_t)((const char *)p - vm.image.base) / WORD_BYTES;
+    size_t at = image_offset(p) / WORD_BYTES;
     size_t i;
 
     if (!in_image(p)) {
@@ -1307,7 +1325,7 @@ static int rewrite_debug_info(const unsigned char *src, size_t src_len, value *o
     const unsigned char *part[5];
     size_t part_len[5];
     uint64_t body_len, new_body_len;
-    size_t offset;
+    uint64_t offset;
     int k, has_source, has_lambda_list, has_doc;
 
     if (!read_varint(src, &pos, src_len, &body_len) || body_len > src_len - pos) {
@@ -1416,7 +1434,7 @@ static void build_rebuilt_cold(void)
             }
         } else if (is_type(info, MISER_WIDETAG_U8_VECTOR)) {
             if (!rewrite_debug_info((const unsigned char *)(obj(info) + 1),
-                                    (size_t)header_info(obj(info)[0]), &out)) {
+                                    header_length(obj(info)[0]), &out)) {
                 return;
             }
         } else {
