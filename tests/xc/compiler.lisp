@@ -664,6 +664,16 @@ creates stands for itself as (:create template)."
       (check (and (null (symbol-package g1)) (string= (symbol-name g1) "G")) "uninterned symbol")
       (check (and (eq g1 g3) (not (eq g1 g2))) "the identity of uninterned symbols"))))
 
+(deftest tape-vector-lengths
+  ;; Vector lengths use unsigned varints, unlike integer constants.
+  (dolist (size '(127 128 16383 16384))
+    (let ((vector (make-array size)))
+      (dotimes (i size)
+        (setf (svref vector i) i))
+      (let ((operations (list (list ':call 'list vector))))
+        (check (equalp (%round-trip operations) operations)
+               "the vector of length ~D changed" size)))))
+
 (defun %tape-octets (name operations)
   "Write OPERATIONS to the tape NAME and return its octets."
   (let ((path (%tape-path name)))
@@ -672,6 +682,30 @@ creates stands for itself as (:create template)."
       (let ((octets (make-array (file-length stream) :element-type '(unsigned-byte 8))))
         (read-sequence octets stream)
         octets))))
+
+(deftest tape-stack-underflow
+  (let* ((name "underflow.tape")
+         (path (%tape-path name))
+         (empty (%tape-octets name '()))
+         (end (1- (length empty))))
+    ;; Insert one operation before :END, with nothing on the stack.
+    (dolist (op (list '(:vector 1)
+                      (list ':vector array-dimension-limit) ; must fail before allocation
+                      '(:template 0 0 0 0)                 ; missing name
+                      '(:template 0 1 0 0)))               ; missing constant
+      (with-open-file (out path :direction ':output :element-type '(unsigned-byte 8)
+                                :if-exists ':supersede)
+        (write-sequence empty out :end end)
+        (write-byte (position (first op) load:*tape-operations*) out)
+        (write-sequence (tape::%call-with-output
+                         (lambda () (mapc 'tape::%uint (rest op))) 16)
+                        out)
+        (write-sequence empty out :start end))
+      (check (handler-case (progn (%read-operations path) nil)
+               (type-error (condition)
+                 (and (null (type-error-datum condition))
+                      (eq (type-error-expected-type condition) 'cons))))
+             "~S did not signal stack underflow" op))))
 
 (deftest tape-hash-tables
   ;; The tape of a hash table depends neither on the size nor on the order of
