@@ -64,12 +64,6 @@ static long write_all(long fd, const void *buf, size_t bytes)
     return 0;
 }
 
-/* Whether word i of an object of shape s holds a value. */
-static int holds_value(const struct shape *s, size_t i)
-{
-    return (i < 32 && ((s->tagged | s->weak) >> i & 1)) || (i >= s->tail_start && i < s->tail_end);
-}
-
 /* v moved by delta if it points into the image saved at from. */
 static value relocated(value v, uint64_t from, uint64_t span, uint64_t delta)
 {
@@ -113,6 +107,7 @@ static int check_objects(const struct image *im, uint64_t from, const uint64_t *
     size_t card_words = MISER_CARD_BYTES / WORD_BYTES;
     size_t card = 0, i;
     uint64_t *starts = calloc(words / 64 + 1, sizeof *starts);
+    uint32_t mask;
     struct shape s;
     int ok = starts != 0;
 
@@ -130,8 +125,13 @@ static int check_objects(const struct image *im, uint64_t from, const uint64_t *
     }
     for (p = base; ok && p < end; p += s.words) {
         object_shape(p, &s);
-        for (i = 1; ok && i < s.words && (i < 32 || i < s.tail_end); i++) {
-            ok = !holds_value(&s, i) || image_value(im, from, starts, p[i]);
+        for (mask = (s.tagged | s.weak) >> 1, i = 1; ok && mask && i < s.words; i++, mask >>= 1) {
+            if (mask & 1) {
+                ok = image_value(im, from, starts, p[i]);
+            }
+        }
+        for (i = s.tail_start; ok && i < s.tail_end; i++) {
+            ok = image_value(im, from, starts, p[i]);
         }
         if (ok && header_widetag(p[0]) == MISER_WIDETAG_STRING &&
             (p[0] & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
@@ -156,16 +156,20 @@ static void relocate(struct image *im, uint64_t from, uint64_t delta)
     value *p = (value *)im->base;
     value *end = (value *)(im->base + im->objects_bytes);
     value *conses = (value *)(im->base + im->conses_offset);
+    uint32_t mask;
     size_t i;
 
     for (; p < end; p += object_words(p)) {
         struct shape s;
 
         object_shape(p, &s);
-        for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
-            if (holds_value(&s, i)) {
+        for (mask = (s.tagged | s.weak) >> 1, i = 1; mask && i < s.words; i++, mask >>= 1) {
+            if (mask & 1) {
                 p[i] = relocated(p[i], from, im->span, delta);
             }
+        }
+        for (i = s.tail_start; i < s.tail_end; i++) {
+            p[i] = relocated(p[i], from, im->span, delta);
         }
     }
     for (i = 0; i < im->conses_bytes / WORD_BYTES; i++) {
@@ -1493,6 +1497,7 @@ static void put(const void *data, uint64_t bytes)
 static size_t write_object(value *p)
 {
     unsigned w = header_widetag(p[0]);
+    uint32_t mask;
     struct shape s;
     value *q;
     size_t i;
@@ -1525,10 +1530,13 @@ static size_t write_object(value *p)
             make_fixnum((int64_t)(vm.image.cold_bytes + sv.records_written));
         sv.records_written += header_info(obj(p[MISER_TEMPLATE_DEBUG_INFO])[0]);
     }
-    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
-        if (holds_value(&s, i)) {
+    for (mask = (s.tagged | s.weak) >> 1, i = 1; mask && i < s.words; i++, mask >>= 1) {
+        if (mask & 1) {
             q[i] = moved(q[i]);
         }
+    }
+    for (i = s.tail_start; i < s.tail_end; i++) {
+        q[i] = moved(q[i]);
     }
     put(q, s.words * WORD_BYTES);
     return s.words;

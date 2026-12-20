@@ -102,7 +102,9 @@ replaces it for :SUPERSEDE."
        (%primitive 'os-delete-file name)))
     ((:rename :rename-and-delete)
      (cond (abort (%primitive 'os-rename-file other name))
-           ((eq action ':rename-and-delete) (%primitive 'os-delete-file other))))
+           ((eq action ':rename-and-delete)
+            (%check (%primitive 'os-delete-file other)
+                    (parse-native-namestring other) "delete"))))
     ((:supersede)
      (let ((result (cond (abort 0)
                          (t (%primitive 'os-replace-file other name)))))
@@ -158,7 +160,7 @@ takes."
          (%primitive 'os-seek fd 0 2))
        (values fd nil name nil)))))
 
-(defun %open-stream (fd direction element-type external-format pathname finish)
+(defun %open-stream (fd direction element-type external-format pathname finish &optional close-action)
   "Give the stream ownership of FD. Call FINISH, if any, with the abort
 flag on close or with T if making the stream fails."
   (let ((stream nil))
@@ -166,6 +168,7 @@ flag on close or with T if making the stream fails."
          (let ((new (make-fd-stream
                      fd :direction direction :element-type element-type
                         :pathname pathname :external-format external-format
+                        :close-action close-action
                         :cleanup (lambda (stream abort)
                                    (cancel-finalization stream)
                                    (when finish (funcall finish abort))))))
@@ -253,7 +256,8 @@ is emptied instead."
                  stream))
               (t (%open-stream fd direction element-type external-format merged
                                (when action
-                                 (lambda (abort) (%finish action name other pathname abort))))))))))
+                                 (lambda (abort) (%finish action name other pathname abort)))
+                               (and (member action '(:supersede :rename-and-delete)) t))))))))
 
 (defmacro with-open-file ((stream filespec &rest options) &body body)
   "Evaluate BODY with STREAM bound to the stream that OPEN returns for FILESPEC

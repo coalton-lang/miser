@@ -612,16 +612,12 @@ static int run_world(struct thread *th, value *args, value *result)
         return string_result(th, "a foreign function that called Lisp has not returned", result);
     }
     problem = world_problem(args[0], descriptor, &file, &fd, why, sizeof why);
-    if (problem || args[4] == vm.nil) {
+    if (problem) {
         free(file);
         if (descriptor == vm.nil && fd >= 0) {
             os_close(fd);
         }
-        if (problem) {
-            return string_result(th, problem, result);
-        }
-        *result = vm.nil;
-        return PRIM_OK;
+        return string_result(th, problem, result);
     }
     argv = calloc(n + 3, sizeof *argv);
     for (i = 0; argv && i < n + 2; i++) {
@@ -637,10 +633,19 @@ static int run_world(struct thread *th, value *args, value *result)
             os_free_strings(argv, n + 2);
         }
         free(file);
-        if (descriptor == vm.nil) {
+        if (descriptor == vm.nil && fd >= 0) {
             os_close(fd);
         }
         return string_result(th, "the arguments cannot be passed on", result);
+    }
+    if (args[4] == vm.nil) {
+        os_free_strings(argv, n + 2);
+        free(file);
+        if (descriptor == vm.nil && fd >= 0) {
+            os_close(fd);
+        }
+        *result = vm.nil;
+        return PRIM_OK;
     }
     next_world.path = file;
     next_world.fd = fd;
