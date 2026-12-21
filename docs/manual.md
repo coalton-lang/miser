@@ -155,6 +155,43 @@ must be a tape.
 
 ASDF uses this for `compile-bundle-op` and `monolithic-compile-bundle-op`.
 
+### Compiling a string
+
+To compile an editor buffer without writing a file or tape:
+
+```lisp
+(miser-ext:with-compilation-policy ('((debug . 3) (speed . 1)))
+  (miser-ext:compile-and-load-string
+   "(defun twice (x) (+ x x))"
+   :source-name "editor:sample.lisp" :pathname #P"sample.lisp"))
+```
+
+`compile-and-load-string` processes top-level forms as `compile-file` does,
+including `eval-when` and compilation units. It then runs the load operations
+in order, including `load-time-value` initializations. A read or compilation
+error prevents loading but does not undo compile-time effects. Compilation
+and loading each start with the caller's package and optimization policy
+and a separate copy of its readtable. On return the three values are `t`,
+whether compilation signaled any unmuffled warnings, and whether any of
+those warnings were not style warnings.
+
+Both keywords are optional. `:pathname` binds `*compile-file-pathname*`
+while compiling and `*load-pathname*` while loading. The corresponding
+truenames are `nil` for an unsaved file. `:source-name` supplies a literal
+string for source locations, not a pathname to translate. It defaults to
+the recorded name of `:pathname`, or `nil`.
+
+In a condition handler, `(miser-ext:compiler-source-location)` returns the
+source name and the start of the form being read, compiled, or loaded.
+Like `miser-ext:definition-source`, it counts from zero in **characters**
+for string compilation and **bytes** for files.
+
+`with-compilation-policy` evaluates its policy once. The first entry for
+each standard `optimize` quality sets its value (0 to 3) for compilation
+during the body. Other qualities retain their enclosing values. The macro
+returns all the body's values and restores the policy on every exit, even
+when the supplied alist is `nil` and the body makes its own proclamations.
+
 ### Debugging
 
 Run `miser -i script.lisp` to enter the debugger on an unhandled error.
@@ -494,8 +531,9 @@ time and space at run time.
 | 2 | Also the original arguments and a separate frame for tail calls |
 | 3 | Also the current expression and its visible lexical variables |
 
-`miser-ext:*source-tracking-policy*` controls whether `compile-file`, `load`,
-and `eval` record definition source locations:
+`miser-ext:*source-tracking-policy*` controls whether `compile-file`,
+`miser-ext:compile-and-load-string`, `load`, and `eval` record definition
+source locations:
 
 - `t` (default) — always record source locations, even at `debug` 0 (without
   recording lambda lists or docstrings at `debug` 0).
@@ -696,7 +734,7 @@ regardless of level.
 |---|---|
 | `:keep-documentation` | Docstrings |
 | `:keep-source-locations` | Definition source locations |
-| `:keep-compiler` | Source loading, `eval`, `compile`, and `compile-file` |
+| `:keep-compiler` | Source loading, `eval`, `compile`, `compile-file`, and `miser-ext:compile-and-load-string` |
 | `:keep-debugger` | Interactive debugger and `MISER-DEBUG` facilities |
 | `:keep-debug-info` | Debug information, including the VM's symbol table on Linux |
 | `:keep-exe` | Saving worlds and executables |

@@ -14,6 +14,8 @@
    #:get-floating-point-modes
    #:set-floating-point-modes
    #:with-float-traps-masked
+   #:with-compilation-policy
+   #:compile-and-load-string
    #:concatenate-tapes
    #:invalid-tape
    #:abi-fingerprint
@@ -77,9 +79,10 @@
    #:defglobal
    #:symbol-global-value)
   (:documentation
-   "Miser's general extensions: global variables (DEFGLOBAL), concatenating
-tapes, the debugger hook and switches, backtraces, the SIMPLE- condition types
-of Miser's own errors and the errors of external formats, package locks,
+   "Miser's general extensions: global variables (DEFGLOBAL), compilation policy,
+compiling strings, concatenating tapes, the debugger hook and switches,
+backtraces, the SIMPLE- condition types of Miser's own errors and the
+errors of external formats, package locks,
 package-local nicknames, weak objects, finalization, garbage collection, and
 hash table extensions, IEEE float bits and constants, per-thread float traps,
 the lambda lists of functions, definition source locations and path

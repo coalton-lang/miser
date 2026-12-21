@@ -179,6 +179,8 @@ signals."
   (check (equal (format nil "~A ~S ~D" "a" ':b 12) "a :B 12"))
   (check (handler-case (car (read-from-string "1")) (type-error () t)))
   (check (handler-case (progn (eval 1) nil) (error () t)))
+  (check (handler-case (progn (miser-ext:compile-and-load-string "") nil)
+           (simple-error () t)))
   (check (not (fboundp 'miser-debug:compute-backtrace)))
   (check (not (fboundp 'miser-debug:set-breakpoint)))
   (check (equal '(7 8) (multiple-value-list (%instrumented-call 7))))
@@ -188,8 +190,10 @@ signals."
   (check (equal (miser-sys:program-arguments) '("x" "--y")))
   ;; The program runs with an EXIT restart, which the debugger offers.
   (check (find-restart 'miser-sys:exit))
-  ;; Code that WITH-COMPILATION-UNIT expanded into runs without the compiler.
-  (check (eq (with-compilation-unit () ':unit) ':unit))
+  ;; Both expansions still run without the compiler.
+  (check (eq (miser-ext:with-compilation-policy ('((debug . 2)))
+               (with-compilation-unit () ':unit))
+             ':unit))
   ;; The program, saved with its own toplevel function, starts with the system
   ;; packages locked, but not CL-USER or the packages it makes.
   (check (miser-ext:package-locked-p "COMMON-LISP"))
@@ -308,6 +312,10 @@ signals."
   (%define-after-strip)
   (check (null (miser-ext:definition-source 'dynamic-after-strip ':class)))
   (check (null (miser-ext:definition-source 'dynamic-gf-after-strip ':generic-function)))
+  (miser-ext:compile-and-load-string "(in-package #:miser-internal/tests/stripping)
+(defun %after-strip-string () 42)" :source-name "buffer")
+  (check (= 42 (%after-strip-string)))
+  (check (null (second (miser-internal/compiler/load:function-debug-info #'%after-strip-string))))
   (let ((after-file "build/stripping-after-l1.lisp"))
     (unwind-protect
          (progn
