@@ -759,6 +759,7 @@ enum {
     CAP_POINTER_32 = 4,
     CAP_ALIGN_INT64_4 = 8,
     CAP_ALIGN_DOUBLE_4 = 16,
+    CAP_JFFI = 32,
     ABI_CAPS = (sizeof(void *) == 4 ? CAP_POINTER_32 : 0) |
                (offsetof(struct int64_field, x) == 4 ? CAP_ALIGN_INT64_4 : 0) |
                (offsetof(struct double_field, x) == 4 ? CAP_ALIGN_DOUBLE_4 : 0)
@@ -776,7 +777,7 @@ static int ffi_info(struct thread *th, value *result)
     caps |= MISER_FFI_CAP_LIBFFI;
 #endif
 #ifdef MISER_WASM_JFFI
-    caps |= MISER_FFI_CAP_JFFI;
+    caps |= CAP_JFFI;
 #endif
     obj(v)[1] = make_fixnum(caps | ABI_CAPS);
     obj(v)[2] = make_fixnum((int64_t)sizeof(long));
