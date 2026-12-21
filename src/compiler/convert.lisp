@@ -78,8 +78,8 @@ the expansion is kept, latest first.")
 function that its code refers to, and that was undefined then, to a list of
 its uses, each the number of arguments of a call or NIL for the function
 itself, followed by the name of the function that first referred to it and
-the file being compiled or loaded then. NAMES lists those functions, latest
-first. DEFINITIONS holds the functions that its code defines."
+the source name and position of that reference. NAMES lists those functions,
+latest first. DEFINITIONS holds the functions that its code defines."
   (references (make-hash-table :test 'equal))
   (names '())
   (definitions (make-hash-table :test 'equal)))
@@ -88,6 +88,14 @@ first. DEFINITIONS holds the functions that its code defines."
   "The compilation unit in progress, or NIL. Miser's COMPILE, COMPILE-FILE, and
 WITH-COMPILATION-UNIT make one; the cross-compiler makes none, since the host
 does not know which functions the target defines.")
+
+(defvar *reference-form* nil
+  "The innermost source form being converted, inherited by generated code.
+Keep the form rather than its position so a nested compilation looks it up
+in its own source table and cannot inherit an offset from another source.")
+
+(defun %form-position (form)
+  (and *source-positions* (consp form) (gethash form *source-positions*)))
 
 (defun defined-function-p (name)
   "True if the function name NAME names a global function, not a macro."
@@ -101,7 +109,7 @@ converted, or NIL."
       ((or (null lambda) (lambda-node-name lambda))
        (and lambda (lambda-node-name lambda)))))
 
-(defun %record-reference (unit name use user)
+(defun %record-reference (unit name use user position)
   (let ((entry (gethash name (compilation-unit-references unit))))
     (cond (entry (pushnew use (car entry)))
           (t (setf (gethash name (compilation-unit-references unit))
@@ -109,17 +117,19 @@ converted, or NIL."
                          (or prim:*source-file*
                              (let ((file (or *compile-file-pathname* *load-pathname*)))
                                (and file (namestring file))))
-                         prim:*source-position*))
+                         position))
              (push name (compilation-unit-names unit))))))
 
-(defun note-function-reference (name use)
+(defun note-function-reference (name use &optional (form *reference-form*))
   "Record in the compilation unit, if there is one, that code refers to the
 global function NAME, unless it is defined: by a call with USE arguments, or
-by its function object if USE is NIL."
+by its function object if USE is NIL. Use the position of FORM if known,
+otherwise that of the top-level form."
   (let ((unit *compilation-unit*))
     (when (and unit (not (defined-function-p name)))
-      (let ((user (%referring-function)))
-        (%after-inlining (lambda () (%record-reference unit name use user)))))))
+      (let ((user (%referring-function))
+            (position (or (%form-position form) prim:*source-position*)))
+        (%after-inlining (lambda () (%record-reference unit name use user position)))))))
 
 (defun note-function-definition (name)
   "Record in the compilation unit, if there is one, that its code defines the
@@ -486,19 +496,22 @@ only an out-of-line use needs VAR."
 
 (defun convert (form environment)
   "Convert FORM, in the lexical ENVIRONMENT, to a node."
-  (let ((node (%convert form environment)))
-    (when (and *lambda* (= 3 (lambda-node-debug *lambda*))
-               (consp form) (not (member (car form) '(quote function)))
+  (let* ((debug (and *lambda* (= 3 (lambda-node-debug *lambda*))))
+         (position (and (or *compilation-unit* debug) (%form-position form)))
+         (node (cond ((and *compilation-unit* position)
+                      (let ((*reference-form* form))
+                        (%convert form environment)))
+                     (t (%convert form environment)))))
+    (when (and debug (consp form) (not (member (car form) '(quote function)))
                (not (lambda-node-p node))
                ;; A single-form PROGN, LOCALLY, etc. returns its child's
                ;; node. Keep the inner scope and the more precise position.
-               (not (node-debug-site node)))
-      (let ((position (and *source-positions* (gethash form *source-positions*))))
-        ;; Prefer the user's form over code introduced by its macro expansion.
-        (when (or position (not *source-positions*))
-          (setf (node-debug-site node)
-                (list* position (if (symbolp (car form)) (car form) 'lambda)
-                       (%visible-lexicals environment))))))
+               (not (node-debug-site node))
+               ;; Prefer the user's form over code introduced by its macro expansion.
+               (or position (not *source-positions*)))
+      (setf (node-debug-site node)
+            (list* position (if (symbolp (car form)) (car form) 'lambda)
+                   (%visible-lexicals environment))))
     node))
 
 (defun %convert (form environment)

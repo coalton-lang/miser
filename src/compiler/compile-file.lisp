@@ -172,7 +172,7 @@ operation, unless it is a constant, which has no effect when loaded."
   "Compile FORM to a call or thunk."
   (cond ((%simple-call-p form environment)
          ;; The call is not converted, so its reference is noted here.
-         (convert:note-function-reference (first form) (length (rest form)))
+         (convert:note-function-reference (first form) (length (rest form)) form)
          (list* ':call (first form)
                 (mapcar (lambda (argument)
                           (cond ((%function-form-p argument)
