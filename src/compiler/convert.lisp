@@ -2,7 +2,7 @@
   (:use #:cl #:miser-internal/compiler/ir #:miser-internal/compiler/env)
   (:import-from #:miser-internal/kernel/early-macros
                 #:macro-expander #:debug-lambda-list #:section-parameters)
-  (:import-from #:miser-ext #:simple-program-error #:defglobal)
+  (:import-from #:miser-ext #:simple-program-error #:defglobal #:macroexpand-all)
   (:import-from #:miser-internal/reader/reader #:*source-positions*)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:defstruct #:miser-internal/kernel/defstruct)
@@ -41,6 +41,9 @@ INLINE expand in their defining environment when the arguments can be
 matched. A local function is converted once; its inline calls copy that
 code, sharing its load-time values. Recursive expansions are left as calls
 and reported with style warnings.
+
+MACROEXPAND-ALL uses the same lexical environments to expand source forms
+without converting them to the intermediate representation.
 
 Within a compilation unit, conversion records the global functions that code
 calls or takes, and that are undefined then, and those that definitions
@@ -1258,12 +1261,15 @@ binding, and the other declarations to the body only."
                                    (let* ,(rest bindings) (declare ,@others) ,@forms))
                                  environment))))))))
 
-(defun %convert-setq (form environment)
-  (let ((pairs (rest form))
-        (nodes '()))
+(defun %setq-pairs (form)
+  (let ((pairs (rest form)))
     (when (oddp (length pairs))
       (error "Odd number of arguments to SETQ: ~S" form))
-    (do ((tail pairs (cddr tail)))
+    pairs))
+
+(defun %convert-setq (form environment)
+  (let ((nodes '()))
+    (do ((tail (%setq-pairs form) (cddr tail)))
         ((null tail))
       (push (%convert-assignment (first tail) (second tail) environment) nodes))
     (cond ((null nodes) (make-constant-node nil))
@@ -1317,15 +1323,23 @@ that concern those particular functions have scope."
     (cond (inline (augment-environment environment :inline inline))
           (t environment))))
 
+(defun %local-function-environments (definitions declarations environment recursive-p)
+  "Return the environments of the body and definitions of FLET or LABELS,
+and the local function bindings."
+  (let* ((bindings (mapcar '%local-binding definitions))
+         (entries (mapcar (lambda (binding)
+                            (cons (var-name (local-binding-var binding)) binding))
+                          bindings))
+         (inner (augment-environment environment :functions entries))
+         (scope (if recursive-p
+                    (%labels-environment inner bindings declarations)
+                    environment)))
+    (values inner scope bindings)))
+
 (defun %convert-local-functions (form environment recursive-p)
   (multiple-value-bind (declarations forms) (parse-body (cddr form))
-    (let* ((bindings (mapcar '%local-binding (second form)))
-           (entries (mapcar (lambda (binding)
-                              (cons (var-name (local-binding-var binding)) binding))
-                            bindings))
-           (inner (augment-environment environment :functions entries))
-           (definitions (cond (recursive-p (%labels-environment inner bindings declarations))
-                              (t environment))))
+    (multiple-value-bind (inner definitions bindings)
+        (%local-function-environments (second form) declarations environment recursive-p)
       (dolist (binding bindings)
         (setf (local-binding-environment binding) definitions))
       (mapc '%local-function bindings)
@@ -1778,3 +1792,115 @@ for debug info unless BODY has a DEBUG-LAMBDA-LIST declaration."
           (setf (lambda-node-body node)
                 (%parameter-body vars (nreverse aux) declarations forms environment node)))))
     node))
+
+;;;; Recursive macro expansion
+
+(defun %expand-forms (forms environment)
+  (mapcar (lambda (form) (macroexpand-all form environment)) forms))
+
+(defun %expand-body (body forms environment declarations &optional bound)
+  "Keep the declarations and docstring preceding FORMS in BODY as written."
+  (let ((inner (add-declarations environment declarations bound)))
+    (nconc (ldiff body forms) (%expand-forms forms inner))))
+
+(defun %expand-locally (body environment)
+  (multiple-value-bind (declarations forms) (parse-body body)
+    (%expand-body body forms environment declarations)))
+
+(defun %expand-bindings (form environment &optional (kind 'lambda))
+  "Expand (name bindings . body) for LET, LET*, a lambda expression, or a
+local function definition. Only LET has parallel initializers."
+  (destructuring-bind (name bindings &rest body) form
+    (multiple-value-bind (declarations forms) (parse-body body :documentation (eq kind 'lambda))
+      (let ((inner environment)
+            (bound '())
+            (expanded '()))
+        (flet ((bind (name)
+                 (let ((entry (nth-value 1 (%bind name declarations))))
+                   (push name bound)
+                   (setf inner (augment-environment inner :variables (list entry))))))
+          (dolist (item bindings)
+            (cond ((and (eq kind 'lambda) (member item lambda-list-keywords))
+                   (push item expanded))
+                  (t (multiple-value-bind (spec value supplied) (%parse-optional item)
+                       (let ((scope (if (eq kind 'let) environment inner)))
+                         (push (if (and (consp item) (rest item))
+                                   (list* spec (macroexpand-all value scope) (cddr item))
+                                   item)
+                               expanded))
+                       (bind (if (consp spec) (second spec) spec))
+                       (when supplied (bind supplied)))))))
+        (list* name (nreverse expanded) (%expand-body body forms inner declarations bound))))))
+
+(defun %expand-local-functions (form environment)
+  (destructuring-bind (operator definitions &rest body) form
+    (multiple-value-bind (declarations forms) (parse-body body)
+      (multiple-value-bind (inner scope)
+          (%local-function-environments definitions declarations environment
+                                        (eq operator 'labels))
+        (list* operator
+               (mapcar (lambda (definition) (%expand-bindings definition scope)) definitions)
+               (%expand-body body forms inner declarations))))))
+
+(defun %expand-setq (form environment)
+  "An assignment to a symbol macro is a SETF of its expansion."
+  (flet ((assignment (name value)
+           (%check-variable name)
+           (multiple-value-bind (place expandedp) (macroexpand-1 name environment)
+             (if expandedp
+                 (macroexpand-all `(setf ,place ,value) environment)
+                 `(setq ,name ,(macroexpand-all value environment))))))
+    (let ((pairs (%setq-pairs form)))
+      (cond ((null pairs) form)
+            ((null (cddr pairs)) (assignment (first pairs) (second pairs)))
+            (t (cons 'progn (loop :for (name value) :on pairs :by #'cddr
+                                  :collect (assignment name value))))))))
+
+(defun %expand-tagbody-item (item environment)
+  (cond ((atom item) item)
+        (t (let ((form (macroexpand-all item environment)))
+             ;; A statement that expands to a symbol or integer is not a tag.
+             (if (or (symbolp form) (integerp form)) `(progn ,form) form)))))
+
+(defun macroexpand-all (form &optional environment)
+  "Return FORM with macros and symbol macros recursively expanded in their
+lexical environments. ENVIRONMENT defaults to the null lexical environment.
+As with MACROEXPAND, expanders run through *MACROEXPAND-HOOK*. FORM is
+not evaluated and compiler macros are not expanded."
+  (let ((form (macroexpand form environment)))
+    (when (atom form)
+      (return-from macroexpand-all form))
+    (let ((operator (first form)))
+      (case operator
+        ((quote go) form)
+        ((function)
+         (let ((target (second form)))
+           (cond ((%lambda-expression-p target)
+                  (list 'function (%expand-bindings target environment)))
+                 ((and (consp target) (eq (first target) 'prim:named-lambda))
+                  (list 'function (macroexpand-all target environment)))
+                 (t form))))
+        ((prim:named-lambda) (cons operator (%expand-bindings (rest form) environment)))
+        ((let let*) (%expand-bindings form environment operator))
+        ((flet labels) (%expand-local-functions form environment))
+        ((setq) (%expand-setq form environment))
+        ((locally) (cons operator (%expand-locally (rest form) environment)))
+        ((macrolet symbol-macrolet)
+         (let* ((bindings (second form))
+                (body (cddr form))
+                (inner (if (eq operator 'macrolet)
+                           (macrolet-environment bindings environment)
+                           (symbol-macrolet-environment bindings body environment))))
+           (list* operator bindings (%expand-locally body inner))))
+        ((tagbody)
+         (cons operator (mapcar (lambda (item) (%expand-tagbody-item item environment))
+                                (rest form))))
+        ((block return-from the eval-when)
+         (list* operator (second form) (%expand-forms (cddr form) environment)))
+        ((load-time-value)
+         (list* operator (macroexpand-all (second form)) (cddr form)))
+        (otherwise
+         (cons (if (%lambda-expression-p operator)
+                   (%expand-bindings operator environment)
+                   operator)
+               (%expand-forms (rest form) environment)))))))
