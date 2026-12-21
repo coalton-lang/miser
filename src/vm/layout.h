@@ -684,7 +684,7 @@
 #define MISER_TRAP_FLOATING_POINT_INVALID_OPERATION 13
 /* Slow path for ADD and ADD-FIXNUM. */
 #define MISER_TRAP_GENERIC_ADD 14
-/* Slow path for SUB. */
+/* Slow path for SUB and SUB-FROM-ZERO. */
 #define MISER_TRAP_GENERIC_SUB 15
 /* Slow path for MUL. */
 #define MISER_TRAP_GENERIC_MUL 16
@@ -720,7 +720,9 @@
 #define MISER_TRAP_TOO_MANY_ARGUMENTS 31
 /* BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not return. */
 #define MISER_TRAP_BIND_GLOBAL_VARIABLE 32
-#define MISER_TRAP_COUNT 33
+/* Slow path for NEGATE. */
+#define MISER_TRAP_GENERIC_NEGATE 33
+#define MISER_TRAP_COUNT 34
 #define MISER_TRAP_TYPE_ERROR_ARGS 2
 #define MISER_TRAP_WRONG_ARGUMENT_COUNT_ARGS 2
 #define MISER_TRAP_UNDEFINED_FUNCTION_ARGS 1
@@ -754,6 +756,7 @@
 #define MISER_TRAP_STRUCTURE_TYPE_ERROR_ARGS 2
 #define MISER_TRAP_TOO_MANY_ARGUMENTS_ARGS 2
 #define MISER_TRAP_BIND_GLOBAL_VARIABLE_ARGS 1
+#define MISER_TRAP_GENERIC_NEGATE_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_TRAP_LIST(X) \
@@ -789,7 +792,8 @@
     X(TOO_MANY_VALUES, "too-many-values", 1) \
     X(STRUCTURE_TYPE_ERROR, "structure-type-error", 2) \
     X(TOO_MANY_ARGUMENTS, "too-many-arguments", 2) \
-    X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1)
+    X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1) \
+    X(GENERIC_NEGATE, "generic-negate", 1)
 
 /* Primitives. */
 /* Write bytes START to END of a string or u8-vector to descriptor FD. Return the number written. */

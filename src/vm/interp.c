@@ -1779,6 +1779,35 @@ static int run(struct thread *th, value fn)
             }
             SINGLE_ARITHMETIC(-)
             TRAP2(MISER_TRAP_GENERIC_SUB, a, b);
+        case MISER_OP_NEGATE:
+        case MISER_OP_SUB_FROM_ZERO: {
+            int unary = pc[-1] == MISER_OP_NEGATE;
+
+            if (is_fixnum(acc) && acc != make_fixnum(MISER_MOST_NEGATIVE_FIXNUM)) {
+                acc = 0 - acc;
+                goto fixnum_result;
+            }
+            if (is_flonum(acc)) {
+                /* Both signs of a flonum are immediate, including the two zeros. */
+                x = flonum_value(acc);
+                acc = flonum_encode(unary ? -x : 0.0 - x);
+                op = MISER_CLASS_DOUBLE_FLOAT;
+                goto numeric_result;
+            }
+            if (is_single_float(acc)) {
+                float s = single_float_value(acc);
+
+                if (isfinite(s)) {
+                    acc = make_single_float(unary ? -s : 0.0f - s);
+                    op = MISER_CLASS_SINGLE_FLOAT;
+                    goto numeric_result;
+                }
+            }
+            if (unary) {
+                TRAP1(MISER_TRAP_GENERIC_NEGATE, acc);
+            }
+            TRAP2(MISER_TRAP_GENERIC_SUB, make_fixnum(0), acc);
+        }
         case MISER_OP_MUL:
             a = fp[pc[0]];
             b = acc;
