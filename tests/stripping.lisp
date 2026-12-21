@@ -181,6 +181,8 @@ signals."
   (check (handler-case (progn (eval 1) nil) (error () t)))
   (check (handler-case (progn (miser-ext:compile-and-load-string "") nil)
            (simple-error () t)))
+  (check (handler-case (progn (miser-ext:macroexpand-all '(list 1)) nil)
+           (simple-error () t)))
   (check (not (fboundp 'miser-debug:compute-backtrace)))
   (check (not (fboundp 'miser-debug:set-breakpoint)))
   (check (equal '(7 8) (multiple-value-list (%instrumented-call 7))))
@@ -334,6 +336,7 @@ signals."
   (check (equal (multiple-value-list (miser-ext:function-lambda-list 'car)) '((list) t)))
   (check (equal (multiple-value-list (miser-ext:function-lambda-list '%documented-fn)) '((a b) t)))
   (check (equal (multiple-value-list (miser-ext:function-lambda-list '%zero-arg-fn)) '(nil t)))
+  (check (equal (miser-ext:macroexpand-all '(list (and 42))) '(list 42)))
   (check (= (eval '(+ 20 22)) 42))
   ;; No docstring, source-path, or translation-table bytes remain in the saved world file.
   (dolist (parts '(("tests/" "stripping.lisp")

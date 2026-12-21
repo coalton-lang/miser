@@ -195,6 +195,29 @@ during the body. Other qualities retain their enclosing values. The macro
 returns all the body's values and restores the policy on every exit, even
 when the supplied alist is `nil` and the body makes its own proclamations.
 
+### Expanding macros
+
+`(miser-ext:macroexpand-all form &optional environment)` returns a form
+with macros and symbol macros expanded recursively. Pass the `&environment`
+of a macro to expand in its lexical context, or omit it for the null
+lexical environment.
+
+```lisp
+(defmacro expansion-of (form &environment env)
+  (list 'quote (miser-ext:macroexpand-all form env)))
+
+(macrolet ((twice (x) `(+ ,x ,x)))
+  (expansion-of (list (twice n) '(twice n))))
+;; => (LIST (+ N N) '(TWICE N))
+```
+
+`macrolet` and `symbol-macrolet` keep their definitions and have their
+body forms expanded in the extended environment. Quoted data is left
+alone. Macro expanders run through `*macroexpand-hook*` and can have
+side effects. The walk itself doesn't evaluate the form or apply compiler
+macros. It expands `eval-when` bodies without executing them and expands
+the form in `load-time-value` in the null lexical environment.
+
 ### Debugging
 
 Run `miser -i script.lisp` to enter the debugger on an unhandled error.
@@ -737,7 +760,7 @@ regardless of level.
 |---|---|
 | `:keep-documentation` | Docstrings |
 | `:keep-source-locations` | Definition source locations |
-| `:keep-compiler` | Source loading, `eval`, `compile`, `compile-file`, and `miser-ext:compile-and-load-string` |
+| `:keep-compiler` | Source loading, `eval`, `compile`, `compile-file`, `miser-ext:compile-and-load-string`, and `miser-ext:macroexpand-all` |
 | `:keep-debugger` | Interactive debugger and `MISER-DEBUG` facilities |
 | `:keep-debug-info` | Debug information, including the VM's symbol table on Linux |
 | `:keep-exe` | Saving worlds and executables |

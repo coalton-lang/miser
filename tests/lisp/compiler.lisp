@@ -1827,6 +1827,78 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
   (check (= (eval '(%set-macro)) 4))
   (check (eq (compile '%set-macro) '%set-macro)))
 
+(deftest macroexpand-all-environment
+  ;; Macrostep puts a probe in the source and exits from its expander.
+  (check (equal
+          (multiple-value-list
+           (catch 'expansion
+             (miser-ext:macroexpand-all
+              '(macrolet ((probe (form &environment env)
+                            (throw 'expansion (macroexpand-1 form env)))
+                          (emit (x) `(list '1+ ,x)))
+                 (macrolet ((bump (x) (emit x)))
+                   (let ((n 0)) (probe (bump (bump n)))))))))
+          '((1+ (bump n)) t)))
+  (check (equal
+          (eval '(macrolet ((expand (form &environment env)
+                              (list 'quote (miser-ext:macroexpand-all form env)))
+                            (bump (x) `(1+ ,x)))
+                   (symbol-macrolet ((n 40)) (expand (bump (bump n))))))
+          '(1+ (1+ 40)))))
+
+(deftest macroexpand-all-bindings
+  (let ((form '(symbol-macrolet ((x 1) (y 2) (p 3) (z 4))
+                 (let ((x y) (y x)) (declare (ignore y)) x)
+                 (let* ((x y) (y x)) (setq x y))
+                 ((lambda (x) (list x y)) x)
+                 #'(lambda (&optional (x x p) &key ((:key y) (list x p)) &aux (z y))
+                     (list x p y z))
+                 (locally (declare (special x)) (list x y)))))
+    (check (equal (cddr (miser-ext:macroexpand-all form))
+                  '((let ((x 2) (y 1)) (declare (ignore y)) x)
+                    (let* ((x 2) (y x)) (setq x y))
+                    ((lambda (x) (list x 2)) 1)
+                    #'(lambda (&optional (x 1 p) &key ((:key y) (list x p)) &aux (z y))
+                        (list x p y z))
+                    (locally (declare (special x)) (list x 2))))))
+  (let ((form '(macrolet ((m (x) `(list ,x)))
+                 (flet ((m (x) (m x))) (m 1))
+                 (labels ((m (x) (m x))) (m 2))
+                 (m '(m 3)))))
+    (check (equal (cddr (miser-ext:macroexpand-all form))
+                  '((flet ((m (x) (list x))) (m 1))
+                    (labels ((m (x) (m x))) (m 2))
+                    (list '(m 3))))))
+  ;; Run the expanded assignments without the original symbol macro.
+  (let ((form '(symbol-macrolet ((x (car cell))) (setq n x x (1+ n)))))
+    (check (equal (eval `(let ((cell (list 41)) n)
+                           ,(third (miser-ext:macroexpand-all form))
+                           (list n (car cell))))
+                  '(41 42)))))
+
+(deftest macroexpand-all-syntax
+  (let ((form '(symbol-macrolet ((x 7))
+                 (block x (tagbody (go x) x (and 1))
+                   (return-from x (the (member x t nil) (oddp x))))
+                 (eval-when (:compile-toplevel :execute) (throw 'unexpected (and x)))
+                 (load-time-value (throw 'unexpected (and x)) t)
+                 (list 'x #'(setf x))))
+        (seen '()))
+    (let ((*macroexpand-hook* (lambda (expander form env)
+                                (when (symbolp form) (push form seen))
+                                (funcall expander form env))))
+      (check (equal (cddr (miser-ext:macroexpand-all form))
+                    '((block x (tagbody (go x) x (progn 1))
+                        (return-from x (the (member x t nil) (oddp 7))))
+                      (eval-when (:compile-toplevel :execute) (throw 'unexpected 7))
+                      (load-time-value (throw 'unexpected x) t)
+                      (list 'x #'(setf x))))))
+    (check (equal seen '(x x))))
+  ;; DEFUN expands to a named lambda, whose parameters also shadow symbol macros.
+  (let ((form '(symbol-macrolet ((x 7)) (defun sample (x) (and x)))))
+    (check (equal (third (miser-ext:macroexpand-all form))
+                  (macroexpand '(defun sample (x) x))))))
+
 (deftest keyword-arguments
   (eval '(defmacro %keyed (&key x) `',x))
   (check (eql (eval '(%keyed :x 1 :allow-other-keys nil)) 1))
