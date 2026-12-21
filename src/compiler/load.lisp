@@ -1171,6 +1171,10 @@ COMPILE-AND-LOAD-STRING is returned verbatim and need not be a path."
 compiled, or loaded, or (VALUES NIL NIL) if none is active. Positions count
 bytes in files and characters in COMPILE-AND-LOAD-STRING, starting at zero.
 
+For a deferred undefined-function warning, report the first reference
+recorded in the compilation unit, or the nearest enclosing source form
+if the reference has no position of its own.
+
 File paths reflect *SOURCE-TRACKING-TRANSLATIONS*. An explicit SOURCE-NAME
 given to COMPILE-AND-LOAD-STRING is returned verbatim."
   (values prim:*source-file*

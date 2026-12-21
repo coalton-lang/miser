@@ -184,7 +184,10 @@ the recorded name of `:pathname`, or `nil`.
 In a condition handler, `(miser-ext:compiler-source-location)` returns the
 source name and the start of the form being read, compiled, or loaded.
 Like `miser-ext:definition-source`, it counts from zero in **characters**
-for string compilation and **bytes** for files.
+for string compilation and **bytes** for files. A deferred warning about
+an undefined function points to the first reference recorded in the
+compilation unit. If the reference has no position of its own, as in a
+macro expansion, the warning points to the nearest enclosing source form.
 
 `with-compilation-policy` evaluates its policy once. The first entry for
 each standard `optimize` quality sets its value (0 to 3) for compilation

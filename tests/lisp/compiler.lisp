@@ -2143,10 +2143,11 @@ shows, which only code compiled at DEBUG 3 records."
          (*error-output* (make-broadcast-stream))
          (miser-ext:*source-tracking-translations* (list (cons (truename ".") "portable/")))
          (name "swank-buffer:23:11:sample.lisp")
-         (text (format nil "; ~C~%(progn (defun %string-undefined () (%string-missing))
+         (text (format nil "; ~C~%(progn (defun %string-undefined ()
+                #+miser `(result ,(%string-missing 5)))
               (setq *a* (multiple-value-list (miser-ext:compiler-source-location))))"
                        (code-char #x3bb)))
-         (location (list name (search "(defun" text)))
+         (call (search "(%string-missing" text))
          (warning-location nil)
          (*a* nil))
     (flet ((capture (condition)
@@ -2156,13 +2157,37 @@ shows, which only code compiled at DEBUG 3 records."
         (check (equal (multiple-value-list
                        (miser-ext:compile-and-load-string text :source-name name))
                       '(t t nil)))
-        (check (equal warning-location location))
+        (check (equal warning-location (list name call)))
         (check (equal (multiple-value-list (miser-ext:definition-source '%string-undefined))
-                      location))
+                      (list name (search "(defun" text))))
         (check (equal *a* (list name (search "(setq" text))))
         (let ((*load-pathname* (pathname "outer.lisp")))
           (miser-ext:compile-and-load-string text)
-          (check (equal warning-location (list nil (search "(defun" text)))))))))
+          (check (equal warning-location (list nil call))))
+        (let ((miser-ext:*source-tracking-policy* nil))
+          (miser-ext:compile-and-load-string text :source-name name)
+          (check (equal warning-location (list name nil))))))))
+
+(deftest undefined-function-locations
+  ;; Report the first reference in the unit. A call introduced by a macro
+  ;; belongs to the macro use, not the definition that contains it.
+  (let ((*package* (find-package '#:miser-internal/tests/lisp/compiler))
+        (text "(defun %location-probe ()
+  (macrolet ((missing () (list '%generated-missing)))
+    (list (missing) (function %missing-object))))")
+        (locations '()))
+    (handler-bind ((miser-internal/compiler/ir:undefined-function-warning
+                     (lambda (condition)
+                       (push (multiple-value-list (miser-ext:compiler-source-location)) locations)
+                       (muffle-warning condition))))
+      (with-compilation-unit ()
+        (miser-ext:compile-and-load-string text :source-name "first")
+        (miser-ext:compile-and-load-string "(defun %again () (%generated-missing 1))"
+                                           :source-name "second")
+        (check (null locations))))
+    (check (equal (nreverse locations)
+                  (list (list "first" (search "(missing)" text))
+                        (list "first" (search "(function" text)))))))
 
 (deftest nested-reader-locations
   (let* ((*package* (find-package '#:miser-internal/tests/lisp/compiler))
@@ -2293,18 +2318,18 @@ TO."
     (check (stringp (first *%captured-source-loc*)))
     (check (integerp (second *%captured-source-loc*)))
     (check (> (second *%captured-source-loc*) 0)))
-  ;; Deferred undefined-function warnings also expose compiler-source-location.
-  (let ((source (%write-source "undef-loc.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
-(defun %undef-loc-target () (%definitely-missing-fn 1))"))
+  ;; The file offset of a deferred warning counts bytes, not characters.
+  (let ((source (%write-source "undef-loc.lisp"
+                               (format nil "; ~C~%(in-package #:miser-internal/tests/lisp/compiler)
+(defun %undef-loc-target () (list (%definitely-missing-fn 1)))" (code-char #x3bb))))
         (captured nil))
-    (handler-bind ((style-warning
+    (handler-bind ((miser-internal/compiler/ir:undefined-function-warning
                      (lambda (w)
                        (setq captured (multiple-value-list (miser-ext:compiler-source-location)))
                        (muffle-warning w))))
       (compile-file source))
-    (check (stringp (first captured)))
-    (check (integerp (second captured)))
-    (check (> (second captured) 0)))
+    (check (equal (first captured) (namestring source)))
+    (check (equal (apply '%source-head captured) '(%definitely-missing-fn 1))))
   ;; dynamic-usage returns (values used held) with positive integers.
   (multiple-value-bind (used held) (miser-ext:dynamic-usage)
     (check (and (integerp used) (> used 0)))
