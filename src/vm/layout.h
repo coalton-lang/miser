@@ -255,6 +255,8 @@
 #define MISER_FFI_CAP_LIBFFI 1
 /* FFI-INFO capability bit: the VM can load shared libraries. */
 #define MISER_FFI_CAP_DYNAMIC_LOADING 2
+/* FFI-INFO capability bit: the WASM VM is built with JS FFI support.  */
+#define MISER_FFI_CAP_JFFI 32
 /* FLOAT-TRAPS bit: a float result too large traps FLOATING-POINT-OVERFLOW. */
 #define MISER_FLOAT_TRAP_OVERFLOW 1
 /* FLOAT-TRAPS bit: a NaN from operands that are not NaNs traps FLOATING-POINT-INVALID-OPERATION. */

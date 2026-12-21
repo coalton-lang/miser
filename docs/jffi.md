@@ -1,0 +1,428 @@
+# JFFI: JavaScript FFI
+
+JavaScript FFI for the Miser Wasm build.
+
+## Packages
++ `JFFI` (nickname `J`)
+  + `JFFI/CORE` — core JS interop
+  + `JFFI/CONSOLE` — JS console as a `character-output-stream` via `miser-gray`
++ `JFFI/DOM` (nicknames `DOM`)
+  + lazy DOM module, load with `(require "jffi-dom")`
+
+## Usage
+### Values
+|Lisp value                                    |JavaScript value   |
+|----------------------------------------------|-------------------|
+|`nil`                                         |`false`            |
+|`t`                                           |`true`             |
+|`j:+null+`                                    |`null`             |
+|`j:+undefined+`                               |`undefined`        |
+|`(integer -9007199254740991 9007199254740991)`|Number             |
+|integer outside safe range                    |error              |
+|other numbers (floats)                        |Number             |
+|string                                        |String, UTF-8      |
+|JFFI reference                                |referenced JS value|
+
+```lisp
+(j:oget #j:Math "missing") ; => j:+undefined+
+(j:eval "null")            ; => j:+null+
+(j:eval "1.5")             ; => 1.5d0
+(j:eval "3.0")             ; => 3
+(j:eval "-0.0")            ; => -0.0d0
+(j:eval "9007199254740992") ; => 9007199254740992d0
+```
+
+All other JS values (arrays, objects, functions, promises, DOM nodes, symbols,
+BigInts) stay as opaque JFFI references.
+
+### Reader macro `#j:`
+```lisp
+#j:document              ; globalThis.document
+#j:document:title        ; document.title
+#j:window:location:href  ; window.location.href
+#j:arr:0                 ; arr[0]
+#j:arr:0:name            ; arr[0].name
+#j:arr:i                 ; arr.i (literal key "i", not a variable)
+(setf #j:document:title "Hello World")
+(setf #j:arr:0 42)
+```
+
+`#j:` is enabled when JFFI loads. A decimal segment is an index; for a computed
+index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
+
+## Exported API
+### JFFI
++ `(j:eval EXPRESSION)` **Function**
+
+  ```lisp
+  (j:eval "1 + 2 * 4") ; => 9
+  (j:eval "document.title") ; => global document.title
+  ```
+
++ `(j:oget OBJECT &rest PROPERTIES)` **Function** / `(setf (j:oget ...) VALUE)`
+
+  ```lisp
+  (j:oget event "type")              ; property
+  (j:oget #j:arr 0)                  ; numeric index
+  (j:oget #j:arr 0 "name")           ; chained properties
+  (j:oget (j:oget obj "a") "b")      ; same as (j:oget obj "a" "b")
+  (j:oget obj)                       ; no keys => obj
+  (setf (j:oget obj "theme") "dark") ; write property
+  (setf (j:oget obj "settings" "theme") "dark")
+  ```
+
+  `#j:` is shorthand for property chains rooted at `globalThis`:
+
+  ```lisp
+  #j:document:title                  ; globalThis.document.title
+  ```
+
++ `(j:call FUNCTION &rest ARGS)` **Function** / **Compiler Macro**
+
+  ```lisp
+  (j:call #j:Math:floor 3.4)              ; => 3, receiver is Math
+  (j:call #j:console:log "Hello")         ; console.log("Hello")
+  (j:call #j:document:querySelector "#app") ; receiver is document
+
+  (let ((arr #j:arr) (method "push") (value 4))
+    (j:call (j:oget arr method) value))   ; dynamic method, receiver is arr
+
+  ;; Extracted method value: no implicit receiver.
+  (let ((q #j:document:querySelector))
+    (j:call q "#app"))                    ; this is undefined
+
+  ;; Lisp functions fall back to FUNCALL.
+  (j:call #'+ 1 2)                        ; => 3
+  (j:call #'(lambda (x) (* x 2)) 3)       ; => 6
+  (apply #'j:call #j:Math:max '(1 2 3))   ; => 3
+  ```
+
+  Direct `#j:` / `(j:oget ...)` paths preserve the receiver. With constant or
+  plain variable arguments the path traversal and call fuse into one bridge
+  operation; other argument forms resolve the receiver and method before
+  evaluating arguments.
+
++ `(j:new CONSTRUCTOR &rest ARGS)` **Function**
+
+  ```lisp
+  (j:new #j:Date 2026 12 19) ; new Date(2026, 12, 19)
+  (j:new #j:Array 1 2 3)     ; new Array(1, 2, 3)
+  (j:new #j:Object)          ; new Object()
+  ```
+
++ `(j:typeof OBJECT)` **Function**
+
+  ```lisp
+  (j:typeof #j:Math)         ; => "object"
+  (j:typeof #j:Math:floor)   ; => "function"
+  (j:typeof "lisp string")   ; => (type-of "lisp string")
+  (j:typeof 42)              ; => (type-of 42)
+  ```
+
++ `(j:instanceof OBJECT CONSTRUCTOR)` **Function**
+
+  ```lisp
+  (j:instanceof (j:new #j:Date) #j:Date) ; => t
+  ```
+
++ `(j:in KEY OBJECT)` **Function**
+
+  ```lisp
+  (j:in "floor" #j:Math)   ; => t
+  (j:in "missing" #j:Math) ; => nil
+  ```
+
++ `(j:js-eq A B)` **Function**
+
+  ```lisp
+  (j:js-eq #j:Math (j:oget #j:globalThis "Math")) ; => t, JS ===
+  (j:js-eq j:+null+ j:+undefined+)                ; => nil
+  ```
+
++ `(j:callback FUNCTION)` **Function**
+
+  ```lisp
+  (let ((cb (j:callback (lambda (event) (print event)))))
+    (j:call #j:document:addEventListener "click" cb)
+    ;; keep CB to remove the same listener later
+    (j:call #j:document:removeEventListener "click" cb)
+    (j:release cb))
+  ```
+
++ `(j:lambda LAMBDA-LIST &body BODY)` **Macro**
+
+  ```lisp
+  (j:lambda (event) (print event))
+  ;; expands to
+  (j:callback (lambda (event) (print event)))
+
+  (j:call #j:setTimeout (j:lambda () (print :tick)) 100)
+  (setf #j:document:onclick (j:lambda (e) (print e)))
+  ```
+
++ `(j:release REFERENCE)` **Function**
+
+  ```lisp
+  (let ((obj (j:new #j:Object)))
+    (j:release obj) ; drop JS handle now; idempotent
+    (j:release obj))
+  ;; Without release, unreachable references are finalized by GC.
+  ```
+
++ `j:js-error` **Condition**
+
+  ```lisp
+  (handler-case
+      (j:eval "throw new Error('bad input')")
+    (j:js-error (condition)
+      (format t "~A" condition))) ; => JavaScript: Error: bad input
+  ```
+
++ `j:+null+` **Variable**
+
+  ```lisp
+  (j:js-eq j:+null+ (j:eval "null")) ; => t
+  (j:oget j:+null+ "prop")           ; signals j:js-error
+  ```
+
++ `j:+undefined+` **Variable**
+
+  ```lisp
+  (j:js-eq j:+undefined+ (j:oget #j:Math "missing")) ; => t
+  ```
+
+### JFFI/CONSOLE
++ `j:console-stream` **Class** — character output stream backed by `console.log`
+
+  ```lisp
+  (let ((s (make-instance 'j:console-stream)))
+    (write-string "hello " s)
+    (write-char #\newline s)          ; console.log("hello ")
+    (write-string "buffered" s)
+    (finish-output s)                 ; console.log("buffered")
+    (write-string "dropped" s)
+    (clear-output s))                 ; discard "dropped"
+  ```
+
++ `j:*console*` **Variable** — default `j:console-stream`
+
+  ```lisp
+  (format j:*console* "Hello ~A~%" "world") ; console.log("Hello world")
+  (write-string "same line" j:*console*)
+  (finish-output j:*console*)
+  ```
+
+  In the Wasm build, the output side of `*debug-io*` is `j:*console*`.
+
+### JFFI/DOM
+```lisp
+(require "jffi-dom") ; defines JFFI/DOM with nickname DOM
+```
+
++ `dom:dom` **Class**
+
+  ```lisp
+  (typep (dom:? "#app") 'dom:dom) ; => t
+  ```
+
++ `(dom:create-element TAG &key parent id class text src)` **Function**
+
+  ```lisp
+  (dom:create-element "p" :parent parent :id "msg" :class "item" :text "Hello")
+  ;; creates <p>, sets id/class/text/src, appends to parent
+  ```
+
++ `(dom:create-div &rest keys)` **Function**
++ `(dom:create-img &rest keys)` **Function**
++ `(dom:create-src &rest keys)` **Function**
++ `(dom:create-button &rest keys)` **Function**
++ `(dom:create-span &rest keys)` **Function**
+
+```lisp
+(dom:create-div :parent root :id "node" :class "item")
+(dom:create-button :parent node :text "Click")
+(dom:create-span :parent node)
+```
+
++ `(dom:query-select QUERY &optional ROOT)` **Function** — alias `dom:?`
+
+  ```lisp
+  (dom:query-select "#app")        ; root defaults to document
+  (dom:? ".item" node)             ; search inside node
+  (dom:? "#missing")               ; => nil
+  ```
+
++ `(dom:query-select-all QUERY &optional ROOT)` **Function**
+
+  ```lisp
+  (j:oget (dom:query-select-all ".item") "length") ; native NodeList
+  ```
+
++ `(dom:query-select-all! QUERY &optional ROOT)` **Function** — alias `dom:?!`
+
+  ```lisp
+  (length (dom:query-select-all! ".item")) ; => list of dom:dom
+  (dom:?! ".item" node)                    ; list for node's matches
+  ```
+
++ `(dom:parent NODE)` **Function**
+
+  ```lisp
+  (dom:parent img) ; parentElement as dom:dom or nil
+  ```
+
++ `(dom:style NODE PROPERTY)` **Function** / `(setf (dom:style NODE PROPERTY) VALUE)`
+
+  ```lisp
+  (dom:style node "color")        ; CSS property value
+  (setf (dom:style node "color") "red")
+  ```
+
++ `(dom:width NODE [VALUE])` **Function** — also `height`, `left`, `top`, `margin`
+
+  ```lisp
+  (dom:width node "3px")       ; set
+  (dom:width node)             ; get => "3px"
+  (setf (dom:width node) "4px") ; setf form
+  (dom:left node "10px")
+  (setf (dom:margin node) "1em")
+  ```
+
++ `(dom:hide NODE &optional HIDDEN)` **Function**
+
+  ```lisp
+  (dom:hide node)    ; node.hidden = true
+  (dom:hide node nil) ; node.hidden = false
+  ```
+
+## Build
+With Emscripten and Node.js on `PATH`, run `make wasm-web` to build the
+complete browser site. It depends on `release-world`, so the first command
+below is optional:
+
+```sh
+make release-world  # native release world: build/miser.mir
+make wasm-web       # browser site: build/www/
+```
+
+Serve `build/www/` as a unit: `index.html`, `js/miser.js`, `js/miser.wasm`,
+and `miser/` containing `miser.mir`, `miser-gray.tape`, `jffi.tape`, and
+`jffi-dom.tape`. The native VM prepares the browser world from the release
+world. Its startup hook loads JFFI in the browser. On Wasm, `save-the-world`
+returns `NIL` without writing a file, running hooks, or exiting, even with
+`:exit t`. Save worlds on the native host instead.
+
+The ordinary `make wasm` builds the upstream Node VM without JFFI.
+The optional wasm32 builds define `MISER_WASM_JFFI` and dispatch through the
+existing FOREIGN-CALL primitive, so the VM layout and world ABI stay unchanged.
+Only the browser build defines `MISER_WEB` for asynchronous I/O and yielding.
+
+### Smoke tests
+
+Run the browser test with Playwright and Chromium installed. For Node.js,
+build the optional JFFI VM and load the test directly:
+
+```sh
+node tests/www.cjs  # after make wasm-web
+make wasm-jffi
+node build/miser-jffi.js --control-stack-size 16 build/miser.mir \
+  -l tools/wasm-host.lisp -e '(require "jffi")' -l tests/jffi.lisp
+```
+
+### Cross-compiling
+Use the native Miser VM from the same build as the Wasm runtime. Load
+`tools/wasm-host.lisp` to add `build/modules/wasm/` to `require`'s search
+path for this process only. For example, from the repository root:
+
+```sh
+make build/modules/wasm/jffi-dom.tape
+./build/miser-vm build/miser.mir -l tools/wasm-host.lisp \
+    tools/build-module.lisp build/app.tape app.lisp
+```
+
+Put the dependency before any forms that refer to its packages or use `#j:`:
+
+```lisp
+;; app.lisp
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require "jffi-dom")) ; use "jffi" instead for JS without DOM
+
+(defun show-title ()
+  (j:call #j:console:log (j:oget (dom:? "title") "textContent")))
+```
+
+This loads the real macros and reader on the host, and makes the Wasm tape
+load DOM before resolving its symbols. The host cannot execute JavaScript:
+keep JS operations out of compile-time evaluation. Publish `app.tape` with
+its module dependencies and load it in Wasm. The public packages `JFFI` and
+`JFFI/DOM` are locked after loading.
+
+### Browser REPL integration test
+
+To test the REPL from `4b6f86e`, extract its `examples/wasm/repl` into a
+clean checkout of this branch. Build the browser VM explicitly: the example's
+original `site` target assumes `make wasm` produces a browser VM.
+
+```sh
+git archive 4b6f86e examples/wasm/repl | tar xf -
+make wasm-web build/modules/miser-term.tape
+make -C examples/wasm/repl assets check-ed
+(cd examples/wasm/repl && node tools/check.cjs chrome)
+```
+
+### Serving in a browser
+Serve `build/www/` over HTTPS or localhost. Use `application/wasm` for
+`.wasm` and `text/common-lisp` for `.lisp` files. A page may mix external
+and inline scripts; they run in document order. Explicit `Module.arguments`
+or `Module.noInitialRun` disable automatic script execution.
+
+```html
+<script src="js/miser.js" defer></script>
+<script type="text/common-lisp">(require "jffi-dom")</script>
+<script type="text/common-lisp" src="lisp/main.lisp"></script>
+```
+
+The loader resolves `../miser/` relative to the Wasm URL, including under a
+site prefix. In a worker, use `Module.locateFile` to point to `js/` if the
+worker script is elsewhere. The default world is `/miser/miser.mir`.
+
+- `MISER:` names read-only runtime assets. The web world adds `/miser/`
+  to `miser-ext:*module-directories*`. `REQUIRE`, `LOAD` and `PROBE-FILE`
+  materialize a published asset on first access. JFFI and Gray are required
+  during startup; JFFI/DOM is not. Native-only modules, including sockets,
+  are not part of the browser build.
+- `OPFS:` names user files in the origin-private file system. For example,
+  `OPFS:DATA;NOTE.TXT` maps to `/opfs/data/note.txt` at runtime and
+  `miser/home/data/note.txt` in OPFS. Names are indexed at startup, file
+  contents are read on demand, and closing an output stream writes back
+  before returning. Separate tabs do not share a live view of open files.
+
+```lisp
+(ensure-directories-exist "OPFS:DATA;NOTE.TXT")
+(with-open-file (s "OPFS:DATA;NOTE.TXT" :direction :output
+                                      :if-exists :supersede)
+  (write-line "Hello" s))
+;; Also works after reloading the page on the same origin.
+(with-open-file (s "OPFS:DATA;NOTE.TXT") (read-line s))
+```
+
+`miser/cache/` in OPFS holds world and tape bytes keyed by the SHA-256
+hashes embedded in `miser.js`. A missing or corrupt entry is fetched again.
+Publish the loader and its assets together. Clearing site data removes both
+cache and user files. Without OPFS, runtime assets still load from the
+network, but the user directory is read-only.
+
+The browser build uses Asyncify to suspend synchronous Lisp file operations
+while waiting for browser I/O. A browser event callback can load a module
+with `(require "jffi-dom")` or access OPFS. If it suspends, the JavaScript
+caller gets a Promise for the result. Events arriving while Lisp is suspended
+are deferred and also return Promises. Otherwise callbacks return synchronously.
+
+For long-running browser callbacks, set `Module.miserTimeSlice` to a positive
+number of milliseconds before loading the runtime. This opts in to periodically
+yielding to the browser at interpreter safepoints. A callback that yields
+returns a Promise, even without file I/O. The default is off.
+
+A callback invoked synchronously **from Lisp through JavaScript** (for example,
+by `Array.map` inside `j:call`) cannot suspend. Load any modules or files it
+needs before making the call.
