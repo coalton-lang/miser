@@ -18,22 +18,9 @@ with no warranty.
 
 ## How it compares
 
-Release builds on Linux x86-64, December 2026: Miser 0.3.0, SBCL 2.6.11,
-Clozure CL 1.14, CLISP 2.49.95, and ECL 24.5.10.
+Executable sizes and launch times:
 
-|                                          | Miser  | SBCL    | CCL     | CLISP  | ECL             |
-|------------------------------------------|-------:|--------:|--------:|-------:|----------------:|
-| Size on disk (executable + image)        | 3.4 MB | 36.4 MB | 26.0 MB | 6.4 MB | 4.0 MB + shared libraries |
-| "Hello, world" executable                | 3.4 MB (1.1 MB stripped) | 36.5 MB (12.0 MB compressed) | 26.0 MB | 6.4 MB | 0.05 MB + 4.0 MB libecl |
-| [Idle REPL (RSS)](tools/measure-rss.sh)  | 3.4 MB | 16.0 MB | 16.8 MB | 9.4 MB | 12.7 MB        |
-| After [warm-up](tools/warm-repl.lisp)    | 4.0 MB | 30.3 MB | 25.1 MB | 9.8 MB | 12.8 MB        |
-| Compiling Alexandria                     | 0.23 s | 0.32 s  | 0.22 s  | 0.23 s | 6.8 s (via C)   |
-| Compiling CL-PPCRE                       | 0.56 s | 0.78 s  | 0.40 s  | 0.51 s | 9.5 s (via C)   |
-
-Disk sizes exclude shared system libraries; RSS includes their resident
-pages. "Stripped" means [level 3](docs/manual.md#stripping). Miser's static
-`-musl` build is 3.5 MB including libc, idles in 1.3 MB, and produces a
-1.2 MB stripped "hello, world".
+![Standalone executable sizes and launch times, ranked smallest to largest for each program](tests/bench/sizes.svg)
 
 The [application benchmarks](tests/bench) use Miser `f6572ce` on Linux
 x86-64 under WSL2. The [results](tests/bench/comparison.tsv) are medians
