@@ -65,6 +65,8 @@
    #:hash-table-synchronized-p
    #:with-locked-hash-table
    #:function-lambda-list
+   #:function-callees
+   #:who-calls
    #:definition-source
    #:compiler-source-location
    #:*source-tracking-policy*
@@ -85,6 +87,6 @@ backtraces, the SIMPLE- condition types of Miser's own errors and the
 errors of external formats, package locks,
 package-local nicknames, weak objects, finalization, garbage collection, and
 hash table extensions, IEEE float bits and constants, per-thread float traps,
-the lambda lists of functions, definition source locations and path
+function lambda lists, callers and callees, definition source locations and path
 translations, and how REQUIRE finds modules. MISER-EXE saves worlds and
 executables, and MISER-SYS holds the hooks of starting and exiting."))

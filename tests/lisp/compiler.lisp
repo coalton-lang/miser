@@ -1997,6 +1997,51 @@ undefined."
       (write-string text out))
     source))
 
+(deftest function-callees
+  (let ((factory (compile nil '(lambda (x)
+                                 (declare (optimize (debug 0)))
+                                 (lambda () (%documented x))))))
+    (check (null (miser-ext:function-callees factory)))
+    (check (equal (miser-ext:function-callees (funcall factory 7)) '(%documented))))
+  (check (null (miser-ext:function-callees (compile nil '(lambda (x) (%square x))))))
+  ;; Put both an ordinary and a tail call beyond the first 256 constants.
+  (let ((wide (compile nil `(lambda ()
+                              ,@(loop :for i :from 256 :below 516 :collect `(%documented ,i))
+                              (%fixnum-identity 1)
+                              (%take-two 2)))))
+    (check (equal (miser-ext:function-callees wide) '(%documented %fixnum-identity %take-two)))))
+
+(deftest who-calls
+  (let ((source (%write-source "calls.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(defun %xref-target (x) x)
+(defun %xref-first (x) (%xref-target x))
+(defun %xref-second (x) (list (%xref-target x) (%xref-target x)))
+(defun %xref-references (args) (list '%xref-target #'%xref-target (apply #'%xref-target args)))
+(defun %xref-local (x) (flet ((%xref-target (y) y)) (%xref-target x)))
+(defmacro %xref-macro () (list 'quote (%xref-second 0)))
+(defun (setf %xref-target) (value x) (declare (ignore x)) (%xref-first value))
+(defun %xref-write (x) (setf (%xref-target x) x))")))
+    (check (load (compile-file source)))
+    (let ((callers (sort (miser-ext:who-calls '%xref-target) 'string< :key 'symbol-name)))
+      (check (equal callers '(%xref-first %xref-second)))
+      (dolist (caller callers)
+        (check (equal (miser-ext:function-callees caller) '(%xref-target)))
+        (multiple-value-bind (file position) (miser-ext:definition-source caller)
+          (check (equal (truename file) (truename source)))
+          (check (equal (%source-head file position) (list 'defun caller))))))
+    (check (equal (miser-ext:who-calls '%xref-first) '((setf %xref-target))))
+    (check (equal (miser-ext:who-calls '(setf %xref-target)) '(%xref-write)))
+    (check (equal (miser-ext:function-callees '%xref-write) '((setf %xref-target))))
+    (check (equal (miser-ext:who-calls '%xref-second) '(%xref-macro)))
+    (check (member '%xref-second (miser-ext:function-callees '%xref-macro)))
+    (let ((old (fdefinition '%xref-first)))
+      (compile '%xref-first '(lambda (x) x))
+      (check (null (miser-ext:function-callees '%xref-first)))
+      (check (equal (miser-ext:function-callees old) '(%xref-target)))
+      (check (equal (miser-ext:who-calls '%xref-target) '(%xref-second))))
+    (fmakunbound '%xref-target)
+    (check (equal (miser-ext:who-calls '%xref-target) '(%xref-second)))))
+
 (deftest undefined-functions-in-files
   ;; A function that a file defines, with any definition macro, even after it
   ;; is called and before the file is loaded, is not undefined. One that it

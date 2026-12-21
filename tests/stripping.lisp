@@ -184,6 +184,9 @@ signals."
   (check (not (fboundp 'miser-debug:compute-backtrace)))
   (check (not (fboundp 'miser-debug:set-breakpoint)))
   (check (equal '(7 8) (multiple-value-list (%instrumented-call 7))))
+  ;; The code survives both levels, but level 3 deletes RUN-CHECKS's package.
+  (check (member '%instrumented-call (miser-ext:function-callees 'run-checks)))
+  (check (equal (miser-ext:who-calls '%instrumented-call) (and (= *level* 2) '(run-checks))))
   (check (plusp (length (with-output-to-string (stream)
                           (miser-ext:backtrace :count 1 :stream stream)))))
   (check (search "frame" (with-output-to-string (*standard-output*) (disassemble 'car))))

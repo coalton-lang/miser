@@ -2,12 +2,15 @@
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/conditions/frames #:%function-name)
   (:import-from #:miser-internal/streams/base #:output-designator)
+  (:import-from #:miser-internal/kernel/environment #:%name-symbol)
   (:import-from #:miser-internal/kernel/symbols
                 #:encapsulate #:encapsulation #:unencapsulate)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-slots #:slot-description-name #:slot-description-index)
   (:import-from #:miser-internal/compiler/load #:function-debug-info #:named-function)
-  (:import-from #:miser-ext #:function-lambda-list #:definition-source #:dynamic-usage)
+  (:import-from #:miser-ext
+                #:function-lambda-list #:function-callees #:who-calls #:definition-source
+                #:dynamic-usage)
   (:local-nicknames (#:disassembler #:miser-internal/compiler/disassemble)
                     (#:target #:miser-internal/compiler/target)
                     #-miser-no-clos
@@ -16,7 +19,7 @@
    "The programming tools of the environment (chapter 25 of the standard):
 APROPOS, DESCRIBE and INSPECT, TRACE, TIME and ROOM, DISASSEMBLE,
 DRIBBLE, and ED, and FUNCTION-LAMBDA-EXPRESSION; and MISER-EXT's
-FUNCTION-LAMBDA-LIST, which reads a function's debug info.
+FUNCTION-LAMBDA-LIST, FUNCTION-CALLEES and WHO-CALLS.
 
 With CLOS, the default DESCRIBE-OBJECT becomes a method on T. The compiler's
 disassembler decodes the bytecode that DISASSEMBLE prints. TRACE encapsulates
@@ -369,6 +372,78 @@ record the original lexical environment, and the function's name or NIL."
   "Return constant INDEX of TEMPLATE; the constants follow its header and its
 five slots."
   (%object-ref-x template (+ index 6)))
+
+(defun %named-template (function)
+  "Return the code template of FUNCTION or its current definition, if any."
+  (let* ((function (named-function function))
+         (code (%type-code function)))
+    (cond ((= code +widetag-template+) function)
+          ((= code +widetag-closure+) (%object-ref function ':closure ':template)))))
+
+(defun %global-calls (template)
+  "Return the distinct symbols and SETF function cells called directly by TEMPLATE."
+  ;; Walk the bytecode in place. One byte per opcode suffices to skip other
+  ;; instructions, even after stripping the compiler and its disassembler.
+  (let ((sizes '#.(coerce (loop :for number :from 0
+                                :for name := (target:opcode-name number)
+                                :while name :collect (target:opcode-size name))
+                          '(vector (unsigned-byte 8))))
+        (calls '()))
+    (do ((pc 0)
+         (end (%byte-length template)))
+        ((= pc end) (nreverse calls))
+      (let* ((opcode (%byte-ref template pc))
+             (index (case opcode
+                      ((#.(target:opcode-encoding ':call-global)
+                        #.(target:opcode-encoding ':tail-call-global))
+                       (%byte-ref template (1+ pc)))
+                      ((#.(target:opcode-encoding ':call-global-w)
+                        #.(target:opcode-encoding ':tail-call-global-w))
+                       (+ (%byte-ref template (1+ pc)) (ash (%byte-ref template (+ pc 2)) 8))))))
+        (when index
+          (pushnew (%constant template index) calls))
+        (incf pc (%byte-ref sizes opcode))))))
+
+(defun function-callees (function)
+  "List the global function names called directly by FUNCTION, each once
+in order of first occurrence in the bytecode. FUNCTION may be a function
+object or a name (a symbol or (SETF symbol)). A macro name denotes its
+expander. An undefined name or a funcallable instance, including a generic
+function, gives NIL.
+
+Only global call instructions in this function's own code count, including
+tail calls and calls to undefined names. This excludes mere references,
+indirect calls, calls eliminated by inlining, and calls in separate local
+functions. No source or debug information is needed."
+  (let ((template (%named-template function)))
+    (when template
+      (mapcar (lambda (cell)
+                (if (symbolp cell) cell (copy-list (%object-ref cell ':function-cell ':name))))
+              (%global-calls template)))))
+
+(defun who-calls (name)
+  "List the names of functions and macro expanders that directly call NAME,
+a symbol or (SETF symbol), even if NAME is undefined. Search the current
+definitions of symbols present in any package. Return each name once, in
+unspecified order. See FUNCTION-CALLEES for which calls count and
+DEFINITION-SOURCE for the location of a definition."
+  (let ((cell (if (symbolp name) name
+                  (or (get (%name-symbol name) 'setf-function-cell)
+                      (return-from who-calls nil))))
+        (callers '()))
+    (flet ((visit (caller)
+             (let ((template (%named-template caller)))
+               ;; Skip templates without CELL. A literal or a function
+               ;; reference can put it there without a call.
+               (when (and template
+                          (loop :for i :below (%header-info template)
+                                :thereis (eq cell (%constant template i)))
+                          (member cell (%global-calls template)))
+                 (pushnew caller callers :test 'equal)))))
+      (do-all-symbols (symbol callers)
+        (visit symbol)
+        (when (get symbol 'setf-function-cell)
+          (visit (list 'setf symbol)))))))
 
 (defun %bytecode (template)
   "Return a vector of the bytes of TEMPLATE's bytecode."
