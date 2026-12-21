@@ -39,7 +39,22 @@ nothing refers to but what level 3 makes weak."))
 (defgeneric stripping-shaken::kind (object))
 (defmethod stripping-shaken::kind ((object stripping-shaken::used)) ':used)
 (defmethod stripping-shaken::kind ((object stripping-shaken::unused)) ':unused)
+(defmethod stripping-shaken::kind ((object (eql ':group)))
+  (stripping-shaken::kind ':chained))
+(defmethod stripping-shaken::kind ((object (eql ':chained))) ':chained)
+(defmethod stripping-shaken::kind ((object (eql 1/2))) ':half)
+(defmethod stripping-shaken::kind ((object (eql #\q))) ':char-q)
+(defmethod stripping-shaken::kind ((object (eql ':stripping-unused-eql))) ':unused-eql)
 (defmethod stripping-shaken::kind ((object (eql (make-symbol "UNREACHABLE")))) ':unreachable)
+
+(defgeneric stripping-shaken::pair-kind (object tag))
+(defmethod stripping-shaken::pair-kind ((object stripping-shaken::used) (tag (eql ':group)))
+  ':used-group)
+(defmethod stripping-shaken::pair-kind ((object stripping-shaken::unused) (tag (eql ':group)))
+  ':unused-group)
+(defmethod stripping-shaken::pair-kind ((object stripping-shaken::used)
+                                        (tag (eql ':stripping-unused-eql)))
+  ':used-unused)
 (define-condition stripping-shaken::unused-condition (error) ())
 (defclass stripping-shaken::unprinted () ())
 (set-pprint-dispatch 'stripping-shaken::unprinted
@@ -219,16 +234,24 @@ signals."
   (check (typep *save-error* 'miser-exe:world-save-error))
   (check (handler-case (progn (wrapped 21) nil) (error () t)))
   ;; At level 3, a generic function keeps only the methods whose specializers
-  ;; something else refers to, such as an EQL specializer's object, and
-  ;; condition types and the pretty printer's entries for classes go with their
-  ;; names.
+  ;; something else refers to, such as an EQL specializer's object (or numbers
+  ;; and characters, which EQL matches by value), and condition types and the
+  ;; pretty printer's entries for classes go with their names.
   (dotimes (i 3)
     (let ((object (make-instance 'stripping-shaken::used)))
       (check (%used-p object))
-      (check (eq (stripping-shaken::kind object) ':used))))
+      (check (eq (stripping-shaken::kind object) ':used))
+      (check (eq (stripping-shaken::pair-kind object (first (list ':group))) ':used-group))))
+  (check (eq (stripping-shaken::kind (first (list ':group))) ':chained))
+  (check (eq (stripping-shaken::kind (/ 1 2)) ':half))
+  (check (eq (stripping-shaken::kind (code-char 113)) ':char-q))
   (check (= (length (miser-mop:generic-function-methods #'stripping-shaken::kind))
+            (cond ((= *level* 3) 5)
+                  (t 8))))
+  (check (= (length (miser-mop:generic-function-methods #'stripping-shaken::pair-kind))
             (cond ((= *level* 3) 1)
                   (t 3))))
+  (check (eq (null (find-symbol "STRIPPING-UNUSED-EQL" "KEYWORD")) (= *level* 3)))
   (dolist (name '("UNUSED" "UNUSED-CONDITION" "UNPRINTED"))
     (check (eq (null (find-symbol name "STRIPPING-SHAKEN")) (= *level* 3))))
   ;; Level 3 drops the package STRIPPING-DROPPED, and its symbols' definitions.

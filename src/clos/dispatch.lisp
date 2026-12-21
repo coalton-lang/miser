@@ -181,14 +181,21 @@ combinations decoded by DECODE, restoring them afterward if RESTORE is true."
 
 (defun %held-methods (gf)
   "Return ephemerons through which GF holds each of its methods only while GF and
-each of the method's specializers other than built-in classes live. Objects
-such as numbers and conses do not refer to their built-in classes, which
-therefore always count as live."
+each of the method's specializers live, where built-in classes and EQL
+specializers of numbers or characters always count as live, and any other EQL
+specializer depends on its object rather than the specializer metaobject
+itself. Objects such as numbers and conses do not refer to their built-in
+classes, and EQL matches numbers and characters by value rather than identity."
   (mapcar (lambda (method)
             (let ((held method))
               (dolist (specializer (m-specializers method))
-                (unless (instance-of-p specializer 'built-in-class)
-                  (setq held (make-ephemeron specializer held))))
+                (cond ((instance-of-p specializer 'built-in-class))
+                      ((instance-of-p specializer 'mop:eql-specializer)
+                       (let ((object (e-object specializer)))
+                         (unless (or (numberp object) (characterp object))
+                           (setq held (make-ephemeron object held)))))
+                      (t
+                       (setq held (make-ephemeron specializer held)))))
               (make-ephemeron gf held)))
           (g-methods gf)))
 
@@ -198,13 +205,15 @@ therefore always count as live."
 
 (defun weaken-methods ()
   "Until RESTORE-METHODS, make each generic function hold each of its methods only
-while the generic function and the method's specializers live, other than
-built-in classes, so that a full collection meanwhile removes the methods
-specialized on classes or EQL specializers that nothing else refers to, which
-no argument can be an instance of or match. Return what holds the methods
-meanwhile, and the generic functions with their lists of methods, which
-RESTORE-METHODS gives back. Until then, the generic functions have no methods,
-and those whose dispatch named EQL specializers dispatch without them."
+while the generic function and each of the method's specializers live (or, for
+an EQL specializer, its object), other than built-in classes and EQL
+specializers of numbers or characters, so that a full collection meanwhile
+removes the methods specialized on classes or EQL specializer objects that
+nothing else refers to, which no argument can be an instance of or match. Return
+what holds the methods meanwhile, and the generic functions with their lists of
+methods, which RESTORE-METHODS gives back. Until then, the generic functions
+have no methods, and those whose dispatch named EQL specializers dispatch
+without them."
   (let ((holders '())
         (generics '()))
     (map-generics (lambda (gf)
