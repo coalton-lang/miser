@@ -320,7 +320,7 @@ for deviations from the standard and known issues.
 |---|---|---|
 | `MISER-EXE` | Built in | Saving, stripping, and running worlds and executables |
 | `MISER-SYS` | Built in | Processes, arguments, environment, native file names, cryptographic random bytes, interrupts, and hooks |
-| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, weak objects, finalizers, hash tables, string/octet encoding, readtable iteration, float modes, [callers and callees](#callers-and-callees), compiler source locations, debugging, GC, tapes, and modules |
+| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, [type names and specifiers](#type-names-and-specifiers), weak objects, finalizers, hash tables, string/octet encoding, readtable iteration, float modes, [callers and callees](#callers-and-callees), compiler source locations, debugging, GC, tapes, and modules |
 | `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
@@ -333,6 +333,34 @@ for deviations from the standard and known issues.
 | `MISER-DEFLATE` | ASDF system `miser-deflate` | [DEFLATE, zlib, and gzip compression](#compression) |
 
 These packages and `COMMON-LISP` are locked.
+
+### Type names and specifiers
+
+`miser-ext:type-name-p` recognizes symbols that name built-in types, classes,
+structures, conditions, or types defined by `deftype`. It also recognizes
+the names of compound type specifiers, such as `member` and `values`. It
+never calls a type expander, even if the type needs arguments.
+
+`miser-ext:type-specifier-p` checks a complete type specifier for `typep`,
+including a class object or a compound specifier. It returns `nil` for
+unknown types and malformed forms such as `(integer 0 1 2)`. A compound
+`function` or `values` type can't itself be tested by `typep`, though a
+`function` type can describe an array element. The check for `(satisfies
+name)` doesn't call the predicate.
+
+Checking a specifier runs `deftype` expanders. Errors during expansion
+propagate, including errors in the arguments to derived types. For example,
+`mod` is a type name, but its expander signals an error without a modulus.
+
+Both functions take an optional second argument, an environment as for `typep`.
+
+```lisp
+(miser-ext:type-name-p 'fixnum)                    ; => T
+(miser-ext:type-name-p 'member)                    ; => T
+(miser-ext:type-specifier-p 'member)               ; => NIL
+(miser-ext:type-specifier-p '(member red green))   ; => T
+(miser-ext:type-specifier-p '(or string (mod 8)))  ; => T
+```
 
 ### Files
 
