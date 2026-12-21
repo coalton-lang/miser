@@ -44,46 +44,23 @@
   (%primitive 'foreign-call "%JFFI-CALL" operation arguments))
 
 ;; Keep in sync with JS_OP_* in src/wasm/jffi.c.
-(defconstant +js-init+ 0)
-(defconstant +js-eval+ 1)
-(defconstant +js-global+ 2)
-(defconstant +js-oget+ 3)
-(defconstant +js-set+ 4)
-(defconstant +js-call+ 5)
-(defconstant +js-new+ 6)
-(defconstant +js-typeof+ 7)
-(defconstant +js-instanceof+ 8)
-(defconstant +js-in+ 9)
-(defconstant +js-release+ 10)
-(defconstant +js-callback+ 11)
-(defconstant +js-callback-arg+ 12)
-(defconstant +js-callback-reply+ 13)
-(defconstant +js-callback-error+ 14)
-(defconstant +js-eq+ 15)
-(defconstant +js-method-call+ 16)
-(defconstant +js-callback-args+ 17)
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  ;; Flatten (OGET (OGET ... KEYS) MORE) into its root object and all keys,
-  ;; matching the compiler macro of OGET.
-  (defun %oget-path (form)
-    (when (and (consp form) (eq (first form) 'oget) (rest form))
-      (let ((inner (rest form)))
-        (let ((base (first inner))
-              (keys (rest inner)))
-          (loop :while (and (consp base) (eq (first base) 'oget) (rest base))
-                :do (let ((sub (rest base)))
-                      (setf keys (append (rest sub) keys)
-                            base (first sub))))
-          (values base keys)))))
-
-  ;; A constant or a plain variable read has no evaluation effects.
-  ;; Symbol macros are left to the conservative receiver-before-arguments path.
-  (defun %simple-call-argument-p (form environment)
-    (cond ((constantp form environment) t)
-          ((symbolp form)
-           (not (nth-value 1 (macroexpand-1 form environment))))
-          (t nil))))
+(defconstant +js-init+            0)    ; (function)
+(defconstant +js-eval+            1)    ; (expression[string])
+(defconstant +js-global+          2)    ; ()
+(defconstant +js-oget+            3)    ; (object[js-ref] &rest keys[string|integer])
+(defconstant +js-set+             4)    ; (object[js-ref] key[string|integer] value[%encode])
+(defconstant +js-call+            5)    ; (function[js-ref] this[js-ref] &rest args[%encode])
+(defconstant +js-new+             6)    ; (constructor[js-ref] &rest args[%encode])
+(defconstant +js-typeof+          7)    ; (object[js-ref])
+(defconstant +js-instanceof+      8)    ; (object[js-ref] constructor[js-ref])
+(defconstant +js-in+              9)    ; (key[string|integer] object[js-ref])
+(defconstant +js-release+        10)    ; (id[integer])
+(defconstant +js-callback+       11)    ; (id[integer])
+(defconstant +js-callback-arg+   12)    ; (index[integer])
+(defconstant +js-callback-reply+ 13)    ; (value[%encode])
+(defconstant +js-callback-error+ 14)    ; (message[string])
+(defconstant +js-eq+             15)    ; (a[js-ref] b[js-ref])
+(defconstant +js-method-call+    16)    ; (object[js-ref] path-length[integer] &rest keys-and-args[%encode])
 
 (define-condition js-error (error)
   ((message :initarg :message :reader %message))
@@ -124,31 +101,42 @@
            (%reference value))))
       value))
 
+;; %encode lisp value -> js value
 (defun %encode (value)
   (typecase value
     (reference
      (or (reference-wire value)
          (error 'js-error :message "Released reference")))
-    ((or boolean float simple-string)             value)
-    ((integer -9007199254740991 9007199254740991) value)
-    (string (coerce value 'simple-string))
+    ((or boolean float simple-string
+         (integer -9007199254740991 9007199254740991))
+     value)
+    ((or string symbol) (coerce (string value) 'simple-string))
     (otherwise
      (error "Cannot pass ~S to JavaScript." value))))
 
-(defun %js (operation &rest arguments)
-  (declare (optimize (speed 3)))
-  (let ((v (make-array (length arguments))))
-    (loop :for arg :in arguments
-          :for i :from 0
-          :do (setf (svref v i) (%encode arg)))
-    (%decode (%jffi-call operation v))))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %literal-key-p (form)
+    (typep form '(or simple-string (integer -9007199254740991 9007199254740991))))
 
-;; At known arities build the argument vector directly, without an &REST
-;; list and a second traversal. Keep %JS callable by APPLY as well.
+  (defun %wire-literal-p (form)
+    (or (%literal-key-p form) (typep form '(or boolean float)))))
+
+(define-compiler-macro %encode (&whole form value)
+  (if (%wire-literal-p value) value form))
+
+(defun %js (operation &rest arguments)
+  (%decode (%jffi-call operation (apply #'vector (mapcar #'%encode arguments)))))
+
 (define-compiler-macro %js (operation &rest arguments)
-  `(%decode
-    (%jffi-call ,operation
-     (vector ,@(mapcar (cl:lambda (arg) `(%encode ,arg)) arguments)))))
+  ;; A later operand may release a reference, or an earlier conversion may
+  ;; signal. Finish evaluating the operands before encoding any of them.
+  (let ((op (gensym "OP")))
+    (loop :for arg :in arguments
+          :for var := (unless (%wire-literal-p arg) (gensym "ARG"))
+          :when var :collect (list var arg) :into bindings
+          :collect (if var `(%encode ,var) arg) :into encoded
+          :finally (return `(let* ((,op ,operation) ,@bindings)
+                              (%decode (%jffi-call ,op (vector ,@encoded))))))))
 
 (defun eval (expression)
   "Evaluate JavaScript EXPRESSION.
@@ -170,24 +158,35 @@ Parameters:
   + string: like (oget *document* \"title\")
   + integer: like (oget js-arr 0)
 
-  the properties getter can be chained, so
-
-      (oget (oget obj prop1) prop2)
-
-  is equal to calling
+  the properties getter can be chained; when all property names are literal
+  simple strings or safe integers, the following is equivalent to the nested
+  form above:
 
       (oget obj prop1 prop2)
 "
-  (declare (type reference object))
   (if properties (apply #'%js +js-oget+ object properties) object))
 
-(define-compiler-macro oget (object &rest properties)
-  (multiple-value-bind (base keys)
-      (%oget-path (list* 'oget object properties))
-    (if keys
-        ;; Flatten (oget (oget ... PROPS) PROPS) into one property chain.
-        `(%js +js-oget+ ,base ,@keys)
-        object)))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %oget-form-p (form)
+    (and (consp form) (eq (first form) 'oget) (cddr form)))
+
+  ;; Moving an outer key before an inner getter is safe only for literals.
+  ;; Stop at the first dynamic segment and never splice into the source form.
+  (defun %flatten-oget-object (object properties)
+    (loop :with keys := ()
+          :with static := (every #'%literal-key-p properties)
+          :while (and static (%oget-form-p object)
+                      (every #'%literal-key-p (cddr object)))
+          :do (setf keys (append (cddr object) keys)
+                    object (second object))
+          :finally (return (cons object keys)))))
+
+(define-compiler-macro oget (&whole form object &rest properties)
+  (let ((obj* (%flatten-oget-object object properties)))
+    (if (and (endp (cdr obj*))          ; (oget (oget (oget FOO)))
+             (endp properties))         ; obj*=(FOO) => FOO
+        `(values ,object)
+        `(%js +js-oget+ ,@obj* ,@properties))))
 
 (defun (setf oget) (value object &rest keys)
   (unless keys (error "Missing JavaScript property."))
@@ -201,53 +200,46 @@ Parameters:
 
 (defun call (function &rest args)
   "Call a JS FUNCTION with ARGS.
-Return the JS result as lisp value.
-If FUNCTION is not a JFFI reference, call it as a Lisp function with FUNCALL."
+Return the JS result as a Lisp value.
+
+Parameters:
++ FUNCTION:
+  + JFFI reference: should be a reference to foreign JS function;
+  + otherwise, call it as a Lisp function with `funcall';
++ ARGS: arguments used to call the function
+
+Evaluation Notes:
+For (j:call #j:foo:bar x y), first get #j:foo, then evaluate X and Y
+left to right, then look up BAR and call it with that object as `this'.
+For (j:call (j:oget object key) ...), evaluate KEY before the arguments.
+With literal keys and only literal arguments (or none), the bridge can
+pass the arguments first and resolve the whole path in one JS operation.
+Avoid getters with side effects: the method getter runs after the arguments.
+"
   (if (reference-p function)
       (apply #'%js +js-call+ function +undefined+ args)
       (apply #'funcall function args)))
 
-(define-compiler-macro call (function &rest args &environment environment)
-  (if (and (consp function) (eq (car function) 'oget) (cddr function))
-      (multiple-value-bind (base keys) (%oget-path function)
-        (if (and keys
-                 (every (cl:lambda (arg)
-                          (%simple-call-argument-p arg environment))
-                        args))
-            ;; Constants and plain variable reads have no evaluation effects:
-            ;; bind them in source order, then traverse the path and invoke in
-            ;; one transition without allocating receiver handles.
-            (let ((bindings '()))
-              (flet ((bind (form)
-                       (if (constantp form environment)
-                           form
-                           (let ((temp (gensym "VALUE")))
-                             (push (list temp form) bindings)
-                             temp))))
-                (let* ((base-var (bind base))
-                       (key-vars (mapcar #'bind keys))
-                       (arg-vars (mapcar #'bind args))
-                       (form `(%js +js-method-call+
-                                    ,(length keys)
-                                    ,base-var ,@key-vars ,@arg-vars)))
-                  (if bindings
-                      `(let* ,(nreverse bindings) ,form)
-                      form))))
-            ;; General arguments need the receiver resolved before they run.
-            (let* ((prefix (if (cdr keys)
-                               `(oget ,base ,@(butlast keys))
-                               base))
-                   (receiver (gensym "RECEIVER")))
-              `(let ((,receiver ,prefix))
-                 (%js +js-call+
-                      (oget ,receiver ,(car (last keys)))
-                      ,receiver
-                      ,@args)))))
-      (let ((callee (gensym "CALLEE")))
-        `(let ((,callee ,function))
-           (if (reference-p ,callee)
-               (%js +js-call+ ,callee +undefined+ ,@args)
-               (funcall ,callee ,@args))))))
+(define-compiler-macro call (function &rest args)
+  (if (%oget-form-p function)
+      (let ((object (second function)) (keys (cddr function)))
+        ;; Literal arguments cannot observe a getter. Traverse the whole path
+        ;; in JS instead of returning an intermediate receiver to Lisp.
+        (if (and (every #'%literal-key-p keys) (every #'%wire-literal-p args))
+            (let ((path (%flatten-oget-object function ())))
+              `(%js +js-method-call+ ,(first path) ,(length (rest path)) ,@(rest path) ,@args))
+            (let ((receiver (if (cdr keys) `(oget ,object ,@(butlast keys)) object)))
+              `(%js +js-method-call+ ,receiver 1 ,(car (last keys)) ,@args))))
+      ;; Emit each argument form once, not once per branch.
+      (let ((fn (gensym "FUNCTION")))
+        (loop :for arg :in args
+              :for var := (gensym "ARG")
+              :collect (list var arg) :into bindings
+              :collect var :into vars
+              :finally (return `(let ((,fn ,function) ,@bindings)
+                                  (if (reference-p ,fn)
+                                      (%js +js-call+ ,fn +undefined+ ,@vars)
+                                      (funcall ,fn ,@vars))))))))
 
 (defun new (constructor &rest args)
   "Construct a new JS object via CONSTRUCTOR with ARGS.
@@ -264,14 +256,39 @@ Parameters:
   `(%js +js-new+ ,constructor ,@args))
 
 (defun typeof (object)
-  "JS typeof for references, Lisp type for values already converted to Lisp."
-  (typecase object
-    (reference (%js +js-typeof+ object))
-    (otherwise (type-of object))))
+  "Return JS typeof for references.
 
-(defun instanceof (object constructor) (%js +js-instanceof+ object constructor))
-(defun in (key object) (%js +js-in+ key object))
-(defun js-eq (a b) (%js +js-eq+ a b))
+Parameter:
++ OBJECT:
+  + JS reference: return string of JS type
+  + lisp values: same as `type-of'
+"
+  (if (reference-p object)
+      (%js +js-typeof+ object)
+      (type-of object)))
+
+(defun instanceof (object constructor)
+  "Test if OBJECT is type of JS CONSTRUCTOR type.
+Return `t' for true, `nil' otherwise.
+
+Parameters:
++ OBJECT: JS reference to object
++ CONSTRUCTOR: JS reference to the JS class (e.g. #j:Date)
+"
+  (declare (type reference object constructor))
+  (the boolean (%js +js-instanceof+ object constructor)))
+
+(defun in (key object)
+  "Test if KEY is in OBJECT.
+Return `t' for true, `nil' otherwise. "
+  (declare (type reference key object))
+  (the boolean (%js +js-in+ key object)))
+
+(defun js-eq (a b)
+  "Test if two JS reference is strict equal (===).
+Return `t' for true, `nil' otherwise. "
+  (declare (type reference a b))
+  (%js +js-eq+ a b))
 
 (defun release (reference)
   "Drop a JS handle and unregister its callback, if any. Idempotent."
@@ -285,12 +302,7 @@ Parameters:
       (setf (reference-wire reference) nil)))
   nil)
 
-(defun %callback-args (count)
-  ;; The primitive returns raw wire values; decode each one so references
-  ;; keep their wrappers and finalizers.
-  (mapcar #'%decode (%jffi-call +js-callback-args+ (vector count))))
-
-(defun %dispatch (id count)
+(defun %dispatch (id count &optional a b c)
   ;; A collected JS function can no longer call its Lisp closure. ID zero
   ;; is reserved for these notifications; COUNT then names the callback.
   (when (zerop id)
@@ -300,9 +312,24 @@ Parameters:
   (handler-case
       (let ((function (or (gethash id *callbacks*)
                           (error "Released Lisp callback."))))
-        (%js +js-callback-reply+
-             (apply function (%callback-args count))))
-    (error (e) (%js +js-callback-error+ (princ-to-string e)))))
+        ;; Decode before dispatch so even a released callback's arguments
+        ;; get their normal reference finalizers.
+        (when (<= count 3)
+          (setf a (%decode a)
+                b (%decode b)
+                c (%decode c)))
+        (case count
+          (0 (%encode (funcall function)))
+          (1 (%encode (funcall function a)))
+          (2 (%encode (funcall function a b)))
+          (3 (%encode (funcall function a b c)))
+          (otherwise
+           (%js +js-callback-reply+
+                (apply function (loop :for i :below count
+                                      :collect (%js +js-callback-arg+ i)))))))
+    (error (e)
+      (%js +js-callback-error+ (princ-to-string e))
+      nil)))
 
 (defun callback (function)
   "Return a stable JS function. Call RELEASE after removing its listeners."
@@ -318,8 +345,8 @@ Parameters:
 
 (defun %read-path (stream subchar prefix)
   (declare (ignore subchar))
-  (let ((keys nil))
-    (loop while (eql (peek-char nil stream nil) #\:) do
+  (let ((keys ()))
+    (loop :while (eql (peek-char nil stream nil) #\:) :do
       (read-char stream)
       (let ((part (with-output-to-string (out)
                     (loop :for c := (peek-char nil stream nil)

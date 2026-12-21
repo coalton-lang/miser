@@ -69,7 +69,7 @@
 
 (defun query-select-all! (query &optional (root (document)))
   (let ((nodes (query-select-all query root)))
-    (loop for i below (j:oget nodes "length") collect (element (j:oget nodes i)))))
+    (loop :for i :below (j:oget nodes "length") :collect (element (j:oget nodes i)))))
 
 (defun ?! (query &optional (root (document))) (query-select-all! query root))
 

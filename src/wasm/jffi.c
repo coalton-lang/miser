@@ -5,7 +5,6 @@
  */
 #ifdef MISER_WASM_JFFI
 #include <emscripten.h>
-#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include "../vm/miser.h"
@@ -23,44 +22,24 @@ _Static_assert(sizeof(struct slot) == 16, "JFFI wire slot");
 
 /* Keep in sync with the +JS-*+ constants in src/jffi/core.lisp. */
 enum js_operation {
-    JS_OP_INIT = 0,
-    JS_OP_EVAL = 1,
-    JS_OP_GLOBAL = 2,
-    JS_OP_OGET = 3,
-    JS_OP_SET = 4,
-    JS_OP_CALL = 5,
-    JS_OP_NEW = 6,
-    JS_OP_TYPEOF = 7,
-    JS_OP_INSTANCEOF = 8,
-    JS_OP_IN = 9,
-    JS_OP_RELEASE = 10,
-    JS_OP_CALLBACK = 11,
-    JS_OP_CALLBACK_ARG = 12,
+    JS_OP_INIT           = 0,
+    JS_OP_EVAL           = 1,
+    JS_OP_GLOBAL         = 2,
+    JS_OP_OGET           = 3,
+    JS_OP_SET            = 4,
+    JS_OP_CALL           = 5,
+    JS_OP_NEW            = 6,
+    JS_OP_TYPEOF         = 7,
+    JS_OP_INSTANCEOF     = 8,
+    JS_OP_IN             = 9,
+    JS_OP_RELEASE        = 10,
+    JS_OP_CALLBACK       = 11,
+    JS_OP_CALLBACK_ARG   = 12,
     JS_OP_CALLBACK_REPLY = 13,
     JS_OP_CALLBACK_ERROR = 14,
-    JS_OP_EQ = 15,
-    JS_OP_METHOD_CALL = 16,
-    JS_OP_CALLBACK_ARGS = 17
+    JS_OP_EQ             = 15,
+    JS_OP_METHOD_CALL    = 16
 };
-
-/* A single GC root for the Lisp dispatcher, not one permanent root per
- * callback. The JS invocation stack holds arguments and replies across
- * reentrant calls, including calls after the initial program has returned. */
-static int callback_arg(struct thread *th, unsigned i, value *x, void *data)
-{
-    (void)th;
-    *x = make_fixnum(((unsigned *)data)[i]);
-    return PRIM_OK;
-}
-
-EMSCRIPTEN_KEEPALIVE int jffi_dispatch(unsigned id, unsigned count)
-{
-    struct thread *th = vm_current_thread();
-    unsigned args[] = {id, count};
-    value result;
-    return th && vm.callback_count &&
-           vm_callback(th, vm.callbacks[0], 2, callback_arg, args, &result) == VM_RETURNED;
-}
 
 EM_JS(void, reset_bridge, (void), {
     // Invalidate callbacks from a previous RUN-WORLD in this module.
@@ -70,15 +49,70 @@ EM_JS(void, reset_bridge, (void), {
 /* Keep the bridge local to this Emscripten module. Slots 0 and 1 in the
  * reference table are permanent, distinct from Lisp NIL (JS false). */
 EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
-    const JS_OP_INIT = 0, JS_OP_EVAL = 1, JS_OP_GLOBAL = 2,
-        JS_OP_OGET = 3, JS_OP_SET = 4, JS_OP_CALL = 5, JS_OP_NEW = 6,
-        JS_OP_TYPEOF = 7, JS_OP_INSTANCEOF = 8, JS_OP_IN = 9,
-        JS_OP_RELEASE = 10, JS_OP_CALLBACK = 11, JS_OP_CALLBACK_ARG = 12,
-        JS_OP_CALLBACK_REPLY = 13, JS_OP_CALLBACK_ERROR = 14,
-        JS_OP_EQ = 15, JS_OP_METHOD_CALL = 16, JS_OP_CALLBACK_ARGS = 17;
+    const
+      JS_OP_EVAL           = 1,
+      JS_OP_GLOBAL         = 2,
+      JS_OP_OGET           = 3,
+      JS_OP_SET            = 4,
+      JS_OP_CALL           = 5,
+      JS_OP_NEW            = 6,
+      JS_OP_TYPEOF         = 7,
+      JS_OP_INSTANCEOF     = 8,
+      JS_OP_IN             = 9,
+      JS_OP_RELEASE        = 10,
+      JS_OP_CALLBACK       = 11,
+      JS_OP_CALLBACK_ARG   = 12,
+      JS_OP_CALLBACK_REPLY = 13,
+      JS_OP_CALLBACK_ERROR = 14,
+      JS_OP_EQ             = 15,
+      JS_OP_METHOD_CALL    = 16;
+    
     const state = Module['miserJffi'] || (Module['miserJffi'] = {
         refs: new Map([[0, null], [1, undefined]]), next: 2,
-        decode: new TextDecoder('utf-8', {ignoreBOM: true}), frame: null,
+        decoder: new TextDecoder('utf-8', {ignoreBOM: true}), encoder: new TextEncoder(), frame: null,
+        read(p) {
+            const n = HEAPF64[(p + 2) >>> 1];
+            switch (HEAP32[p]) {
+            case 0: return n;
+            case 1: return !!n;
+            case 2: {
+                const start = HEAPU32[p + 2];
+                return this.decoder.decode(HEAPU8.subarray(start, start + HEAPU32[p + 1]));
+            }
+            case 3: {
+                const ref = this.refs.get(n);
+                if (ref === undefined && !this.refs.has(n))
+                    throw new Error('Released JS reference');
+                return ref;
+            }
+            }
+        },
+        write(base, result, failed) {
+            let kind;
+            if (failed) kind = 4;
+            else if (typeof result === 'number') kind = 0;
+            else if (typeof result === 'boolean') kind = 1;
+            else if (typeof result === 'string') kind = 2;
+            else {
+                kind = 3;
+                if (result === null) result = 0;
+                else if (result === undefined) result = 1;
+                else {
+                    const id = this.next++;
+                    this.refs.set(id, result);
+                    result = id;
+                }
+            }
+            HEAP32[base] = kind;
+            if (kind === 2 || kind === 4) {
+                // TextEncoder replaces unpaired UTF-16 surrogates with U+FFFD.
+                const bytes = this.encoder.encode(result);
+                const ptr = _malloc(bytes.length || 1);
+                if (ptr) HEAPU8.set(bytes, ptr);
+                HEAPU32[base + 1] = bytes.length;
+                HEAPU32[base + 2] = ptr;
+            } else HEAPF64[(base + 2) >>> 1] = +result;
+        },
         // Scope the frame to each Wasm entry, including Asyncify rewinds.
         // Another event can run before the dispatch promise settles.
         withFrame(frame, fn, ...args) {
@@ -90,28 +124,9 @@ EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
     });
     const base = slots >>> 2;
     const args = [];
-    let result, kind;
+    let result;
     try {
-        for (let i = 0; i < count; i++) {
-            const p = base + i * 4;
-            const n = HEAPF64[(p + 2) >>> 1];
-            switch (HEAP32[p]) {
-            case 0: args.push(n); break;
-            case 1: args.push(!!n); break;
-            case 2: {
-                const start = HEAPU32[p + 2];
-                args.push(state.decode.decode(HEAPU8.subarray(start, start + HEAPU32[p + 1])));
-                break;
-            }
-            case 3: {
-                const ref = state.refs.get(n);
-                if (ref === undefined && !state.refs.has(n))
-                    throw new Error('Released JS reference');
-                args.push(ref);
-                break;
-            }
-            }
-        }
+        for (let i = 0; i < count; i++) args.push(state.read(base + i * 4));
         const a = args[0], b = args[1];
         switch (op) {
         case JS_OP_EVAL: result = (0, eval)(a); break;
@@ -123,18 +138,15 @@ EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
         case JS_OP_SET:
             if (!Reflect.set(a, b, args[2])) throw new TypeError('Cannot assign JS property');
             break;
-        case JS_OP_CALL: {
-            args.copyWithin(0, 2);
-            args.length -= 2;
-            result = Reflect.apply(a, b, args);
+        case JS_OP_METHOD_CALL: {
+            // [base, path length, ...path including method, ...arguments]
+            let receiver = a;
+            for (let i = 2; i < b + 1; i++) receiver = receiver[args[i]];
+            result = Reflect.apply(receiver[args[b + 1]], receiver, args.slice(b + 2));
             break;
         }
-        case JS_OP_NEW: {
-            args.copyWithin(0, 1);
-            args.length -= 1;
-            result = Reflect.construct(a, args);
-            break;
-        }
+        case JS_OP_CALL: result = Reflect.apply(a, b, args.slice(2)); break;
+        case JS_OP_NEW: result = Reflect.construct(a, args.slice(1)); break;
         case JS_OP_TYPEOF: result = typeof a; break;
         case JS_OP_INSTANCEOF: result = a instanceof b; break;
         case JS_OP_IN: result = a in b; break;
@@ -165,76 +177,12 @@ EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
         case JS_OP_CALLBACK_REPLY: state.frame.reply = a; break;
         case JS_OP_CALLBACK_ERROR: state.frame.error = a; break;
         case JS_OP_EQ: result = a === b; break;
-        case JS_OP_METHOD_CALL: {
-            let receiver = b;
-            for (let k = 2; k <= a; k++) receiver = receiver[args[k]];
-            const method = receiver[args[a + 1]];
-            args.copyWithin(0, a + 2);
-            args.length -= a + 2;
-            result = Reflect.apply(method, receiver, args);
-            break;
-        }
         default: throw new Error('Unknown JFFI operation');
         }
-        if (typeof result === 'number') kind = 0;
-        else if (typeof result === 'boolean') kind = 1;
-        else if (typeof result === 'string') kind = 2;
-        else {
-            kind = 3;
-            if (result === null) result = 0;
-            else if (result === undefined) result = 1;
-            else {
-                const id = state.next++;
-                state.refs.set(id, result);
-                result = id;
-            }
-        }
+        state.write(base, result, false);
     } catch (e) {
-        kind = 4;
         try { result = String(e); } catch (_) { result = 'JavaScript exception'; }
-    }
-    HEAP32[base] = kind;
-    if (kind === 2 || kind === 4) {
-        const size = lengthBytesUTF8(result) + 1;
-        const ptr = _malloc(size);
-        HEAPU32[base + 1] = ptr ? stringToUTF8(result, ptr, size) : 0;
-        HEAPU32[base + 2] = ptr;
-    } else HEAPF64[(base + 2) >>> 1] = +result;
-})
-
-/* Encode every argument of the current callback frame into SLOTS. */
-EM_JS(void, exchange_callback_args, (struct slot *slots, unsigned count), {
-    const state = Module['miserJffi'];
-    const values = state && state.frame && state.frame.values ? state.frame.values : [];
-    const base = slots >>> 2;
-    for (let i = 0; i < count; i++) {
-        const value = values[i];
-        const p = base + i * 4;
-        let kind;
-        if (typeof value === 'number') {
-            kind = 0;
-            HEAPF64[(p + 2) >>> 1] = +value;
-        } else if (typeof value === 'boolean') {
-            kind = 1;
-            HEAPF64[(p + 2) >>> 1] = value ? 1 : 0;
-        } else if (typeof value === 'string') {
-            kind = 2;
-            const size = lengthBytesUTF8(value) + 1;
-            const ptr = _malloc(size);
-            HEAPU32[p + 1] = ptr ? stringToUTF8(value, ptr, size) : 0;
-            HEAPU32[p + 2] = ptr;
-        } else {
-            kind = 3;
-            let id;
-            if (value === null) id = 0;
-            else if (value === undefined) id = 1;
-            else {
-                id = state.next++;
-                state.refs.set(id, value);
-            }
-            HEAPF64[(p + 2) >>> 1] = +id;
-        }
-        HEAP32[p] = kind;
+        state.write(base, result, true);
     }
 })
 
@@ -289,6 +237,66 @@ static int decoded(const struct slot *s, value x)
     return x || (s->kind == NUMBER && s->data.number == 0 && !signbit(s->data.number));
 }
 
+/* One frame per invocation, including reentrant calls. Copy the result back
+ * before leaving Wasm: strings borrow VM storage, even on an Asyncify rewind. */
+EM_JS(void, callback_inputs, (struct slot *slots, unsigned count), {
+    const state = Module['miserJffi'];
+    for (let i = 0; i < count; i++)
+        state.write((slots >>> 2) + 4 * i, state.frame.values[i], false);
+})
+
+EM_JS(void, callback_output, (struct slot *slot), {
+    const state = Module['miserJffi'];
+    state.frame.reply = state.read(slot >>> 2);
+})
+
+struct invocation {
+    unsigned id, count;
+    struct slot args[3];
+};
+
+/* vm_callback roots each argument before requesting the next one. */
+static int callback_arg(struct thread *th, unsigned i, value *x, void *data)
+{
+    struct invocation *call = data;
+    if (i < 2) {
+        *x = make_fixnum(i ? call->count : call->id);
+    } else {
+        struct slot *s = &call->args[i - 2];
+        *x = decode(th, s);
+        if (s->kind == STRING) s->data.bytes = NULL; /* freed by decode */
+        if (!decoded(s, *x)) {
+            th->trap_args[0] = make_fixnum(sizeof *s);
+            return MISER_TRAP_HEAP_EXHAUSTED;
+        }
+    }
+    return PRIM_OK;
+}
+
+EMSCRIPTEN_KEEPALIVE int jffi_dispatch(unsigned id, unsigned count)
+{
+    struct thread *th = vm_current_thread();
+    if (!th || !vm.callback_count) return 0;
+    /* ID zero is a finalization notification. Larger arities use the
+     * ordinary frame-based argument and reply operations. */
+    int fast = id && count <= 3;
+    struct invocation call = {.id = id, .count = count};
+    if (fast && count) callback_inputs(call.args, count);
+    value result;
+    if (vm_callback(th, vm.callbacks[0], 2 + (fast ? count : 0), callback_arg,
+                    &call, &result) != VM_RETURNED) {
+        for (unsigned i = 0; fast && i < count; i++)
+            if (call.args[i].kind == STRING) free((void *)call.args[i].data.bytes);
+        return 0;
+    }
+    if (fast) {
+        struct slot reply;
+        if (!encode(&reply, result)) return 0;
+        callback_output(&reply);
+    }
+    return 1;
+}
+
 int jffi_call(struct thread *th, value op, value v, value *result)
 {
     if (!is_fixnum(op)) return prim_type_error(th, op, MISER_CLASS_FIXNUM);
@@ -308,43 +316,6 @@ int jffi_call(struct thread *th, value op, value v, value *result)
         return prim_type_error(th, v, MISER_CLASS_SIMPLE_VECTOR);
     }
     size_t n = header_info(obj(v)[0]);
-    if (op == make_fixnum(JS_OP_CALLBACK_ARGS)) {
-        if (n != 1 || !is_fixnum(obj(v)[1])) {
-            return prim_type_error(th, v, MISER_CLASS_SIMPLE_VECTOR);
-        }
-        int64_t count = fixnum_value(obj(v)[1]);
-        if (count < 0 || (uint64_t)count > UINT_MAX) goto exhausted;
-        if (count == 0) {
-            *result = vm.nil;
-            return PRIM_OK;
-        }
-        struct slot local[8], *slots = (size_t)count <= 8 ? local : calloc((size_t)count, sizeof *slots);
-        if (!slots) goto exhausted;
-        exchange_callback_args(slots, (unsigned)count);
-        handle_push(th, vm.nil);
-        value list = vm.nil;
-        size_t i = (size_t)count;
-        while (i-- > 0) {
-            value item = decode(th, &slots[i]);
-            value next = decoded(&slots[i], item) ? make_cons(th, item, list) : 0;
-            if (!next) {
-                for (size_t j = 0; j < i; j++) {
-                    if (slots[j].kind == STRING || slots[j].kind == EXCEPTION)
-                        free((void *)slots[j].data.bytes);
-                }
-                if (slots != local) free(slots);
-                handle_pop(th, 1);
-                goto exhausted;
-            }
-            list = next;
-            handle_pop(th, 1);
-            handle_push(th, list);
-        }
-        handle_pop(th, 1);
-        if (slots != local) free(slots);
-        *result = list;
-        return PRIM_OK;
-    }
     struct slot local[8], *slots = n <= 8 ? local : calloc(n, sizeof *slots);
     if (!slots) goto exhausted;
     for (size_t i = 0; i < n; i++) {

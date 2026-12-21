@@ -21,6 +21,7 @@ JavaScript FFI for the Miser Wasm build.
 |integer outside safe range                    |error              |
 |other numbers (floats)                        |Number             |
 |string                                        |String, UTF-8      |
+|other symbols                                 |symbol name (e.g. `:foo` → `"FOO"`)|
 |JFFI reference                                |referenced JS value|
 
 ```lisp
@@ -31,6 +32,8 @@ JavaScript FFI for the Miser Wasm build.
 (j:eval "-0.0")            ; => -0.0d0
 (j:eval "9007199254740992") ; => 9007199254740992d0
 ```
+
+Unpaired UTF-16 surrogates in JS strings become U+FFFD on conversion to Lisp.
 
 All other JS values (arrays, objects, functions, promises, DOM nodes, symbols,
 BigInts) stay as opaque JFFI references.
@@ -97,10 +100,28 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   (apply #'j:call #j:Math:max '(1 2 3))   ; => 3
   ```
 
-  Direct `#j:` / `(j:oget ...)` paths preserve the receiver. With constant or
-  plain variable arguments the path traversal and call fuse into one bridge
-  operation; other argument forms resolve the receiver and method before
-  evaluating arguments.
+  A direct method call such as `(j:call #j:foo:bar x y z)` proceeds in this order:
+
+  1. Get `#j:foo` once and keep it as the receiver.
+  2. Evaluate `x`, `y`, and `z` from left to right.
+  3. Look up `bar` on that receiver and call it with the receiver as `this`.
+
+  For `(j:call #j:foo:bar 1 2)` or `(j:call #j:foo:bar)`, the compiler can
+  send the literal arguments and the entire path in one bridge operation.
+  JavaScript resolves `foo` once, then looks up `bar` and calls it with
+  `foo` as `this`. This shortcut requires literal string or safe integer
+  keys and no arguments other than literal numbers in the supported range,
+  strings or booleans. A variable argument still uses the order above.
+
+  For `(j:call (j:oget obj key) x)`, the `key` expression is evaluated after
+  `obj` and before `x`. The property lookup itself still happens after `x`.
+  **Avoid getters with side effects.** Unlike `foo.bar(x)` in JavaScript,
+  the method getter runs after argument evaluation. If it throws, argument
+  side effects have already happened. If an argument replaces `foo.bar`,
+  the call uses the replacement on the original receiver.
+
+  Use `(j:oget obj "a" "b")` for a single traversal. Nested literal string
+  and integer keys may be combined; dynamic keys retain their evaluation order.
 
 + `(j:new CONSTRUCTOR &rest ARGS)` **Function**
 
@@ -140,6 +161,12 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   ```
 
 + `(j:callback FUNCTION)` **Function**
+
+  The bridge passes up to three arguments directly to the dispatcher and
+  returns the result in the same invocation. Larger calls fetch arguments
+  from the current JS frame. Both paths use the actual argument count, not
+  the declared lambda list. Rebuild and deploy the Wasm runtime and JFFI
+  tapes together; the callback protocol is internal.
 
   ```lisp
   (let ((cb (j:callback (lambda (event) (print event)))))
@@ -309,8 +336,8 @@ Serve `build/www/` as a unit: `index.html`, `js/miser.js`, `js/miser.wasm`,
 and `miser/` containing `miser.mir`, `miser-gray.tape`, `jffi.tape`, and
 `jffi-dom.tape`. The native VM prepares the browser world from the release
 world. Its startup hook loads JFFI in the browser. On Wasm, `save-the-world`
-returns `NIL` without writing a file, running hooks, or exiting, even with
-`:exit t`. Save worlds on the native host instead.
+is **undefined behavior**; do not call it. Save worlds on the native host
+instead.
 
 The ordinary `make wasm` builds the upstream Node VM without JFFI.
 The optional wasm32 builds define `MISER_WASM_JFFI` and dispatch through the
