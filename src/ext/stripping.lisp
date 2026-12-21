@@ -282,7 +282,8 @@ nested docstrings."
               "MISER-INTERNAL/COMPILER/TARGET")
   :keep '(("MISER-INTERNAL/COMPILER/COMPILE-FILE" "CALL-WITH-COMPILATION-UNIT"))
   :hook (lambda ()
-          (%replace-with-stubs '(eval compile compile-file compile-file-pathname macroexpand
+          (%replace-with-stubs '(eval compile compile-file compile-file-pathname
+                                 miser-ext:compile-and-load-string macroexpand
                                  macroexpand-1 macro-function compiler-macro-function
                                  (setf macro-function) (setf compiler-macro-function)
                                  miser-internal/conditions/signals:%read-values)

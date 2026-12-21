@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/kernel/environment
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-ext #:with-compilation-policy)
   (:import-from #:miser-internal/kernel/early-macros
                 #:check-package-lock #:%check-symbol #:%set-property
                 #:*definition-sources-enabled*)
@@ -301,6 +302,25 @@ file.")
 
 (defun %set-global-policy (policy)
   (setq *policy* policy))
+
+(defun %extend-policy (policy)
+  "Return POLICY followed by the enclosing optimize qualities."
+  (unless (list-length policy)
+    (error "A compilation policy must not be circular."))
+  (let ((type '(cons (member compilation-speed debug safety space speed) (integer 0 3))))
+    (dolist (entry policy)
+      (unless (typep entry type)
+        (error 'type-error :datum entry :expected-type type))))
+  (append policy *policy*))
+
+(defmacro with-compilation-policy ((policy) &body forms)
+  "Evaluate FORMS with the optimize qualities in POLICY in effect for
+compilation, and return their values. POLICY evaluates to an alist of
+(quality . value) pairs, with values from 0 to 3. The first entry for a
+quality wins. Unspecified qualities keep their enclosing values. Even with
+NIL as the policy, optimize proclamations in FORMS end on exit."
+  `(let ((*policy* (%extend-policy ,policy)))
+     ,@forms))
 
 (defun %quality (entry)
   "Return the optimize ENTRY, a quality or (quality value), as (quality . value)."

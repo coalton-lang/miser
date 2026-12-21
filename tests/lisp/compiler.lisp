@@ -2073,6 +2073,116 @@ shows, which only code compiled at DEBUG 3 records."
            (check (eql (miser-internal/compiler/env:policy nil 'debug) 0)))
       (miser-internal/kernel/primitives:%set-global-policy policy))))
 
+(deftest compilation-policy
+  (let ((initial (miser-internal/kernel/primitives:%global-policy))
+        (calls 0))
+    (check (equal
+            (multiple-value-list
+             (miser-ext:with-compilation-policy ((progn (incf calls) '((debug . 3) (speed . 1))))
+               (catch 'done
+                 (miser-ext:with-compilation-policy (nil)
+                   (proclaim '(optimize (debug 0)))
+                   (throw 'done nil)))
+               (miser-ext:with-compilation-policy ('((speed . 2)))
+                 (values (miser-internal/compiler/env:policy nil 'debug)
+                         (miser-internal/compiler/env:policy nil 'speed)))))
+            '(3 2)))
+    (check (= calls 1))
+    (check (equal (miser-internal/kernel/primitives:%global-policy) initial))
+    (check (handler-case (miser-ext:with-compilation-policy ('((debug . 4))) nil)
+             (type-error (condition) (equal (type-error-datum condition) '(debug . 4)))))))
+
+(deftest compiling-strings
+  (let ((*package* (find-package '#:cl-user))
+        (*a* 0)
+        (*b* 0))
+    ;; The macro's compile-time effect precedes the next read, but the
+    ;; load-time assignment must not happen until after the last read.
+    (check (equal
+            (multiple-value-list
+             (miser-ext:compile-and-load-string
+              "(in-package #:miser-internal/tests/lisp/compiler)
+(macrolet ((compile-only (form) `(eval-when (:compile-toplevel) ,form)))
+  (compile-only (setq *a* 40)))
+(eval-when (:load-toplevel :execute) (setq *a* 2))
+(defun %string-caller () (%string-probe))
+(defun %string-probe () (+ #.*a* (load-time-value (progn (incf *b*) *a*))))"))
+            '(t nil nil)))
+    (check (eq *package* (find-package '#:cl-user)))
+    (check (= 42 (%string-caller)))
+    (setq *a* 100)
+    (check (= 42 (%string-caller)))
+    (check (= 1 *b*))))
+
+(deftest string-compilation-bindings
+  (let* ((package (find-package '#:miser-internal/tests/lisp/compiler))
+         (*package* package)
+         (*readtable* (copy-readtable nil))
+         (path (merge-pathnames "unsaved.lisp" *directory*))
+         (*a* nil)
+         (*b* nil))
+    (miser-ext:with-compilation-policy ('((debug . 1)))
+      (miser-ext:compile-and-load-string
+       "(eval-when (:compile-toplevel)
+  (set-syntax-from-char #\\! #\\')
+  (proclaim '(optimize (debug 3)))
+  (setq *a* (list *compile-file-pathname* *compile-file-truename*)))
+(setq *b* (list !ok *load-pathname* *load-truename* *package*
+                (get-macro-character #\\!) (miser-internal/compiler/env:policy nil 'debug)))
+(set-syntax-from-char #\\! #\\')
+(proclaim '(optimize (debug 0)))
+(in-package #:cl-user)" :pathname path)
+      (check (equal *a* (list path nil)))
+      (check (equal *b* (list 'ok path nil package nil 1)))
+      (check (eq *package* package))
+      (check (null (get-macro-character #\!)))
+      (check (= 1 (miser-internal/compiler/env:policy nil 'debug))))))
+
+(deftest string-source-locations
+  (let* ((*package* (find-package '#:miser-internal/tests/lisp/compiler))
+         (*error-output* (make-broadcast-stream))
+         (miser-ext:*source-tracking-translations* (list (cons (truename ".") "portable/")))
+         (name "swank-buffer:23:11:sample.lisp")
+         (text (format nil "; ~C~%(progn (defun %string-undefined () (%string-missing))
+              (setq *a* (multiple-value-list (miser-ext:compiler-source-location))))"
+                       (code-char #x3bb)))
+         (location (list name (search "(defun" text)))
+         (warning-location nil)
+         (*a* nil))
+    (flet ((capture (condition)
+             (declare (ignore condition))
+             (setq warning-location (multiple-value-list (miser-ext:compiler-source-location)))))
+      (handler-bind ((miser-internal/compiler/ir:undefined-function-warning #'capture))
+        (check (equal (multiple-value-list
+                       (miser-ext:compile-and-load-string text :source-name name))
+                      '(t t nil)))
+        (check (equal warning-location location))
+        (check (equal (multiple-value-list (miser-ext:definition-source '%string-undefined))
+                      location))
+        (check (equal *a* (list name (search "(setq" text))))
+        (let ((*load-pathname* (pathname "outer.lisp")))
+          (miser-ext:compile-and-load-string text)
+          (check (equal warning-location (list nil (search "(defun" text)))))))))
+
+(deftest nested-reader-locations
+  (let* ((*package* (find-package '#:miser-internal/tests/lisp/compiler))
+         (*a* (format nil "(setq *b* t) #|~C|# )" (code-char #x3bb)))
+         (*b* nil)
+         (path (%write-source "reader-error.lisp" *a*)))
+    (flet ((location (form)
+             (handler-bind ((reader-error
+                              (lambda (condition)
+                                (declare (ignore condition))
+                                (return-from location
+                                  (multiple-value-list (miser-ext:compiler-source-location))))))
+               (miser-ext:compile-and-load-string
+                (format nil "(eval-when (:compile-toplevel) ~A)" form) :source-name "outer"))))
+      (check (equal (location "(miser-ext:compile-and-load-string *a* :source-name \"inner\")")
+                    (list "inner" (1- (length *a*)))))
+      (check (null *b*))
+      (check (equal (location (format nil "(compile-file ~S)" path))
+                    (list (namestring path) (1- (length (miser-ext:string-to-octets *a*)))))))))
+
 (defvar *%concatenated* '()
   "What the concatenated tapes of CONCATENATED-TAPES record, latest first.")
 
@@ -2264,8 +2374,11 @@ TO."
       (check (functionp fn))
       (check warnings-p)
       (check failure-p)))
-  (let ((source (%write-source "muffle-warn.lisp"
-                               "(eval-when (:compile-toplevel) (warn \"compile-time-full\"))")))
+  (let* ((text "(eval-when (:compile-toplevel) (warn \"compile-time-full\"))")
+         (source (%write-source "muffle-warn.lisp" text)))
+    (check (equal (handler-bind ((warning #'muffle-warning))
+                    (multiple-value-list (miser-ext:compile-and-load-string text)))
+                  '(t nil nil)))
     (multiple-value-bind (out warnings-p failure-p)
         (handler-bind ((warning #'muffle-warning))
           (compile-file source :verbose nil :print nil))
@@ -2273,6 +2386,7 @@ TO."
       (check (null warnings-p))
       (check (null failure-p)))
     (let ((*error-output* (make-broadcast-stream)))
+      (check (equal (multiple-value-list (miser-ext:compile-and-load-string text)) '(t t t)))
       (multiple-value-bind (out warnings-p failure-p)
           (compile-file source :verbose nil :print nil)
         (check (pathnamep out))
