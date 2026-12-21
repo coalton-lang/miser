@@ -55,7 +55,10 @@ An `eql` test against a known symbol, character, or fixnum needs only
 an identity comparison.
 When the result of `cons`, `list`, `list*`, or `multiple-value-list` is
 discarded, the arguments still run in order but no list is built.
-The compiler folds binary sums and differences of known small integers.
+The compiler folds negations, binary sums and differences of known small
+integers. Unary minus and subtraction from integer zero have distinct
+one-byte instructions: only unary minus turns positive floating-point
+zero into negative zero.
 A failed comparison still checks the types of earlier operands, except
 where a real literal makes the check unnecessary.
 

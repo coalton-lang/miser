@@ -559,7 +559,7 @@ specifier. Check the position before evaluating INTEGER, as BYTE would."
                `(let ((,pos ,position))
                   (unless (and (integerp ,pos) (>= ,pos 0))
                     (byte ,size ,pos))
-                  (logand ,mask (ash ,integer (- 0 ,pos)))))))))
+                  (logand ,mask (ash ,integer (- ,pos)))))))))
 
 (define-compiler-macro ldb-test (&whole form &rest arguments &environment environment)
   "Test a field with a constant fixnum mask without constructing a byte specifier."
@@ -581,7 +581,7 @@ specifier. Check the position before evaluating INTEGER, as BYTE would."
                `(let ((,pos ,position))
                   (unless (and (integerp ,pos) (>= ,pos 0))
                     (byte ,size ,pos))
-                  (not (eql 0 (logand ,mask (ash ,integer (- 0 ,pos)))))))))))
+                  (not (eql 0 (logand ,mask (ash ,integer (- ,pos)))))))))))
 
 (define-compiler-macro logbitp (&whole form &rest arguments &environment environment)
   "Open-code LOGBITP with a constant nonnegative bit index."

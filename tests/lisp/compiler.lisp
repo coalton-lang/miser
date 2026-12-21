@@ -92,6 +92,14 @@ build/lisp-test-compiler/."))
                       'trusted)
              'trusted)))
 
+(deftest open-coded-minus
+  (dolist (x (list 17 most-negative-fixnum (ash 1 100) -2/3 3f0 -3d0 1d300
+                   0f0 -0f0 0d0 -0d0 (complex -2d0 0d0)))
+    (check (eql (- x) (locally (declare (notinline -)) (- x))))
+    (check (eql (- 0 x) (locally (declare (notinline -)) (- 0 x)))))
+  (check (%type-error-p (lambda (x) (- x) nil) 'not-a-number))
+  (check (%type-error-p (lambda (x) (- 0 x) nil) 'not-a-number)))
+
 (deftest arithmetic-continuations
   (flet ((add (x y)
            (let ((sum 0))

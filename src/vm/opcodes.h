@@ -320,7 +320,11 @@
 #define MISER_OP_LDA_GLOBAL_W 156
 /* Wide STA-GLOBAL. */
 #define MISER_OP_STA_GLOBAL_W 157
-#define MISER_OP_COUNT 158
+/* acc := -acc, reversing the sign of a floating-point zero. */
+#define MISER_OP_NEGATE 158
+/* acc := 0 - acc, giving positive zero for either floating-point zero. */
+#define MISER_OP_SUB_FROM_ZERO 159
+#define MISER_OP_COUNT 160
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -481,6 +485,8 @@
     X(LDA_GLOBAL, 154, "k", 2) \
     X(STA_GLOBAL, 155, "k", 2) \
     X(LDA_GLOBAL_W, 156, "K", 3) \
-    X(STA_GLOBAL_W, 157, "K", 3)
+    X(STA_GLOBAL_W, 157, "K", 3) \
+    X(NEGATE, 158, "", 1) \
+    X(SUB_FROM_ZERO, 159, "", 1)
 
 #endif

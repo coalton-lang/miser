@@ -642,7 +642,10 @@ layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")
     (lda-global (const) "acc := global value of the symbol constant. Trap UNBOUND-VARIABLE if unbound.")
     (sta-global (const) "Store acc in the global value slot of the symbol constant.")
     (lda-global-w (const16) "Wide LDA-GLOBAL.")
-    (sta-global-w (const16) "Wide STA-GLOBAL."))
+    (sta-global-w (const16) "Wide STA-GLOBAL.")
+
+    (negate () "acc := -acc, reversing the sign of a floating-point zero.")
+    (sub-from-zero () "acc := 0 - acc, giving positive zero for either floating-point zero."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
@@ -664,7 +667,7 @@ layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")
     (floating-point-overflow (operation a b) "A float operation overflowed.")
     (floating-point-invalid-operation (operation a b) "A float operation was invalid.")
     (generic-add (a b) "Slow path for ADD and ADD-FIXNUM.")
-    (generic-sub (a b) "Slow path for SUB.")
+    (generic-sub (a b) "Slow path for SUB and SUB-FROM-ZERO.")
     (generic-mul (a b) "Slow path for MUL.")
     (generic-less (a b) "Slow path for LESS.")
     (generic-greater (a b) "Slow path for GREATER.")
@@ -700,7 +703,8 @@ layout does not allow the slot.")
 there would be CALL-ARGUMENTS-LIMIT arguments or more.")
     (bind-global-variable (symbol)
      "BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not
-return."))
+return.")
+    (generic-negate (number) "Slow path for NEGATE."))
   "Traps, as (name arguments doc). A trap calls the function at the trap's
 number in the trap vector (root TRAP-VECTOR) with the arguments, as an
 ordinary Lisp call; its value becomes acc and execution continues after the

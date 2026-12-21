@@ -8,8 +8,8 @@
   (:documentation
    "Generic arithmetic and VM slow paths. One dispatch selects rational,
 floating, or complex arithmetic; operand pairs do not have a dispatch matrix.
-The VM passes two operands to each arithmetic trap, so its handlers can
-call the binary operations without consing a rest list."))
+The VM passes the operands directly to the arithmetic handlers without
+consing a rest list."))
 
 (in-package #:miser-internal/numbers/arithmetic)
 
@@ -489,6 +489,7 @@ Convert a float remainder only after computing the exact rational result."
 
 (traps:set-trap-handler 'generic-add 'add2)
 (traps:set-trap-handler 'generic-sub 'subtract2)
+(traps:set-trap-handler 'generic-negate '%negate)
 (traps:set-trap-handler 'generic-mul 'multiply2)
 (traps:set-trap-handler 'generic-num-eq 'equal2)
 (traps:set-trap-handler 'generic-arithmetic 'generic-arithmetic)
