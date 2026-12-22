@@ -75,9 +75,16 @@ code needs frame slots and constants. After linear-scan register allocation
 the assembler drops branches to the next instruction and combines common
 instruction pairs within a basic block. For registers
 0 through 15, `STA` fits in the opcode byte and `MOVE` and `STLD` pack
-both register numbers into one operand byte, first register low. The
-assembler chooses these encodings before computing jump distances.
-The disassembler shows the explicit registers at the actual byte offsets.
+both register numbers into one operand byte, first register low.
+
+`JUMP`, conditional branches, and `STORE-JUMP` use a signed byte for
+the displacement from the end of the instruction. After fusion the
+assembler promotes out-of-range branches to their `-W` forms, which
+widen only the displacement to 32 bits. It repeats layout until every
+branch reaches, since widening one can move another's target out of
+range. `CATCH`, `PROTECT`, and `EXIT-POINT` always use 32-bit landing
+offsets. The disassembler shows explicit registers and absolute byte
+offsets.
 
 **Compiler data.** The [target tables](../src/compiler/target.lisp)
 index the same opcode entries by name and number. Instructions with the

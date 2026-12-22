@@ -85,7 +85,7 @@ static void asm_op(struct assembler *a, int opcode, ...)
     a->code[a->length++] = (unsigned char)opcode;
     for (; *format; format++) {
         int operand = va_arg(ap, int);
-        int bytes = *format == 'J' ? 4 : strchr("RKpj", *format) ? 2 : 1;
+        int bytes = *format == 'J' ? 4 : strchr("RKp", *format) ? 2 : 1;
         int i;
 
         if (*format == 'j' || *format == 'J') {
@@ -131,10 +131,13 @@ static value asm_end(struct assembler *a, unsigned frame_size)
 
     for (i = 0; i < a->nfixups; i++) {
         struct fixup *f = &a->fixups[i];
-        unsigned long offset = (unsigned long)(a->labels[f->label] - (long)f->end);
+        long offset = a->labels[f->label] - (long)f->end;
 
+        if (f->bytes == 1 && (offset < -128 || offset > 127)) {
+            vm_fatal("short branch out of range in test assembler");
+        }
         for (j = 0; j < f->bytes; j++) {
-            a->code[f->at + (size_t)j] = (unsigned char)(offset >> 8 * j);
+            a->code[f->at + (size_t)j] = (unsigned char)((unsigned long)offset >> 8 * j);
         }
     }
     p[MISER_TEMPLATE_NAME] = p[MISER_TEMPLATE_DEBUG_INFO] = vm.nil;
@@ -1100,7 +1103,7 @@ int test_values(void)
     LABEL(back);
     I(JUMP, done);
     LABEL(forward);
-    I(JUMP, back);
+    I(JUMP_W, back);
     LABEL(done);
     I(EXIT_POINT_END, 8); I(UNPROTECT); I(CLEANUP_END, 7); I(UNCATCH); I(UNBIND, 1);
     I(MV_LIST); I(RETURN);
@@ -1357,6 +1360,63 @@ int test_compact_transfers(void)
     I(ADD, 0); I(STLD4, 0x11);  /* Store before reading the same register. */
     I(RETURN);
     CHECK_RESULT(call(asm_end(&a, 16), 0), FIX(38));
+    end();
+    return 0;
+}
+
+int test_branch_widths(void)
+{
+    struct assembler a;
+    int wide, i, hit, test;
+    value list, f, unbound = MISER_UNBOUND_MARKER;
+
+    boot(1 << 20);
+    exit_on_traps();
+    list = keep(make_cons(th, FIX(1), vm.nil));
+    for (wide = 0; wide <= 1; wide++) {
+        int loop, done;
+
+        /* The short branches span exactly +127 and -128 bytes. */
+        asm_begin(&a);
+        loop = asm_label(&a);
+        done = asm_label(&a);
+        I(ENTRY_EXACT, 1);
+        LABEL(loop);
+        I(LDA, 0); I(wide ? JUMP_IF_NIL_W : JUMP_IF_NIL, done);
+        for (i = 0; i < (wide ? 256 : 120); i++) {
+            I(NOP);
+        }
+        I(CDR); I(wide ? STORE_JUMP_W : STORE_JUMP, 0, loop);
+        I(LDA_FIXNUM, -1); I(RETURN);
+        LABEL(done);
+        I(LD_RETURN, 0);
+        CHECK_RESULT(call(asm_end(&a, 1), 1, list), vm.nil);
+    }
+
+    /* Fall through all four tests, then take each wide back edge alone
+     * by changing one argument or omitting the optional one. */
+    asm_begin(&a);
+    hit = asm_label(&a);
+    test = asm_label(&a);
+    I(ENTRY, K(descriptor(3, 1, 0, 0, 0, 1, unbound)));
+    I(JUMP_W, test);
+    LABEL(hit);
+    I(LDA_T); I(RETURN);
+    for (i = 0; i < 256; i++) {
+        I(NOP);
+    }
+    LABEL(test);
+    I(LDA, 0); I(JUMP_IF_NOT_NIL_W, hit);
+    I(LDA_T); I(JUMP_IF_EQ_W, 1, hit);
+    I(JUMP_IF_NOT_EQ_W, 2, hit);
+    I(JUMP_IF_UNBOUND_W, 3, hit);
+    I(LDA_NIL); I(RETURN);
+    f = asm_end(&a, 4);
+    CHECK_RESULT(call(f, 4, vm.nil, vm.nil, vm.t, vm.nil), vm.nil);
+    CHECK_RESULT(call(f, 4, vm.t, vm.nil, vm.t, vm.nil), vm.t);
+    CHECK_RESULT(call(f, 4, vm.nil, vm.t, vm.t, vm.nil), vm.t);
+    CHECK_RESULT(call(f, 4, vm.nil, vm.nil, vm.nil, vm.nil), vm.t);
+    CHECK_RESULT(call(f, 3, vm.nil, vm.nil, vm.t), vm.t);
     end();
     return 0;
 }
