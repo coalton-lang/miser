@@ -87,6 +87,42 @@
   (assert (equal "newValue" (apply #'j:oget o '(:inner-node :text-content))))
   (assert (j:in :inner-node o)))
 
+;; SETF returns the original Lisp value, not its wire encoding. The function
+;; entry and generalized places must also work with dynamic keys.
+(let ((obj (j:eval "({innerNode:[{n:1}]})")) (i -1))
+  (assert (eq :new-value (setf (j:oget obj :inner-node 0 :text-content) :new-value)))
+  (assert (equal "newValue" (j:oget obj "innerNode" 0 "textContent")))
+  (assert (= 2 (incf (j:oget obj :inner-node (incf i) :n))))
+  (assert (= i 0))
+  (assert (= 2 (j:oget obj :inner-node 0 :n)))
+  (assert (= 3 (apply #'(setf j:oget) 3 obj '(:inner-node 0 :n))))
+  (assert (= 3 (j:oget obj :inner-node 0 :n)))
+  (assert (eq obj (funcall #'(setf j:oget) obj obj :self)))
+  (assert (j:js-eq obj (j:oget obj :self)))
+  (assert (handler-case (progn (setf (j:oget obj) 1) nil) (error () t))))
+
+;; A flat place evaluates its operands once, then traverses the path. An
+;; explicit inner OGET instead runs before the outer key and new value.
+(let ((obj (j:eval "({log:'', get child(){this.log+='g';return this},
+                       set item(x){this.log+=x}})")))
+  (flet ((mark (s) (setf (j:oget obj :log) (concatenate 'string (j:oget obj :log) s))))
+    (setf (j:oget (progn (mark "o") obj) (progn (mark "p") :child) (progn (mark "k") :item))
+          (progn (mark "v") "s"))
+    (assert (equal "opkvgs" (j:oget obj :log)))
+    (setf (j:oget obj :log) "")
+    (setf (j:oget (j:oget obj :child) (progn (mark "k") :item)) (progn (mark "v") "s"))
+    (assert (equal "gkvs" (j:oget obj :log)))))
+
+;; A getter can reenter Lisp and collect before the final Reflect.set.
+(let ((obj (j:eval "({get child(){this.gc();return this}, frozen:Object.freeze({}),
+                       get bad(){throw Error('getter')}})")))
+  (setf (j:oget obj :gc) (j:lambda () (miser-ext:gc :full t)))
+  (setf (j:oget obj :child :child :child :child :child :child :text-content) "λ")
+  (assert (equal "λ" (j:oget obj :text-content)))
+  (dolist (key '(:bad :frozen :missing))
+    (assert (handler-case (progn (setf (j:oget obj key :x) 42) nil)
+              (j:js-error () t)))))
+
 ;; A method getter can change X, but the argument has already been read.
 (let ((x 1) (obj (j:eval "({get f(){this.cb(); return x=>x}})")))
   (setf (j:oget obj "cb") (j:lambda () (setf x 2)))

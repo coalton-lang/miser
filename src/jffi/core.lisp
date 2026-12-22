@@ -51,7 +51,7 @@
 (defconstant +js-eval+            1)    ; (expression[string])
 (defconstant +js-global+          2)    ; ()
 (defconstant +js-oget+            3)    ; (object[js-ref] &rest keys[string|integer])
-(defconstant +js-set+             4)    ; (object[js-ref] key[string|integer] value[%encode])
+(defconstant +js-set+             4)    ; (object[js-ref] key ... value[%encode])
 (defconstant +js-call+            5)    ; (function[js-ref] this[js-ref] &rest args[%encode])
 (defconstant +js-new+             6)    ; (constructor[js-ref] &rest args[%encode])
 (defconstant +js-typeof+          7)    ; (object[js-ref])
@@ -215,13 +215,24 @@ Parameters:
 
 (defun (setf oget) (value object &rest keys)
   (unless keys (error "Missing JavaScript property."))
-  (%js +js-set+
-       (if (cdr keys)
-           (apply #'oget object (butlast keys))
-           object)
-       (car (last keys))
-       value)
+  (if (cdr keys)
+      (let* ((n (length keys))
+             (slots (%allocate-vector ':simple-vector (+ n 2))))
+        (setf (svref slots 0) (%encode object))
+        (loop :for key :in keys :for i :from 1
+              :do (setf (svref slots i) (%encode key)))
+        (setf (svref slots (1+ n)) (%encode value))
+        (%decode (%jffi-call +js-set+ slots)))
+      (%js +js-set+ object (car keys) value))
   value)
+
+;; DEFSETF binds the place operands before the new value, but leaves literal
+;; keywords visible to %JS for compile-time conversion. Don't flatten OBJECT:
+;; a nested OGET must run its getters before the new value is evaluated.
+(defsetf oget (object &rest keys) (value)
+  (if keys
+      `(progn (%js +js-set+ ,object ,@keys ,value) ,value)
+      `(funcall #'(setf oget) ,value ,object)))
 
 (defun call (function &rest args)
   "Call a JS FUNCTION with ARGS.

@@ -137,9 +137,14 @@ EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
             result = a;
             for (let k = 1; k < count; k++) result = result[args[k]];
             break;
-        case JS_OP_SET:
-            if (!Reflect.set(a, b, args[2])) throw new TypeError('Cannot assign JS property');
+        case JS_OP_SET: {
+            // [base, ...keys, value]; keep intermediate receivers in JS.
+            let receiver = a;
+            for (let i = 1; i < count - 2; i++) receiver = receiver[args[i]];
+            if (!Reflect.set(receiver, args[count - 2], args[count - 1]))
+                throw new TypeError('Cannot assign JS property');
             break;
+        }
         case JS_OP_METHOD_CALL: {
             // [base, path length, ...path including method, ...arguments]
             let receiver = a;

@@ -72,6 +72,13 @@ async function test(browser) {
         (with-open-file (s "OPFS:DATA;TEST.TXT" :direction :output) (write-line "hello" s))
         (with-open-file (s "OPFS:DATA;TEST.TXT" :direction :output :if-exists :supersede)
           (write-line "updated" s))`, boot);
+    // A scalar write through a property path needs no intermediate JS handle.
+    await run(`
+        (let* ((obj (j:eval "({innerNode:{}})"))
+               (next #j:Module:miserJffi:next))
+          (setf (j:oget obj :inner-node :scroll-top) 42)
+          (assert (= next #j:Module:miserJffi:next))
+          (assert (= 42 (j:oget obj :inner-node :scroll-top))))`, []);
     // Time slicing is opt-in. A long callback should give the browser a
     // turn without letting a second callback enter the suspended VM.
     await run(`

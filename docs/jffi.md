@@ -82,7 +82,18 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   (j:oget obj)                       ; no keys => obj
   (setf (j:oget obj "theme") "dark") ; write property
   (setf (j:oget obj "settings" "theme") "dark")
+  (setf (j:oget obj :display-options :text-color) "red")
   ```
+
+  A multi-key write evaluates the object, keys and new value once, in that
+  order. It encodes all of them before any path getter runs, so a conversion
+  error prevents traversal. JavaScript performs the write in one bridge
+  operation, without a Lisp handle for the intermediate receiver. Literal
+  keyword keys are converted at compile time. `setf` returns the original
+  Lisp value, even when JavaScript receives a converted value.
+
+  If a getter must run **before** evaluating the new value, use an explicit
+  inner read: `(setf (j:oget (j:oget obj :settings) :theme) (next-theme))`.
 
   `#j:` is shorthand for property chains rooted at `globalThis`:
 
