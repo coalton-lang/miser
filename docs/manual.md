@@ -655,7 +655,9 @@ Both translation lists are cleared when `:source-locations` is stripped.
 ### Data representation
 
 - **Numbers.** Fixnums are 62 bits. Single-floats and most ordinary
-  double-floats are immediate.
+  double-floats are immediate. The VM compares two floats, or a float and
+  an integer of magnitude at most `(expt 2 53)`, without allocating.
+  Comparisons with larger integers are still exact.
 - **Strings.** UTF-8. Random access to long non-ASCII strings can be
   expensive; sequential access is cheap.
 - **Characters.** `char-code-limit` is `#x110000`. Case conversion and

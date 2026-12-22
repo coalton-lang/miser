@@ -895,23 +895,27 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
         RAISE_SP(fp + template_frame_size(tp));                           \
     } while (0)
 
+/* Use local doubles for comparisons. Taking the addresses of run's x and
+ * y can make the C compiler spill the operands of ADD, SUB and MUL. */
 #define COMPARE(OP, number)                                               \
     a = fp[pc[0]];                                                        \
     b = acc;                                                              \
     pc += 1;                                                              \
     if (((a | b) & 3) == 0) {                                             \
         acc = (a ^ SIGN_BIT) OP (b ^ SIGN_BIT) ? t : nil;                 \
-        goto test_result;                                                 \
-    }                                                                     \
-    if (is_flonum(a) && is_flonum(b)) {                                   \
+    } else if (is_flonum(a) && is_flonum(b)) {                            \
         acc = flonum_value(a) OP flonum_value(b) ? t : nil;               \
-        goto test_result;                                                 \
-    }                                                                     \
-    if (is_single_float(a) && is_single_float(b)) {                       \
+    } else if (is_single_float(a) && is_single_float(b)) {                \
         acc = single_float_value(a) OP single_float_value(b) ? t : nil;   \
-        goto test_result;                                                 \
+    } else {                                                              \
+        double lhs, rhs;                                                  \
+                                                                          \
+        if (!comparison_double(a, &lhs) || !comparison_double(b, &rhs)) { \
+            TRAP2(number, a, b);                                          \
+        }                                                                 \
+        acc = lhs OP rhs ? t : nil;                                       \
     }                                                                     \
-    TRAP2(number, a, b)
+    goto test_result
 
 /* Nonfinite results go through the ordinary arithmetic handler with the
  * original operands, so float_prim still applies the thread's trap mask. */

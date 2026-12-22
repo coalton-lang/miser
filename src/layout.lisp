@@ -508,8 +508,9 @@ GO, acc is the tag's index.")
     (not () "acc := (not acc).")
 
     ;; ADD, SUB, MUL and the comparisons handle pairs of fixnums, flonums
-    ;; or single-floats. Mixed operands, fixnum overflow and nonfinite
-    ;; single-float arithmetic results go to the generic handlers.
+    ;; or single-floats. Comparisons also handle any two floats, or a float
+    ;; and a fixnum from -2^53 through 2^53. Other mixed operands, fixnum
+    ;; overflow and nonfinite single-float arithmetic results go to Lisp.
     (add (reg) "acc := register + acc.")
     (sub (reg) "acc := register - acc.")
     (mul (reg) "acc := register * acc.")

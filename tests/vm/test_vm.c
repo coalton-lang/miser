@@ -1313,6 +1313,34 @@ int test_cleanup_depth(void)
     return 0;
 }
 
+/* With no Lisp numeric handlers, only comparisons the VM can do exactly
+ * return a boolean. In particular, don't round the integer to a single. */
+int test_mixed_comparisons(void)
+{
+    struct assembler a;
+    const int64_t limit = INT64_C(1) << 53;
+    value less, equal;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LD_LESS, 1, 0); I(RETURN);
+    less = asm_end(&a, 2);
+    CHECK_RESULT(call(less, 2, make_single_float(-1.0f), FIX(0)), vm.t);
+    CHECK_RESULT(call(less, 2, FIX(0), make_double(th, 0x1p-300)), vm.t);
+    CHECK_RESULT(call(less, 2, make_single_float(0x1p24f), FIX(16777217)), vm.t);
+    CHECK_RESULT(call(less, 2, flonum_encode(1.5), make_single_float(1.5f)), vm.nil);
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(NUM_EQ, 0); I(RETURN);
+    equal = asm_end(&a, 2);
+    CHECK_RESULT(call(equal, 2, FIX(limit), flonum_encode(0x1p53)), vm.t);
+    CHECK_RESULT(call(equal, 2, flonum_encode(-0x1p53), FIX(-limit)), vm.t);
+    CHECK(call(equal, 2, FIX(limit + 1), flonum_encode(0x1p53)) == 100 + MISER_TRAP_GENERIC_NUM_EQ);
+    end();
+    return 0;
+}
+
 int test_compact_transfers(void)
 {
     struct assembler a;
