@@ -38,36 +38,15 @@ enum js_operation {
     JS_OP_CALLBACK_REPLY = 13,
     JS_OP_CALLBACK_ERROR = 14,
     JS_OP_EQ             = 15,
-    JS_OP_METHOD_CALL    = 16
+    JS_OP_METHOD_CALL    = 16,
+    JS_OP_MAKE_OBJECT    = 17
 };
-
-EM_JS(void, reset_bridge, (void), {
-    // Invalidate callbacks from a previous RUN-WORLD in this module.
-    Module['miserJffi'] = null;
-})
 
 /* Keep the bridge local to this Emscripten module. Slots 0 and 1 in the
  * reference table are permanent, distinct from Lisp NIL (JS false). */
-EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
-    const
-      JS_OP_EVAL           = 1,
-      JS_OP_GLOBAL         = 2,
-      JS_OP_OGET           = 3,
-      JS_OP_SET            = 4,
-      JS_OP_CALL           = 5,
-      JS_OP_NEW            = 6,
-      JS_OP_TYPEOF         = 7,
-      JS_OP_INSTANCEOF     = 8,
-      JS_OP_IN             = 9,
-      JS_OP_RELEASE        = 10,
-      JS_OP_CALLBACK       = 11,
-      JS_OP_CALLBACK_ARG   = 12,
-      JS_OP_CALLBACK_REPLY = 13,
-      JS_OP_CALLBACK_ERROR = 14,
-      JS_OP_EQ             = 15,
-      JS_OP_METHOD_CALL    = 16;
-    
-    const state = Module['miserJffi'] || (Module['miserJffi'] = {
+EM_JS(void, reset_bridge, (void), {
+    // Replacing the state invalidates callbacks from a previous RUN-WORLD.
+    Module['miserJffi'] = {
         refs: new Map([[0, null], [1, undefined]]), next: 2,
         decoder: new TextDecoder('utf-8', {ignoreBOM: true}), encoder: new TextEncoder(), frame: null,
         read(p) {
@@ -121,7 +100,30 @@ EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
             try { return fn(...args); }
             finally { this.frame = previous; }
         }
-    });
+    };
+})
+
+EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
+    const
+      JS_OP_EVAL           = 1,
+      JS_OP_GLOBAL         = 2,
+      JS_OP_OGET           = 3,
+      JS_OP_SET            = 4,
+      JS_OP_CALL           = 5,
+      JS_OP_NEW            = 6,
+      JS_OP_TYPEOF         = 7,
+      JS_OP_INSTANCEOF     = 8,
+      JS_OP_IN             = 9,
+      JS_OP_RELEASE        = 10,
+      JS_OP_CALLBACK       = 11,
+      JS_OP_CALLBACK_ARG   = 12,
+      JS_OP_CALLBACK_REPLY = 13,
+      JS_OP_CALLBACK_ERROR = 14,
+      JS_OP_EQ             = 15,
+      JS_OP_METHOD_CALL    = 16,
+      JS_OP_MAKE_OBJECT    = 17;
+
+    const state = Module['miserJffi'];
     const base = slots >>> 2;
     const args = [];
     let result;
@@ -147,6 +149,18 @@ EM_JS(void, exchange, (int op, struct slot *slots, unsigned count), {
         }
         case JS_OP_CALL: result = Reflect.apply(a, b, args.slice(2)); break;
         case JS_OP_NEW: result = Reflect.construct(a, args.slice(1)); break;
+        case JS_OP_MAKE_OBJECT: {
+            if (count % 2) throw new TypeError('Expected JavaScript key/value pairs');
+            result = {};
+            // Define own data properties, bypassing inherited setters such as __proto__.
+            const desc = {__proto__: null, value: undefined, writable: true,
+                          enumerable: true, configurable: true};
+            for (let i = 0; i < count; i += 2) {
+                desc.value = args[i + 1];
+                Object.defineProperty(result, args[i], desc);
+            }
+            break;
+        }
         case JS_OP_TYPEOF: result = typeof a; break;
         case JS_OP_INSTANCEOF: result = a instanceof b; break;
         case JS_OP_IN: result = a in b; break;

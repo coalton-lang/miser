@@ -21,7 +21,8 @@ JavaScript FFI for the Miser Wasm build.
 |integer outside safe range                    |error              |
 |other numbers (floats)                        |Number             |
 |string                                        |String, UTF-8      |
-|other symbols                                 |symbol name (e.g. `:foo` → `"FOO"`)|
+|keyword                                       |lower camel case (`:foo-bar` → `"fooBar"`)|
+|other symbols                                 |symbol name (`'foo-bar` → `"FOO-BAR"`)|
 |JFFI reference                                |referenced JS value|
 
 ```lisp
@@ -32,6 +33,13 @@ JavaScript FFI for the Miser Wasm build.
 (j:eval "-0.0")            ; => -0.0d0
 (j:eval "9007199254740992") ; => 9007199254740992d0
 ```
+
+Whenever a Lisp value crosses into JavaScript, a keyword becomes a camelCase
+string. This applies to property and method names, arguments, object keys and
+values, and callback results. Hyphens separate words; empty words are ignored
+and acronyms are treated like other words (`:allow-proposed-api` → `"allowProposedApi"`).
+Use a string for exact spelling, including `"innerHTML"` or `"FOO-BAR"`.
+This does not change `#j:` paths or arguments passed to Lisp functions.
 
 Unpaired UTF-16 surrogates in JS strings become U+FFFD on conversion to Lisp.
 
@@ -66,6 +74,8 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
 
   ```lisp
   (j:oget event "type")              ; property
+  (j:oget node :text-content)         ; node.textContent
+  (setf (j:oget node :text-content) "Ready")
   (j:oget #j:arr 0)                  ; numeric index
   (j:oget #j:arr 0 "name")           ; chained properties
   (j:oget (j:oget obj "a") "b")      ; same as (j:oget obj "a" "b")
@@ -86,6 +96,8 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   (j:call #j:Math:floor 3.4)              ; => 3, receiver is Math
   (j:call #j:console:log "Hello")         ; console.log("Hello")
   (j:call #j:document:querySelector "#app") ; receiver is document
+  (j:call (j:oget node :get-attribute) :id) ; node.getAttribute("id")
+  (j:call #j:String :foo-bar)              ; => "fooBar"
 
   (let ((arr #j:arr) (method "push") (value 4))
     (j:call (j:oget arr method) value))   ; dynamic method, receiver is arr
@@ -96,6 +108,7 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
 
   ;; Lisp functions fall back to FUNCALL.
   (j:call #'+ 1 2)                        ; => 3
+  (j:call #'identity :foo-bar)             ; => :FOO-BAR
   (j:call #'(lambda (x) (* x 2)) 3)       ; => 6
   (apply #'j:call #j:Math:max '(1 2 3))   ; => 3
   ```
@@ -109,9 +122,10 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   For `(j:call #j:foo:bar 1 2)` or `(j:call #j:foo:bar)`, the compiler can
   send the literal arguments and the entire path in one bridge operation.
   JavaScript resolves `foo` once, then looks up `bar` and calls it with
-  `foo` as `this`. This shortcut requires literal string or safe integer
-  keys and no arguments other than literal numbers in the supported range,
-  strings or booleans. A variable argument still uses the order above.
+  `foo` as `this`. This shortcut requires literal string, keyword or safe
+  integer keys and no arguments other than literal numbers in the supported
+  range, strings, keywords or booleans. Literal keywords are converted at
+  compile time. A variable argument still uses the order above.
 
   For `(j:call (j:oget obj key) x)`, the `key` expression is evaluated after
   `obj` and before `x`. The property lookup itself still happens after `x`.
@@ -120,8 +134,8 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   side effects have already happened. If an argument replaces `foo.bar`,
   the call uses the replacement on the original receiver.
 
-  Use `(j:oget obj "a" "b")` for a single traversal. Nested literal string
-  and integer keys may be combined; dynamic keys retain their evaluation order.
+  Use `(j:oget obj "a" "b")` for a single traversal. Nested literal string,
+  keyword and integer keys may be combined; dynamic keys retain their evaluation order.
 
 + `(j:new CONSTRUCTOR &rest ARGS)` **Function**
 
@@ -130,6 +144,29 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   (j:new #j:Array 1 2 3)     ; new Array(1, 2, 3)
   (j:new #j:Object)          ; new Object()
   ```
+
++ `(j:make-object [KEY VALUE]*)` **Function** / **Compiler Macro**
++ `(j:plist-to-object PLIST)` **Function**
++ `(j:alist-to-object ALIST)` **Function**
+
+  Create a fresh plain JavaScript object in one bridge operation. `make-object`
+  takes alternating keys and values. For an existing list, use `plist-to-object`
+  for alternating keys and values or `alist-to-object` for `(key . value)`
+  conses. Both pack the list directly without modifying it.
+
+  ```lisp
+  (j:make-object)                              ; {}
+  (j:make-object :cols 80 :cursor-blink t)      ; {cols: 80, cursorBlink: true}
+  (j:plist-to-object '(:cols 80 :rows 24))
+  (j:alist-to-object '((:cols . 80) (:rows . 24)))
+  (j:make-object "theme" (j:make-object "background" "black"))
+  ```
+
+  Keys and values follow the [usual conversions](#values): for example,
+  `:cols` becomes `"cols"`. Lists are not converted recursively.
+  Each key defines an own, writable, enumerable, configurable data property,
+  even `"__proto__"`. The last value for a repeated key wins. An unmatched
+  key signals `j:js-error`. Use `j:new` instead to invoke a constructor.
 
 + `(j:typeof OBJECT)` **Function**
 

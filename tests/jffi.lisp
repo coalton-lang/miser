@@ -64,7 +64,28 @@
             (error () t)))
   (assert (equal events '(:b :a))))
 (assert (handler-case (j:call #j:Math:abs 9007199254740992) (error () t)))
-(assert (equal "HELLO" (j:call #j:String :hello)))
+;; Keywords are camel-cased only when crossing into JS, including CALL's
+;; literal, dynamic and APPLY paths. Strings and ordinary symbols are unchanged.
+(assert (equal "hello" (j:call #j:String :hello)))
+(assert (equal "allowProposedApi" (j:call #j:String :allow-proposed-api)))
+(assert (equal "FOO-BAR" (j:call #j:String 'foo-bar)))
+(assert (equal "foo-BAR" (j:call #j:String "foo-BAR")))
+(assert (eq :foo-bar (j:call #'identity :foo-bar)))
+(let ((fn #j:String) (arg :foo-bar))
+  (assert (equal "fooBar" (j:call fn :foo-bar)))
+  (assert (equal "fooBar" (j:call fn arg)))
+  (assert (equal "fooBar" (apply #'j:call fn '(:foo-bar))))
+  (assert (equal "fooBar" (j:call fn :-foo--bar-))))
+
+;; Method names and arguments use the same conversion while preserving THIS.
+(let ((o (j:eval "({innerNode:{textContent:'abc', readKey(k){return this[k]}}})"))
+      (method :read-key) (key :text-content))
+  (assert (equal "abc" (j:oget (j:oget o :inner-node) :text-content)))
+  (assert (equal "abc" (j:call (j:oget o :inner-node :read-key) :text-content)))
+  (setf (j:oget o :inner-node key) :new-value)
+  (assert (equal "newValue" (j:call (j:oget o :inner-node method) key)))
+  (assert (equal "newValue" (apply #'j:oget o '(:inner-node :text-content))))
+  (assert (j:in :inner-node o)))
 
 ;; A method getter can change X, but the argument has already been read.
 (let ((x 1) (obj (j:eval "({get f(){this.cb(); return x=>x}})")))
@@ -123,8 +144,53 @@
 
 (assert (j:instanceof (j:new #j:Date 2026 0 1) #j:Date))
 
+;; All three object constructors create fresh ordinary objects, even when empty.
+(let ((a (j:make-object)) (b (j:plist-to-object nil)) (c (j:alist-to-object nil)))
+  (assert (not (j:js-eq a b)))
+  (assert (not (j:js-eq b c)))
+  (dolist (o (list a b c))
+    (assert (equal "{}" (j:call #j:JSON:stringify o)))
+    (assert (j:js-eq #j:Object:prototype (j:call #j:Object:getPrototypeOf o)))))
+
+;; Cross the eight-slot stack threshold and preserve the same conversions
+;; and duplicate-key order for direct calls, APPLY and both list layouts.
+(let* ((inner (j:make-object "x" 1))
+       (plist (list "x" 0 :display-name "λ" 2 nil "ref" inner "x" 42 "null" j:+null+))
+       (alist (loop :for (key value) :on plist :by #'cddr :collect (cons key value))))
+  (dolist (o (list (j:make-object "x" 0 :display-name "λ" 2 nil "ref" inner "x" 42 "null" j:+null+)
+                   (apply #'j:make-object plist)
+                   (j:plist-to-object plist)
+                   (j:alist-to-object alist)))
+    (assert (= (j:oget o "x") 42))
+    (assert (equal (j:oget o "displayName") "λ"))
+    (assert (null (j:oget o 2)))
+    (assert (j:js-eq (j:oget o "ref") inner))
+    (assert (eq (j:oget o "null") j:+null+))
+    (j:release o)))
+
+;; Defining a computed property must not invoke the inherited __proto__ setter.
+(let* ((value (j:make-object))
+       (o (j:make-object "__proto__" value))
+       (d (j:call #j:Object:getOwnPropertyDescriptor o "__proto__")))
+  (assert (j:js-eq #j:Object:prototype (j:call #j:Object:getPrototypeOf o)))
+  (assert (j:js-eq value (j:oget d "value")))
+  (assert (and (j:oget d "writable") (j:oget d "enumerable") (j:oget d "configurable"))))
+
+(let ((events nil))
+  (assert (handler-case
+              (progn
+                (j:make-object (progn (push :key events) "a")
+                               (progn (push :value events) (list 1))
+                               "b" (progn (push :last events) 2))
+                nil)
+            (error () t)))
+  (assert (equal events '(:last :value :key))))
+(assert (handler-case (progn (j:make-object "a") nil) (j:js-error () t)))
+(assert (handler-case (progn (j:plist-to-object '("a" 1 "b")) nil) (j:js-error () t)))
+(assert (handler-case (progn (j:alist-to-object '(nil)) nil) (type-error () t)))
+
 ;; Ordinary results and callback arguments use the same string conversion.
-(assert (equal "TICK" (j:call (j:lambda () :tick))))
+(assert (equal "tickTock" (j:call (j:lambda () :tick-tock))))
 (assert (equal "" (j:eval "''")))
 (let ((text (j:eval "String.fromCharCode(0xd800,0,65)")))
   (assert (equal '(65533 0 65) (map 'list #'char-code text)))

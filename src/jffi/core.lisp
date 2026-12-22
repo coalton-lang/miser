@@ -12,6 +12,9 @@
    #:oget
    #:call
    #:new
+   #:make-object
+   #:alist-to-object
+   #:plist-to-object
    #:typeof
    #:instanceof
    #:in
@@ -30,7 +33,7 @@
 (defpackage #:jffi/core
   (:use #:cl #:jffi)
   (:shadowing-import-from #:jffi #:eval #:lambda)
-  (:import-from #:miser-internal/kernel/primitives #:%primitive))
+  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%allocate-vector))
 
 (in-package #:jffi/core)
 
@@ -61,6 +64,7 @@
 (defconstant +js-callback-error+ 14)    ; (message[string])
 (defconstant +js-eq+             15)    ; (a[js-ref] b[js-ref])
 (defconstant +js-method-call+    16)    ; (object[js-ref] path-length[integer] &rest keys-and-args[%encode])
+(defconstant +js-make-object+    17)    ; (&rest key-value-pairs[%encode])
 
 (define-condition js-error (error)
   ((message :initarg :message :reader %message))
@@ -101,6 +105,22 @@
            (%reference value))))
       value))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %camel-case (keyword)
+    "Join the nonempty hyphen-separated words of KEYWORD in lower camel case."
+    (let* ((name (symbol-name keyword))
+           (result (make-string (- (length name) (count #\- name))))
+           (i 0)
+           (upper nil))
+      (loop :for c :across name
+            :do (if (char= c #\-)
+                    (setf upper (plusp i))
+                    (progn
+                      (setf (char result i) (if upper (char-upcase c) (char-downcase c))
+                            upper nil)
+                      (incf i))))
+      result)))
+
 ;; %encode lisp value -> js value
 (defun %encode (value)
   (typecase value
@@ -110,19 +130,23 @@
     ((or boolean float simple-string
          (integer -9007199254740991 9007199254740991))
      value)
+    (keyword (%camel-case value))
     ((or string symbol) (coerce (string value) 'simple-string))
     (otherwise
      (error "Cannot pass ~S to JavaScript." value))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %literal-key-p (form)
-    (typep form '(or simple-string (integer -9007199254740991 9007199254740991))))
+    (typep form '(or simple-string keyword (integer -9007199254740991 9007199254740991))))
 
   (defun %wire-literal-p (form)
-    (or (%literal-key-p form) (typep form '(or boolean float)))))
+    (or (%literal-key-p form) (typep form '(or boolean float))))
+
+  (defun %encode-literal (form)
+    (if (keywordp form) (%camel-case form) form)))
 
 (define-compiler-macro %encode (&whole form value)
-  (if (%wire-literal-p value) value form))
+  (if (%wire-literal-p value) (%encode-literal value) form))
 
 (defun %js (operation &rest arguments)
   (%decode (%jffi-call operation (apply #'vector (mapcar #'%encode arguments)))))
@@ -134,7 +158,7 @@
     (loop :for arg :in arguments
           :for var := (unless (%wire-literal-p arg) (gensym "ARG"))
           :when var :collect (list var arg) :into bindings
-          :collect (if var `(%encode ,var) arg) :into encoded
+          :collect (if var `(%encode ,var) (%encode-literal arg)) :into encoded
           :finally (return `(let* ((,op ,operation) ,@bindings)
                               (%decode (%jffi-call ,op (vector ,@encoded))))))))
 
@@ -156,10 +180,11 @@ Parameters:
 + OBJECT: the JS object
 + PROPERTIES:
   + string: like (oget *document* \"title\")
+  + keyword: like (oget node :text-content) for textContent
   + integer: like (oget js-arr 0)
 
   the properties getter can be chained; when all property names are literal
-  simple strings or safe integers, the following is equivalent to the nested
+  simple strings, keywords or safe integers, the following is equivalent to the nested
   form above:
 
       (oget obj prop1 prop2)
@@ -230,12 +255,13 @@ Avoid getters with side effects: the method getter runs after the arguments.
               `(%js +js-method-call+ ,(first path) ,(length (rest path)) ,@(rest path) ,@args))
             (let ((receiver (if (cdr keys) `(oget ,object ,@(butlast keys)) object)))
               `(%js +js-method-call+ ,receiver 1 ,(car (last keys)) ,@args))))
-      ;; Emit each argument form once, not once per branch.
+      ;; Bind nonliteral forms once. Keep keywords visible to %JS for folding,
+      ;; but pass the original Lisp values to FUNCALL.
       (let ((fn (gensym "FUNCTION")))
         (loop :for arg :in args
-              :for var := (gensym "ARG")
-              :collect (list var arg) :into bindings
-              :collect var :into vars
+              :for var := (unless (%wire-literal-p arg) (gensym "ARG"))
+              :when var :collect (list var arg) :into bindings
+              :collect (or var arg) :into vars
               :finally (return `(let ((,fn ,function) ,@bindings)
                                   (if (reference-p ,fn)
                                       (%js +js-call+ ,fn +undefined+ ,@vars)
@@ -254,6 +280,36 @@ Parameters:
 
 (define-compiler-macro new (constructor &rest args)
   `(%js +js-new+ ,constructor ,@args))
+
+;; Pack runtime lists directly into the wire vector, without a temporary
+;; list of encoded values or an APPLY with one argument per key and value.
+(defun %object-slots (items stride)
+  (let ((n (or (list-length items) (error "Circular JavaScript property list."))))
+    (%allocate-vector ':simple-vector (* stride n))))
+
+(defun plist-to-object (plist)
+  "Make a plain JS object from alternating keys and values in PLIST."
+  (let ((slots (%object-slots plist 1)))
+    (loop :for item :in plist :for i :from 0
+          :do (setf (svref slots i) (%encode item)))
+    (%decode (%jffi-call +js-make-object+ slots))))
+
+(defun alist-to-object (alist)
+  "Make a plain JS object from (key . value) pairs in ALIST."
+  (let ((slots (%object-slots alist 2)))
+    (loop :for pair :in alist :for i :from 0 :by 2
+          :do (check-type pair cons)
+              (setf (svref slots i) (%encode (car pair))
+                    (svref slots (1+ i)) (%encode (cdr pair))))
+    (%decode (%jffi-call +js-make-object+ slots))))
+
+(defun make-object (&rest properties)
+  "Make a plain JS object from alternating keys and values.
+Each key defines an own data property. Later values replace earlier ones."
+  (plist-to-object properties))
+
+(define-compiler-macro make-object (&rest properties)
+  `(%js +js-make-object+ ,@properties))
 
 (defun typeof (object)
   "Return JS typeof for references.
@@ -281,7 +337,7 @@ Parameters:
 (defun in (key object)
   "Test if KEY is in OBJECT.
 Return `t' for true, `nil' otherwise. "
-  (declare (type reference key object))
+  (declare (type reference object))
   (the boolean (%js +js-in+ key object)))
 
 (defun js-eq (a b)
