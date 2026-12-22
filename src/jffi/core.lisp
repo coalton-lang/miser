@@ -366,14 +366,15 @@ Return `t' for true, `nil' otherwise. "
   ;; Never unwind a Lisp error through a JS frame. JS throws it at the
   ;; callback boundary, where an enclosing J:CALL can catch it normally.
   (handler-case
-      (let ((function (or (gethash id *callbacks*)
-                          (error "Released Lisp callback."))))
-        ;; Decode before dispatch so even a released callback's arguments
-        ;; get their normal reference finalizers.
+      (let ((function (gethash id *callbacks*)))
+        ;; The fast path already created handles for object arguments.
+        ;; Register their finalizers even when the callback was released.
         (when (<= count 3)
           (setf a (%decode a)
                 b (%decode b)
                 c (%decode c)))
+        (unless function
+          (error "Released Lisp callback."))
         (case count
           (0 (%encode (funcall function)))
           (1 (%encode (funcall function a)))

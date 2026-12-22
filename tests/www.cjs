@@ -84,6 +84,24 @@ async function test(browser) {
         const suspended = count instanceof Promise && queued instanceof Promise;
         return [suspended, await count, await queued, countUp(5)];
     }), [true, 2000000, 10, 5]);
+    // JS can still hold a released callback. Its fast-path arguments already
+    // have bridge handles when Lisp detects the release; GC must drop them.
+    await run(`
+        (let ((cb (j:lambda (&rest args) (length args))))
+          (setf #j:releasedCallback cb)
+          (j:release cb))
+        (setf #j:collectLisp (j:lambda () (miser-ext:gc :full t)))`, []);
+    assert.deepEqual(await page.evaluate(() => {
+        const args = [{}, {}, {}, {}];
+        const errors = [];
+        for (let n = 1; n <= args.length; n++) {
+            try { releasedCallback(...args.slice(0, n)); }
+            catch (e) { errors.push(e.message); }
+        }
+        collectLisp();
+        const retained = [...Module.miserJffi.refs.values()].filter(v => args.includes(v));
+        return [errors, retained.length];
+    }), [Array(4).fill('Released Lisp callback.'), 0]);
     // Keep three arguments alive across suspend/rewind, including a nested
     // callback and a string result borrowed from the Lisp heap.
     await run(`
