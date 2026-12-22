@@ -2,7 +2,8 @@
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/conditions/frames #:%function-name)
   (:import-from #:miser-internal/streams/base #:output-designator)
-  (:import-from #:miser-internal/kernel/environment #:%name-symbol)
+  (:import-from #:miser-internal/kernel/environment
+                #:%name-symbol #:%special-operator-lambda-list)
   (:import-from #:miser-internal/kernel/symbols
                 #:encapsulate #:encapsulation #:unencapsulate)
   (:import-from #:miser-internal/kernel/defstruct
@@ -345,13 +346,20 @@ that has been allocated and the time spent collecting garbage."
 ;;;; Functions
 
 (defun function-lambda-list (function)
-  "Return the lambda list of FUNCTION, a function or the name of a function or a
-macro, and true; or NIL and NIL if it is not known. The lambda list of a macro
-is the one that its DEFMACRO gave, and that of a generic function is the one
-that GENERIC-FUNCTION-LAMBDA-LIST returns. Other functions find theirs in their
+  "Return the lambda list of FUNCTION and true, or NIL and NIL if it is not
+known. FUNCTION may be a function or the name of a function, a macro, or a
+standard special operator.
+
+For a special operator the lambda list describes its syntax, as in
+(BINDINGS &BODY BODY) for LET. The lambda list of a macro is the one that its
+DEFMACRO gave, and that of a generic function is the one that
+GENERIC-FUNCTION-LAMBDA-LIST returns. Other functions find theirs in their
 debug info, which a function compiled with a DEBUG quality of 0, or stripped
 without debug info, does not have; a parameter there whose symbol the running
 world lacks is an uninterned symbol of the same name."
+  (let ((lambda-list (and (symbolp function) (%special-operator-lambda-list function))))
+    (when lambda-list
+      (return-from function-lambda-list (values (copy-list lambda-list) t))))
   (let ((function (named-function function)))
     (cond ((null function) (values nil nil))
           #-miser-no-clos

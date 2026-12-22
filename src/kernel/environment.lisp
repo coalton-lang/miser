@@ -141,16 +141,39 @@ is currently unbound, publishing atomically only if still unbound."
         ((%property name 'constant) (values (%object-ref name ':symbol ':value) t))
         (t (values nil nil))))
 
+(defun %special-operator-lambda-list (symbol)
+  "Return the nonempty lambda list describing the syntax of the standard
+special operator SYMBOL, or NIL for any other symbol."
+  (case symbol
+    ((block) '(name &rest forms))
+    ((catch) '(tag &body body))
+    ((eval-when) '(situations &rest forms))
+    ((flet labels macrolet) '(definitions &body body))
+    ((function) '(name))
+    ((go) '(tag))
+    ((if) '(test then &optional else))
+    ((let let* symbol-macrolet) '(bindings &body body))
+    ((load-time-value) '(form &optional read-only-p))
+    ((locally) '(&body body))
+    ((multiple-value-call) '(function-form &rest forms))
+    ((multiple-value-prog1) '(first-form &rest forms))
+    ((progn) '(&rest forms))
+    ((progv) '(symbols values &body body))
+    ((quote) '(object))
+    ((return-from) '(name &optional result))
+    ((setq) '(&rest variable-value-pairs))
+    ((tagbody) '(&rest tags-and-forms))
+    ((the) '(value-type form))
+    ((throw) '(tag result))
+    ((unwind-protect) '(protected-form &body cleanup-forms))))
+
 (defun special-operator-p (symbol)
   "True if SYMBOL names a special operator: one of the standard's, or
 NAMED-LAMBDA."
   (unless (symbolp symbol)
     (error 'type-error :datum symbol :expected-type 'symbol))
-  (and (member symbol '(block catch eval-when flet function go if labels let let*
-                        load-time-value locally macrolet multiple-value-call
-                        multiple-value-prog1 progn progv quote return-from setq
-                        symbol-macrolet tagbody the throw unwind-protect named-lambda))
-       t))
+  (or (eq symbol 'named-lambda)
+      (and (%special-operator-lambda-list symbol) t)))
 
 (defun %name-symbol (name)
   "Return the symbol of the function name NAME, a symbol or (setf symbol), and
