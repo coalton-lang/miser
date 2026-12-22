@@ -394,11 +394,16 @@ Only the browser build defines `MISER_WEB` for asynchronous I/O and yielding.
 
 ### Smoke tests
 
-Run the browser test with Playwright and Chromium installed. For Node.js,
-build the optional JFFI VM and load the test directly:
+After `make wasm-web`, run the same browser tests in Chrome or Safari.
+The Chrome runner uses Playwright's Chrome for Testing by default; set
+`CHROME` to select a different Chrome executable. The Safari runner opens
+a tab on macOS and does not require Remote Automation. Keep that tab in
+front for the timer tests. For Node.js, build the optional JFFI VM and load
+the test directly:
 
 ```sh
-node tests/www.cjs  # after make wasm-web
+node tests/www.cjs chrome    # default; requires Playwright and its browser
+node tests/www.cjs safari    # macOS, system Safari
 make wasm-jffi
 node build/miser-jffi.js --control-stack-size 16 build/miser.mir \
   -l tools/wasm-host.lisp -e '(require "jffi")' -l tests/jffi.lisp
@@ -468,9 +473,14 @@ worker script is elsewhere. The default world is `/miser/miser.mir`.
   are not part of the browser build.
 - `OPFS:` names user files in the origin-private file system. For example,
   `OPFS:DATA;NOTE.TXT` maps to `/opfs/data/note.txt` at runtime and
-  `miser/home/data/note.txt` in OPFS. Names are indexed at startup, file
-  contents are read on demand, and closing an output stream writes back
-  before returning. Separate tabs do not share a live view of open files.
+  `miser/home/data/note.txt` in OPFS. Names are indexed at startup.
+  `probe-file`, `directory` and `file-write-date` can fetch metadata without
+  reading the file contents. Opening a file loads its contents on demand;
+  truncation skips that read. Closing a changed output file publishes its
+  full contents before returning, including newly created or truncated empty
+  files. An unchanged writable open and close does not rewrite the file.
+  For repeated appends, keep a stream open to avoid a rewrite per chunk.
+  Separate tabs do not share a live view of open files.
 
 ```lisp
 (ensure-directories-exist "OPFS:DATA;NOTE.TXT")

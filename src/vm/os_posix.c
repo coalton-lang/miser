@@ -569,7 +569,7 @@ long os_open(const char *path, unsigned flags)
     int fd;
 
 #ifdef MISER_WEB
-    if (MISER_WEB_FILE("read", path, NULL, 0)) {
+    if (MISER_WEB_FILE(flags & MISER_OPEN_TRUNCATE ? "truncate" : "read", path, NULL, 0)) {
         return -EIO;
     }
 #endif
@@ -734,7 +734,7 @@ long os_stat(const char *path, struct os_stat *st)
     struct stat s;
 
 #ifdef MISER_WEB
-    if (MISER_WEB_FILE("read", path, NULL, 0)) {
+    if (MISER_WEB_FILE("stat", path, NULL, 0)) {
         return -EIO;
     }
 #endif

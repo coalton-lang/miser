@@ -3,10 +3,9 @@
 const miserFiles = (() => {
     let cache, home, base;
     const pendingAssets = new Set(); // manifest entries indexed before first read
-    const pending = new WeakMap(); // MEMFS node -> as yet unread OPFS file
+    const files = new WeakMap(); // OPFS state belongs to the inode, not a path or fd
 
-    async function write(directory, name, bytes) {
-        const handle = await directory.getFileHandle(name, {create: true});
+    async function write(handle, bytes) {
         const writer = await handle.createWritable();
         try {
             await writer.write(bytes);
@@ -40,7 +39,13 @@ const miserFiles = (() => {
         const bytes = await response.arrayBuffer();
         if (!await valid(bytes, hash)) throw new Error(`${url}: wrong asset version`);
         // Quota exhaustion must not prevent use of a downloaded runtime.
-        if (cache) await write(cache, hash, bytes).catch(e => console.warn('Miser cache write:', e));
+        if (cache) {
+            try {
+                await write(await cache.getFileHandle(hash, {create: true}), bytes);
+            } catch (error) {
+                console.warn('Miser cache write:', error);
+            }
+        }
         return bytes;
     }
 
@@ -51,14 +56,67 @@ const miserFiles = (() => {
         const target = nested ? path : '/miser';
         FS.chmod(target, nested ? 0o644 : 0o755);
         try {
-            FS.writeFile(path, new Uint8Array(bytes), {mode: 0o444});
+            FS.writeFile(path, new Uint8Array(bytes), {mode: 0o444, canOwn: true});
             pendingAssets.delete(name);
         } finally {
             FS.chmod(target, nested ? 0o444 : 0o555);
         }
     }
 
-    // Index names for DIRECTORY, but don't read file contents until STAT/OPEN.
+    // Track mutations on this mount, not in MEMFS's shared tables. Timestamps
+    // can coincide, and a writable descriptor may just be a permissions probe.
+    function mountHome() {
+        const root = FS.mount(MEMFS, {}, '/opfs');
+        const dirs = {...root.node_ops,
+            mknod(parent, name, mode, dev) {
+                const node = MEMFS.node_ops.mknod(parent, name, mode, dev);
+                if (FS.isDir(mode)) node.node_ops = dirs;
+                if (FS.isFile(mode)) {
+                    node.node_ops = attrs;
+                    node.stream_ops = streams;
+                    files.set(node, {dirty: true}); // persist empty creations too
+                }
+                return node;
+            },
+            rename(node, dir, name) {
+                const replaced = dir.contents[name];
+                MEMFS.node_ops.rename(node, dir, name);
+                // POSIX renames the mirror first. Keep the old inode until
+                // publication so a failed replacement can restore open fds too.
+                if (FS.isFile(node.mode)) files.get(node).replaced = replaced;
+            }
+        };
+        const attrs = {...MEMFS.ops_table.file.node,
+            getattr(node) {
+                const attr = MEMFS.node_ops.getattr(node);
+                const state = files.get(node);
+                if (state.pending && state.size !== undefined) {
+                    attr.size = state.size;
+                    attr.blocks = Math.ceil(attr.size / attr.blksize);
+                    attr.mtime = new Date(state.modified);
+                }
+                return attr;
+            },
+            setattr(node, attr) {
+                MEMFS.node_ops.setattr(node, attr);
+                if (attr.size !== undefined) {
+                    const state = files.get(node);
+                    state.pending = false;
+                    state.dirty = true;
+                }
+            }
+        };
+        const streams = {...MEMFS.ops_table.file.stream,
+            write(stream, ...args) {
+                const n = MEMFS.stream_ops.write(stream, ...args);
+                if (n) files.get(stream.node).dirty = true;
+                return n;
+            }
+        };
+        root.node_ops = dirs;
+    }
+
+    // Index names without fetching metadata or file contents.
     async function index(directory, parent) {
         for await (const [name, handle] of directory.entries()) {
             const path = parent + '/' + name;
@@ -66,7 +124,7 @@ const miserFiles = (() => {
                 FS.mkdir(path);
                 await index(handle, path);
             } else {
-                pending.set(FS.create(path), handle);
+                files.set(FS.create(path), {handle, pending: true});
             }
         }
     }
@@ -102,19 +160,22 @@ const miserFiles = (() => {
             }
         }
         FS.mkdir('/opfs');
-        FS.mount(MEMFS, {}, '/opfs');
+        mountHome();
         if (home) await index(home, '/opfs');
         else FS.chmod('/opfs', 0o555); // never silently accept non-persistent writes
         await materialize('miser.mir');
     }
 
-    async function restore(path, node) {
-        const handle = pending.get(node);
-        if (handle) {
-            const file = await handle.getFile();
-            FS.writeFile(path, new Uint8Array(await file.arrayBuffer()));
+    async function restore(path, state, metadataOnly) {
+        const file = await state.handle.getFile();
+        if (metadataOnly) {
+            state.size = file.size;
+            state.modified = file.lastModified;
+        } else {
+            FS.writeFile(path, new Uint8Array(await file.arrayBuffer()), {canOwn: true});
             FS.utime(path, file.lastModified, file.lastModified);
-            pending.delete(node);
+            state.pending = false;
+            state.dirty = false;
         }
     }
 
@@ -126,17 +187,71 @@ const miserFiles = (() => {
         return [dir, name];
     }
 
-    async function save(path) {
+    async function publish(node, handle) {
+        const state = files.get(node);
+        // Safari can write the entire backing buffer of a typed-array view.
+        // Copy only if MEMFS has spare capacity. Unread files are already
+        // Blobs and need not be materialized for a directory copy.
+        let bytes = state.pending ? await state.handle.getFile() : MEMFS.getFileDataAsTypedArray(node);
+        if (bytes.buffer && bytes.byteLength !== bytes.buffer.byteLength) bytes = bytes.slice();
+        await write(handle, bytes);
+        state.handle = handle;
+        state.dirty = false;
+    }
+
+    async function save(path, node, state) {
+        if (state.handle) {
+            try {
+                await publish(node, state.handle);
+                return;
+            } catch (error) {
+                if (error.name !== 'NotFoundError') throw error;
+            }
+        }
         const [dir, name] = await parent(path);
-        const node = FS.lookupPath(path).node;
+        await publish(node, await dir.getFileHandle(name, {create: true}));
+    }
+
+    async function copy(node, dir, name) {
         if (FS.isDir(node.mode)) {
-            await dir.getDirectoryHandle(name, {create: true});
-            for (const child of FS.readdir(path)) {
-                if (child !== '.' && child !== '..') await save(path + '/' + child);
+            const target = await dir.getDirectoryHandle(name, {create: true});
+            for (const child of Object.keys(node.contents)) {
+                await copy(node.contents[child], target, child);
             }
         } else {
-            await restore(path, node);
-            await write(dir, name, FS.readFile(path));
+            await publish(node, await dir.getFileHandle(name, {create: true}));
+        }
+    }
+
+    async function rename(from, to) {
+        const node = FS.lookupPath(to).node;
+        const state = files.get(node);
+        const replaced = state?.replaced;
+        try {
+            const [dir, name] = await parent(to);
+            // Never dismantle a directory piecemeal before all its children
+            // have copied. A single clean file can move without copying.
+            if (state && !state.dirty && state.handle?.move) {
+                try {
+                    await state.handle.move(dir, name);
+                    return true;
+                } catch (error) {
+                    if (!['NotSupportedError', 'InvalidModificationError'].includes(error.name)) throw error;
+                }
+            }
+            await copy(node, dir, name);
+            return false;
+        } catch (error) {
+            if (state) {
+                FS.rename(to, from);
+                if (replaced) {
+                    replaced.parent.contents[replaced.name] = replaced;
+                    FS.hashAddNode(replaced);
+                }
+            }
+            throw error;
+        } finally {
+            if (state) state.replaced = undefined;
         }
     }
 
@@ -144,35 +259,38 @@ const miserFiles = (() => {
     function operation(op, path, other, fd) {
         if (op === 'close') {
             const stream = FS.getStream(fd);
-            if (!stream?.isWrite) return;
+            if (!home || !stream?.isWrite) return;
+            const state = files.get(stream.node);
+            if (!state?.dirty) return;
             path = FS.getPath(stream.node);
             // A removed or replaced file can still have an open descriptor.
-            if (path.startsWith('/opfs/') && FS.analyzePath(path).object !== stream.node) return;
-        } else {
-            path = PATH_FS.resolve(path);
+            if (FS.analyzePath(path).object !== stream.node) return;
+            return () => save(path, stream.node, state);
         }
-        if (op === 'read' && path.startsWith('/miser/')) {
+        path = PATH_FS.resolve(path);
+        const accessing = op === 'read' || op === 'stat' || op === 'truncate';
+        if (accessing && path.startsWith('/miser/')) {
             const name = path.slice('/miser/'.length);
             if (Object.hasOwn(miserAssets, name) && (pendingAssets.has(name) || !FS.analyzePath(path).exists))
                 return () => materialize(name);
         }
         if (!home || !path.startsWith('/opfs/')) return;
-        if (op === 'read') {
-            const node = FS.analyzePath(path).object;
-            if (pending.has(node)) return () => restore(path, node);
-            return;
+        if (accessing) {
+            const state = files.get(FS.analyzePath(path).object);
+            if (!state?.pending || op === 'truncate' || (op === 'stat' && state.size !== undefined)) return;
+            return () => restore(path, state, op === 'stat');
         }
-        if (op === 'close' || op === 'mkdir') return () => save(path);
         return async () => {
             // MEMFS refuses cross-mount renames. Publish the destination
             // before removing the source, including Lisp's .new replacement.
             if (op === 'rename') {
                 const target = PATH_FS.resolve(other);
                 if (target === path) return;
-                await save(target);
+                if (await rename(path, target)) return;
             }
             const [dir, name] = await parent(path);
-            await dir.removeEntry(name, {recursive: true});
+            if (op === 'mkdir') await dir.getDirectoryHandle(name, {create: true});
+            else await dir.removeEntry(name, {recursive: true});
         };
     }
 
