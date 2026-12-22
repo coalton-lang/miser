@@ -128,6 +128,25 @@ Like SBCL and Clozure CL, it defaults to `t` in either clause order.
 The first of these tests to end the loop still returns immediately, skipping
 `finally`. On normal termination a `return` in `finally` overrides the default.
 
+**Pathname versions.** [CLHS `equal`](https://www.lispworks.com/documentation/HyperSpec/Body/f_equal.htm)
+requires corresponding pathname components to be equivalent. Like SBCL and
+Clozure CL, Miser treats all versions of a physical pathname as equivalent:
+neither POSIX nor Windows namestrings encode a version. `equal`, `equalp`,
+and hashing therefore ignore the version of a physical pathname, even
+`:wild` or a number. Logical pathname versions remain significant.
+
+This does not change `pathname-version` or [the merging rules](https://www.lispworks.com/documentation/HyperSpec/Body/f_merge_.htm).
+For example, `(merge-pathnames "cap/" "/root/")` has version `:newest`
+but is `equal` to `#P"/root/cap/"`, whose version is `nil`. Only `nil`
+can inherit a version in a later merge.
+
+[CLHS `*print-readably*`](https://www.lispworks.com/documentation/HyperSpec/Body/v_pr_rda.htm)
+requires a similar object on reading, and [CLHS 3.2.4.2.2](https://www.lispworks.com/documentation/HyperSpec/Body/03_bdbb.htm)
+defines pathname similarity component by component. A literal reading
+would require preserving the version too. Like SBCL and Clozure CL, Miser
+treats the physical version as insignificant here and prints `#P"/root/cap/"`
+for both pathnames, even when `*print-readably*` is true.
+
 **Structure redefinition.** An incompatible `defstruct` redefinition signals
 a continuable error. The `continue` restart installs a new layout, so existing
 instances no longer have that type. If the slot count is unchanged, Miser
@@ -222,9 +241,9 @@ remains an open policy question (`make-sequence.error.15`, `map.error.10`,
   `simple-error` instead of a `type-error` (`read-byte.error.5`,
   `write-byte.error.4`, `clear-input.error.5`, `clear-output.error.3`,
   `finish-output.error.3`, `force-output.error.3`).
-- With a peek type of `t`, `peek-char` skips a fixed set of whitespace
-  characters instead of consulting the current readtable (`peek-char.20`,
-  `peek-char.21`).
+- In the run above, `peek-char` with a peek type of `t` skipped a fixed set
+  of whitespace characters (`peek-char.20`, `peek-char.21`). It now uses
+  the current readtable.
 - On an empty broadcast stream, `fresh-line` returns `t` instead of `nil`
   (`make-broadcast-stream.4`).
 - When the first component of a concatenated stream is exhausted, `listen`
@@ -233,9 +252,10 @@ remains an open policy question (`make-sequence.error.15`, `map.error.10`,
 
 ### Pathnames
 
-Two pathnames in the suite print as `#P""` even with readable printing
-enabled. Neither is `equal` to the pathname obtained by reading it back
-(`pathnames-print-and-read-properly`).
+In the run above, physical pathnames with only a `:wild` or `:newest`
+version printed as `#P""` and were not `equal` to the pathname read back
+(`pathnames-print-and-read-properly`). Miser now ignores physical versions
+in `equal`, as described under [Implementation choices](#implementation-choices).
 
 ### Results the standard permits
 

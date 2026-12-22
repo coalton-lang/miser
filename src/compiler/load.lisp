@@ -26,6 +26,8 @@
    #:decode-cold-string
    #:named-function
    #:function-debug-info
+   #:map-source-forms
+   #:perform-operation
    #:record-source-file)
   (:documentation
    "Reading tape files and debug info records, and LOAD, PROVIDE, and REQUIRE.
@@ -1119,8 +1121,9 @@ DEFINITION-SOURCE."
 
 #-miser-xc-host
 (defun definition-source (object &optional kind)
-  "Return the recorded source file string and file position of OBJECT, or NIL
-and NIL if they are not known.
+  "Return the recorded source name and position of OBJECT, or NIL and NIL
+if they are not known. Positions count bytes in files and characters in
+COMPILE-AND-LOAD-STRING, starting at zero.
 
 When KIND is NIL, OBJECT may be a function (including a generic function), a
 method, a class, a package, or a function name (a symbol or (SETF symbol),
@@ -1131,9 +1134,10 @@ the kind of definition to look up: :FUNCTION, :MACRO, :GENERIC-FUNCTION,
 :PACKAGE. Miser's own files are named from the top of its source tree, as in
 src/compiler/load.lisp.
 
-DEFINITION-SOURCE always returns the path as recorded (after any write-time
-*SOURCE-TRACKING-TRANSLATIONS*). Pass the returned file to
-RESOLVE-SOURCE-PATHNAME to apply *SOURCE-LOOKUP-TRANSLATIONS*."
+DEFINITION-SOURCE returns paths as recorded (after any write-time
+*SOURCE-TRACKING-TRANSLATIONS*). Pass a path to RESOLVE-SOURCE-PATHNAME to
+apply *SOURCE-LOOKUP-TRANSLATIONS*. An explicit SOURCE-NAME given to
+COMPILE-AND-LOAD-STRING is returned verbatim and need not be a path."
   (when (and kind (not (member kind *definition-source-kinds*)))
     (error 'type-error
            :datum kind
@@ -1163,12 +1167,18 @@ RESOLVE-SOURCE-PATHNAME to apply *SOURCE-LOOKUP-TRANSLATIONS*."
 
 #-miser-xc-host
 (defun compiler-source-location ()
-  "Return the source file string and byte file position of the form currently
-being compiled or loaded, or (VALUES NIL NIL) if none is active.
+  "Return the source name and starting position of the form being read,
+compiled, or loaded, or (VALUES NIL NIL) if none is active. Positions count
+bytes in files and characters in COMPILE-AND-LOAD-STRING, starting at zero.
 
-The returned file path reflects any active *SOURCE-TRACKING-TRANSLATIONS*; pass
-it to RESOLVE-SOURCE-PATHNAME to apply *SOURCE-LOOKUP-TRANSLATIONS*."
-  (values prim:*source-file* prim:*source-position*))
+For a deferred undefined-function warning, report the first reference
+recorded in the compilation unit, or the nearest enclosing source form
+if the reference has no position of its own.
+
+File paths reflect *SOURCE-TRACKING-TRANSLATIONS*. An explicit SOURCE-NAME
+given to COMPILE-AND-LOAD-STRING is returned verbatim."
+  (values prim:*source-file*
+          (or prim:*source-position* (and reader:*source-stream* reader:*form-position*))))
 
 #-miser-xc-host
 (defun %function-documentation (function)
@@ -1179,10 +1189,31 @@ it to RESOLVE-SOURCE-PATHNAME to apply *SOURCE-LOOKUP-TRANSLATIONS*."
 (setq miser-internal/kernel/symbols:*function-documentation-hook* '%function-documentation
       miser-internal/kernel/symbols:*cold-string-decoder* 'decode-cold-string)
 
+;;;; Reading source
+
+(defun map-source-forms (function stream &optional (track-positions t))
+  "Read the top-level forms of STREAM one at a time, calling FUNCTION on
+each with its source position and those of its subforms available when
+TRACK-POSITIONS and the source tracking policy permit."
+  (loop
+    (let* ((reader:*source-positions*
+             (and track-positions
+                  (miser-internal/kernel/early-macros:source-tracking-enabled-p)
+                  (make-hash-table :test 'eq)))
+           (reader:*form-position* nil)
+           (form (let ((reader:*source-stream* (and reader:*source-positions* stream)))
+                   (read stream nil stream))))
+      (when (eq form stream)
+        (return))
+      (let ((prim:*source-position*
+              (or (and reader:*source-positions* (gethash form reader:*source-positions*))
+                  reader:*form-position*)))
+        (funcall function form)))))
+
 ;;;; LOAD
 
 #-miser-xc-host
-(defun %perform (operation)
+(defun perform-operation (operation)
   "Perform the tape OPERATION, and return the value of a :create operation."
   (case (first operation)
     ((:call) (apply (second operation) (cddr operation)))
@@ -1193,29 +1224,12 @@ it to RESOLVE-SOURCE-PATHNAME to apply *SOURCE-LOOKUP-TRANSLATIONS*."
   "Evaluate the forms read from STREAM in turn, printing their values if PRINT."
   (let ((prim:*source-file* source-file)
         (prim:*source-position* nil)
-        (reader:*source-positions* nil))
-    (loop
-      (cond ((and source-file (miser-internal/kernel/early-macros:source-tracking-enabled-p))
-             (let* ((reader:*source-positions* (make-hash-table :test 'eq))
-                    (reader:*form-position* nil)
-                    (form (let ((reader:*source-stream* stream))
-                            (read stream nil stream))))
-               (when (eq form stream)
-                 (return))
-               (let ((prim:*source-position*
-                       (or (gethash form reader:*source-positions*) reader:*form-position*)))
-                 (let ((value (eval form)))
-                   (when print
-                     (format t "~&~S~%" value))))))
-            (t
-             (let ((form (read stream nil stream)))
-               (when (eq form stream)
-                 (return))
-               (let ((prim:*source-position* nil)
-                     (reader:*source-positions* nil))
-                 (let ((value (eval form)))
-                   (when print
-                     (format t "~&~S~%" value))))))))))
+        (reader:*source-stream* nil))
+    (map-source-forms (lambda (form)
+                        (let ((value (eval form)))
+                          (when print
+                            (format t "~&~S~%" value))))
+                      stream source-file)))
 
 #-miser-xc-host
 (defun %probe-file-not-directory (pathname)
@@ -1300,7 +1314,7 @@ each source form, and after loading a file, how long it took."
                           (when verbose
                             (format t "~&; loading ~A~%" (namestring path)))
                           (cond ((or (tape-file-p path) (%tape-type-p path))
-                                 (read-tape path '%perform))
+                                 (read-tape path 'perform-operation))
                                 (t (with-open-file (stream path :external-format external-format)
                                      (%load-source stream print
                                                    (record-source-file unmerged *load-truename* path)))))

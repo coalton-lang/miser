@@ -396,7 +396,7 @@ A class's number is its position.")
     (count 1 nil "A small unsigned count or index.")
     (count16 2 nil "An unsigned count beyond 255.")
     (imm8 1 t "A signed 8-bit immediate.")
-    (jump16 2 t "A signed 16-bit offset from the end of the instruction.")
+    (jump8 1 t "A signed 8-bit offset from the end of the instruction.")
     (jump32 4 t "A signed 32-bit offset from the end of the instruction.")
     (class 1 nil "A type class number (see *type-classes*).")
     (widetag 1 nil "A widetag number.")
@@ -428,13 +428,13 @@ byte in order, little-endian.")
     (lda-closed-w (reg16) "Wide LDA-CLOSED; the operand is the value number.")
 
     ;; Control.
-    (jump (jump16) "Jump.")
+    (jump (jump8) "Jump.")
     (jump-w (jump32) "Jump, with a 32-bit offset.")
-    (jump-if-nil (jump16) "Jump if acc is NIL.")
-    (jump-if-not-nil (jump16) "Jump if acc is not NIL.")
-    (jump-if-eq (reg jump16) "Jump if register is EQ to acc.")
-    (jump-if-not-eq (reg jump16) "Jump if register is not EQ to acc.")
-    (jump-if-unbound (reg jump16) "Jump if register holds the unbound marker.")
+    (jump-if-nil (jump8) "Jump if acc is NIL.")
+    (jump-if-not-nil (jump8) "Jump if acc is not NIL.")
+    (jump-if-eq (reg jump8) "Jump if register is EQ to acc.")
+    (jump-if-not-eq (reg jump8) "Jump if register is not EQ to acc.")
+    (jump-if-unbound (reg jump8) "Jump if register holds the unbound marker.")
 
     ;; Calls. The second operand names the first argument register in the
     ;; caller's outgoing area. An ordinary call needs three registers just
@@ -478,10 +478,10 @@ Parameters occupy registers in order: required, optional, rest, keys.")
     ;; never the global value in the symbol's value slot.
     (bind (const) "Bind the special symbol constant to acc.")
     (unbind (count) "Undo count special bindings.")
-    (catch (reg jump16) "Establish a catch tag from register. A throw lands at the target.")
+    (catch (reg jump32) "Establish a catch tag from register. A throw lands at the target.")
     (uncatch () "Disestablish the innermost catch.")
     (throw (reg) "Throw the current values to the catch tag in register.")
-    (protect (reg jump16)
+    (protect (reg jump32)
      "Establish an unwind-protect with cleanup code at the target. When unwinding enters
 the cleanup, register holds the pending exit; on a normal exit the compiler stores NIL.")
     (unprotect ()
@@ -490,7 +490,7 @@ one more than when it was established.")
     (cleanup-end (reg)
      "End a cleanup: decrease the cleanup depth unless it is 0, and if that makes it 0, take an
 interrupt or finalizers that waited for it. Then, if register holds a pending exit, continue it.")
-    (exit-point (reg jump16)
+    (exit-point (reg jump32)
      "Establish an exit point for a block or tagbody that a closure can reach. Register
 receives its token. A nonlocal exit lands at the target with the exit's values; for
 GO, acc is the tag's index.")
@@ -508,8 +508,9 @@ GO, acc is the tag's index.")
     (not () "acc := (not acc).")
 
     ;; ADD, SUB, MUL and the comparisons handle pairs of fixnums, flonums
-    ;; or single-floats. Mixed operands, fixnum overflow and nonfinite
-    ;; single-float arithmetic results go to the generic handlers.
+    ;; or single-floats. Comparisons also handle any two floats, or a float
+    ;; and a fixnum from -2^53 through 2^53. Other mixed operands, fixnum
+    ;; overflow and nonfinite single-float arithmetic results go to Lisp.
     (add (reg) "acc := register + acc.")
     (sub (reg) "acc := register - acc.")
     (mul (reg) "acc := register * acc.")
@@ -576,7 +577,7 @@ by AREF1. Trap ELEMENT-TYPE-ERROR if acc is not of the vector's element type.")
     (mv-call-w (reg16 reg16 count) "Wide MV-CALL.")
     (tail-mv-call-w (reg16 reg16 count) "Wide TAIL-MV-CALL.")
     (call-prim-w (prim reg16 count) "Wide CALL-PRIM.")
-    (protect-w (reg16 jump16) "Wide PROTECT.")
+    (protect-w (reg16 jump32) "Wide PROTECT.")
 
     ;; Structures. An instance of a structure also counts as an instance
     ;; of every structure it includes.
@@ -613,7 +614,7 @@ layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")
     (ld-addi (reg imm8) "LDA then ADD-FIXNUM.")
     (ld-add (reg reg) "LDA then ADD.")
     (ld-aref1 (reg reg) "LDA of the index then AREF1 of the vector.")
-    (store-jump (reg jump16) "STA then JUMP, polling on a back edge.")
+    (store-jump (reg jump8) "STA then JUMP, polling on a back edge.")
     (debug-entry (const)
      "Like ENTRY, but store the original argument list just after the parameter registers.")
 
@@ -645,7 +646,15 @@ layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")
     (sta-global-w (const16) "Wide STA-GLOBAL.")
 
     (negate () "acc := -acc, reversing the sign of a floating-point zero.")
-    (sub-from-zero () "acc := 0 - acc, giving positive zero for either floating-point zero."))
+    (sub-from-zero () "acc := 0 - acc, giving positive zero for either floating-point zero.")
+
+    ;; Wide branches widen only the displacement, not the register.
+    (jump-if-nil-w (jump32) "Wide JUMP-IF-NIL.")
+    (jump-if-not-nil-w (jump32) "Wide JUMP-IF-NOT-NIL.")
+    (jump-if-eq-w (reg jump32) "Wide JUMP-IF-EQ.")
+    (jump-if-not-eq-w (reg jump32) "Wide JUMP-IF-NOT-EQ.")
+    (jump-if-unbound-w (reg jump32) "Wide JUMP-IF-UNBOUND.")
+    (store-jump-w (reg jump32) "Wide STORE-JUMP."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
