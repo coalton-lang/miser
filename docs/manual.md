@@ -79,9 +79,8 @@ In the full release, every symbol exported by Miser's extension packages has a d
 For details on a symbol mentioned in this manual, consult its docstring.
 
 `miser-ext:function-lambda-list` accepts a function object or the name of a
-function, macro, or standard special operator. For `let` and `let*`, it
-returns `(bindings &body body)` and `t`. The second value distinguishes a
-known empty lambda list (`nil`, `t`) from an unknown one (`nil`, `nil`).
+function, macro, or standard special operator. It returns the lambda list
+and `t` if known (even when empty), or `nil` and `nil` otherwise.
 
 ### Callers and callees
 
