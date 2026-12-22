@@ -170,13 +170,17 @@ and the templates in it."
         (check (equal code '((0 :ld-return 1)))
                "A fall-through branch or its former label blocked fusion: ~S" code)))
     (let ((code (code '((:jump-if-eq 0 1) (:lda 1) (:jump 1) (:label 1) (:return)))))
-      (check (equal code '((0 :jump-if-eq 0 6) (4 :lda 1) (6 :return)))
+      (check (equal code '((0 :jump-if-eq 0 5) (3 :lda 1) (5 :return)))
              "Removing a jump lost a shared label: ~S" code))
+    (let ((code (code '((:jump-if-eq-w 0 1) (:store-jump-w 1 0) (:cdr)
+                        (:label 1) (:car) (:label 0) (:return)))))
+      (check (equal code '((0 :jump-if-eq-w 0 12) (6 :store-jump-w 1 13) (12 :car) (13 :return)))
+             "An explicit wide branch lost its target or fell through: ~S" code))
     (let ((code (code '((:jump 1) (:label 0) (:car) (:jump 0) (:label 1) (:return)))))
       (check (equal code '((0 :return))) "A dead cycle kept itself alive: ~S" code))
     (let ((code (code '((:jump 1) (:label 0) (:car) (:return)
                         (:label 1) (:jump-if-not-nil 0) (:return)))))
-      (check (equal code '((0 :jump 5) (3 :car) (4 :return) (5 :jump-if-not-nil 3) (8 :return)))
+      (check (equal code '((0 :jump 4) (2 :car) (3 :return) (4 :jump-if-not-nil 2) (6 :return)))
              "A block reached only by a backward branch was lost: ~S" code)))
   (let ((template (%compile "(lambda (x) (tagbody (go end) skip (if x (g 1) (g 2)) end) (f))")))
     (check (and (equal (%opcodes template) '(:entry-exact :tail-call-global :return-mv))
@@ -190,6 +194,32 @@ and the templates in it."
   (check (equal (%opcodes (%compile "(lambda () (tagbody (go end) skip (g) end) (f))"))
                 '(:entry-exact :tail-call-global :return-mv))
          "An unused tag revived unreachable code, or a tail call lost RETURN-MV"))
+
+(deftest branch-widths
+  (flet ((code (prefix padding suffix)
+           (let ((forms (append prefix (make-list padding :initial-element '(:nop)) suffix)))
+             (remove ':nop (%instructions (assemble:assemble (assemble:make-template) forms 2 #()))
+                     :key 'second))))
+    (check (equal (code '((:jump-if-unbound 1 0)) 127 '((:label 0) (:return)))
+                  '((0 :jump-if-unbound 1 130) (130 :return)))
+           "A displacement of 127 should fit in a byte")
+    (check (equal (code '((:jump-if-unbound 1 0)) 128 '((:label 0) (:return)))
+                  '((0 :jump-if-unbound-w 1 134) (134 :return)))
+           "A displacement of 128 should take four bytes")
+    (check (equal (code '((:label 0)) 125 '((:sta 1) (:jump 0)))
+                  '((125 :store-jump 1 0)))
+           "A fused back edge of -128 should fit in a byte")
+    ;; The back edge initially needs -129. Widening it moves the forward
+    ;; target from +127 to +130, so both branches must grow.
+    (check (equal (code '((:label 0) (:jump-if-nil 1)) 125
+                        '((:jump-if-not-nil 0) (:label 1) (:return)))
+                  '((0 :jump-if-nil-w 135) (130 :jump-if-not-nil-w 0) (135 :return)))
+           "Widening a back edge did not widen the branch across it")
+    (check (equal (code '((:catch 0 0) (:protect 1 0) (:exit-point 0 0) (:jump-if-unbound 1 0))
+                        32768 '((:label 0) (:return)))
+                  '((0 :catch 0 32792) (6 :protect 1 32792) (12 :exit-point 0 32792)
+                    (18 :jump-if-unbound-w 1 32792) (32792 :return)))
+           "Branches and nonlocal exits should reach the distant target directly")))
 
 (deftest conditional-values
   (let* ((code (%instructions (%compile "(lambda (x y)
@@ -428,7 +458,7 @@ or makes a closure."
                (assemble:assemble (assemble:make-template)
                                   '((:jump-if-nil 0) (:sta 15) (:lda 2) (:label 0) (:return))
                                   16 #()))))
-    (check (equal code '((0 :jump-if-nil 5) (3 :stld 15 2) (5 :return)))
+    (check (equal code '((0 :jump-if-nil 4) (2 :stld 15 2) (4 :return)))
            "The branch did not account for a compact fused transfer: ~S" code)))
 
 (deftest argument-placement
@@ -461,8 +491,8 @@ or makes a closure."
                                      (loop :for i :below 6000 :collect i)))))
     (check (> (length (assemble:template-bytecode template)) 32768) "a long function")
     (let ((ops (%opcodes template)))
-      (check (member ':jump-w ops) "no 32-bit jump")
-      (check (search '(:sta :jump-w) ops) "a distant STORE-JUMP was not split")))
+      (check (member ':jump-if-nil-w ops) "no wide conditional branch")
+      (check (member ':store-jump-w ops) "a distant STORE-JUMP should stay fused")))
   (check (member ':make-closure-w
                  (%opcodes (%compile (%source "(lambda (v)
                                                  (let (~{(a~D (svref v ~:*~D))~^ ~})

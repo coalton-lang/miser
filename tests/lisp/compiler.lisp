@@ -1576,8 +1576,7 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
                x)))
 
 (deftest distant-registers
-  ;; Instructions without wide forms reach registers beyond 255 through a scratch
-  ;; register.
+  ;; Instructions without wide register operands use a scratch register.
   (check (equal (%distant '(list (+ v299 v298) (- v299 v297) (* v299 v296) (< v295 v299)
                                  (<= v295 v299) (= v299 v298) (eq v299 v298) (eql v299 v298)
                                  (logand v299 v298) (logior v299 v298) (logxor v299 v298)
@@ -1602,6 +1601,11 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
                 '(0 nil)))
   (check (equal (%distant '(list (schar v299 1) (char= (schar v298 0) #\a)) "ab")
                 '(#\b t)))
+  ;; Widening the branch over LIST must leave V299 in a scratch register.
+  (check (eql 42 (%distant `(progn
+                              (setq v299 42)
+                              (if (eq v299 x) (list ,@*distant-variables*) v299))
+                            1)))
   ;; Areas and PROTECT's register use the wide forms of their instructions.
   (check (equal (%distant '(list (apply #'list v299 v298 (list v297))
                                  (multiple-value-call #'+ (values v299 v298))
