@@ -241,9 +241,9 @@ remains an open policy question (`make-sequence.error.15`, `map.error.10`,
   `simple-error` instead of a `type-error` (`read-byte.error.5`,
   `write-byte.error.4`, `clear-input.error.5`, `clear-output.error.3`,
   `finish-output.error.3`, `force-output.error.3`).
-- With a peek type of `t`, `peek-char` skips a fixed set of whitespace
-  characters instead of consulting the current readtable (`peek-char.20`,
-  `peek-char.21`).
+- In the run above, `peek-char` with a peek type of `t` skipped a fixed set
+  of whitespace characters (`peek-char.20`, `peek-char.21`). It now uses
+  the current readtable.
 - On an empty broadcast stream, `fresh-line` returns `t` instead of `nil`
   (`make-broadcast-stream.4`).
 - When the first component of a concatenated stream is exhausted, `listen`

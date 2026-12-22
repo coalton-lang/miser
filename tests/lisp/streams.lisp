@@ -169,6 +169,17 @@
                     '(7 8 9 :eof)))))
   (delete-file *file*))
 
+(deftest peek-char-readtable
+  (let ((*readtable* (copy-readtable nil)))
+    (set-syntax-from-char #\! #\Space)
+    (set-syntax-from-char #\λ #\Space)
+    (set-syntax-from-char #\Space #\a)
+    (with-input-from-string (in "!λ x")
+      (check (char= (peek-char nil in) #\!))
+      (check (char= (peek-char t in) #\Space))
+      (check (= (file-position in) 2))
+      (check (char= (read-char in) #\Space)))))
+
 (deftest string-stream-positions
   (let ((in (make-string-input-stream "aλcdef" 1)))
     (check (= (file-position in) 0))
