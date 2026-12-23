@@ -1372,7 +1372,7 @@ int test_jit_cache(void)
 {
     struct assembler a;
     int loop, again, i;
-    value seen[JIT_SETS] = {0}, f, g, name, caller;
+    value seen[JIT_SETS][2] = {{0}}, f, g, h, name, caller;
     uint64_t entries;
 
     boot(1 << 20);
@@ -1382,22 +1382,36 @@ int test_jit_cache(void)
     LABEL(loop);
     I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
     I(LD_RETURN, 0);
-    /* Alternate two loops that collide. Each call takes just one
-     * backward jump, so both counters must survive between calls. */
-    do {
+    /* Alternate three loops with the same primary slot but distinct
+     * secondary slots for the two displaced loops. Each call takes
+     * just one backward jump, so all three counters must survive. */
+    for (i = 0; i < 4 * JIT_SETS; i++) {
+        const unsigned char *pc;
         size_t index;
 
-        f = asm_end(&a, 1);
-        index = jit_set_index(template_code(template_of(f)) + a.labels[loop]);
-        g = seen[index];
-        seen[index] = f;
-    } while (!g);
+        h = asm_end(&a, 1);
+        pc = template_code(template_of(h)) + a.labels[loop];
+        index = jit_set_index(pc);
+        f = seen[index][0];
+        g = seen[index][1];
+        if (g) {
+            break;
+        }
+        if (!f) {
+            seen[index][0] = h;
+        } else if (jit_secondary_index(pc) !=
+                   jit_secondary_index(template_code(template_of(f)) + a.labels[loop])) {
+            seen[index][1] = h;
+        }
+    }
+    CHECK(i < 4 * JIT_SETS);
     for (i = 0; i < JIT_THRESHOLD; i++) {
         CHECK_RESULT(call(f, 1, FIX(2)), FIX(0));
         CHECK_RESULT(call(g, 1, FIX(2)), FIX(0));
+        CHECK_RESULT(call(h, 1, FIX(2)), FIX(0));
     }
-    CHECK(th->jit_entries == 2);
-    for (i = 2; i < JIT_BLOCKS - 2; i++) {
+    CHECK(th->jit_entries == 3);
+    for (i = 3; i < JIT_BLOCKS - 2; i++) {
         CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
     }
     /* The hot loop merits a block. A few calls on the way out should
