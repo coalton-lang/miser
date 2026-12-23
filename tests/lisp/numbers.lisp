@@ -605,6 +605,15 @@
   (check (eql (log 0 0.0) 0.0)))
 
 (deftest numeric-signed-zeros
+  (check (eql -0f0 (imagpart -1f0)))
+  (check (eql -0d0 (imagpart -0d0)))
+  (check (eql -0d0 (imagpart -1d300)))
+  (let ((infinity ext:double-float-positive-infinity))
+    (check (handler-case (progn (imagpart infinity) nil)
+             (floating-point-invalid-operation (e)
+               (equal (arithmetic-error-operands e) (list infinity 0d0)))))
+    (ext:with-float-traps-masked (:invalid)
+      (check (ext:float-nan-p (imagpart infinity)))))
   (check (= (float-sign (- 0d0)) -1d0))
   (check (= (float-sign (+ -0d0)) -1d0))
   (check (= (float-sign (* -0d0)) -1d0))

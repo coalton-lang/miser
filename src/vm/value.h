@@ -166,19 +166,30 @@ static inline double bits_double(uint64_t u)
     return d;
 }
 
-/* Return the flonum for d, or 0 if d must be boxed. */
-static inline value flonum_encode(double d)
+/* Both zeros and magnitudes strictly between 0x3000... and 0x5000...
+ * are immediate. Test the open interval with one unsigned comparison. */
+static inline int flonum_fits(double d)
+{
+    uint64_t magnitude = double_bits(d) & ~SIGN_BIT;
+
+    return !magnitude || magnitude - (MISER_FLONUM_EXCLUDED_BITS + 1) < (UINT64_C(1) << 61) - 1;
+}
+
+/* Only for a value already checked by flonum_fits. */
+static inline value flonum_pack(double d)
 {
     uint64_t b = double_bits(d);
-    unsigned top = (unsigned)(b >> 60) & 7;
 
-    if (top - 3u <= 1u && (b & ~SIGN_BIT) != MISER_FLONUM_EXCLUDED_BITS) {
-        return (((b << 3) | (b >> 61)) & ~(value)3) | MISER_FLONUM_TAG;
-    }
     if ((b & ~SIGN_BIT) == 0) {
         return b ? MISER_FLONUM_NEGATIVE_ZERO : MISER_FLONUM_POSITIVE_ZERO;
     }
-    return 0;
+    return (((b << 3) | (b >> 61)) & ~(value)3) | MISER_FLONUM_TAG;
+}
+
+/* Return the flonum for d, or 0 if d must be boxed. */
+static inline value flonum_encode(double d)
+{
+    return flonum_fits(d) ? flonum_pack(d) : 0;
 }
 
 static inline double flonum_value(value v)

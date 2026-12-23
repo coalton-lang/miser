@@ -2946,7 +2946,7 @@ static int run(struct thread *th, value fn)
 
         if (is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) &&
             (size_t)trapno < header_info(obj(vector)[0])) {
-            handler = obj(vector)[1 + trapno];
+            handler = word_load(&obj(vector)[1 + trapno]);
         }
         if (handler == nil || !(callee = callable(handler, &name)) ||
             (ctp = template_of(callee)) == undefined) {
@@ -2959,6 +2959,26 @@ static int run(struct thread *th, value fn)
         if (status == STACK_OVERFLOW && trapno != MISER_TRAP_CONTROL_STACK_EXHAUSTED) {
             trapno = MISER_TRAP_CONTROL_STACK_EXHAUSTED;
             goto trap;
+        }
+        /* The native and portable paths use the same checked chain of
+         * live definitions. Never skip an entry poll or a debugger frame. */
+        if ((trapno == MISER_TRAP_GENERIC_ADD || trapno == MISER_TRAP_GENERIC_SUB ||
+             trapno == MISER_TRAP_GENERIC_MUL) &&
+            is_type(th->trap_args[0], MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) &&
+            is_type(th->trap_args[1], MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) &&
+            !th->nread_deadlines && !atomic_load_explicit(&th->pending, memory_order_relaxed) &&
+            template_frame_size(ctp) <= (size_t)(th->regs.fast - frame) - MISER_FRAME_HEADER_WORDS &&
+            fixnum_value(ctp[MISER_TEMPLATE_BYTECODE_LENGTH]) > 2 &&
+            template_code(ctp)[0] == MISER_OP_ENTRY_EXACT && template_code(ctp)[1] == 2) {
+            unsigned operation = trapno == MISER_TRAP_GENERIC_MUL ? MISER_OP_MUL
+                                 : trapno == MISER_TRAP_GENERIC_SUB ? MISER_OP_SUB : MISER_OP_ADD;
+            value z = complex_dispatch(th, ctp, operation, th->trap_args[0], th->trap_args[1]);
+
+            if (z) {
+                acc = z;
+                th->mv_count = 1;
+                continue;
+            }
         }
         frame[0] = fn;
         frame[1] = make_fixnum(pc - code);
