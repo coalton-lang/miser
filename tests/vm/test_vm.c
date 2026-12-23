@@ -1438,6 +1438,54 @@ int test_jit_cache(void)
     return 0;
 }
 
+/* Sum a simple vector with the same fused instructions DOTIMES emits.
+ * On the last addition, a trap handler collects and returns the original
+ * operands. Neither the addition nor the following store may be skipped. */
+int test_jit_exits(void)
+{
+    struct assembler a;
+    value f, v;
+    int loop, done, i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(CALL_PRIM, MISER_PRIM_GC, 0, 1);
+    I(LDA, 1); I(CONS, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_ADD, asm_end(&a, 2));
+    v = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1024));
+    for (i = 1; i <= 1024; i++) {
+        obj(v)[i] = FIX(1);
+    }
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 2); I(LDA_FIXNUM, 0); I(STA_2); I(STA_3);
+    LABEL(loop);
+    I(LD_LESS, 1, 3); I(JUMP_IF_NIL, done);
+    I(LD_AREF1, 3, 0); I(ADD, 2);
+    I(STLD4, 0x32); I(ADD_FIXNUM, 1); I(STORE_JUMP, 3, loop);
+    LABEL(done);
+    I(LD_RETURN, 2);
+    f = asm_end(&a, 4);
+    CHECK_RESULT(call(f, 2, v, FIX(1024)), FIX(1024));
+    CHECK(th->jit_entries == 1 && vm.njit == 1);
+    obj(v)[1024] = FIX(MISER_MOST_POSITIVE_FIXNUM);
+    CHECK(call(f, 2, v, FIX(1024)) == VM_RETURNED && is_cons(th->acc));
+    CHECK(car(th->acc) == FIX(1023) && cdr(th->acc) == FIX(MISER_MOST_POSITIVE_FIXNUM));
+    obj(v)[1024] = vm.t;
+    CHECK(call(f, 2, v, FIX(1024)) == VM_RETURNED && is_cons(th->acc));
+    CHECK(car(th->acc) == FIX(1023) && cdr(th->acc) == vm.t);
+    CHECK(th->jit_entries == 3 && vm.njit == 1);
+    obj(v)[1024] = FIX(1);
+    CHECK(call(f, 2, v, FIX(1025)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    thread_reset(th);
+    collect();
+    CHECK(vm.njit == 0);
+    end();
+    return 0;
+}
+
 /* Two closures share native code but not their stopping values. One
  * takes a forward branch around CONS until the conditional back edge
  * falls through. The other leaves native code at a CONS refill. */
@@ -1822,6 +1870,95 @@ int test_jit_vector_copy(void)
     CHECK(vector_set(th, source, FIX(7), make_character(0x3BB)) == PRIM_OK);
     CHECK(call(f, 3, FIX(2), source, FIX(8)) == VM_RETURNED);
     CHECK(string_char(th, th->acc, 7) == 0x3BB);
+    end();
+    return 0;
+}
+
+/* Scale in place, including both zero signs and a last product outside
+ * the flonum range. A failed store must leave the destination intact. */
+int test_jit_vectors(void)
+{
+    struct assembler a;
+    value f, v, x, plane, view;
+    uintptr_t before;
+    int loop;
+    uint64_t entries;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 0); I(STA_3);
+    LABEL(loop);
+    I(LD_AREF1, 3, 1); I(MUL, 2); I(SET_AREF1, 1, 3);
+    I(LD_ADDI, 3, 1); I(STA_3); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 1);
+    f = asm_end(&a, 4);
+    v = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 1024));
+    CHECK(vector_set(th, v, FIX(1020), flonum_encode(1.5)) == PRIM_OK);
+    CHECK(vector_set(th, v, FIX(1021), flonum_encode(-0.0)) == PRIM_OK);
+    CHECK(vector_set(th, v, FIX(1023), flonum_encode(0x1p-254)) == PRIM_OK);
+    before = th->small.ptr;
+    CHECK_RESULT(call(f, 3, FIX(1024), v, flonum_encode(-0.5)), v);
+    /* Only reading the stored result as a Lisp value needs a box. */
+    CHECK(th->jit_entries == 1 && th->small.ptr == before);
+    CHECK(vector_ref(th, v, FIX(1020), &x) == PRIM_OK && x == flonum_encode(-0.75));
+    CHECK(vector_ref(th, v, FIX(1021), &x) == PRIM_OK && x == MISER_FLONUM_POSITIVE_ZERO);
+    CHECK(vector_ref(th, v, FIX(1022), &x) == PRIM_OK && x == MISER_FLONUM_NEGATIVE_ZERO);
+    CHECK(vector_ref(th, v, FIX(1023), &x) == PRIM_OK && is_type(x, MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK(bits_double(obj(x)[MISER_DOUBLE_FLOAT_BITS]) == -0x1p-255);
+
+    v = keep(alloc_object(th, MISER_WIDETAG_SINGLE_FLOAT_VECTOR, 1024));
+    CHECK(vector_set(th, v, FIX(1023), make_single_float(1.25f)) == PRIM_OK);
+    CHECK_RESULT(call(f, 3, FIX(1024), v, make_single_float(-2.0f)), v);
+    CHECK(th->jit_entries == 2);
+    CHECK(vector_ref(th, v, FIX(1022), &x) == PRIM_OK && x == make_single_float(-0.0f));
+    CHECK(vector_ref(th, v, FIX(1023), &x) == PRIM_OK && x == make_single_float(-2.5f));
+
+    /* Follow both displacements, ignore the fill pointer, and recheck
+     * the inner array's extent when it changes between calls. */
+    plane = keep(alloc_object(th, MISER_WIDETAG_ARRAY_HEADER, 2));
+    obj(plane)[MISER_ARRAY_HEADER_DATA] = v;
+    obj(plane)[MISER_ARRAY_HEADER_DISPLACEMENT] = FIX(4);
+    obj(plane)[MISER_ARRAY_HEADER_FIXED_WORDS] = FIX(2);
+    obj(plane)[MISER_ARRAY_HEADER_FIXED_WORDS + 1] = FIX(510);
+    view = keep(alloc_object(th, MISER_WIDETAG_ARRAY_HEADER, 1));
+    obj(view)[MISER_ARRAY_HEADER_DATA] = plane;
+    obj(view)[MISER_ARRAY_HEADER_DISPLACEMENT] = FIX(20);
+    obj(view)[MISER_ARRAY_HEADER_FILL_POINTER] = FIX(1);
+    obj(view)[MISER_ARRAY_HEADER_FIXED_WORDS] = FIX(1000);
+    entries = th->jit_entries;
+    CHECK_RESULT(call(f, 3, FIX(1000), view, make_single_float(-2.0f)), view);
+    CHECK(th->jit_entries == entries + 1);
+    CHECK(vector_ref(th, v, FIX(1023), &x) == PRIM_OK && x == make_single_float(5.0f));
+    obj(plane)[MISER_ARRAY_HEADER_FIXED_WORDS + 1] = FIX(509);
+    CHECK(call(f, 3, FIX(1000), view, make_single_float(2.0f)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(vector_ref(th, v, FIX(1023), &x) == PRIM_OK && x == make_single_float(5.0f));
+    thread_reset(th);
+
+    /* The complex path must run the installed handler, not assume
+     * multiplication. Return the left operand and the right imaginary
+     * part as a new complex, allocating through the native caller. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA_FIXNUM, 1); I(STA_2);
+    I(CALL_PRIM, MISER_PRIM_COMPLEX_PART, 1, 2); I(STA_1);
+    I(CALL_PRIM, MISER_PRIM_FLOAT_COMPLEX, 0, 2); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_MUL, asm_end(&a, 3));
+    v = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1024));
+    x = primitive(MISER_PRIM_FLOAT_COMPLEX, flonum_encode(5.0), flonum_encode(-3.0), 0, 0);
+    for (int i = 1; i <= 1024; i++) {
+        obj(v)[i] = x;
+    }
+    CHECK_RESULT(call(f, 3, FIX(1024), v, flonum_encode(2.0)), v);
+    x = obj(v)[1024];
+    CHECK(is_type(x, MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT));
+    CHECK(bits_double(obj(x)[MISER_COMPLEX_DOUBLE_FLOAT_REAL]) == 2.0);
+    CHECK(bits_double(obj(x)[MISER_COMPLEX_DOUBLE_FLOAT_IMAG]) == -3.0);
+
+    v = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 1024));
+    CHECK(vector_set(th, v, FIX(1023), FIX(200)) == PRIM_OK);
+    CHECK(call(f, 3, FIX(1024), v, FIX(2)) == 100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    CHECK(vector_ref(th, v, FIX(1023), &x) == PRIM_OK && x == FIX(200));
     end();
     return 0;
 }
@@ -2995,7 +3132,31 @@ static int check_cards(void)
     value *wp = &obj(r[3])[MISER_WEAK_POINTER_VALUE];
     value *e = obj(weak_vector(MISER_WEAKNESS_KEY, 2)) + MISER_WEAK_VECTOR_FIXED_WORDS;
 
+#ifdef MISER_JIT
+    /* The only write to the card happens in the last (native) iteration. */
+    {
+        struct assembler a;
+        int loop, skip;
+        value f;
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        skip = asm_label(&a);
+        I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 69); I(STA_3);
+        LABEL(loop);
+        I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, skip);
+        I(LDA, 2); I(SET_SVREF, 1, 3);
+        LABEL(skip);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LDA_NIL); I(RETURN);
+        f = asm_end(&a, 4);
+        CHECK(!card_dirty(slot));
+        CHECK_RESULT(call(f, 3, FIX(1024), r[1], fresh(1)), vm.nil);
+        CHECK(th->jit_entries && card_dirty(slot));
+    }
+#else
     store(slot, fresh(1));
+#endif
     store(held, fresh(2));
     store(wp, fresh(3));
     e[0] = *held;
