@@ -398,11 +398,7 @@ integers A and B, returning -1, 0, or 1."
 (defun %integer-quotient-remainder (operation number divisor)
   "Return the quotient of the integer NUMBER by the nonzero integer DIVISOR,
 rounded as OPERATION says, and the remainder."
-  (multiple-value-bind (q r)
-      (cond ((and (prim:%typep number ':fixnum) (prim:%typep divisor ':fixnum)
-                  (not (eql divisor -1)))
-             (values (prim:%quotient number divisor) (rem number divisor)))
-            (t (rep:i-divide number divisor)))
+  (multiple-value-bind (q r) (rep:i-divide number divisor)
     (let ((same-sign (eq (< r 0) (< divisor 0))))
       (cond ((eql r 0) (values q r))
             ((case operation
