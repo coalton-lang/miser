@@ -23,6 +23,9 @@
         "x86_64-darwin"
       ];
       imports = [ inputs.treefmt-nix.flakeModule ];
+
+      # A temporary measure until the packages are all supported properly.
+      flake.overlays.cl-nix-lite-miser = import ./patched-packages.nix;
       perSystem =
         {
           config,
@@ -47,7 +50,7 @@
             buildPhase = ''
               make
               patch -p1 -d "build" < ${./tests/bench/deps/asdf/miser.patch}
-              ${pkgs.lib.getExe config.packages.miser} --eval '(compile-file "build/asdf.lisp" :output-file (merge-pathnames "build/asdf.tape"))' --eval '(miser-sys:exit)'
+              ${pkgs.lib.getExe config.packages.miser} --eval '(compile-file "build/asdf.lisp" :output-file (merge-pathnames "build/asdf.tape"))'
             '';
 
             installPhase = ''
@@ -105,7 +108,10 @@
                   ${pkgs.lib.concatMapStringsSep "\n" (tape: "cp ${tape}/modules/* $out/bin/modules/") (
                     builtins.tail deps
                   )}
-                '';
+                ''
+                // {
+                  meta.mainProgram = "miser";
+                };
             };
           };
 
