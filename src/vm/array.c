@@ -45,22 +45,18 @@ static int integer_element(value x, unsigned w, size_t n, uint64_t *bits)
 {
     int sign = (w - MISER_WIDETAG_U8_VECTOR) & 1;
 
+    if (n == 8) {
+        return integer_word(x, sign, bits);
+    }
     if (is_fixnum(x)) {
         int64_t v = fixnum_value(x);
-        int64_t limit = n < 8 ? (int64_t)1 << (8 * n - sign) : INT64_MAX;
+        int64_t limit = (int64_t)1 << (8 * n - sign);
 
         if (v >= limit || v < (sign ? -limit : 0)) {
             return 0;
         }
         *bits = (uint64_t)v;
         return 1;
-    }
-    if (n == 8 && is_type(x, MISER_WIDETAG_BIGNUM)) {
-        value *p = obj(x);
-        uint64_t digits = header_info(p[0]);
-
-        *bits = p[1];
-        return digits == 1 ? sign || !(p[1] & SIGN_BIT) : digits == 2 && !sign && !p[2];
     }
     return 0;
 }

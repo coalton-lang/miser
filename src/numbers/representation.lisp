@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/numbers/representation
   (:use #:cl)
   (:import-from #:miser-ext #:defglobal)
+  (:import-from #:miser-internal/kernel/objects #:mark-specialization)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:tags #:miser-internal/kernel/widetags))
   (:export
@@ -96,6 +97,10 @@ when both have rational components."
 (defun i* (a b)
   "Multiply integers without invoking generic arithmetic."
   (prim:%primitive 'integer-multiply a b))
+
+(mark-specialization #'i+ '#(:add #.(miser-internal/layout:opcode 'miser-internal/layout::add)))
+(mark-specialization #'i- '#(:subtract #.(miser-internal/layout:opcode 'miser-internal/layout::sub)))
+(mark-specialization #'i* '#(:multiply #.(miser-internal/layout:opcode 'miser-internal/layout::mul)))
 
 (defun i-negate (a)
   "Negate an integer without invoking generic arithmetic."

@@ -219,14 +219,25 @@ OBJECT."
 
 (defun type-specifier-class (type)
   "Return the type class, as a keyword, that the type specifier TYPE names, or NIL."
-  (and (symbolp type)
-       (symbol-package type)
-       (string= (package-name (symbol-package type)) "COMMON-LISP")
-       (find (symbol-name type) *cl-type-classes* :key 'symbol-name :test 'string=)
-       (%keyword type)))
+  (cond ((symbolp type)
+         (and (symbol-package type)
+              (string= (package-name (symbol-package type)) "COMMON-LISP")
+              (find (symbol-name type) *cl-type-classes* :key 'symbol-name :test 'string=)
+              (%keyword type)))
+        ((and (consp type) (eq (first type) 'unsigned-byte)
+              (consp (rest type)) (null (cddr type)))
+         (case (second type)
+           ((8) ':u8)
+           ((16) ':u16)
+           ((32) ':u32)
+           ((64) ':u64)))
+        ((equal type '(signed-byte 64)) ':s64)))
 
 (defglobal *subclasses*
-  '((:fixnum :integer :number) (:integer :number) (:single-float :number)
+  '((:u8 :u16 :u32 :fixnum :s64 :u64 :integer :number)
+    (:u16 :u32 :fixnum :s64 :u64 :integer :number)
+    (:u32 :fixnum :s64 :u64 :integer :number) (:fixnum :s64 :integer :number)
+    (:s64 :integer :number) (:u64 :integer :number) (:integer :number) (:single-float :number)
     (:double-float :number) (:cons :list) (:null :list :symbol))
   "Type classes and the other type classes that include them, besides T.")
 

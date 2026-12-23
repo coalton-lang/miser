@@ -1364,6 +1364,101 @@ int test_compact_transfers(void)
     return 0;
 }
 
+/* The right-hand multiply must accept both an unboxed sum and a
+ * tagged value from the other predecessor. A boxed sum calls the live
+ * multiply handler exactly once, with that sum on the left. */
+int test_typed_arithmetic(void)
+{
+    struct assembler a;
+    value f, calls, big;
+    int multiply, i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    calls = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1));
+    obj(calls)[1] = FIX(0);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2);
+    I(LDA_CONST, K(calls)); I(STA_2); I(LDA_FIXNUM, 0); I(STA_3);
+    I(SVREF, 2); I(ADD_FIXNUM, 1); I(SET_SVREF, 2, 3);
+    I(CALL_PRIM, MISER_PRIM_GC, 0, 1); I(LDA, 1); I(CONS, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_MUL, asm_end(&a, 4));
+    asm_begin(&a);
+    multiply = asm_label(&a);
+    I(ENTRY, K(descriptor(3, 0, 0, 0, 0, 0)));
+    I(LDA, 2); I(JUMP_IF_NOT_NIL, multiply);
+    I(LD_ADD_F64, 1, 0);
+    LABEL(multiply);
+    I(MUL_RIGHT_F64, 1); I(RETURN);
+    f = asm_end(&a, 3);
+    for (i = 0; i < 512; i++) {
+        CHECK_RESULT(call(f, 3, flonum_encode(1.5), flonum_encode(2.0), vm.nil), flonum_encode(7.0));
+    }
+    CHECK_RESULT(call(f, 3, vm.nil, flonum_encode(2.0), flonum_encode(4.0)), flonum_encode(8.0));
+    big = flonum_encode(0x1p200);
+    CHECK(call(f, 3, big, big, vm.nil) == VM_RETURNED);
+    CHECK(is_type(th->acc, MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK(bits_double(obj(th->acc)[MISER_DOUBLE_FLOAT_BITS]) == 0x1p401);
+    big = flonum_encode(0x1p256);
+    CHECK(call(f, 3, big, big, vm.nil) == VM_RETURNED && is_cons(th->acc));
+    CHECK(is_type(car(th->acc), MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK(bits_double(obj(car(th->acc))[MISER_DOUBLE_FLOAT_BITS]) == 0x1p257);
+    CHECK(cdr(th->acc) == big && obj(calls)[1] == FIX(1));
+    CHECK_RESULT(call(f, 3, FIX(2), FIX(3), vm.nil), FIX(15));
+    end();
+    return 0;
+}
+
+/* Neither source nor result fits in a fixnum. A replacement handler
+ * must still receive the original left operand, rooted across a GC. */
+int test_word_map(void)
+{
+    struct assembler a;
+    value left, right, f, name, handler, ops;
+    uintptr_t before;
+    int i, loop, done;
+
+    boot(1 << 20);
+    name = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_INTEGER_LOGXOR, 1, 2); I(RETURN);
+    handler = asm_end(&a, 3);
+    ops = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3));
+    obj(ops)[3] = FIX(MISER_OP_LOGXOR);
+    obj(handler)[MISER_TEMPLATE_FLAGS] = ops;
+    defun(name, handler);
+    set_trap_handler(MISER_TRAP_GENERIC_ARITHMETIC, name);
+
+    left = keep(alloc_object(th, MISER_WIDETAG_U64_VECTOR, 1024));
+    right = keep(alloc_object(th, MISER_WIDETAG_U64_VECTOR, 1024));
+    for (i = 1; i <= 1024; i++) {
+        obj(left)[i] = UINT64_MAX - (unsigned)i;
+        obj(right)[i] = UINT64_C(1) << 62;
+    }
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 0); I(STA_3);
+    LABEL(loop);
+    I(LD_LESS, 2, 3); I(JUMP_IF_NIL, done);
+    I(LD_AREF1, 3, 0); I(STLD_ARG, 4, 3); I(AREF1, 1);
+    I(LOGXOR_WORD, 4, MISER_CLASS_U64); I(SET_AREF1, 0, 3);
+    I(LD_ADDI, 3, 1); I(STORE_JUMP, 3, loop);
+    LABEL(done);
+    I(LD_RETURN, 0);
+    f = asm_end(&a, 5);
+    before = th->small.ptr;
+    CHECK_RESULT(call(f, 3, left, right, FIX(1024)), left);
+    CHECK(th->small.ptr == before && obj(left)[1024] == UINT64_C(0xbffffffffffffbff));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_GC, 0, 1); I(LD_RETURN, 1);
+    defun(name, asm_end(&a, 3));
+    CHECK_RESULT(call(f, 3, left, right, FIX(2)), left);
+    CHECK(obj(left)[2] == UINT64_C(0xbffffffffffffffd));
+    end();
+    return 0;
+}
+
 #ifdef MISER_JIT
 /* A phase that stops one block short of filling the cache must not
  * prevent the next phase from compiling two loops. ASM_END keeps every

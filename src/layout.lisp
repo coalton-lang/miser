@@ -382,7 +382,12 @@ Kinds: :tagged words are traced by the collector, :raw words and
     (array "An array: a simple vector, string, specialized vector, or array header.")
     (vector "A vector: a simple vector, string, specialized vector, or array header of rank 1.")
     (headered "An object with a header: neither a cons nor an immediate.")
-    (number "A number: fixnum, bignum, ratio, float, or complex."))
+    (number "A number: fixnum, bignum, ratio, float, or complex.")
+    (u8 "An (unsigned-byte 8).")
+    (u16 "An (unsigned-byte 16).")
+    (u32 "An (unsigned-byte 32).")
+    (u64 "An (unsigned-byte 64), a fixnum or bignum.")
+    (s64 "A (signed-byte 64), a fixnum or bignum."))
   "Type classes for the TYPEP-CLASS and CHECK-CLASS instructions, as (name doc).
 A class's number is its position.")
 
@@ -665,7 +670,48 @@ On a miss continue past them. The constant is the lowest fixnum or character,
 or #(structurep slots key...) for symbols or structure names in clause
 order. SLOTS holds a power of two one-based key indices (zero if empty),
 then one zero-based jump index per key. Elements are bytes up to 255 keys,
-then u16. Probe linearly by name hash; take the earliest matching arm."))
+then u16. Probe linearly by name hash; take the earliest matching arm.")
+
+    ;; Typed operations have the semantics of their ordinary counterparts,
+    ;; including their traps and their tagged inputs and results. The type
+    ;; selects a fast path, not a promise about a handler's return value.
+    (add-fx (reg) "ADD of fixnums, promoting on overflow.")
+    (sub-fx (reg) "SUB of fixnums, promoting on overflow.")
+    (mul-fx (reg) "MUL of fixnums, promoting on overflow.")
+    (ld-add-fx (reg reg) "LDA then ADD-FX.")
+
+    ;; Keep each precision's six arithmetic instructions consecutive.
+    ;; RIGHT puts the register on the right, preserving the operand order
+    ;; when the preceding expression has left the left operand in acc.
+    (add-f64 (reg) "ADD of double-floats.")
+    (sub-f64 (reg) "SUB of double-floats.")
+    (mul-f64 (reg) "MUL of double-floats.")
+    (add-right-f64 (reg) "Double-float addition: acc := acc + register.")
+    (sub-right-f64 (reg) "Double-float subtraction: acc := acc - register.")
+    (mul-right-f64 (reg) "Double-float multiplication: acc := acc * register.")
+    (ld-add-f64 (reg reg) "LDA then ADD-F64.")
+    (aref1-f64 (reg) "AREF1 of a double-float vector.")
+    (ld-aref1-f64 (reg reg) "LDA then AREF1-F64.")
+
+    (add-f32 (reg) "ADD of single-floats.")
+    (sub-f32 (reg) "SUB of single-floats.")
+    (mul-f32 (reg) "MUL of single-floats.")
+    (add-right-f32 (reg) "Single-float addition: acc := acc + register.")
+    (sub-right-f32 (reg) "Single-float subtraction: acc := acc - register.")
+    (mul-right-f32 (reg) "Single-float multiplication: acc := acc * register.")
+    (ld-add-f32 (reg reg) "LDA then ADD-F32.")
+    (aref1-f32 (reg) "AREF1 of a single-float vector.")
+    (ld-aref1-f32 (reg reg) "LDA then AREF1-F32.")
+
+    ;; One instruction per operation; CLASS selects S64 or U64. The
+    ;; arithmetic is exact, not arithmetic modulo the size of a word.
+    (add-word (reg class) "ADD of machine integers, promoting on overflow.")
+    (sub-word (reg class) "SUB of machine integers, promoting on overflow.")
+    (mul-word (reg class) "MUL of machine integers, promoting on overflow.")
+    (logand-word (reg class) "LOGAND of machine integers.")
+    (logior-word (reg class) "LOGIOR of machine integers.")
+    (logxor-word (reg class) "LOGXOR of machine integers.")
+    (stld-arg (reg reg) "STLD into a temporary used only as the left operand after the next AREF1."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
