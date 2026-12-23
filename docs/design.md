@@ -73,8 +73,11 @@ stack maps.
 
 On x86-64 and ARM64 the [JIT](../src/vm/jit.c) normally compiles hot
 loops and function bodies from the same bytecode. Native code uses the
-same tagged frames and bytecode return offsets. If a guard fails, the
-interpreter resumes at the original instruction with its inputs intact.
+same tagged frames and bytecode return offsets. Both engines can keep
+intermediate results unboxed. If a guard fails, the interpreter must
+have the tagged inputs to the instruction it resumes. It can restart
+a sequence only if doing so won't repeat an observable effect.
+
 The VM never saves native code in a tape or world, so a world can move
 between VMs [with and without a JIT](manual.md#just-in-time-compilation).
 
