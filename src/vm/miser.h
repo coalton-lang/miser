@@ -79,6 +79,37 @@ struct region {
 
 #define THREAD_HANDLES 1024
 
+#ifdef MISER_JIT
+struct native_code {
+    value template;             /* weak */
+    const unsigned char *pc;
+    size_t loop_bytes;          /* different back edges can share pc */
+    void *code;                 /* C entry point */
+    uintptr_t body;             /* entry from another native frame */
+    unsigned long last_use;     /* most recent GC interval */
+};
+
+#define JIT_SETS 128
+#define JIT_BLOCKS 128
+#define JIT_THRESHOLD 256
+#define JIT_REUSE_BYTES 128
+
+struct jit_site {
+    const unsigned char *pc;
+    struct native_code *compiled;
+    unsigned countdown;
+};
+
+/* A single optional continuation, invalidated with the site cache.
+ * Losing it (including to a nested exit) just means interpreting. */
+struct jit_continuation {
+    const unsigned char *pc;
+    value *fp;
+    void *code;
+    uintptr_t address;
+};
+#endif
+
 /* The interpreter keeps acc, fn, fp, and pc in local variables and
  * stores them here before anything that can collect or trap. */
 struct thread {
@@ -126,6 +157,12 @@ struct thread {
         value string, layout;
         size_t character, offset;
     } string_cache[2];
+#ifdef MISER_JIT
+    struct jit_site sites[JIT_SETS][2];
+    struct jit_continuation jit_resume;
+    uintptr_t jit_next;         /* a side exit's successor, or zero */
+    uint64_t jit_entries;
+#endif
     /* The thread's values of special variables, by thread-local index,
      * with tls_words of them committed. */
     value *tls;
@@ -243,6 +280,11 @@ struct vm {
     value *callbacks;             /* the functions that foreign callbacks call */
     size_t callback_count, callback_capacity;
     void *callback_list;          /* the callbacks, which ffi.c frees */
+#ifdef MISER_JIT
+    int jit_enabled;            /* changed only with the world stopped */
+    struct native_code jit[JIT_BLOCKS];
+    size_t njit;
+#endif
 };
 
 extern struct vm vm;
@@ -455,6 +497,45 @@ int strong_word(const value *p, const struct shape *s, size_t i);
 int weak_trace(value *p, int (*live)(value), int (*keep)(value));
 int weak_clear(value *p, int (*live)(value));
 _Noreturn void vm_fatal(const char *message);
+
+#ifdef MISER_JIT
+/* Interpreter operations that cannot trigger a collection. */
+value jit_eql(value a, value b);
+value jit_type_code(value v);
+value jit_typep(value v, unsigned class);
+
+/* Include the low bits: an entry and its loop can be two bytes apart. */
+static inline size_t jit_set_index(const unsigned char *pc)
+{
+    uintptr_t key = (uintptr_t)pc;
+
+    return ((key >> 3) ^ (key >> 10) ^ (key << 4)) % JIT_SETS;
+}
+
+/* On a miss the caller can replace the first slot. Preserve its
+ * warmup count or native body for alternating calls to the same set. */
+static inline struct jit_site *jit_site(struct thread *th, const unsigned char *pc, int insert)
+{
+    struct jit_site *pair = th->sites[jit_set_index(pc)];
+
+    if (pair[0].pc == pc) {
+        return pair;
+    }
+    if (pair[1].pc == pc) {
+        return pair + 1;
+    }
+    if (insert) {
+        pair[1] = pair[0];
+    }
+    return pair;
+}
+
+/* jit.c */
+/* A zero span selects a function body after argument setup, not a loop. */
+void jit_run(struct thread *th, value *tp, size_t bytes);
+void jit_resume(struct thread *th);
+void jit_sweep(int all);
+#endif
 
 /* interp.c */
 int fixnum_arithmetic(unsigned op, value a, value b, value *result);

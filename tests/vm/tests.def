@@ -14,6 +14,10 @@ TEST(test_values)
 TEST(test_cleanup_depth)
 TEST(test_mixed_comparisons)
 TEST(test_compact_transfers)
+#ifdef MISER_JIT
+TEST(test_jit_cache)
+TEST(test_jit_back_edge)
+#endif
 TEST(test_branch_widths)
 TEST(test_global_call_frames)
 TEST(test_wide_forms)
