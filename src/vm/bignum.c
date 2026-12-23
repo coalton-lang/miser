@@ -10,9 +10,22 @@
 
 #include "miser.h"
 
+#if defined(__SIZEOF_INT128__) && UINTPTR_MAX == UINT64_MAX
+#define WIDE_PRODUCT
+#elif defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#define WIDE_PRODUCT
+#endif
+
 #define HEADER_DIGITS ((UINT64_C(1) << MISER_HEADER_INFO_BITS) - 1)
 #define MAX_DIGITS (HEADER_DIGITS < SIZE_MAX / WORD_BYTES ? HEADER_DIGITS : SIZE_MAX / WORD_BYTES - 1)
-#define KARATSUBA 64     /* 32-bit working digits */
+
+/* Count 32-bit working digits, even when the inner loop pairs them. */
+#ifdef WIDE_PRODUCT
+#define KARATSUBA 80
+#else
+#define KARATSUBA 64
+#endif
 
 struct integer {
     const uint64_t *d;
@@ -256,11 +269,14 @@ static size_t magnitude32(const struct integer *a, uint32_t *d)
     return trim32(d, 2 * a->n);
 }
 
+static uint64_t pair32(const uint32_t *d)
+{
+    return d[0] | (uint64_t)d[1] << 32;
+}
+
 static uint64_t packed_word(const uint32_t *d, size_t n, size_t i)
 {
-    uint64_t x = d[2 * i];
-
-    return 2 * i + 1 < n ? x | (uint64_t)d[2 * i + 1] << 32 : x;
+    return 2 * i + 1 < n ? pair32(d + 2 * i) : d[2 * i];
 }
 
 static int magnitude_result(struct thread *th, const uint32_t *d, size_t n,
@@ -348,23 +364,73 @@ static uint64_t multiply_space(uint64_t n)
     return words;
 }
 
+static void add_row32(uint32_t *r, const uint32_t *b, size_t n, uint32_t x)
+{
+    uint64_t carry = 0;
+    size_t j;
+
+    for (j = 0; j < n; j++) {
+        uint64_t p = (uint64_t)x * b[j] + r[j] + carry;
+
+        r[j] = (uint32_t)p;
+        carry = p >> 32;
+    }
+    r[n] = (uint32_t)carry;
+}
+
+#ifdef WIDE_PRODUCT
+/* A Karatsuba split need not be word-aligned. Pair digits without casting
+ * the arrays to uint64_t pointers. */
+static void add_row64(uint32_t *r, const uint32_t *b, size_t n, uint64_t x)
+{
+    uint64_t carry = 0;
+    size_t j;
+
+    for (j = 0; j < n; j += 2) {
+        uint64_t y = pair32(b + j), z = pair32(r + j);
+#ifdef __SIZEOF_INT128__
+        __uint128_t p = (__uint128_t)x * y + z + carry;
+
+        z = (uint64_t)p;
+        carry = (uint64_t)(p >> 64);
+#else
+        uint64_t high, low = _umul128(x, y, &high);
+        uint64_t sum = low + z;
+
+        z = sum + carry;
+        carry = high + (sum < low) + (z < sum);
+#endif
+        r[j] = (uint32_t)z;
+        r[j + 1] = (uint32_t)(z >> 32);
+    }
+    r[n] = (uint32_t)carry;
+    r[n + 1] = (uint32_t)(carry >> 32);
+}
+#endif
+
 static void multiply32(uint32_t *r, const uint32_t *a, size_t na,
                        const uint32_t *b, size_t nb, uint32_t *work)
 {
-    size_t i, j, n = na > nb ? na : nb;
+    size_t i, n = na > nb ? na : nb;
 
-    memset(r, 0, (na + nb) * sizeof *r);
     if (na < KARATSUBA || nb < KARATSUBA || n / 2 >= (na < nb ? na : nb)) {
-        for (i = 0; i < na; i++) {
-            uint64_t carry = 0;
-
-            for (j = 0; j < nb; j++) {
-                uint64_t p = (uint64_t)a[i] * b[j] + r[i + j] + carry;
-
-                r[i + j] = (uint32_t)p;
-                carry = p >> 32;
-            }
-            r[i + nb] = (uint32_t)carry;
+        memset(r, 0, (na + nb) * sizeof *r);
+        if (nb == 1) {
+            add_row32(r, a, na, b[0]);
+            return;
+        }
+        i = 0;
+#ifdef WIDE_PRODUCT
+        /* Multiply the even parts, then the odd column and row, if any. */
+        for (; i + 1 < na; i += 2) {
+            add_row64(r + i, b, nb - nb % 2, pair32(a + i));
+        }
+        if (nb % 2) {
+            add_row32(r + nb - 1, a, i, b[nb - 1]);
+        }
+#endif
+        for (; i < na; i++) {
+            add_row32(r + i, b, nb, a[i]);
         }
     } else {
         size_t k = n / 2, cap = (n + 1) / 2 + 1;

@@ -58,6 +58,11 @@
     (check (= (ash a -170) 1))
     (check (= (logand a -1) a))
     (check (= (logior a b) (+ (logxor a b) (logand a b)))))
+  ;; An odd number of all-ones 32-bit digits leaves both a row and a
+  ;; column to carry into the product of the paired digits.
+  (dolist (bits '(96 4128))
+    (let* ((power (ash 1 bits)) (x (1- power)))
+      (check (= (* x x) (1+ (- (ash power bits) (ash power 1)))))))
   (check (> (+ most-positive-fixnum 1) most-positive-fixnum))
   (check (< (- most-negative-fixnum 1) most-negative-fixnum))
   (check (= (prim:%quotient most-negative-fixnum -1) (- most-negative-fixnum)))
