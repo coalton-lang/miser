@@ -399,7 +399,10 @@
 (deftest open-coded-typep-agrees-with-typep
   ;; Each type is compiled into a test, which the compiler macro of TYPEP
   ;; open-codes as far as it can, and must agree with TYPEP of the type as data.
-  (let ((objects (list 0 1 -1 100 101 most-positive-fixnum (expt 2 64) (- (expt 2 64)) 1/2
+  (let ((objects (list 0 1 -1 100 101 255 256 65535 65536 #xffffffff #x100000000
+                       most-positive-fixnum #x7fffffffffffffff #x8000000000000000
+                       #x-8000000000000000 #x-8000000000000001 #xffffffffffffffff
+                       (expt 2 64) (- (expt 2 64)) 1/2
                        1.5f0 1.5d0 #c(1 2) #c(1.0f0 2.0f0) #c(1.0d0 2.0d0) #\a nil t ':key 'foo
                        "abc" (make-array 3 :element-type 'character :adjustable t
                                            :initial-element #\a)
@@ -410,7 +413,8 @@
                        (make-condition 'type-test-condition)
                        (make-type-test-parent) (make-type-test-child) (make-%condition)))
         (types '(t nil fixnum bit (integer 0 100) (integer (0) (100)) (integer * 0)
-                 (integer 0 *) (unsigned-byte 64) (signed-byte 8) (mod 3) integer bignum
+                 (integer 0 *) (unsigned-byte 8) (unsigned-byte 16) (unsigned-byte 32)
+                 (unsigned-byte 64) (signed-byte 8) (signed-byte 64) (mod 3) integer bignum
                  ratio rational float real number complex character base-char symbol
                  keyword boolean null list cons atom sequence string simple-string vector
                  simple-vector (simple-vector 2) array (simple-array (unsigned-byte 8) (*))

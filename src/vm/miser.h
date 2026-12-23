@@ -658,6 +658,118 @@ void stack_trim(struct stack *s, value *top);
 int float_trap(double result, double x, double y, int division, unsigned mask);
 void print_value(int fd, value v);
 
+/* Only these bits may be set in a tagged unsigned byte. Testing the
+ * complement checks both the fixnum tag and the range, including sign. */
+static inline value unsigned_byte_mask(unsigned class)
+{
+    switch (class) {
+    case MISER_CLASS_U8:  return make_fixnum(UINT8_MAX);
+    case MISER_CLASS_U16: return make_fixnum(UINT16_MAX);
+    case MISER_CLASS_U32: return make_fixnum(UINT32_MAX);
+    default:              return 0;
+    }
+}
+
+/* A bignum is in signed base 2^64. The upper half of U64 has a second,
+ * zero digit to distinguish it from a negative one-digit integer. */
+static inline int integer_word(value x, int sign, uint64_t *bits)
+{
+    if (is_fixnum(x)) {
+        *bits = (uint64_t)fixnum_value(x);
+        return sign || !(*bits & SIGN_BIT);
+    }
+    if (is_type(x, MISER_WIDETAG_BIGNUM)) {
+        const value *p = obj(x);
+        size_t n = header_length(p[0]);
+
+        if (n == 1 || (n == 2 && !sign && !p[2])) {
+            *bits = p[1];
+            return n == 2 || sign || !(*bits & SIGN_BIT);
+        }
+    }
+    return 0;
+}
+
+/* SET-AREF1 leaves its result in ACC. Only omit that result if the
+ * following instruction unconditionally replaces it. */
+static inline int discards_acc(unsigned op)
+{
+    return op == MISER_OP_LDA || op == MISER_OP_LDA_CONST || op == MISER_OP_LDA_FIXNUM ||
+           op == MISER_OP_LDA_NIL || op == MISER_OP_LDA_T || op == MISER_OP_LD_ADDI ||
+           op == MISER_OP_LD_RETURN;
+}
+
+static inline unsigned word_operation(unsigned op)
+{
+    switch (op) {
+    case MISER_OP_ADD_WORD: return MISER_OP_ADD;
+    case MISER_OP_SUB_WORD: return MISER_OP_SUB;
+    case MISER_OP_MUL_WORD: return MISER_OP_MUL;
+    case MISER_OP_LOGAND_WORD: return MISER_OP_LOGAND;
+    case MISER_OP_LOGIOR_WORD: return MISER_OP_LOGIOR;
+    case MISER_OP_LOGXOR_WORD: return MISER_OP_LOGXOR;
+    default: return 0;
+    }
+}
+
+struct word_map {
+    unsigned op, tag, right, index, dest, dest_index;
+};
+
+/* After the first AREF1: STLD-ARG tmp j; AREF1 b; OP-WORD tmp class;
+ * SET-AREF1 dest k. STLD-ARG, unlike STLD, certifies the last use of tmp. */
+#define WORD_MAP_BYTES 11
+static inline int decode_word_map(const unsigned char *p, struct word_map *map)
+{
+    if (p[0] != MISER_OP_STLD_ARG || p[3] != MISER_OP_AREF1) {
+        return 0;
+    }
+    map->op = word_operation(p[5]);
+    if (!map->op || p[6] != p[1] || (p[7] != MISER_CLASS_S64 && p[7] != MISER_CLASS_U64) ||
+        p[8] != MISER_OP_SET_AREF1 || !discards_acc(p[WORD_MAP_BYTES])) {
+        return 0;
+    }
+    map->tag = p[7] == MISER_CLASS_S64 ? MISER_WIDETAG_S64_VECTOR : MISER_WIDETAG_U64_VECTOR;
+    map->right = p[4];
+    map->index = p[2];
+    map->dest = p[9];
+    map->dest_index = p[10];
+    return p[1] != map->index && p[1] != map->right && p[1] != map->dest && p[1] != map->dest_index;
+}
+
+int word_handler(struct thread *th, unsigned op);
+
+/* A step consumes the previous result, unlike a fused load. */
+static inline int float_step(unsigned op, int single)
+{
+    return single ? op >= MISER_OP_ADD_F32 && op <= MISER_OP_MUL_RIGHT_F32
+                  : op >= MISER_OP_ADD_F64 && op <= MISER_OP_MUL_RIGHT_F64;
+}
+
+static inline int register_on_right(unsigned op)
+{
+    return (op >= MISER_OP_ADD_RIGHT_F32 && op <= MISER_OP_MUL_RIGHT_F32) ||
+           (op >= MISER_OP_ADD_RIGHT_F64 && op <= MISER_OP_MUL_RIGHT_F64);
+}
+
+/* Use the ordinary instruction's identity for traps as well as arithmetic. */
+static inline unsigned float_operation(unsigned op)
+{
+    switch (op) {
+    case MISER_OP_SUB_F32: case MISER_OP_SUB_RIGHT_F32:
+    case MISER_OP_SUB_F64: case MISER_OP_SUB_RIGHT_F64:
+        return MISER_OP_SUB;
+    case MISER_OP_MUL_F32: case MISER_OP_MUL_RIGHT_F32:
+    case MISER_OP_MUL_F64: case MISER_OP_MUL_RIGHT_F64:
+        return MISER_OP_MUL;
+    case MISER_OP_ADD_F32: case MISER_OP_ADD_RIGHT_F32: case MISER_OP_LD_ADD_F32:
+    case MISER_OP_ADD_F64: case MISER_OP_ADD_RIGHT_F64: case MISER_OP_LD_ADD_F64:
+        return MISER_OP_ADD;
+    default:
+        return op;
+    }
+}
+
 /* prim.c */
 #define PRIM_OK (-1)
 #define PRIM_EXIT (-2)

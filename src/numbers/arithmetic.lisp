@@ -512,6 +512,11 @@ Convert a float remainder only after computing the exact rational result."
     ((#.(miser-internal/layout:opcode 'miser-internal/layout::ash)) (rep:i-ash a b))
     (otherwise (error "Unknown arithmetic opcode ~S." operation))))
 
+(mark-specialization #'generic-arithmetic
+                     '#(#.(miser-internal/layout:opcode 'miser-internal/layout::logand)
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::logior)
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::logxor)))
+
 (traps:set-trap-handler 'generic-add 'add2)
 (traps:set-trap-handler 'generic-sub 'subtract2)
 (traps:set-trap-handler 'generic-negate '%negate)

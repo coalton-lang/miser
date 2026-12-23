@@ -649,7 +649,17 @@
 #define MISER_CLASS_HEADERED 19
 /* A number: fixnum, bignum, ratio, float, or complex. */
 #define MISER_CLASS_NUMBER 20
-#define MISER_CLASS_COUNT 21
+/* An (unsigned-byte 8). */
+#define MISER_CLASS_U8 21
+/* An (unsigned-byte 16). */
+#define MISER_CLASS_U16 22
+/* An (unsigned-byte 32). */
+#define MISER_CLASS_U32 23
+/* An (unsigned-byte 64), a fixnum or bignum. */
+#define MISER_CLASS_U64 24
+/* A (signed-byte 64), a fixnum or bignum. */
+#define MISER_CLASS_S64 25
+#define MISER_CLASS_COUNT 26
 
 /* Traps. */
 /* An operand is not of the expected type class. */

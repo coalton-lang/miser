@@ -524,6 +524,16 @@ static int typep_class(value v, unsigned class)
         return 1;
     case MISER_CLASS_FIXNUM:
         return is_fixnum(v);
+    case MISER_CLASS_U8:
+    case MISER_CLASS_U16:
+    case MISER_CLASS_U32:
+        return (v & ~unsigned_byte_mask(class)) == 0;
+    case MISER_CLASS_U64:
+    case MISER_CLASS_S64: {
+        uint64_t bits;
+
+        return integer_word(v, class == MISER_CLASS_S64, &bits);
+    }
     case MISER_CLASS_CONS:
         return is_cons(v);
     case MISER_CLASS_LIST:
@@ -729,6 +739,126 @@ int fixnum_arithmetic(unsigned op, value a, value b, value *result)
         *result = make_fixnum(y == -1 ? 0 : x % y);
         return 1;
     }
+}
+
+/* A bignum operand or result would have gone through the trap vector.
+ * Check the actual handler, including the integer arm of %BINARY and
+ * its final tail call. A replacement must see the original operands. */
+int word_handler(struct thread *th, unsigned op)
+{
+    value vector = vm.roots[MISER_ROOT_TRAP_VECTOR], kinds, operation;
+    const value *handler, *path, *kernel, *ops;
+    unsigned trap = op == MISER_OP_ADD ? MISER_TRAP_GENERIC_ADD
+                    : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB
+                    : op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL : MISER_TRAP_GENERIC_ARITHMETIC;
+    int logical = trap == MISER_TRAP_GENERIC_ARITHMETIC;
+    unsigned index;
+    size_t available;
+
+    if (th->nread_deadlines || th->nhandles > THREAD_HANDLES - 2 ||
+        atomic_load_explicit(&th->pending, memory_order_relaxed) ||
+        th->regs.fast - th->sp < MISER_FRAME_HEADER_WORDS + 3 ||
+        !is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) || trap >= header_length(obj(vector)[0])) {
+        return 0;
+    }
+    available = (size_t)(th->regs.fast - th->sp) - MISER_FRAME_HEADER_WORDS;
+    handler = arithmetic_target(word_load(&obj(vector)[1 + trap]), logical ? 3 : 2, available);
+    if (!handler) {
+        return 0;
+    }
+    if (logical) {
+        ops = specialization(handler, 3);
+        index = op == MISER_OP_LOGAND ? 0 : op == MISER_OP_LOGIOR ? 1 : 2;
+        return ops && word_load(&ops[index]) == make_fixnum(op);
+    }
+    path = arithmetic_path(handler, available, &operation, &kinds);
+    if (!path || header_length(obj(kinds)[0]) <= MISER_TYPE_CODE_FIXNUM ||
+        header_length(obj(kinds)[0]) <= MISER_WIDETAG_BIGNUM ||
+        ((const int8_t *)(obj(kinds) + 1))[MISER_TYPE_CODE_FIXNUM] != 0 ||
+        ((const int8_t *)(obj(kinds) + 1))[MISER_WIDETAG_BIGNUM] != 0) {
+        return 0;
+    }
+    index = op == MISER_OP_ADD ? 2 : op == MISER_OP_SUB ? 3 : 4;
+    kernel = arithmetic_target(word_load(&path[index]), 2, available);
+    ops = kernel ? specialization(kernel, 2) : NULL;
+    return ops && word_load(ops) == operation && word_load(&ops[1]) == make_fixnum(op);
+}
+
+/* Work in unsigned bits even for S64. On overflow the ordinary opcode
+ * computes the exact integer, never the low word of a larger result. */
+static int word_arithmetic(unsigned op, int sign, uint64_t a, uint64_t b, uint64_t *out)
+{
+    switch (op) {
+    case MISER_OP_LOGAND: *out = a & b; return 1;
+    case MISER_OP_LOGIOR: *out = a | b; return 1;
+    case MISER_OP_LOGXOR: *out = a ^ b; return 1;
+    case MISER_OP_ADD:
+        *out = a + b;
+        return sign ? !((a ^ *out) & (b ^ *out) & SIGN_BIT) : *out >= a;
+    case MISER_OP_SUB:
+        *out = a - b;
+        return sign ? !((a ^ b) & (a ^ *out) & SIGN_BIT) : a >= b;
+    case MISER_OP_MUL: {
+        uint64_t x = sign && (a & SIGN_BIT) ? 0 - a : a;
+        uint64_t y = sign && (b & SIGN_BIT) ? 0 - b : b;
+        uint64_t limit = !sign ? UINT64_MAX : ((a ^ b) & SIGN_BIT ? SIGN_BIT : INT64_MAX);
+
+        *out = a * b;
+        return !y || x <= limit / y;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* No collection: a refill or a miss runs the ordinary instruction. */
+static int word_binary(struct thread *th, unsigned op, unsigned class, value a, value b, value *out)
+{
+    int sign = class == MISER_CLASS_S64;
+    uint64_t x, y, z;
+
+    if ((!sign && class != MISER_CLASS_U64) || !integer_word(a, sign, &x) ||
+        !integer_word(b, sign, &y) || !word_arithmetic(op, sign, x, y, &z)) {
+        return 0;
+    }
+    if (z <= MISER_MOST_POSITIVE_FIXNUM || (sign && z >= (uint64_t)MISER_MOST_NEGATIVE_FIXNUM)) {
+        if (!is_fixnum(a | b)) {
+            if (!word_handler(th, op)) {
+                return 0;
+            }
+            th->mv_count = 1;
+        }
+        *out = make_fixnum(to_signed(z));
+        return 1;
+    }
+    if (!room_to_box(th) || !word_handler(th, op)) {
+        return 0;
+    }
+    th->mv_count = 1;
+    return (sign ? integer_from_s64(th, to_signed(z), out) : integer_from_u64(th, z, out)) == PRIM_OK;
+}
+
+/* Keep both inputs and the result out of the tagged frame. No writes
+ * until the last guard, even if the destination is one of the sources. */
+static int map_words(struct thread *th, const unsigned char *pc, const value *fp,
+                     unsigned tag, value left, value index)
+{
+    struct word_map map;
+    uint64_t a, b, result;
+
+    if (!decode_word_map(pc, &map) || tag != map.tag ||
+        indexed_widetag(fp[map.right], fp[map.index]) != tag ||
+        indexed_widetag(fp[map.dest], fp[map.dest_index]) != tag || !word_handler(th, map.op)) {
+        return 0;
+    }
+    memcpy(&a, &obj(left)[1 + (index >> MISER_FIXNUM_TAG_BITS)], sizeof a);
+    memcpy(&b, &obj(fp[map.right])[1 + (fp[map.index] >> MISER_FIXNUM_TAG_BITS)], sizeof b);
+    if (!word_arithmetic(map.op, tag == MISER_WIDETAG_S64_VECTOR, a, b, &result)) {
+        return 0;
+    }
+    memcpy(&obj(fp[map.dest])[1 + (fp[map.dest_index] >> MISER_FIXNUM_TAG_BITS)], &result, sizeof result);
+    th->mv_count = 1;
+    return 1;
 }
 
 /* The bytes of a u8-vector, of the UTF-8 encoding of a string, or of a
@@ -1009,6 +1139,91 @@ static inline int hot_site(struct thread *th, const unsigned char *pc, int warmu
         }                                                                 \
     }
 
+/* Keep the accumulator at its actual precision, including the rounding
+ * between steps. END advances only on a successful step; the interpreter
+ * handles a miss with the last good value and the original operands. */
+#define FLOAT_STEPS(width, type, tagged, unpack, fits)                    \
+    while (op >= MISER_OP_ADD_##width && op <= MISER_OP_MUL_RIGHT_##width) { \
+        value word = fp[*pc++];                                          \
+        type x, d;                                                       \
+                                                                         \
+        if (!tagged(word)) {                                             \
+            break;                                                       \
+        }                                                                \
+        x = unpack(word);                                                \
+        switch (op) {                                                    \
+        case MISER_OP_ADD_##width:       d = x + raw; break;             \
+        case MISER_OP_SUB_##width:       d = x - raw; break;             \
+        case MISER_OP_MUL_##width:       d = x * raw; break;             \
+        case MISER_OP_ADD_RIGHT_##width: d = raw + x; break;             \
+        case MISER_OP_SUB_RIGHT_##width: d = raw - x; break;             \
+        default:                         d = raw * x; break;             \
+        }                                                                \
+        if (!fits(d)) {                                                  \
+            break;                                                       \
+        }                                                                \
+        raw = d;                                                         \
+        end = pc;                                                        \
+        op = *pc++;                                                      \
+    }
+
+static const unsigned char *float_sequence(unsigned op, const unsigned char *pc, const value *fp,
+                                           value acc, int single, value *result)
+{
+    const unsigned char *end = NULL, *element = NULL;
+
+    if (op == MISER_OP_AREF1_F64 || op == MISER_OP_AREF1_F32) {
+        value v = fp[*pc++];
+        unsigned tag = single ? MISER_WIDETAG_SINGLE_FLOAT_VECTOR : MISER_WIDETAG_DOUBLE_FLOAT_VECTOR;
+
+        if (indexed_widetag(v, acc) != tag) {
+            return NULL;
+        }
+        element = (const unsigned char *)(obj(v) + 1) +
+                  (size_t)(acc >> MISER_FIXNUM_TAG_BITS) * (single ? sizeof(float) : sizeof(double));
+        end = pc;
+        op = *pc++;
+    }
+    if (single) {
+        float raw;
+
+        if (element) {
+            memcpy(&raw, element, sizeof raw);
+        } else {
+            if (!is_single_float(acc)) {
+                return NULL;
+            }
+            raw = single_float_value(acc);
+        }
+        FLOAT_STEPS(F32, float, is_single_float, single_float_value, isfinite)
+        if (end) {
+            *result = make_single_float(raw);
+        }
+    } else {
+        double raw;
+
+        if (element) {
+            memcpy(&raw, element, sizeof raw);
+            /* A boxed element must go through the live arithmetic handler. */
+            if (!flonum_fits(raw)) {
+                return NULL;
+            }
+        } else {
+            if (!is_flonum(acc)) {
+                return NULL;
+            }
+            raw = flonum_value(acc);
+        }
+        FLOAT_STEPS(F64, double, is_flonum, flonum_value, flonum_fits)
+        if (end) {
+            *result = flonum_pack(raw);
+        }
+    }
+    return end;
+}
+
+#undef FLOAT_STEPS
+
 /* Whether OBJECT-REF and its kin may use word i of v: v must have a
  * header, and with MISER_GC_VERIFY, i must number one of its words
  * after the header. */
@@ -1282,6 +1497,9 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         }
         store(&obj(object)[*pc == MISER_OP_SET_CDR], acc);
         break;
+    case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
+    case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
+        return word_binary(th, word_operation(*pc), pc[2], th->fp[pc[1]], acc, &th->acc);
     case MISER_OP_ASH:
     case MISER_OP_QUOTIENT:
     case MISER_OP_REMAINDER:
@@ -1476,6 +1694,7 @@ static int run(struct thread *th, value fn)
         case MISER_OP_LDA_CLOSED:
             acc = obj(fn)[MISER_CLOSURE_FIXED_WORDS + pc[0]];
             pc += 1;
+            FOLLOW(STLD4, stld4);
             continue;
         case MISER_OP_LDA_SPECIAL_W:
             f = k[U16(0)];
@@ -2092,13 +2311,73 @@ static int run(struct thread *th, value fn)
             acc = acc == nil ? t : nil;
             continue;
 
+        case MISER_OP_LD_ADD_F64:
+        case MISER_OP_LD_ADD_F32:
+            op = pc[-1] == MISER_OP_LD_ADD_F32 ? MISER_OP_ADD_F32 : MISER_OP_ADD_F64;
+            acc = fp[*pc++];
+            goto typed_float;
+        case MISER_OP_LD_AREF1_F64:
+        case MISER_OP_LD_AREF1_F32:
+            op = pc[-1] == MISER_OP_LD_AREF1_F32 ? MISER_OP_AREF1_F32 : MISER_OP_AREF1_F64;
+            acc = fp[*pc++];
+            goto typed_float;
+        case MISER_OP_AREF1_F64: case MISER_OP_AREF1_F32:
+        case MISER_OP_ADD_F64: case MISER_OP_ADD_F32:
+        case MISER_OP_SUB_F64: case MISER_OP_SUB_F32:
+        case MISER_OP_MUL_F64: case MISER_OP_MUL_F32:
+        case MISER_OP_ADD_RIGHT_F64: case MISER_OP_ADD_RIGHT_F32:
+        case MISER_OP_SUB_RIGHT_F64: case MISER_OP_SUB_RIGHT_F32:
+        case MISER_OP_MUL_RIGHT_F64: case MISER_OP_MUL_RIGHT_F32:
+            op = pc[-1];
+        typed_float: {
+            int single = op >= MISER_OP_ADD_F32;
+            value result;
+            const unsigned char *end = float_sequence(op, pc, fp, acc, single, &result);
+
+            if (end) {
+                pc = end;
+                acc = result;
+                op = single ? MISER_CLASS_SINGLE_FLOAT : MISER_CLASS_DOUBLE_FLOAT;
+                goto numeric_result;
+            }
+            if (op == MISER_OP_AREF1_F32 || op == MISER_OP_AREF1_F64) {
+                goto aref1;
+            }
+            a = register_on_right(op) ? acc : fp[pc[0]];
+            b = register_on_right(op) ? fp[pc[0]] : acc;
+            pc++;
+            switch (float_operation(op)) {
+            case MISER_OP_MUL: goto multiply;
+            case MISER_OP_SUB: goto subtract;
+            default: goto add;
+            }
+        }
+        case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
+        case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
+            op = word_operation(pc[-1]);
+            a = fp[pc[0]];
+            b = acc;
+            pc += 2;
+            if (word_binary(th, op, pc[-1], a, b, &acc)) {
+                continue;
+            }
+            switch (op) {
+            case MISER_OP_ADD: goto add;
+            case MISER_OP_SUB: goto subtract;
+            case MISER_OP_MUL: goto multiply;
+            default: goto integer_binary;
+            }
+        case MISER_OP_LD_ADD_FX:
         case MISER_OP_LD_ADD:
             acc = fp[*pc++];
             /* fall through */
+        case MISER_OP_ADD_FX:
         case MISER_OP_ADD:
+        add_register:
             a = fp[pc[0]];
             b = acc;
             pc += 1;
+        add:
             if (((a | b) & 3) == 0) {
                 value sum = a + b;
 
@@ -2115,10 +2394,12 @@ static int run(struct thread *th, value fn)
             }
             SINGLE_ARITHMETIC(+)
             TRAP2(MISER_TRAP_GENERIC_ADD, a, b);
+        case MISER_OP_SUB_FX:
         case MISER_OP_SUB:
             a = fp[pc[0]];
             b = acc;
             pc += 1;
+        subtract:
             if (((a | b) & 3) == 0) {
                 value difference = a - b;
 
@@ -2164,10 +2445,12 @@ static int run(struct thread *th, value fn)
             }
             TRAP2(MISER_TRAP_GENERIC_SUB, make_fixnum(0), acc);
         }
+        case MISER_OP_MUL_FX:
         case MISER_OP_MUL:
             a = fp[pc[0]];
             b = acc;
             pc += 1;
+        multiply:
             if (((a | b) & 3) == 0) {
                 if (fixnum_multiply(a, b, &acc)) {
                     goto fixnum_result;
@@ -2194,6 +2477,8 @@ static int run(struct thread *th, value fn)
 
                 if (!(((a ^ sum) & (b ^ sum)) >> 63)) {
                     acc = sum;
+                    /* A loop step usually goes straight to the backedge. */
+                    FOLLOW(STORE_JUMP, store_jump);
                     goto fixnum_result;
                 }
             }
@@ -2383,6 +2668,7 @@ static int run(struct thread *th, value fn)
             a = fp[pc[0]];
             b = acc;
             pc += 1;
+        integer_binary:
             if (((a | b) & 3) == 0 && fixnum_arithmetic(op, a, b, &acc)) {
                 continue;
             }
@@ -2435,11 +2721,17 @@ static int run(struct thread *th, value fn)
             acc = fp[*pc++];
             /* fall through */
         case MISER_OP_AREF1:
+        aref1:
             f = fp[pc[0]];
             pc += 1;
             op = indexed_widetag(f, acc);
             if (op == MISER_WIDETAG_SIMPLE_VECTOR) {
                 acc = word_load(&obj(f)[1 + (acc >> MISER_FIXNUM_TAG_BITS)]);
+                FOLLOW(ADD, add_register);
+                continue;
+            }
+            if (*pc == MISER_OP_STLD_ARG && map_words(th, pc, fp, op, f, acc)) {
+                pc += WORD_MAP_BYTES;
                 continue;
             }
             if (op && immediate_element(op, (const unsigned char *)(obj(f) + 1),
@@ -2514,7 +2806,9 @@ static int run(struct thread *th, value fn)
             acc = fp[*pc >> 4];
             pc++;
             FOLLOW(ADD_FIXNUM, add_fixnum);
+            FOLLOW(AREF1, aref1);
             continue;
+        case MISER_OP_STLD_ARG:
         case MISER_OP_STLD:
             fp[pc[0]] = acc;
             acc = fp[pc[1]];

@@ -1041,15 +1041,6 @@ static void vector_address(struct builder *b)
     sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
 }
 
-/* SET-AREF1 leaves the stored value in ACC. Only omit that result
- * when the next instruction unconditionally replaces it. */
-static int discards_acc(unsigned op)
-{
-    return op == MISER_OP_LDA || op == MISER_OP_LDA_CONST || op == MISER_OP_LDA_FIXNUM ||
-           op == MISER_OP_LDA_NIL || op == MISER_OP_LDA_T || op == MISER_OP_LD_ADDI ||
-           op == MISER_OP_LD_RETURN;
-}
-
 /* Keep the right operand in FR0 from a float-vector load through
  * consecutive arithmetic. No Lisp state changes before the final store
  * or pack: a failed check can replay the original AREF1. The ordinary
