@@ -255,6 +255,29 @@ A deleted branch can leave its target free to fuse with its predecessor."
                (target (and (insn:plain-jump-p transfer) (insn:branch-targets instruction transfer))))
           (cond ((and (eq op ':label) (zerop (svref uses (second instruction))))
                  (setf (cdr previous) following))
+                ;; RETURN already sets the value count to one. Keep the
+                ;; check next to its producer so a successful arithmetic
+                ;; instruction can discharge it. A join breaks the match.
+                ((and (eq op ':sta)
+                      (eq (first (first following)) ':values)
+                      (eq (first (second following)) ':check-class)
+                      (eq (first (third following)) ':return-mv)
+                      (let ((area (second (first following))))
+                        (and (insn:area-p area)
+                             (= 1 (length (insn:area-slots area)))
+                             (eql (second instruction) (insn:area-base area)))))
+                 (setf (third following) (list ':return)
+                       (cdr previous) (cdr following)
+                       removed t))
+                ;; A successful check leaves acc unchanged. Remove a
+                ;; repeated load and check together, not a load that
+                ;; could fuse with the following arithmetic instruction.
+                ((and (eq op ':check-class)
+                      (equal instruction (second following))
+                      (member (first (first previous)) '(:lda :sta))
+                      (%register-instruction-p (first following) ':lda (second (first previous))))
+                 (setf (cddr previous) (cddr following)
+                       removed t))
                 ((or (and target (%falls-to-p following target))
                      (%useless-p instruction (first previous) following))
                  (when target
