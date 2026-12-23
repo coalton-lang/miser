@@ -352,9 +352,9 @@ NIL as the policy, optimize proclamations in FORMS end on exit."
 
 (defun proclaim (specification)
   "Proclaim SPECIFICATION, a declaration specifier. Special, inline, notinline,
-and optimize proclamations have effects, and an ftype proclamation declares
-that its functions exist, though their types are not checked. An optimize
-proclamation that a file makes as COMPILE-FILE or LOAD processes it lasts
+and optimize proclamations have effects. An ftype proclamation declares
+that its functions exist and supplies their signatures to the compiler.
+An optimize proclamation made during COMPILE-FILE or LOAD lasts
 until the end of the file. Signal an error if SPECIFICATION is not a proper
 list with at least one element."
   (let ((tail specification))

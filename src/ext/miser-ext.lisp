@@ -20,6 +20,8 @@
    #:type-conflict-warning-derived-type
    #:type-conflict-warning-context
    #:type-conflict-warning-variable
+   #:type-conflict-warning-function
+   #:type-conflict-warning-argument
    #:type-conflict-warning-file
    #:type-conflict-warning-position
    #:compile-and-load-string

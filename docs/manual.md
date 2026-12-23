@@ -663,7 +663,8 @@ Miser compiles to bytecode, including code passed to `eval`.
 
 - **Tail calls** reuse the caller's frame at `debug` 0 and 1, even through
   `funcall` and `apply`. A special binding or `unwind-protect` can prevent
-  a tail call. At `debug` 2 and 3, recursive calls consume stack space.
+  a tail call, as can a run-time check on a declared function result.
+  At `debug` 2 and 3, recursive calls consume stack space.
 - **Safety.** Primitives always check their operands. At safety 1 and above,
   Miser also checks declared types on binding and assignment, and `the`
   outside tail position.
@@ -677,6 +678,17 @@ Miser compiles to bytecode, including code passed to `eval`.
   in `(when (simple-string-p s) (char s i))` the compiler can use `schar`.
   Integer arithmetic remains exact even when a result no longer fits the
   input type.
+- **Function types.** Proclaim `ftype` before compiling the global function.
+  With a fixed list of argument types and positive safety, Miser checks
+  supplied arguments in call order, even if the definition uses `&optional`,
+  `&rest`, or `&key`. An input type does not constrain a default or a
+  later assignment to a parameter; use a local `type` declaration for
+  that. Miser checks the primary result on return, preserving any other
+  values. Callers check a result before relying on its type.
+  When Miser inlines a global function, the caller's `safety` controls
+  the `ftype` checks. The body inherits the caller's optimization policy
+  unless it declares its own. An unchecked proclamation alone is not an
+  optimization guarantee.
 - **Optimization declarations.** `speed` has no effect on code generation.
 - **Proclamations in files.** `compile-file` and `load` restore the
   `optimize` policy when they return, as they restore `*package*`. A

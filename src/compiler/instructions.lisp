@@ -14,13 +14,14 @@ operand pair. LABEL names a jump target and AREA-START marks the beginning
 of the code filling an area.
 
 These operations disappear before allocation:
-  (TYPE-NOTE assertion kind target) observes an assertion and
+  (TYPE-NOTE assertion kind target source) observes an assertion and
     records the kind established by the following CHECK-CLASS, if any.
   (CHECK-START assertion) and (CHECK-END start kind target source)
     enclose one compound check. START is the opening instruction, not
     the source node, which can occur more than once.
     TARGET is a register or :ACC to refine for specialization, or NIL.
-    SOURCE is the lexical register checked, or NIL for acc.
+    SOURCE identifies the input for diagnostics: a register, a literal
+    node for an unchecked inline argument, or NIL for acc.
   (VECTOR-CALL name-index area start context) holds back the last argument
     in acc. START is the AREA-START to cancel if no call is needed.
   (COMPARE-CHARACTERS left scratch comparison) reserves SCRATCH for the

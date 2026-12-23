@@ -870,6 +870,38 @@ it call."
                     "(lambda () (block done (the double-float (return-from done 1))))"))
       (check (null (conflicts form)) "Unproved type conflict in ~A" form))))
 
+(deftest proclaimed-function-types
+  (let* ((name (%target-symbol "%PROCLAIMED-FLOAT"))
+         (old (miser-internal/kernel/primitives:%global-ftype name)))
+    (unwind-protect
+         (progn
+           (miser-internal/kernel/primitives:%set-global-ftype
+            name (read-target "(function (double-float) double-float)"))
+           (let ((ops (%opcodes (compile-file:compile-template
+                                 (read-target "(lambda (x) (setq x (f (+ x 1d0))) (+ x 1d0))")
+                                 name))))
+             (check (and (member ':add-f64 ops) (member ':add ops))
+                    "The checked argument fact must not survive an unknown assignment: ~S" ops))
+           (let ((ops (%opcodes (%compile "(lambda (x) (+ (%proclaimed-float x) 1d0))"))))
+             (check (and (eq ':check-class (second (member ':call-global ops)))
+                         (member ':add-f64 ops))
+                    "A proclaimed result must be checked before specialization: ~S" ops))
+           (dolist (form '("(lambda (x) (declare (optimize (safety 0)))
+                              (+ (%proclaimed-float x) 1d0))"
+                           "(lambda (x) (flet ((%proclaimed-float (y) y))
+                                          (+ (%proclaimed-float x) 1d0)))"))
+             (let ((ops (%opcodes (%compile form))))
+               (check (and (member ':add ops) (not (member ':check-class ops)))
+                      "Unchecked or shadowed proclamation supplied a fact: ~S" ops)))
+           (let ((warnings '()))
+             (handler-bind ((ir:ftype-arity-warning
+                              (lambda (w) (push (ir:ftype-arity-warning-context w) warnings)
+                                (muffle-warning w))))
+               (%compile "(lambda () (%proclaimed-float))")
+               (compile-file:compile-template (read-target "(lambda (a b) (+ a b))") name))
+             (check (equal warnings '(:definition :call)) "Missed FTYPE arity conflicts: ~S" warnings)))
+      (miser-internal/kernel/primitives:%set-global-ftype name old))))
+
 (deftest declarations
   (flet ((count-op (op string) (count op (%opcodes (%compile string)))))
     (check (= 1 (count-op ':check-class "(lambda (x) (declare (fixnum x)) (g (the fixnum x)))"))

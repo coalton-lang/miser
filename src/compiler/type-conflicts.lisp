@@ -133,27 +133,38 @@ CONSTANT-KIND chooses the narrowest of FIXNUM, S64, U64 and INTEGER."
   (let ((left (%parts a)) (right (%parts b)))
     (and left right (loop :for part :in left :never (member part right)))))
 
-(defun observe (instruction input)
-  "Observe the input before refining its type. Keep the instruction:
-the same source assertion can occur on different paths."
-  (when (and input (not (eq input (third instruction))))
-    (let* ((node (second instruction))
-           (type (ir:the-node-type node)))
-      (when (%disjoint-p input (checked-kind type (ir:the-node-check node)))
-        (cons instruction input)))))
+(defun observe (instruction acc facts)
+  "Observe an assertion before refining the value, even when an inline
+argument was substituted by a literal or shares a register. Keep the
+instruction: the same source assertion can occur on different paths."
+  (let* ((node (second instruction))
+         (source (fifth instruction))
+         (input (cond ((null source) acc)
+                      ((integerp source) (register-fact source facts))
+                      (t (constant-kind (ir:constant-node-value source))))))
+    (when (and input (not (eq input (third instruction))))
+      (let* ((type (ir:the-node-type node))
+             (check (or (ir:the-node-check node) (target:type-specifier-class type))))
+        (when (%disjoint-p input (checked-kind type check))
+          (cons instruction input))))))
 
 (defun warn-conflicts (conflicts)
   "Diagnose each conflicting assertion once, in source order."
   (let ((warned '()))
     (dolist (observation (nreverse conflicts))
-      (let ((node (second (car observation))))
+      (let* ((node (second (car observation)))
+             (contract (ir:the-node-contract node)))
         (unless (member node warned)
           (push node warned)
           (warn 'type-conflict-warning
                 :declared-type (ir:the-node-type node)
                 :derived-type (second (assoc (cdr observation) *kind-types*))
-                :variable (ir:the-node-name node)
-                :context (cond ((ir:the-node-binding-p node) ':binding)
+                :variable (unless contract (ir:the-node-name node))
+                :function (and contract (ir:the-node-name node))
+                :argument (and (integerp contract) contract)
+                :context (cond ((eq contract ':result) ':result)
+                               (contract ':argument)
+                               ((ir:the-node-binding-p node) ':binding)
                                ((ir:the-node-name node) ':assignment)
                                (t ':the))
                 :file *source-file* :position *source-position*))))))

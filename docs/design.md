@@ -116,7 +116,10 @@ Lisp. A world starts one.
 
 For a global call to `lookup`, the caller's constant pool holds the
 symbol, not its current definition. The VM fetches the definition at
-each call. A tape identifies the symbol by package and name. The
+each call. That definition may predate an `ftype` proclamation, so the
+caller checks the primary value before relying on its proclaimed type.
+
+A tape identifies the symbol by package and name. The
 [loader](../src/compiler/load.lisp) builds objects as it executes
 top-level forms, so a `defpackage` can run before the loader interns
 symbols in that package. It needs no compiler.

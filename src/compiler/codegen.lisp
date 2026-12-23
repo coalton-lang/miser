@@ -414,7 +414,7 @@ branch leaves the second operand."
              (null (rest (let-node-vars node))))
     (let ((var (first (let-node-vars node))))
       (and var (not (var-special-p var)) (not (var-assigned-p var))
-           (not (var-type var)) (not (var-constant var)) var))))
+           (not (var-type var)) (not (var-entry-check var)) (not (var-constant var)) var))))
 
 (defun %refers-to-p (node var)
   (and (ref-node-p node) (not (node-debug-site node)) (eq var (ref-node-var node))))
@@ -559,6 +559,17 @@ to the rest of the chain, including any ECASE or ETYPECASE error."
   (%emit ':lda vreg)
   (%emit ':bind (%constant (var-name var))))
 
+(defun %observe-input (check var value)
+  "Observe an unchecked inline argument without forcing a load or keeping
+an unused parameter live. A substituted literal or shared register can
+have no code at all. A special's value is still in acc before binding."
+  (let* ((origin (if (ref-node-p value) (ref-node-var value) var))
+         (location (unless (var-cell-p origin) (gethash origin (fstate-locations *fs*))))
+         (source (or (%literal value) (and (eq (car location) ':register) (cdr location)))))
+    (when (or source (var-special-p var))
+      (setf (fstate-type-flow-p *fs*) t)
+      (%emit ':type-note check nil nil source))))
+
 (defun %gen-let (node context)
   (cond ((let-node-recursive-p node) (%gen-labels node context))
         (t (let ((specials '()))
@@ -570,7 +581,9 @@ to the rest of the chain, including any ECASE or ETYPECASE error."
                             (%gen value ':value)
                             (push (cons var (%acc-register)) specials))
                            ((and (zerop (var-uses var)) (not (var-cell-p var))
-                                 (null (var-type var)))
+                                 (null (var-type var))
+                                 (or (null (var-entry-check var))
+                                     (null (the-node-check (var-entry-check var)))))
                             (%gen value ':effect))
                            ;; SETF and type checks often give a value another
                            ;; name. Share its location if neither name can change.
@@ -581,10 +594,15 @@ to the rest of the chain, including any ECASE or ETYPECASE error."
                             (setf (gethash var (fstate-locations *fs*))
                                   (%location (ref-node-var value))))
                            (t (%gen value ':value)
-                              (%bind-lexical var))))
+                              (%bind-lexical var)))
+                     (let ((check (var-entry-check var)))
+                       (when (and check (null (the-node-check check)))
+                         (%observe-input check var value))))
                    (let-node-vars node) (let-node-values node))
              (dolist (entry (reverse specials))
                (%bind-special (car entry) (cdr entry)))
+             ;; An inlined call has to evaluate every argument before checking any.
+             (map-entry-checks (lambda (check) (%gen check ':effect)) (let-node-vars node))
              (let ((body (let-node-body node)))
                (cond ((let-node-functions-p node) (%gen-local-functions-body node context))
                      ((and (if-node-p body) (%gen-switch node body context)))
@@ -1206,13 +1224,18 @@ acc. A check for effect still constrains a lexical input on success."
       (cond (start (%emit ':check-end start kind target register))
             (t (%emit ':type-note node kind target))))))
 
+(defun %note-assertion (node)
+  "Observe acc without establishing a type."
+  (setf (fstate-type-flow-p *fs*) t)
+  (%emit ':type-note node))
+
 (defun %known-type-p (node type)
   "True if the value of NODE is known to be of TYPE by the verified-type rule:
 NODE is a variable whose declared type is verified, or a checked THE, and that
 type is TYPE or its type class is included in the type class of TYPE."
   (let ((known (cond ((and (ref-node-p node) (var-type-verified-p (ref-node-var node)))
                       (var-type (ref-node-var node)))
-                     ((the-node-p node) (the-node-type node))
+                     ((and (the-node-p node) (the-node-check node)) (the-node-type node))
                      (t nil))))
     (and known
          (or (equal known type)
@@ -1221,7 +1244,8 @@ type is TYPE or its type class is included in the type class of TYPE."
                (and class superclass (target:subclass-p class superclass)))))))
 
 (defun %check-primary (node context)
-  "Check the primary value already in acc."
+  "Check the primary value already in acc. A supplied optional argument
+is still in its entry register, before special binding or cell creation."
   (let ((check (the-node-check node)))
     (cond ((keywordp check)
            (%note-type node context)
@@ -1242,8 +1266,15 @@ type is TYPE or its type class is included in the type class of TYPE."
 (defun %gen-the (node context)
   "Generate THE, which checks the primary value unless it is in tail position or
 already known to be of the type."
-  (let ((form (the-node-form node)))
-    (cond ((and (not (the-node-binding-p node)) (%known-type-p form (the-node-type node)))
+  (let ((form (the-node-form node))
+        (check (the-node-check node)))
+    (cond ((null check)
+           (%gen form context)
+           (when (eq context ':value) (%note-assertion node)))
+          ((and (eq (the-node-contract node) ':result) (eq context ':tail))
+           (%gen-the node ':mv)
+           (%values-done context))
+          ((and (not (the-node-binding-p node)) (%known-type-p form (the-node-type node)))
            (%gen form context))
           ((eq context ':tail)
            ;; Observe a direct result without turning a tail call into a
@@ -1689,22 +1720,18 @@ number of arguments, and (n) at least n.")
 
 ;;;; Functions
 
-(defun %constant-default-p (default supplied)
-  (and (null supplied) (constant-node-p default)))
-
-(defun %descriptor-default (default supplied)
-  (cond ((%constant-default-p default supplied) (constant-node-value default))
-        (t (target:unbound-marker))))
+(defun %constant-default-p (var default supplied)
+  "ENTRY may substitute a default only if the prologue need not
+distinguish it from a supplied argument."
+  (and (null supplied) (null (var-entry-check var)) (constant-node-p default)))
 
 (defun %optional-default (entry)
   (destructuring-bind (var default supplied) entry
-    (declare (ignore var))
-    (%descriptor-default default supplied)))
+    (cond ((%constant-default-p var default supplied) (constant-node-value default))
+          (t (target:unbound-marker)))))
 
 (defun %key-defaults (entry)
-  (destructuring-bind (keyword var default supplied) entry
-    (declare (ignore var))
-    (list keyword (%descriptor-default default supplied))))
+  (list (first entry) (%optional-default (rest entry))))
 
 (defun %descriptor (node)
   "Return the ENTRY descriptor of NODE's lambda list."
@@ -1733,13 +1760,16 @@ put it in a cell if needed. Return the number of special bindings made."
   "Compute the default of the optional or key parameter VAR if it is missing, and
 set its supplied-p variable SUPPLIED. Return the number of special bindings."
   (let ((vreg (cdr (%location var))))
-    (cond ((%constant-default-p default supplied) 0)
+    (cond ((%constant-default-p var default supplied) 0)
           (t (let ((missing (%label))
                    (done (%label))
                    (flag (and supplied (%vreg))))
                (when supplied
                  (setf (gethash supplied (fstate-locations *fs*)) (cons ':register flag)))
                (%emit ':jump-if-unbound vreg missing)
+               (when (var-entry-check var)
+                 (%emit ':lda vreg)
+                 (%check-primary (var-entry-check var) ':effect))
                (when supplied
                  (%emit ':lda-t)
                  (%emit ':sta flag))
@@ -1753,6 +1783,23 @@ set its supplied-p variable SUPPLIED. Return the number of special bindings."
                (%emit ':label done)
                (cond (supplied (%finish-parameter supplied))
                      (t 0)))))))
+
+(defun %check-rest-inputs (rest inputs)
+  "Check supplied positions beyond the last optional argument, without
+changing the rest list or checking a keyword's default."
+  (let ((cursor (cdr (%location rest))) (done (%label)))
+    (loop :for (var . more) :on inputs
+          :do (%emit ':lda cursor)
+              (%emit ':jump-if-nil done)
+              (when (var-entry-check var)
+                (%emit ':car)
+                (%bind-lexical var)
+                (%gen (var-entry-check var) ':effect))
+              (when more
+                (%emit ':lda cursor)
+                (%emit ':cdr)
+                (setq cursor (%acc-register))))
+    (%emit ':label done)))
 
 (defun %prologue (node)
   "Generate the entry of NODE and bind its parameters. Return the number of
@@ -1783,11 +1830,15 @@ special bindings made."
           (t (%emit ':entry (%constant (%descriptor node)))))
     (dolist (var (lambda-node-required node))
       (incf specials (%finish-parameter var)))
+    ;; Optional and keyword defaults can already assign required parameters.
+    (map-entry-checks (lambda (check) (%gen check ':effect)) (lambda-node-required node))
     (dolist (entry optional)
       (destructuring-bind (var default supplied) entry
         (incf specials (%default var default supplied))
         (incf specials (%finish-parameter var))))
     (when rest
+      (when (lambda-node-rest-inputs node)
+        (%check-rest-inputs rest (lambda-node-rest-inputs node)))
       (incf specials (%finish-parameter rest)))
     (dolist (entry keys)
       (destructuring-bind (keyword var default supplied) entry
