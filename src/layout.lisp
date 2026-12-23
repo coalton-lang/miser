@@ -1144,7 +1144,15 @@ The system removes the file when its last handle and mapping are gone.")
      "For NIL return #(blocks bytes compilations evictions thread-entries); for a function,
 return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp.")
     (integer-gcd (a b)
-     "Return the nonnegative greatest common divisor of two integers, zero if both are zero."))
+     "Return the nonnegative greatest common divisor of two integers, zero if both are zero.")
+    (os-socket-descriptor (fd)
+     "Return the operating system's own descriptor of the socket FD, a non-negative integer: FD
+itself on POSIX, the SOCKET on Windows; or a negative error code if FD is not an open socket.")
+    (os-detach-socket (fd)
+     "Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and
+return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller
+then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an
+open socket."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

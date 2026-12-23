@@ -1154,7 +1154,11 @@
 #define MISER_PRIM_JIT_DEBUG_INFO 177
 /* Return the nonnegative greatest common divisor of two integers, zero if both are zero. */
 #define MISER_PRIM_INTEGER_GCD 178
-#define MISER_PRIM_COUNT 179
+/* Return the operating system's own descriptor of the socket FD, a non-negative integer: FD itself on POSIX, the SOCKET on Windows; or a negative error code if FD is not an open socket. */
+#define MISER_PRIM_OS_SOCKET_DESCRIPTOR 179
+/* Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an open socket. */
+#define MISER_PRIM_OS_DETACH_SOCKET 180
+#define MISER_PRIM_COUNT 181
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1334,6 +1338,8 @@
 #define MISER_PRIM_JIT_COMPILED_P_ARGS 1
 #define MISER_PRIM_JIT_DEBUG_INFO_ARGS 1
 #define MISER_PRIM_INTEGER_GCD_ARGS 2
+#define MISER_PRIM_OS_SOCKET_DESCRIPTOR_ARGS 1
+#define MISER_PRIM_OS_DETACH_SOCKET_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1515,7 +1521,9 @@
     X(JIT_CLEAR_CACHE, "jit-clear-cache", 0) \
     X(JIT_COMPILED_P, "jit-compiled-p", 1) \
     X(JIT_DEBUG_INFO, "jit-debug-info", 1) \
-    X(INTEGER_GCD, "integer-gcd", 2)
+    X(INTEGER_GCD, "integer-gcd", 2) \
+    X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
+    X(OS_DETACH_SOCKET, "os-detach-socket", 1)
 
 /* Image roots. */
 /* The symbol NIL. */
