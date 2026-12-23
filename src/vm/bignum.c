@@ -1,9 +1,11 @@
 /* bignum.c -- Integer kernels: the classical arithmetic algorithms of
  * Knuth, TAOCP volume 2, sections 4.3.1, 4.3.3 and 4.5.2.
  *
- * Objects use signed base-2^64 digits. Multiplication and Algorithm D use
- * unsigned base-2^32 working digits, so every intermediate fits ISO C11.
- * Scratch is local for small operands, otherwise allocated only for the call.
+ * Objects use signed base-2^64 digits. Unsigned base-2^32 working digits
+ * suffice for ISO C11; the multiplier pairs them where a wide product is
+ * available. Large balanced products use a bounded number-theoretic
+ * transform. Scratch is local for small operands, otherwise allocated
+ * only for the call.
  */
 
 #include <stdlib.h>
@@ -254,6 +256,26 @@ static size_t trim32(const uint32_t *a, size_t n)
     return n;
 }
 
+/* The first nonzero signed digit is where two's-complement negation
+ * stops carrying. This permits reading a magnitude without copying it. */
+static size_t first_nonzero(const struct integer *a)
+{
+    size_t i = 0;
+
+    while (i < a->n && !a->d[i]) {
+        i++;
+    }
+    return i;
+}
+
+static uint64_t magnitude_digit(const struct integer *a, size_t first, size_t i)
+{
+    if (i >= a->n) {
+        return 0;
+    }
+    return !a->sign ? a->d[i] : i < first ? 0 : ~a->d[i] + (uint64_t)(i == first);
+}
+
 static size_t magnitude32(const struct integer *a, uint32_t *d)
 {
     size_t i;
@@ -456,11 +478,173 @@ static void multiply32(uint32_t *r, const uint32_t *a, size_t na,
     }
 }
 
+/* Both primes have primitive root 31. With N points and B-bit digits,
+ * each coefficient (including carry) is below (N/2) * 2^(2B). Use
+ * 20, 19 and 18 bits through 2^22, 2^24 and 2^26 points respectively,
+ * keeping that bound at 2^61. The largest transform uses 768 MiB. */
+#define NTT_MIN_WORDS 50000     /* about a million decimal digits per operand */
+#define NTT_LIMIT (1u << 26)
+#define NTT_MIN_BITS 18
+#define NTT_MASK(bits) ((1u << (bits)) - 1)
+#define NTT_P 1811939329u
+#define NTT_Q 2013265921u
+
+_Static_assert(NTT_P < NTT_Q && NTT_Q < (1u << 31), "NTT residue sums must fit in 32 bits");
+_Static_assert((NTT_P - 1) % NTT_LIMIT == 0 && (NTT_Q - 1) % NTT_LIMIT == 0,
+               "both primes must support the longest transform");
+_Static_assert((uint64_t)NTT_P * NTT_Q > ((uint64_t)(NTT_LIMIT / 2) << (2 * NTT_MIN_BITS)),
+               "NTT coefficients must fit the product of the primes");
+
+static uint32_t ntt_power(uint64_t x, uint32_t e, uint32_t p)
+{
+    uint64_t y = 1;
+
+    while (e) {
+        if (e & 1) {
+            y = y * x % p;
+        }
+        x = x * x % p;
+        e >>= 1;
+    }
+    return (uint32_t)y;
+}
+
+/* Montgomery multiplication by a root scaled by 2^32. Both primes are
+ * 1 modulo 2^16, so p - 2 is the negative inverse of p modulo 2^32. */
+static uint32_t times_root(uint32_t x, uint32_t root, uint32_t p)
+{
+    uint64_t z = (uint64_t)x * root;
+    uint32_t m = (uint32_t)z * (p - 2);
+    uint32_t t = (uint32_t)((z + (uint64_t)m * p) >> 32);
+
+    return t >= p ? t - p : t;
+}
+
+/* Decimate in frequency going forward and in time going back: the pointwise
+ * product stays in bit-reversed order. Generate the roots a stage at a time. */
+static void ntt(struct thread *th, uint32_t *a, size_t n, uint32_t p, int inverse)
+{
+    uint32_t one = (uint32_t)((UINT64_C(1) << 32) % p);
+    size_t width, k, j;
+
+    for (width = inverse ? 2 : n; width >= 2 && width <= n;
+         width = inverse ? width * 2 : width / 2) {
+        size_t half = width / 2;
+        uint32_t e = (p - 1) / (uint32_t)width;
+        uint32_t root = ntt_power(31, inverse ? p - 1 - e : e, p);
+        uint32_t step = (uint32_t)(((uint64_t)root << 32) % p);
+
+        if (atomic_load(&th->pending) & PENDING_STOP) {
+            safepoint_stop(th);
+        }
+        for (k = 0; k < n; k += width) {
+            uint32_t w = one;
+
+            for (j = k; j < k + half; j++) {
+                uint32_t x = a[j], y = a[j + half], sum, diff;
+
+                if (inverse) {
+                    y = times_root(y, w, p);
+                }
+                sum = x + y;
+                diff = x >= y ? x - y : x + p - y;
+                a[j] = sum >= p ? sum - p : sum;
+                a[j + half] = inverse ? diff : times_root(diff, w, p);
+                w = times_root(w, step, p);
+            }
+        }
+    }
+}
+
+static uint64_t ntt_digits(const struct integer *a, unsigned bits)
+{
+    return ((uint64_t)a->n * 64 + bits - 1) / bits;
+}
+
+static void ntt_load(uint32_t *v, size_t n, const struct integer *a, unsigned bits)
+{
+    size_t i, first = first_nonzero(a), count = (size_t)ntt_digits(a, bits);
+
+    for (i = 0; i < count; i++) {
+        size_t word = i * bits / 64;
+        unsigned shift = (unsigned)(i * bits % 64);
+        uint64_t x = magnitude_digit(a, first, word) >> shift;
+
+        if (shift > 64 - bits) {
+            x |= magnitude_digit(a, first, word + 1) << (64 - shift);
+        }
+        v[i] = (uint32_t)x & NTT_MASK(bits);
+    }
+    memset(v + count, 0, (n - count) * sizeof *v);
+}
+
+static int ntt_product(struct thread *th, const struct integer *a, const struct integer *b,
+                       size_t count, unsigned bits, value *result)
+{
+    size_t i, n = 1, nr = 0;
+    uint32_t *x, *y, *saved;
+    uint32_t inverse_p_mod_q = ntt_power(NTT_P, NTT_Q - 2, NTT_Q);
+    uint64_t carry = 0, buffer = 0;
+    unsigned pass, buffered = 0;
+    int status;
+
+    while (n < count) {
+        n *= 2;
+    }
+    x = malloc((2 * n + count) * sizeof *x);
+    if (!x) {
+        return prim_heap_error(th, (2 * n + count) * sizeof *x);
+    }
+    y = x + n;
+    saved = y + n;
+    for (pass = 0; pass < 2; pass++) {
+        uint32_t p = pass ? NTT_Q : NTT_P;
+        uint32_t *residues = pass ? x : saved;
+        const uint32_t *other = a->d == b->d ? x : y;
+
+        /* n divides p - 1, so -(p - 1)/n is the inverse of n modulo p. */
+        uint32_t scale = p - (p - 1) / (uint32_t)n;
+
+        scale = (uint32_t)(((uint64_t)scale << 32) % p);
+        ntt_load(x, n, a, bits);
+        ntt(th, x, n, p, 0);
+        if (other != x) {
+            ntt_load(y, n, b, bits);
+            ntt(th, y, n, p, 0);
+        }
+        for (i = 0; i < n; i++) {
+            x[i] = (uint32_t)((uint64_t)x[i] * other[i] % p);
+        }
+        ntt(th, x, n, p, 1);
+        for (i = 0; i < count; i++) {
+            residues[i] = times_root(x[i], scale, p);
+        }
+    }
+    /* Reconstruct by the Chinese remainder theorem, carrying into the
+     * extra digit included in COUNT. Reuse Y for the 32-bit product. */
+    for (i = 0; i < count; i++) {
+        uint64_t delta = x[i] + NTT_Q - saved[i];
+        uint64_t c = saved[i] + NTT_P * (delta * inverse_p_mod_q % NTT_Q) + carry;
+
+        carry = c >> bits;
+        buffer |= (c & NTT_MASK(bits)) << buffered;
+        buffered += bits;
+        if (buffered >= 32) {
+            y[nr++] = (uint32_t)buffer;
+            buffer >>= 32;
+            buffered -= 32;
+        }
+    }
+    status = magnitude_result(th, y, nr, a->sign != b->sign, result);
+    free(x);
+    return status;
+}
+
 static int multiply(struct thread *th, const struct integer *a, const struct integer *b,
                     value *result)
 {
     size_t na = 2 * a->n, nb = 2 * b->n;
-    uint64_t space = 2 * ((uint64_t)na + nb) + multiply_space(na > nb ? na : nb);
+    uint64_t space;
     uint32_t local[64], *work, *x, *y, *r;
     int status;
 
@@ -468,6 +652,20 @@ static int multiply(struct thread *th, const struct integer *a, const struct int
         *result = make_fixnum(0);
         return PRIM_OK;
     }
+    if (a->n >= NTT_MIN_WORDS && b->n >= NTT_MIN_WORDS &&
+        a->n <= 2 * b->n && b->n <= 2 * a->n) {
+        unsigned bits;
+
+        /* Each extra bit per digit costs a factor of four in capacity. */
+        for (bits = 20; bits >= NTT_MIN_BITS; bits--) {
+            uint64_t count = ntt_digits(a, bits) + ntt_digits(b, bits);
+
+            if (count <= (NTT_LIMIT >> (2 * (bits - NTT_MIN_BITS)))) {
+                return ntt_product(th, a, b, (size_t)count, bits, result);
+            }
+        }
+    }
+    space = 2 * ((uint64_t)na + nb) + multiply_space(na > nb ? na : nb);
     if (a->n + b->n + 1 > MAX_DIGITS || space > SIZE_MAX / sizeof *work) {
         return prim_heap_error(th, space * sizeof *work);
     }
@@ -741,29 +939,16 @@ static int integer_gcd(struct thread *th, const struct integer *a,
     return status;
 }
 
-/* The first nonzero signed digit is where two's-complement negation
- * stops carrying. This permits reading a magnitude without copying it. */
-static uint64_t magnitude_digit(const struct integer *a, size_t first, size_t i)
-{
-    if (i >= a->n) {
-        return 0;
-    }
-    return !a->sign ? a->d[i] : i < first ? 0 : ~a->d[i] + (uint64_t)(i == first);
-}
-
 static uint64_t integer_float_bits(const struct integer *a, int single, int *overflow)
 {
     unsigned precision = single ? 24 : 53, maximum = single ? 128 : 1024;
     uint64_t sign = a->sign ? (single ? UINT64_C(1) << 31 : SIGN_BIT) : 0;
     uint64_t infinity = single ? UINT64_C(0x7F800000) : UINT64_C(0x7FF0000000000000);
-    size_t first = 0, n = a->n, shift, word, i;
+    size_t first = first_nonzero(a), n = a->n, shift, word, i;
     unsigned part;
     uint64_t length, significand, sticky = 0;
 
     *overflow = 0;
-    while (first < a->n && !a->d[first]) {
-        first++;
-    }
     while (n && !magnitude_digit(a, first, n - 1)) {
         n--;
     }
