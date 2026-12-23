@@ -1152,7 +1152,9 @@
 #define MISER_PRIM_JIT_COMPILED_P 176
 /* For NIL return #(blocks bytes compilations evictions thread-entries); for a function, return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp. */
 #define MISER_PRIM_JIT_DEBUG_INFO 177
-#define MISER_PRIM_COUNT 178
+/* Return the nonnegative greatest common divisor of two integers, zero if both are zero. */
+#define MISER_PRIM_INTEGER_GCD 178
+#define MISER_PRIM_COUNT 179
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1331,6 +1333,7 @@
 #define MISER_PRIM_JIT_CLEAR_CACHE_ARGS 0
 #define MISER_PRIM_JIT_COMPILED_P_ARGS 1
 #define MISER_PRIM_JIT_DEBUG_INFO_ARGS 1
+#define MISER_PRIM_INTEGER_GCD_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1511,7 +1514,8 @@
     X(SET_JIT_INHIBITED, "set-jit-inhibited", 1) \
     X(JIT_CLEAR_CACHE, "jit-clear-cache", 0) \
     X(JIT_COMPILED_P, "jit-compiled-p", 1) \
-    X(JIT_DEBUG_INFO, "jit-debug-info", 1)
+    X(JIT_DEBUG_INFO, "jit-debug-info", 1) \
+    X(INTEGER_GCD, "integer-gcd", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

@@ -1,5 +1,5 @@
 /* bignum.c -- Integer kernels: the classical arithmetic algorithms of
- * Knuth, TAOCP volume 2, sections 4.3.1 and 4.3.3.
+ * Knuth, TAOCP volume 2, sections 4.3.1, 4.3.3 and 4.5.2.
  *
  * Objects use signed base-2^64 digits. Multiplication and Algorithm D use
  * unsigned base-2^32 working digits, so every intermediate fits ISO C11.
@@ -615,6 +615,132 @@ static int truncate_integer(struct thread *th, const struct integer *a,
     return status;
 }
 
+static uint64_t word_gcd(uint64_t x, uint64_t y)
+{
+    while (y) {
+        uint64_t r = x % y;
+
+        x = y;
+        y = r;
+    }
+    return x;
+}
+
+static uint64_t prefix63(const uint32_t *u, size_t n, unsigned shift)
+{
+    return (uint64_t)u[n - 1] << (64 - shift) | pair32(u + n - 3) >> shift;
+}
+
+/* Lehmer's GCD: run Euclid on the leading 63 bits of the larger operand
+ * and the same bits of the other. Apply the accumulated steps in one pass. */
+static int lehmer32(uint32_t *u, uint32_t *v, size_t n)
+{
+    const uint64_t margin = UINT64_C(1) << 32;
+    unsigned shift = word_length(u[n - 1] | v[n - 1]) + 1;
+    uint64_t x = prefix63(u, n, shift), y = prefix63(v, n, shift);
+    int64_t a = 1, b = 0, c = 0, d = 1, cu = 0, cv = 0;
+    size_t i;
+
+    while (y >= margin) {
+        uint64_t r = x % y;
+        int64_t q = (int64_t)(x / y), e, f;
+
+        /* Each new coefficient is bounded by the larger original prefix
+         * divided by y, hence < 2^31. The two in each row have opposite
+         * signs, so omitted bits perturb each remainder by < 2^31. Keep
+         * only steps for which the true remainder is between 0 and y. */
+        if (r < margin || y - r < margin) {
+            break;
+        }
+        e = a - q * c;
+        f = b - q * d;
+        a = c;
+        b = d;
+        c = e;
+        d = f;
+        x = y;
+        y = r;
+    }
+    if (!c) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        int64_t s = a * u[i] + b * v[i] + cu;
+        int64_t t = c * u[i] + d * v[i] + cv;
+
+        u[i] = (uint32_t)s;
+        v[i] = (uint32_t)t;
+        cu = s >> 32;
+        cv = t >> 32;
+    }
+    return 1;
+}
+
+static int integer_gcd(struct thread *th, const struct integer *a,
+                       const struct integer *b, value *result)
+{
+    uint64_t max = a->n > b->n ? a->n : b->n;
+    uint64_t space = 2 * (max + a->n + b->n) + 3;
+    uint32_t local[64], *work, *u, *v, *scratch;
+    size_t nu, nv;
+    int status;
+
+    if (a->n == 1 && b->n == 1) {
+        uint64_t x = a->sign ? 0 - a->d[0] : a->d[0];
+        uint64_t y = b->sign ? 0 - b->d[0] : b->d[0];
+
+        return unsigned_result(th, word_gcd(x, y), result);
+    }
+    if (space > SIZE_MAX / sizeof *work) {
+        return prim_heap_error(th, space * sizeof *work);
+    }
+    work = space <= 64 ? local : malloc((size_t)space * sizeof *work);
+    if (!work) {
+        return prim_heap_error(th, space * sizeof *work);
+    }
+    u = work;
+    v = u + 2 * a->n + 1;
+    scratch = v + 2 * b->n + 1;
+    nu = magnitude32(a, u);
+    nv = magnitude32(b, v);
+    while (nv && (nu > 2 || nv > 2)) {
+        uint32_t *tmp;
+        size_t n;
+
+        if (nu == nv + 1) {
+            v[nv] = 0;
+        }
+        if (nu >= nv && nu <= nv + 1 && lehmer32(u, v, nu)) {
+            nu = trim32(u, nu);
+            nv = trim32(v, nv);
+            continue;
+        }
+        if (nu >= nv) {
+            /* One exact step. Algorithm D normalizes its divisor in place. */
+            memcpy(scratch, v, nv * sizeof *v);
+            divide32(u, nu, scratch, nv, scratch + nv);
+            nu = trim32(u, nv);
+        }
+        tmp = u;
+        u = v;
+        v = tmp;
+        n = nu;
+        nu = nv;
+        nv = n;
+    }
+    if (nu && nv) {
+        uint64_t g = word_gcd(packed_word(u, nu, 0), packed_word(v, nv, 0));
+
+        status = unsigned_result(th, g, result);
+    } else {
+        status = magnitude_result(th, nu ? u : v, nu ? nu : nv, 0, result);
+    }
+    if (work != local) {
+        free(work);
+    }
+    return status;
+}
+
 /* The first nonzero signed digit is where two's-complement negation
  * stops carrying. This permits reading a magnitude without copying it. */
 static uint64_t magnitude_digit(const struct integer *a, size_t first, size_t i)
@@ -771,7 +897,7 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
     value av = args[0], bv = make_fixnum(0);
     int binary = prim == MISER_PRIM_INTEGER_ADD || prim == MISER_PRIM_INTEGER_SUBTRACT ||
                  prim == MISER_PRIM_INTEGER_MULTIPLY || prim == MISER_PRIM_INTEGER_TRUNCATE ||
-                 prim == MISER_PRIM_INTEGER_COMPARE ||
+                 prim == MISER_PRIM_INTEGER_COMPARE || prim == MISER_PRIM_INTEGER_GCD ||
                  (prim >= MISER_PRIM_INTEGER_LOGAND && prim <= MISER_PRIM_INTEGER_LOGXOR);
     size_t i;
 
@@ -811,6 +937,12 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
         return add(th, &b, &a, 1, result);
     case MISER_PRIM_INTEGER_MULTIPLY:
         return multiply(th, &a, &b, result);
+    case MISER_PRIM_INTEGER_GCD:
+        if ((av == make_fixnum(0) && !b.sign) || (bv == make_fixnum(0) && !a.sign)) {
+            *result = av == make_fixnum(0) ? bv : av;
+            return PRIM_OK;
+        }
+        return integer_gcd(th, &a, &b, result);
     case MISER_PRIM_INTEGER_TRUNCATE:
         if (b.n == 1 && !b.d[0]) {
             return prim_numeric_error(th, MISER_TRAP_DIVISION_BY_ZERO, prim, av, bv);
