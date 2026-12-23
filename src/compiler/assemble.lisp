@@ -3,6 +3,7 @@
   (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
                     (#:insn #:miser-internal/compiler/instructions)
+                    (#:flow #:miser-internal/compiler/type-propagation)
                     (#:regalloc #:miser-internal/compiler/regalloc))
   (:export
    #:template
@@ -321,6 +322,11 @@ MOVE, unlike LDA followed by STA, leaves the old accumulator intact."
        ((:less-eq) ':ld-less-eq)
        ((:add-fixnum) ':ld-addi)
        ((:add) ':ld-add)
+       ((:add-fx) ':ld-add-fx)
+       ((:add-f32) ':ld-add-f32)
+       ((:add-f64) ':ld-add-f64)
+       ((:aref1-f32) ':ld-aref1-f32)
+       ((:aref1-f64) ':ld-aref1-f64)
        ((:aref1) ':ld-aref1)))
     ((:sta)
      (case second
@@ -356,14 +362,17 @@ could let control enter a pair in the middle keeps the instructions apart."
               (cdr tail) (cddr tail)))
       (setf (first tail) (%compact first)))))
 
-(defun assemble (template instructions frame-size constants &key virtual-register-count)
+(defun assemble (template instructions frame-size constants &key virtual-register-count
+                                                             type-flow-p)
   "Fill in TEMPLATE with the bytecode of INSTRUCTIONS and its constants.
-With VIRTUAL-REGISTER-COUNT, take ownership of the instruction list spine.
-FRAME-SIZE then counts just the parameters; allocate the rest of the frame
-for the reachable instructions."
+With VIRTUAL-REGISTER-COUNT, take ownership of the instructions and list
+spine. FRAME-SIZE then counts just the parameters. Propagate types on the
+reachable code before assigning the rest of the frame."
   (multiple-value-bind (code uses)
       (%control-flow (if virtual-register-count instructions (copy-list instructions)))
     (when virtual-register-count
+      (when type-flow-p
+        (setq code (flow:specialize code constants (length uses) virtual-register-count)))
       (multiple-value-setq (code frame-size)
         (regalloc:allocate-registers code virtual-register-count frame-size)))
     (setq code (%remove-useless code uses))

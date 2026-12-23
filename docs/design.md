@@ -53,8 +53,15 @@ assignable binding share a cell.
 
 ## Calls and returns
 
-The [code generator](../src/compiler/codegen.lisp) names virtual
-registers. The [allocator](../src/compiler/regalloc.lisp) assigns them
+The [code generator](../src/compiler/codegen.lisp) emits
+[symbolic instructions](../src/compiler/instructions.lisp) that name
+virtual registers. Before unrelated values can share a stack slot,
+[type propagation](../src/compiler/type-propagation.lisp) follows
+assignments and branches. Where paths meet, it keeps only facts true
+on every incoming path. These facts select instructions, not storage
+representations.
+
+The [allocator](../src/compiler/regalloc.lisp) assigns the registers
 stack slots, letting the [assembler](../src/compiler/assemble.lisp)
 use short encodings for low register numbers. An implicit accumulator
 saves operand bytes and holds the primary return value. Additional
@@ -91,8 +98,10 @@ private `catch`, so each recursive call leaves a frame for the
 debugger throws a thunk to its `catch`. Ordinary unwinding runs the
 intervening cleanups before the thunk calls `scan` again.
 
-VM traps use the same calling convention. If adding two fixnums
-overflows, the VM calls a [Lisp handler](../src/numbers/arithmetic.lisp)
+VM traps use the same calling convention. Knowing that two operands
+are fixnums lets the compiler select a fixnum addition, but doesn't
+imply that the sum is a fixnum. On overflow, the VM calls a
+[Lisp handler](../src/numbers/arithmetic.lisp)
 and resumes at the next instruction with a bignum in the accumulator.
 
 ## Tapes and worlds

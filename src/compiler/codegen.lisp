@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/compiler/codegen
   (:use #:cl #:miser-internal/compiler/ir)
   (:import-from #:miser-internal/compiler/convert #:runtime-check-type)
+  (:import-from #:miser-internal/compiler/type-facts #:checked-kind)
   (:import-from #:miser-internal/kernel/early-macros #:source-tracking-for-debug-p)
   (:import-from #:miser-internal/kernel/primitives #:*source-file* #:*source-position*)
   (:import-from #:miser-ext #:defglobal)
@@ -39,6 +40,7 @@ place of the group's only call from outside."))
   (code '())
   (vregs 0)
   (labels 0)
+  (type-flow-p nil)
   (constants (make-array 8 :adjustable t :fill-pointer 0))
   ;; constant -> its index in CONSTANTS
   (constant-indexes (make-hash-table :test 'eql))
@@ -175,7 +177,13 @@ only expression evaluated before the instruction reads the register."
     (cond ((and (eq (car location) ':register)
                 (or (not (var-assigned-p (ref-node-var node)))
                     (and (not (var-cell-p (ref-node-var node)))
-                         (or (constant-node-p next) (ref-node-p next)))))
+                         (or (simple-operand-p next)
+                             ;; In (setq s (+ s (aref v i))) neither
+                             ;; reading v and i nor AREF can assign s.
+                             (and (call-node-p next)
+                                  (member (call-node-function next) '(aref prim:%aref1))
+                                  (= 2 (length (call-node-args next)))
+                                  (every 'simple-operand-p (call-node-args next)))))))
            (cdr location))
           (t (%gen node ':value)
              (%acc-register)))))
@@ -785,6 +793,20 @@ is followed by RETURN-MV, which runs if a trap in the tail call returns."
          (%emit ':return-mv))
         (t (apply '%emit op operands))))
 
+(defun %gen-vector-call (function arguments context)
+  "Leave the final argument of CHAR or LENGTH in acc. Type propagation
+can use SCHAR or VECTOR-LENGTH directly, or finish the ordinary call."
+  (let* ((area (%area (length arguments) (%call-gap context)))
+         (start (first (fstate-code *fs*))))
+    (when (eq function 'char)
+      (%gen (pop arguments) ':value)
+      (%emit ':sta (first (insn:area-slots area))))
+    (%gen (first arguments) ':value)
+    (setf (fstate-type-flow-p *fs*) t)
+    (%emit ':vector-call (%constant function) area start context)
+    (when (eq context ':tail)
+      (%emit ':return-mv))))
+
 (defun %gen-call (node context)
   (let* ((function (call-node-function node))
          (arguments (call-node-args node))
@@ -796,6 +818,9 @@ is followed by RETURN-MV, which runs if a trap in the tail call returns."
              (%gen argument ':effect)))
           ((> count +count-limit+) (%gen-long-call function arguments context))
           (generator (funcall generator arguments context))
+          ((or (and (eq function 'length) (= count 1))
+               (and (eq function 'char) (= count 2)))
+           (%gen-vector-call function arguments context))
           ((not (node-p function))
            (let ((area (%fill-area arguments (%call-gap context))))
              (%emit-call context ':call-global ':tail-call-global
@@ -864,7 +889,8 @@ evaluated first and a global function is found last."
 
 (defun %call-preserving (context function)
   "Call FUNCTION, which generates code, and keep the values that CONTEXT needs,
-current before that code, current after it."
+current before that code, current after it. In :MV context FUNCTION
+starts with the saved list of values in acc."
   (let ((saved (%vreg)))
     (case context
       ((:mv) (%emit ':mv-list) (%emit ':sta saved))
@@ -1163,6 +1189,21 @@ out, counting the bindings, then run the body and undo them."
 
 ;;;; Type checks
 
+(defun %note-type (node context)
+  "Record the fact established by a successful check. A binding check
+can leave an arbitrary value in acc, so refine the register instead."
+  (let* ((form (the-node-form node))
+         (kind (checked-kind (the-node-type node) (the-node-check node)))
+         (var (and (ref-node-p form) (ref-node-var form)))
+         (location (and var (not (var-cell-p var))
+                        (gethash var (fstate-locations *fs*))))
+         (register (and (eq (car location) ':register) (cdr location)))
+         (target (cond ((the-node-binding-p node) (and register (var-type-verified-p var) register))
+                       ((not (eq context ':effect)) ':acc))))
+    (when (and kind target)
+      (setf (fstate-type-flow-p *fs*) t)
+      (%emit ':type-note node kind target))))
+
 (defun %known-type-p (node type)
   "True if the value of NODE is known to be of TYPE by the verified-type rule:
 NODE is a variable whose declared type is verified, or a checked THE, and that
@@ -1177,28 +1218,33 @@ type is TYPE or its type class is included in the type class of TYPE."
                    (superclass (target:type-specifier-class type)))
                (and class superclass (target:subclass-p class superclass)))))))
 
-(defun %gen-the (node context)
-  "Generate THE, which checks the primary value unless it is in tail position or
-already known to be of the type."
-  (let ((form (the-node-form node))
-        (check (the-node-check node)))
-    (cond ((or (eq context ':tail)
-               (and (not (the-node-binding-p node)) (%known-type-p form (the-node-type node))))
-           (%gen form context))
-          ((keywordp check)
-           (%gen form (cond ((eq context ':mv) ':mv) (t ':value)))
+(defun %check-primary (node context)
+  "Check the primary value already in acc."
+  (let ((check (the-node-check node)))
+    (cond ((keywordp check)
+           (%note-type node context)
            (%emit ':check-class (target:type-class check))
            (unless (eq context ':mv)
              (%single-value-done context)))
-          ((eq context ':mv)
-           (%gen form ':mv)
-           (%call-preserving ':mv (lambda ()
-                                    (%emit ':car)
-                                    (%bind-lexical (the-node-var node))
-                                    (%gen check ':effect))))
-          (t (%gen form ':value)
-             (%bind-lexical (the-node-var node))
-             (%gen check context)))))
+          (t
+             (flet ((check-value (context)
+                      (%bind-lexical (the-node-var node))
+                      (%gen check context)))
+               (declare (inline check-value))
+               (cond ((eq context ':mv)
+                      (%call-preserving ':mv (lambda () (%emit ':car) (check-value ':effect))))
+                     (t (check-value context))))
+             (%note-type node context)))))
+
+(defun %gen-the (node context)
+  "Generate THE, which checks the primary value unless it is in tail position or
+already known to be of the type."
+  (let ((form (the-node-form node)))
+    (cond ((or (eq context ':tail)
+               (and (not (the-node-binding-p node)) (%known-type-p form (the-node-type node))))
+           (%gen form context))
+          (t (%gen form (if (eq context ':mv) ':mv ':value))
+             (%check-primary node context)))))
 
 ;;;; Primitives
 
@@ -1217,6 +1263,25 @@ already known to be of the type."
   (lambda (arguments context)
     (%emit op (%binary-operands arguments))
     (%single-value-done context)))
+
+(defun %gen-eql (arguments context)
+  ;; CASE with several keys also uses EQL in value position.
+  (let ((direct (some '%eq-constant-p arguments)))
+    (unless direct
+      (setf (fstate-type-flow-p *fs*) t))
+    (%emit (if direct ':eq ':eql) (%binary-operands arguments)))
+  (%single-value-done context))
+
+(defun %gen-endp (arguments context)
+  (%gen (first arguments) ':value)
+  (%emit ':check-class (target:type-class ':list))
+  (%emit ':not)
+  (%single-value-done context))
+
+(defun %gen-aref (arguments context)
+  (setf (fstate-type-flow-p *fs*) t)
+  (%emit ':aref1 (%binary-operands arguments))
+  (%single-value-done context))
 
 (defun %gen-class (class)
   (lambda (arguments context)
@@ -1292,17 +1357,13 @@ register."
     (otherwise op)))
 
 (defun %gen-char-comparison (op &optional negate)
-  "Open-code a comparison of two characters as the comparison OP of their codes,
-negated if NEGATE. Both arguments are evaluated before CHAR-CODE checks that
-they are characters."
+  "Evaluate both arguments before checking either character. Only equality
+can compare the immediate representations without extracting their codes."
   (lambda (arguments context)
     (let ((first (%binary-operands arguments))
           (code (%vreg)))
-      (%emit ':char-code)
-      (%emit ':sta code)
-      (%emit ':lda first)
-      (%emit ':char-code)
-      (%emit (%reversed-comparison op) code)
+      (setf (fstate-type-flow-p *fs*) t)
+      (%emit ':compare-characters first code (%reversed-comparison op))
       (when negate
         (%emit ':not))
       (%single-value-done context))))
@@ -1351,6 +1412,8 @@ second are quiet, so that no one can tell."
            (short (and (null (cddr arguments)) (member op '(:add :sub))))
            (left (and short (%small-constant (first arguments))))
            (right (and short (not unary) (%small-constant (second arguments)))))
+      (when (and (not unary) (not left) (not right))
+        (setf (fstate-type-flow-p *fs*) t))
       (cond ((and left (or unary right))
              (unless (eq context ':effect)
                (%load-constant (cond (unary (- left))
@@ -1526,8 +1589,9 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'second 1 (%gen-chain ':cdr ':car))
         (list 'third 1 (%gen-chain ':cdr ':cdr ':car))
         (list 'not 1 (%gen-unary ':not)) (list 'null 1 (%gen-unary ':not))
+        (list 'endp 1 '%gen-endp)
         (list 'cons 2 (%gen-binary ':cons)) (list 'eq 2 (%gen-binary ':eq))
-        (list 'eql 2 (%gen-binary ':eql))
+        (list 'eql 2 '%gen-eql)
         (list '< '(2) (%gen-comparison ':less)) (list '> '(2) (%gen-comparison ':greater))
         (list '<= '(2) (%gen-comparison ':less-eq)) (list '>= '(2) (%gen-comparison ':greater-eq))
         (list '= '(2) (%gen-comparison ':num-eq)) (list '/= 2 '%gen-not-equal)
@@ -1548,6 +1612,8 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'characterp 1 (%gen-class ':character))
         (list 'integerp 1 (%gen-class ':integer))
         (list 'numberp 1 (%gen-class ':number))
+        (list 'arrayp 1 (%gen-class ':array))
+        (list 'vectorp 1 (%gen-class ':vector))
         (list 'simple-vector-p 1 (%gen-class ':simple-vector))
         (list 'simple-string-p 1 (%gen-class ':simple-string))
         (list 'atom 1 '%gen-atom)
@@ -1565,7 +1631,8 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'prim:%read-bytes 4 (%gen-call-prim ':read-bytes))
         (list 'prim:%exit 1 (%gen-call-prim ':exit))
         (list 'prim:%gc 1 (%gen-call-prim ':gc))
-        (list 'char-code 1 (%gen-unary ':char-code)) (list 'code-char 1 (%gen-unary ':code-char))
+        (list 'char-code 1 (%gen-unary ':char-code)) (list 'char-int 1 (%gen-unary ':char-code))
+        (list 'code-char 1 (%gen-unary ':code-char))
         (list 'logand '(2) (%gen-arithmetic ':logand)) (list 'logior '(2) (%gen-arithmetic ':logior))
         (list 'logxor '(2) (%gen-arithmetic ':logxor)) (list 'ash 2 (%gen-binary ':ash))
         (list 'rem 2 (%gen-binary ':remainder)) (list 'prim:%quotient 2 (%gen-binary ':quotient))
@@ -1576,7 +1643,7 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'prim:%object-ref-x 2 (%gen-indexed-word ':object-ref (%gen-binary ':object-ref-x)))
         (list 'prim:%object-set-x 3 (%gen-indexed-word ':object-set (%gen-ternary ':object-set-x)))
         (list 'prim:%unbound-marker 0 '%gen-unbound-marker)
-        (list 'prim:%aref1 2 (%gen-binary ':aref1)) (list 'aref 2 (%gen-binary ':aref1))
+        (list 'prim:%aref1 2 '%gen-aref) (list 'aref 2 '%gen-aref)
         (list 'prim:%set-aref1 3 (%gen-ternary ':set-aref1))
         (list 'prim:%struct-ref 3 '%gen-struct-ref)
         (list 'prim:%struct-set 4 '%gen-struct-set)
@@ -1735,6 +1802,7 @@ special bindings made."
           (%emit-call ':tail ':call ':tail-call thunk (%area 0 3))))
       (assemble:assemble template (nreverse (fstate-code *fs*)) parameter-count
                          (subseq (fstate-constants *fs*) 0)
+                         :type-flow-p (fstate-type-flow-p *fs*)
                          :virtual-register-count (fstate-vregs *fs*)))))
 
 (defun lambda-template (node)

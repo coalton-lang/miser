@@ -79,6 +79,12 @@ jobs:
       - name: Lisp tests with i386 libffi
         if: matrix.i386
         run: make test-lisp CC=gcc
+      - name: Typed vector and numeric operations on the ARM64 JIT
+        if: matrix.vm == 'linux-arm64-glibc'
+        run: |
+          build/miser-vm build/miser.mir -e '(assert (miser-jit:jit-enabled-p))' \
+            -l tests/lisp/harness.lisp -l tests/lisp/arrays.lisp -l tests/lisp/numbers.lisp \
+            -e '(miser-internal/tests/lisp/harness:run-tests)'
       - name: Round-trip a loaded FFI module through x86-64 and Clang i386
         if: matrix.i386
         run: |

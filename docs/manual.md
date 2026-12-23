@@ -667,6 +667,11 @@ Miser compiles to bytecode, including code passed to `eval`.
 - **Safety.** Primitives always check their operands. At safety 1 and above,
   Miser also checks declared types on binding and assignment, and `the`
   outside tail position.
+- **Type information.** Checked declarations and successful type tests can
+  help the compiler optimize arithmetic and sequence access. For example,
+  in `(when (simple-string-p s) (char s i))` the compiler can use `schar`.
+  Integer arithmetic remains exact even when a result no longer fits the
+  input type.
 - **Optimization declarations.** `speed` has no effect on code generation.
 - **Proclamations in files.** `compile-file` and `load` restore the
   `optimize` policy when they return, as they restore `*package*`. A

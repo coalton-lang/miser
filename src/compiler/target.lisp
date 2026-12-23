@@ -16,6 +16,7 @@
    #:named-entry
    #:widetag
    #:type-class
+   #:type-class-name
    #:primitive
    #:slot-index
    #:type-specifier-class
@@ -185,6 +186,10 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
 (defun type-class (name)
   "Return the number of the type class NAME."
   (%position name *type-classes* "type class"))
+
+(defun type-class-name (number)
+  "Return the keyword naming the type class NUMBER."
+  (nth number *type-classes*))
 
 (defglobal *primitives*
   '#.(coerce (mapcar (lambda (entry) (symbol-name (first entry))) layout:*primitives*)
