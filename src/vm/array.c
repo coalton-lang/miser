@@ -323,22 +323,24 @@ static int find_element(struct thread *th, value v, value index, value *data, si
     k = (uint64_t)fixnum_value(index);
     while (w != vm.nil && !is_data_vector(w)) {
         value *p = obj(w);
+        value displacement;
         uint64_t size = 1, axis;
 
         if (!is_type(w, MISER_WIDETAG_ARRAY_HEADER) || (top && header_info(p[0]) != 1)) {
             return prim_type_error(th, v, MISER_CLASS_VECTOR);
         }
         for (axis = 0; axis < header_info(p[0]); axis++) {
-            size *= (uint64_t)fixnum_value(p[MISER_ARRAY_HEADER_FIXED_WORDS + axis]);
+            size *= (uint64_t)fixnum_value(word_load(&p[MISER_ARRAY_HEADER_FIXED_WORDS + axis]));
         }
         if (k >= size) {
             return prim_index_error(th, v, index, size > offset ? size - offset : 0);
         }
-        if (is_fixnum(p[MISER_ARRAY_HEADER_DISPLACEMENT])) {
-            k += (uint64_t)fixnum_value(p[MISER_ARRAY_HEADER_DISPLACEMENT]);
-            offset += (uint64_t)fixnum_value(p[MISER_ARRAY_HEADER_DISPLACEMENT]);
+        displacement = word_load(&p[MISER_ARRAY_HEADER_DISPLACEMENT]);
+        if (is_fixnum(displacement)) {
+            k += (uint64_t)fixnum_value(displacement);
+            offset += (uint64_t)fixnum_value(displacement);
         }
-        w = p[MISER_ARRAY_HEADER_DATA];
+        w = word_load(&p[MISER_ARRAY_HEADER_DATA]);
         top = 0;
     }
     if (w != vm.nil && k >= header_info(obj(w)[0])) {
@@ -374,6 +376,44 @@ int vector_set(struct thread *th, value v, value index, value x)
     }
     return status == PRIM_OK ? data_set(th, data, i, x) : status;
 }
+
+#ifdef MISER_JIT
+/* Keep displaced views on the same bounds and offset path as AREF1.
+ * Boxing a numeric read or resizing a string could collect, so leave
+ * those cases to the interpreter before changing anything. */
+int jit_vector_ref(value v, value index, struct thread *th)
+{
+    value data;
+    size_t i;
+    unsigned w = indexed_widetag(v, index);
+
+    if (w) {
+        data = v;
+        i = (size_t)(index >> MISER_FIXNUM_TAG_BITS);
+    } else {
+        if (find_element(th, v, index, &data, &i) != PRIM_OK || data == vm.nil) {
+            return 0;
+        }
+        w = widetag_of(data);
+    }
+    if (w >= MISER_WIDETAG_U8_VECTOR) {
+        return immediate_element(w, (const unsigned char *)(obj(data) + 1), i, &th->acc);
+    }
+    return data_ref(th, data, i, &th->acc) == PRIM_OK;
+}
+
+int jit_vector_set(value v, value index, value x, struct thread *th)
+{
+    value data;
+    size_t i;
+
+    if (store_element(v, index, x, 0)) {
+        return 1;
+    }
+    return find_element(th, v, index, &data, &i) == PRIM_OK && data != vm.nil &&
+           !is_type(data, MISER_WIDETAG_STRING) && data_set(th, data, i, x) == PRIM_OK;
+}
+#endif
 
 /* Check that start and end bound a range of the data vector v. */
 static int check_range(struct thread *th, value v, value start, value end, size_t *from,

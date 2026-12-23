@@ -70,6 +70,34 @@ signals, or NIL if it signals none."
     (check (handler-case (dotimes (i (length a)) (* (aref a i) (aref b i)))
              (type-error (e) (eql 1 (type-error-datum e)))))))
 
+(defun %transform (output input factor offset)
+  (dotimes (i (length input) output)
+    (setf (aref output i) (- offset (* factor (aref input i))))))
+
+(deftest floating-vector-arithmetic
+  ;; Multiplication rounds before subtraction, even between a raw
+  ;; vector load and store. Reuse the same loop for both precisions.
+  (dolist (x '(4097f0 134217729d0))
+    (let* ((type (type-of x))
+           (v (make-array 1024 :element-type type :initial-element x))
+           (offset (* (1- x) (1+ x))))
+      (check (eql (float 0 x) (aref (%transform v v x offset) 1023)))))
+  (let ((v (make-array 1024 :element-type 'single-float :initial-element 1f0)))
+    (setf (aref v 1023) most-positive-single-float)
+    (check (handler-case (progn (%transform v v 2f0 5f0) nil)
+             (floating-point-overflow (e)
+               (equal (arithmetic-error-operands e) (list 2f0 most-positive-single-float)))))
+    (check (= 3f0 (aref v 1022)))
+    (check (= most-positive-single-float (aref v 1023)))
+    (let ((infinity (symbol-value 'miser-ext:single-float-positive-infinity)))
+      (setf (aref v 1023) infinity)
+      (check (handler-case (progn (%transform v v 0f0 5f0) nil)
+               (floating-point-invalid-operation (e)
+                 (equal (arithmetic-error-operands e) (list 0f0 infinity)))))
+      (check (eql infinity (aref v 1023)))
+      (miser-ext:with-float-traps-masked (:invalid)
+        (check (miser-ext:float-nan-p (aref (%transform v v 0f0 5f0) 1023)))))))
+
 (deftest strings-of-mixed-characters
   (let ((string (make-array 5 :element-type 'character :initial-element #\a)))
     (check (stringp string))
