@@ -302,6 +302,13 @@
   (check (= (gcd) 0))
   (check (= (lcm) 1))
   (check (= (gcd -84 126 210) 42))
+  (check (= (gcd 0 most-negative-fixnum) (- most-negative-fixnum)))
+  ;; Consecutive Fibonacci numbers take many Euclidean steps and are coprime.
+  (let ((a 0) (b 1) (factor (ash 37 193)))
+    (dotimes (i 500)
+      (shiftf a b (+ a b)))
+    (check (= (gcd (* a factor) (- (* b factor))) factor))
+    (check (= (gcd (* factor (1+ b)) (* factor b)) factor)))
   (check (= (lcm -6 15 10) 30))
   (check (= (lcm 0 15) 0))
   (let* ((root (+ (ash 1 130) 17)) (square (* root root)))

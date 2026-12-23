@@ -176,11 +176,13 @@ int test_integers(void)
         *r = N(INTEGER_TRUNCATE, *p, *b);
         CHECK(normalized(*p) && normalized(car(*r)) && normalized(cdr(*r)));
         CHECK(N(INTEGER_COMPARE, car(*r), *a) == FIX(0) && cdr(*r) == FIX(0));
+        *r = i & 2 ? N(INTEGER_NEGATE, *b, 0) : *b;
+        *s = N(INTEGER_GCD, *p, *b);
+        CHECK(normalized(*s) && N(INTEGER_COMPARE, *s, *r) == FIX(0));
         *q = N(INTEGER_TRUNCATE, *a, *b);
         *p = N(INTEGER_MULTIPLY, car(*q), *b);
         *s = N(INTEGER_ADD, *p, cdr(*q));
         CHECK(normalized(*s) && N(INTEGER_COMPARE, *s, *a) == FIX(0));
-        *r = i & 2 ? N(INTEGER_NEGATE, *b, 0) : *b;
         *s = i & 1 ? N(INTEGER_NEGATE, cdr(*q), 0) : cdr(*q);
         CHECK(N(INTEGER_COMPARE, *s, FIX(0)) != FIX(-1));
         CHECK(N(INTEGER_COMPARE, *s, *r) == FIX(-1));
@@ -212,6 +214,10 @@ int test_integers(void)
         CHECK(th.trap_args[0] == FIX(-MISER_PRIM_INTEGER_TRUNCATE - 1));
         args[0] = make_character(42);
         CHECK(prim_call(&th, MISER_PRIM_INTEGER_ADD, args, &result) == MISER_TRAP_TYPE_ERROR);
+        args[0] = FIX(0);
+        args[1] = make_character(42);
+        CHECK(prim_call(&th, MISER_PRIM_INTEGER_GCD, args, &result) == MISER_TRAP_TYPE_ERROR);
+        CHECK(th.trap_args[0] == args[1]);
     }
     CHECK(th.nhandles == 10 && vm.heap.collections > 100);
     test_vm_free(&th);

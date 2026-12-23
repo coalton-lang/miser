@@ -1142,7 +1142,9 @@ The system removes the file when its last handle and mapping are gone.")
     (jit-compiled-p (function) "Return true if a body or loop of FUNCTION has native code.")
     (jit-debug-info (function)
      "For NIL return #(blocks bytes compilations evictions thread-entries); for a function,
-return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp."))
+return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp.")
+    (integer-gcd (a b)
+     "Return the nonnegative greatest common divisor of two integers, zero if both are zero."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

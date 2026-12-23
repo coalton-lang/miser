@@ -129,13 +129,7 @@ when both have rational components."
 
 (defun i-gcd (a b)
   "Return the nonnegative greatest common divisor of two integers."
-  (setq a (i-abs a) b (i-abs b))
-  (loop
-    (when (eql b 0)
-      (return a))
-    (multiple-value-bind (q r) (i-divide a b)
-      (declare (ignore q))
-      (setq a b b r))))
+  (prim:%primitive 'integer-gcd a b))
 
 (defun make-ratio (numerator denominator)
   "Construct a reduced rational with a positive denominator, demoting integers."
