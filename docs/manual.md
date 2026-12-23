@@ -504,6 +504,59 @@ port the operating system assigned:
 `miser-socket:tcp-accept` returns a socket with a character stream
 attached by default. Use `miser-socket:socket-stream` to get the stream.
 
+`miser-socket:with-socket-descriptor` binds the operating system's
+descriptor of a socket during its body, as a non-negative integer: the
+file descriptor on POSIX, the `SOCKET` on Windows. Use it to call system
+socket functions, through `miser-ffi` for example:
+
+```lisp
+(miser-socket:with-socket-descriptor (fd socket)
+  (use-descriptor fd))
+```
+
+The body borrows the descriptor. It stays open, and its number is not
+reused, until the body and every other operation that uses the socket
+have ended. If the socket is closed meanwhile, `socket-close` shuts the
+connection down at once, and the descriptor is closed when the last of
+them ends, which need not be when a given body exits. Borrowing
+guarantees the lifetime of the descriptor and nothing more: not
+exclusive access, and not that the connection stays up.
+
+The socket keeps the descriptor: do not close it, and do not use it
+after the body exits. What the body does with the descriptor bypasses
+Miser:
+
+- Other threads can still read from, write to, and close the socket, and
+  their calls interleave with the body's.
+- An attached stream can hold input that the body will not see and
+  output that is not yet sent, and it never sees what the body reads.
+- Miser expects a blocking descriptor. A body that makes it non-blocking
+  must make it blocking again before the socket or its stream is used
+  through Miser, in any thread.
+
+To hand a socket to foreign code for good, such as an event loop that
+registers a descriptor in one place and removes it in another, use
+`miser-socket:detach-socket-descriptor`. It transfers the ownership of
+the descriptor to the caller and returns it:
+
+- The socket is a TCP socket, a listener, or a UDP socket. It must be
+  open, with no attached stream (open it with `:element-type nil`) and
+  no operation in progress in any thread. Otherwise the function signals
+  `socket-error` and leaves the socket as it was.
+- Afterwards the socket and its copies are closed as far as Miser can
+  tell, but nothing was shut down or closed.
+- The caller closes the descriptor, with `close` on POSIX and
+  `closesocket` on Windows. Miser never does: not when the socket is
+  closed again, and not when it becomes garbage.
+- An interrupt unwinds the call before the transfer, or after the caller
+  has the descriptor, and not in between.
+
+A descriptor is the operating system's name for the socket in this
+process. On Windows it is not the number that Miser uses for the socket
+internally, which means nothing to system functions. Do not keep a
+descriptor in a saved world: after a restart it names nothing, or some
+other socket.
+
 ### Terminal
 
 `miser-term:with-raw-mode` puts standard input into raw mode and restores
