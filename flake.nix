@@ -25,7 +25,7 @@
       imports = [ inputs.treefmt-nix.flakeModule ];
 
       # A temporary measure until the packages are all supported properly.
-      flake.overlays.cl-nix-lite-miser = import ./patched-packages.nix;
+      flake.overlays.cl-nix-lite = import ./patched-packages.nix;
       perSystem =
         {
           config,
