@@ -358,6 +358,14 @@ void thread_release(struct thread *th)
     th->mv_buf = 0;
 }
 
+static void bind_special(struct thread *th, value symbol, unsigned slot, value v)
+{
+    th->bsp[0] = symbol;
+    th->bsp[1] = th->tls[slot];
+    th->bsp += 2;
+    th->tls[slot] = v;
+}
+
 static void unbind_to(struct thread *th, value *to)
 {
     while (th->bsp > to) {
@@ -576,7 +584,7 @@ static unsigned type_code(value v)
 /* Return the template or closure that a call of f runs, or 0 if f is not
  * callable. Store the symbol or function name called through, if any,
  * in *name. */
-static value callable(value f, value *name)
+static inline value callable(value f, value *name)
 {
     for (;;) {
         if (is_function(f)) {
@@ -603,6 +611,16 @@ static value *undefined_template(void)
     return is_function(f) ? template_of(f) : 0;
 }
 
+static inline value global_function(value cell, value *name)
+{
+    if (is_type(cell, MISER_WIDETAG_FUNCTION_CELL)) {
+        *name = obj(cell)[MISER_FUNCTION_CELL_NAME];
+        return word_load(&obj(cell)[MISER_FUNCTION_CELL_FUNCTION]);
+    }
+    *name = cell;
+    return word_load(&obj(cell)[MISER_SYMBOL_FUNCTION]);
+}
+
 /* Multiply two fixnums; return 0 if the product is not a fixnum. */
 static int fixnum_multiply(value a, value b, value *product)
 {
@@ -625,7 +643,7 @@ static int fixnum_multiply(value a, value b, value *product)
 /* The fast paths of LOGAND, LOGIOR, LOGXOR, ASH, QUOTIENT, and
  * REMAINDER on two fixnums. Return 0 if the result is not a fixnum or
  * the divisor is zero. */
-static int fixnum_arithmetic(unsigned op, value a, value b, value *result)
+int fixnum_arithmetic(unsigned op, value a, value b, value *result)
 {
     int64_t x = fixnum_value(a);
     int64_t y = fixnum_value(b);
@@ -864,21 +882,6 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
         }                                                                 \
     } while (0)
 
-/* Set sp to top, the end of the frame being returned or exited to.
- * The registers that sp rises over were above sp, and so not scanned,
- * while frames that ended inside this one ran, and may refer to objects
- * that a collection freed. The register allocator keeps live values
- * below the callee's frame header, so we can clear these registers. */
-#define RAISE_SP(top)                                                     \
-    do {                                                                  \
-        value *top_ = (top);                                              \
-                                                                          \
-        while (th->sp < top_) {                                           \
-            *th->sp++ = nil;                                              \
-        }                                                                 \
-        th->sp = top_;                                                    \
-    } while (0)
-
 /* Return to the frame and cleanup depth recorded in control stack
  * entry e. */
 #define RESUME(e)                                                         \
@@ -891,7 +894,7 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
         fp = base + fixnum_value((e)[ENTRY_FP]);                          \
         unbind_to(th, th->binds.base + 2 * fixnum_value((e)[ENTRY_BINDINGS])); \
         th->cleanup_depth = (size_t)fixnum_value((e)[ENTRY_DEPTH]);       \
-        RAISE_SP(fp + template_frame_size(tp));                           \
+        raise_sp(th, fp + template_frame_size(tp), nil);                  \
     } while (0)
 
 /* Use local doubles for comparisons. Taking the addresses of run's x and
@@ -1002,6 +1005,17 @@ static int structure_of(value v, value name, size_t *slots)
     return 1;
 }
 
+static inline int store_structure_slot(value object, value name, size_t index, value x)
+{
+    size_t slots;
+
+    if (!structure_of(object, name, &slots) || index >= slots) {
+        return 0;
+    }
+    store(&obj(object)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + index], x);
+    return 1;
+}
+
 /* Set *length to the number of elements of list, which APPLY of function
  * spreads after fixed other arguments, and return -1; or, if list is
  * improper, circular, or makes CALL-ARGUMENTS-LIMIT arguments or more,
@@ -1042,23 +1056,6 @@ static int can_forward_rest(value *tp, size_t fixed)
     }
     rest = obj(template_constants(tp)[code[1]])[3];
     return is_fixnum(rest) && (uint64_t)fixnum_value(rest) <= fixed;
-}
-
-/* A simple or numeric vector with a valid index. As an unsigned word a
- * negative fixnum exceeds every vector length. */
-static inline unsigned indexed_widetag(value v, value index)
-{
-    if (is_headered(v) && is_fixnum(index)) {
-        value h = word_load(obj(v));
-        unsigned w = header_widetag(h);
-
-        if ((w == MISER_WIDETAG_SIMPLE_VECTOR ||
-             (w >= MISER_WIDETAG_U8_VECTOR && w <= MISER_WIDETAG_DOUBLE_FLOAT_VECTOR)) &&
-            index < header_info(h) << MISER_FIXNUM_TAG_BITS) {
-            return w;
-        }
-    }
-    return 0;
 }
 
 /* Pass fn rather than reloading it next to th->acc. Otherwise GCC can
@@ -1207,13 +1204,7 @@ static int run(struct thread *th, value fn)
             f = k[pc[0]];
             pc += 1;
         lda_function:
-            name = f;
-            if (is_type(f, MISER_WIDETAG_FUNCTION_CELL)) {
-                name = obj(f)[MISER_FUNCTION_CELL_NAME];
-                acc = word_load(&obj(f)[MISER_FUNCTION_CELL_FUNCTION]);
-            } else {
-                acc = word_load(&obj(f)[MISER_SYMBOL_FUNCTION]);
-            }
+            acc = global_function(f, &name);
             if (is_function(acc) && template_of(acc) == undefined) {
                 TRAP1(MISER_TRAP_UNDEFINED_FUNCTION, name);
             }
@@ -1420,7 +1411,7 @@ static int run(struct thread *th, value fn)
                 }
                 th->nread_deadlines = kept;
             }
-            RAISE_SP(fp + template_frame_size(tp));
+            raise_sp(th, fp + template_frame_size(tp), nil);
             FOLLOW(JUMP_IF_NIL, conditional_jump);
             FOLLOW(STLD4, stld4);
             continue;
@@ -1577,10 +1568,7 @@ static int run(struct thread *th, value fn)
                     goto stack_problem;
                 }
             }
-            th->bsp[0] = f;
-            th->bsp[1] = th->tls[slot];
-            th->bsp += 2;
-            th->tls[slot] = acc;
+            bind_special(th, f, slot, acc);
             if (status != STACK_OK) {
                 goto stack_problem;
             }
@@ -2109,13 +2097,7 @@ static int run(struct thread *th, value fn)
             f = fp[pc[0]];
             a = fp[pc[1]];
             pc += 2;
-            op = indexed_widetag(f, a);
-            if (op == MISER_WIDETAG_SIMPLE_VECTOR) {
-                store(&obj(f)[1 + (a >> MISER_FIXNUM_TAG_BITS)], acc);
-                continue;
-            }
-            if (op && element_store(op, (unsigned char *)(obj(f) + 1),
-                                    (size_t)(a >> MISER_FIXNUM_TAG_BITS), acc)) {
+            if (store_element(f, a, acc, 0)) {
                 continue;
             }
             SAVE();
@@ -2152,10 +2134,9 @@ static int run(struct thread *th, value fn)
             count = pc[2];
             pc += 3;
         struct_set:
-            if (!structure_of(a, b, &first) || count >= first) {
+            if (!store_structure_slot(a, b, count, acc)) {
                 TRAP2(MISER_TRAP_STRUCTURE_TYPE_ERROR, a, b);
             }
-            store(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count], acc);
             continue;
         case MISER_OP_STRUCT_TYPEP:
             acc = structure_of(acc, k[pc[0]], &first) ? t : nil;
