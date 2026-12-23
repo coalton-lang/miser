@@ -84,6 +84,7 @@ struct native_code {
     value template;             /* weak */
     const unsigned char *pc;
     size_t loop_bytes;          /* different back edges can share pc */
+    size_t code_bytes;          /* executable space reported by SLJIT */
     void *code;                 /* C entry point */
     uintptr_t body;             /* entry from another native frame */
     unsigned long last_use;     /* most recent GC interval */
@@ -159,6 +160,7 @@ struct thread {
         size_t character, offset;
     } string_cache[2];
 #ifdef MISER_JIT
+    int jit_inhibited;          /* dynamic extent of WITHOUT-JIT */
     struct jit_site sites[JIT_SETS][2];
     struct jit_continuation jit_resume;
     uintptr_t jit_next;         /* a side exit's successor, or zero */
@@ -292,6 +294,7 @@ struct vm {
     int jit_enabled;            /* changed only with the world stopped */
     struct native_code jit[JIT_BLOCKS];
     size_t njit;
+    uint64_t jit_compilations, jit_evictions;
 #endif
 };
 
@@ -544,10 +547,16 @@ static inline struct jit_site *jit_site(struct thread *th, const unsigned char *
 }
 
 /* jit.c */
+static inline int jit_enabled(const struct thread *th)
+{
+    return vm.jit_enabled && !th->jit_inhibited;
+}
+
 /* A zero span selects a function body after argument setup, not a loop. */
 void jit_run(struct thread *th, value *tp, size_t bytes);
 void jit_resume(struct thread *th);
 void jit_sweep(int all);
+int jit_prim(struct thread *th, unsigned prim, const value *args, value *result);
 #endif
 
 /* interp.c */

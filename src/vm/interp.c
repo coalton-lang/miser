@@ -394,6 +394,7 @@ void thread_reset(struct thread *th)
     unbind_to(th, th->binds.base);
 #ifdef MISER_JIT
     th->jit_resume.pc = NULL;
+    th->jit_inhibited = 0;
 #endif
     th->sp = th->regs.base;
     th->csp = th->ctl.base;
@@ -1530,7 +1531,7 @@ static int run(struct thread *th, value fn)
             if (displacement < 0) {
                 POLL();
 #ifdef MISER_JIT
-                if (vm.jit_enabled && hot_site(th, pc, 1)) {
+                if (jit_enabled(th) && hot_site(th, pc, 1)) {
                     count = (size_t)-displacement;
                     goto hot;
                 }
@@ -1707,7 +1708,7 @@ static int run(struct thread *th, value fn)
             /* Only self calls warm up here. Other calls can reuse a long
              * body compiled by a native caller. Keeping a site live across
              * frame setup can make Clang spill pc on every dispatch. */
-            if (vm.jit_enabled &&
+            if (jit_enabled(th) &&
                 (recursive || tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES)) &&
                 hot_site(th, code, recursive)) {
                 count = 0;
@@ -2570,7 +2571,7 @@ static int run(struct thread *th, value fn)
 #ifdef MISER_JIT
         /* Arguments from the interpreter, including APPLY's shared
          * tail, are already in place. Only compile the body. */
-        if (code[0] == MISER_OP_ENTRY && vm.jit_enabled && hot_site(th, code, 1)) {
+        if (code[0] == MISER_OP_ENTRY && jit_enabled(th) && hot_site(th, code, 1)) {
             count = 0;
             goto hot;
         }

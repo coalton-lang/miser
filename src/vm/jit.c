@@ -1833,6 +1833,7 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         block->template = tag_pointer(tp, MISER_FUNCTION_LOWTAG);
         block->pc = pc;
         block->loop_bytes = bytes;
+        block->code_bytes = sljit_get_generated_code_size(c);
         block->code = code;
         block->body = sljit_get_label_addr(body);
     } else if (sljit_get_compiler_error(c)) {
@@ -1867,6 +1868,7 @@ static void make_room(struct thread *th)
         sljit_free_code(vm.jit[i].code, NULL);
     }
     vm.njit -= drop;
+    vm.jit_evictions += drop;
     memmove(vm.jit, vm.jit + drop, vm.njit * sizeof *vm.jit);
     start_world();
 }
@@ -1901,6 +1903,7 @@ static struct native_code *find_or_compile(struct thread *at_poll, struct jit_si
             }
             block = &vm.jit[vm.njit++];
             *block = fresh;
+            vm.jit_compilations++;
         }
     }
     if (block) {
@@ -1961,7 +1964,7 @@ static int execute(struct thread *th, void *code, uintptr_t address)
 void jit_resume(struct thread *th)
 {
     th->jit_resume.pc = NULL;
-    if (vm.jit_enabled && !th->nread_deadlines &&
+    if (jit_enabled(th) && !th->nread_deadlines &&
         !atomic_load_explicit(&th->pending, memory_order_relaxed)) {
         execute(th, th->jit_resume.code, th->jit_resume.address);
     }
@@ -2001,14 +2004,121 @@ void jit_sweep(int all)
             sljit_free_code(vm.jit[i].code, NULL);
         } else if (crowded && vm.jit[i].last_use != vm.heap.collections) {
             sljit_free_code(vm.jit[i].code, NULL);
+            vm.jit_evictions++;
         } else {
             vm.jit[kept++] = vm.jit[i];
         }
     }
     vm.njit = kept;
-    if (all) {
+    /* On Apple silicon even an empty allocator toggles JIT write
+     * protection, which can trap on startup without the entitlement. */
+    if (all && vm.jit_compilations) {
         sljit_free_unused_memory_exec();
     }
+}
+
+/* Take a snapshot under the installation lock. Only copy immediates and
+ * booleans out: allocating the result can collect and move cache entries. */
+static int cache_info(struct thread *th, value function, int details, value *result)
+{
+    value fields[5], *tp = NULL;
+    size_t i, blocks = 0, bytes = 0;
+    int body = 0;
+
+    if (function != vm.nil) {
+        value callee = jit_callee(function);
+
+        if (!callee) {
+            *result = vm.nil;
+            return PRIM_OK;
+        }
+        tp = template_of(callee);
+    }
+    world_lock();
+    for (i = 0; i < vm.njit; i++) {
+        const struct native_code *block = &vm.jit[i];
+
+        if (!tp || obj(block->template) == tp) {
+            blocks++;
+            bytes += block->code_bytes;
+            body |= !block->loop_bytes;
+        }
+    }
+    if (!details) {
+        world_unlock();
+        *result = blocks ? vm.t : vm.nil;
+        return PRIM_OK;
+    }
+    fields[1] = make_fixnum((int64_t)bytes);
+    if (tp) {
+        const unsigned char *pc = template_code(tp);
+        const struct jit_site *site = jit_site(th, pc, 0);
+        int64_t length = fixnum_value(tp[MISER_TEMPLATE_BYTECODE_LENGTH]);
+
+        fields[0] = body ? vm.t : vm.nil;
+        fields[2] = make_fixnum((int64_t)blocks - body);
+        fields[3] = tp[MISER_TEMPLATE_BYTECODE_LENGTH];
+        fields[4] = vm.nil;
+        if (length > 0 && *pc == MISER_OP_DEBUG_ENTRY) {
+            fields[4] = make_fixnum(1);
+        } else if (length > FUNCTION_BYTES + 2) {
+            fields[4] = make_fixnum(2);
+        } else if (!body && site->pc == pc && !site->countdown && !site->compiled) {
+            fields[4] = make_fixnum(3);
+        }
+    } else {
+        fields[0] = make_fixnum((int64_t)blocks);
+        fields[2] = make_fixnum((int64_t)vm.jit_compilations);
+        fields[3] = make_fixnum((int64_t)vm.jit_evictions);
+        fields[4] = make_fixnum((int64_t)th->jit_entries);
+    }
+    world_unlock();
+    *result = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5);
+    if (!*result) {
+        return prim_heap_error(th, 6 * WORD_BYTES);
+    }
+    memcpy(obj(*result) + 1, fields, sizeof fields);
+    return PRIM_OK;
+}
+
+/* These primitives always run in the interpreter. Stopping the world
+ * on a policy change gets every native thread back to a bytecode PC
+ * without adding a second poll inside generated loops. */
+int jit_prim(struct thread *th, unsigned prim, const value *args, value *result)
+{
+    *result = vm.nil;
+    switch (prim) {
+    case MISER_PRIM_JIT_AVAILABLE_P:
+        *result = vm.t;
+        break;
+    case MISER_PRIM_JIT_ENABLED_P:
+        *result = jit_enabled(th) ? vm.t : vm.nil;
+        break;
+    case MISER_PRIM_SET_JIT_INHIBITED:
+        *result = th->jit_inhibited ? vm.t : vm.nil;
+        th->jit_inhibited = args[0] != vm.nil;
+        break;
+    case MISER_PRIM_SET_JIT_ENABLED:
+        if (vm.jit_enabled == (args[0] != vm.nil)) {
+            break;
+        }
+        /* fall through */
+    case MISER_PRIM_JIT_CLEAR_CACHE:
+        world_lock();
+        stop_world(th);
+        if (prim == MISER_PRIM_JIT_CLEAR_CACHE) {
+            jit_sweep(1);
+        } else {
+            vm.jit_enabled = args[0] != vm.nil;
+        }
+        start_world();
+        world_unlock();
+        break;
+    case MISER_PRIM_JIT_COMPILED_P:
+    case MISER_PRIM_JIT_DEBUG_INFO:
+        return cache_info(th, args[0], prim == MISER_PRIM_JIT_DEBUG_INFO, result);
+    }
+    return PRIM_OK;
 }
 
 #endif /* MISER_JIT */
