@@ -1688,6 +1688,143 @@ int test_jit_loop_step(void)
     end();
     return 0;
 }
+
+/* After the interpreted ROOT, resume the callee and return natively
+ * to the caller. Its BIND-X may itself need to assign a TLS index. */
+int test_jit_resume(void)
+{
+    struct assembler a;
+    value x, y, name, f;
+    int skip, i;
+    uint64_t entries;
+    unsigned long collections;
+
+    boot(1 << 20);
+    x = symbol();
+    y = symbol();
+    name = symbol();
+    asm_begin(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA_FIXNUM, -1); I(JUMP_IF_NOT_EQ, 0, skip);
+    I(LDA_CONST, K(x)); I(STA_0); I(VALUES, 0, 1); I(THROW, 0);
+    LABEL(skip);
+    I(CALL_PRIM, MISER_PRIM_ROOT, 0, 1); I(NOT); I(RETURN);
+    defun(name, asm_end(&a, 1));
+    asm_begin(&a);
+    skip = asm_label(&a);
+    I(ENTRY, K(descriptor(1, 1, 0, 0, 0, 1, FIX(MISER_ROOT_NIL))));
+    I(LDA_FIXNUM, 7); I(BIND, K(x));
+    I(MOVE, 1, 6); I(CALL_GLOBAL, K(name), 6, 1); I(JUMP_IF_NOT_NIL, skip);
+    I(CALL_PRIM, MISER_PRIM_GC, 1, 1);
+    LABEL(skip);
+    I(LDA_FIXNUM, 17); I(BIND_X, 0);
+    I(CALL_PRIM, MISER_PRIM_SYMBOL_VALUE, 0, 1); I(ADD_FIXNUM, 1);
+    I(STA_SPECIAL, K(x)); I(LDA_SPECIAL, K(x)); I(STA_2);
+    I(UNBIND, 1); I(LDA_SPECIAL, K(x)); I(UNBIND, 1); I(ADD, 2); I(RETURN);
+    f = asm_end(&a, 7);
+    for (i = 0; i < 512; i++) {
+        CHECK_RESULT(call(f, 1, x), FIX(25));
+    }
+    entries = th->jit_entries;
+    CHECK_RESULT(call(f, 1, y), FIX(36));
+    CHECK(th->jit_entries == entries + 3 && th->bsp == th->binds.base);
+    CHECK(*special_cell(th, x) == MISER_UNBOUND_MARKER);
+    CHECK(*special_cell(th, y) == MISER_UNBOUND_MARKER);
+    /* Neither a throw past the native caller nor a collection may
+     * leave a return address available for a later activation. */
+    asm_begin(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(CATCH, 0, skip);
+    I(LDA_CONST, K(f)); I(STA_1); I(MOVE, 0, 5); I(LDA_FIXNUM, -1); I(STA_6);
+    I(CALL, 1, 5, 2);
+    LABEL(skip);
+    I(UNCATCH); I(RETURN);
+    entries = th->jit_entries;
+    CHECK_RESULT(call(asm_end(&a, 7), 1, x), x);
+    CHECK(th->jit_entries == entries + 1 && !th->jit_resume.pc && th->bsp == th->binds.base);
+    entries = th->jit_entries;
+    collections = vm.heap.collections;
+    CHECK_RESULT(call(f, 2, x, FIX(MISER_ROOT_T)), FIX(25));
+    CHECK(vm.heap.collections == collections + 1 && th->jit_entries == entries + 2);
+    CHECK(th->bsp == th->binds.base && !th->jit_resume.pc);
+    end();
+    return 0;
+}
+
+/* Convert octets through character codes. The last code fits a character
+ * but not a byte when the divisor changes. Don't truncate it on a miss. */
+int test_jit_bytes(void)
+{
+    struct assembler a;
+    value f, input, output;
+    unsigned char *src, *dst;
+    int loop, i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 0); I(STA_3);
+    LABEL(loop);
+    I(LDA, 3); I(BYTE_REF, 0); I(STA_4); I(LDA_CONST, K(FIX(200))); I(REMAINDER, 4);
+    I(STA_4); I(LDA_FIXNUM, 1); I(ASH, 4); I(STLD4, 0x24); I(NEGATE); I(QUOTIENT, 4);
+    I(CODE_CHAR); I(CHAR_CODE); I(BYTE_SET, 1, 3);
+    I(LD_ADDI, 3, 1); I(STLD4, 0x03); I(BYTE_LENGTH); I(JUMP_IF_NOT_EQ, 3, loop);
+    I(LD_RETURN, 1);
+    f = asm_end(&a, 5);
+    input = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 1024));
+    output = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 1024));
+    src = (unsigned char *)(obj(input) + 1);
+    dst = (unsigned char *)(obj(output) + 1);
+    memset(src, 201, 1023);
+    src[1023] = 199;
+    CHECK_RESULT(call(f, 3, input, output, FIX(-2)), output);
+    CHECK(th->jit_entries == 1 && dst[1023] == 199);
+    CHECK(call(f, 3, input, output, FIX(-1)) == 100 + MISER_TRAP_TYPE_ERROR);
+    for (i = 0; i < 1023; i++) {
+        CHECK(dst[i] == 2);
+    }
+    CHECK(dst[1023] == 199);
+    end();
+    return 0;
+}
+
+/* Copy into a fresh string. The last allocation can require the large
+ * object path, and a change of encoding can require a string buffer. */
+int test_jit_vector_copy(void)
+{
+    struct assembler a;
+    value f, source;
+    int loop, copy;
+
+    boot(1 << 20);
+    exit_on_traps();
+    source = keep(make_string(th, "abcdefgh", 8));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    copy = asm_label(&a);
+    I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 0); I(STA_4); I(STA_6); I(MOVE, 1, 5);
+    I(LDA_FIXNUM, 8); I(STA_7); I(STA_8);
+    LABEL(loop);
+    I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, copy); I(MOVE, 2, 8);
+    LABEL(copy);
+    I(LDA, 8); I(ALLOCATE_VECTOR, MISER_WIDETAG_STRING); I(STA_3);
+    I(CALL_PRIM, MISER_PRIM_REPLACE_VECTOR, 3, 5); I(STA_3);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 3);
+    f = asm_end(&a, 9);
+    CHECK(call(f, 3, FIX(512), source, FIX(8)) == VM_RETURNED);
+    CHECK(th->jit_entries == 1 && th->acc != source && string_char(th, th->acc, 7) == 'h');
+    CHECK(call(f, 3, FIX(2), source, FIX(MISER_LARGE_OBJECT_BYTES)) == VM_RETURNED);
+    CHECK(th->jit_entries == 3 && (obj(th->acc)[0] & HEADER_FLAG(MISER_FLAG_LARGE)));
+    CHECK(call(f, 3, FIX(2), source, FIX(7)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    thread_reset(th);
+    CHECK(vector_set(th, source, FIX(7), make_character(0x3BB)) == PRIM_OK);
+    CHECK(call(f, 3, FIX(2), source, FIX(8)) == VM_RETURNED);
+    CHECK(string_char(th, th->acc, 7) == 0x3BB);
+    end();
+    return 0;
+}
 #endif
 
 int test_branch_widths(void)
@@ -1994,6 +2131,92 @@ static value make_instance(value layout, uint64_t n)
     }
     return s;
 }
+
+#ifdef MISER_JIT
+/* Use the wrapper itself as the cached result. A hit and a cleared
+ * cache must give different type tests without leaving the loop. */
+int test_jit_dispatch(void)
+{
+    struct assembler a;
+    value type, wrapper, arg, keys;
+    int arity;
+
+    boot(1 << 20);
+    type = symbol();
+    wrapper = make_instance(make_layout(type, MISER_WRAPPER_HASH_SLOT + 1, 0),
+                            MISER_WRAPPER_HASH_SLOT + 1);
+    obj(wrapper)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_SUCCESSOR_SLOT] = vm.nil;
+    arg = keep(alloc_object(th, MISER_WIDETAG_STANDARD_INSTANCE, 0));
+    obj(arg)[MISER_STANDARD_INSTANCE_WRAPPER] = wrapper;
+    keys = vm.nil;
+    for (arity = 1; arity <= 2; arity++) {
+        uint64_t entries = th->jit_entries;
+        value cell, f;
+        int loop;
+
+        keys = keep(make_cons(th, wrapper, keys));
+        cell = keep(make_cons(th, make_cons(th, keys, wrapper), vm.nil));
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 5);
+        LABEL(loop);
+        I(CALL_PRIM, arity == 1 ? MISER_PRIM_CLOS_LOOKUP_1 : MISER_PRIM_CLOS_LOOKUP_2, 0, 2 + arity);
+        I(STA_5); I(CALL_PRIM, MISER_PRIM_MEMORY_BARRIER, 0, 0);
+        I(LDA, 5); I(STRUCT_TYPEP, K(type)); I(STA_5);
+        I(LD_ADDI, 4, -1); I(STA_4); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 4, loop);
+        I(LD_RETURN, 5);
+        f = asm_end(&a, 6);
+        CHECK_RESULT(call(f, 5, cell, vm.nil, arg, arg, FIX(1024)), vm.t);
+        store(&obj(cell)[0], vm.nil);
+        CHECK_RESULT(call(f, 5, cell, vm.nil, arg, arg, FIX(16)), vm.nil);
+        CHECK(th->jit_entries == entries + 2);
+    }
+    end();
+    return 0;
+}
+
+/* Build a list across cons-region refills. Each element depends on a
+ * dynamically bound structure and the currently installed template. */
+int test_jit_loads(void)
+{
+    struct assembler a;
+    value name, var, type, point, f, list;
+    int loop, i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    name = symbol();
+    var = symbol();
+    type = symbol();
+    point = make_instance(make_layout(type, 1, 0), 1);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(RETURN);
+    defun(name, asm_end(&a, 2));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 0); I(BIND, K(var));
+    I(LDA_NIL); I(STA_2);
+    LABEL(loop);
+    I(LDA, 1); I(STRUCT_SET, 0, K(type), 0);
+    I(LDA_SPECIAL, K(var)); I(STRUCT_REF, K(type), 0); I(STA_3);
+    I(LDA_FUNCTION, K(name)); I(STA_4); I(OBJECT_REF, 4, MISER_TEMPLATE_FRAME_SIZE);
+    I(ADD, 3); I(STLD4, 0x23); I(CONS, 3); I(STA_2);
+    I(LD_ADDI, 1, -1); I(STA_1); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 1, loop);
+    I(UNBIND, 1); I(LD_RETURN, 2);
+    f = asm_end(&a, 5);
+    CHECK(call(f, 2, point, FIX(5000)) == VM_RETURNED);
+    CHECK(th->jit_entries > 1 && th->bsp == th->binds.base);
+    collect();
+    list = th->acc;
+    for (i = 0; i < 5000; i++) {
+        CHECK(is_cons(list) && car(list) == FIX(i + 3));
+        list = cdr(list);
+    }
+    CHECK(list == vm.nil);
+    end();
+    return 0;
+}
+#endif
 
 /* A function that returns STRUCT-REF of its argument. */
 static value struct_ref(value name, int slot)
