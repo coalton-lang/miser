@@ -401,6 +401,57 @@ static inline size_t template_frame_size(value *template)
     return (size_t)fixnum_value(template[MISER_TEMPLATE_FRAME_SIZE]);
 }
 
+static inline const value *specialization(const value *tp, size_t length)
+{
+    value flags = word_load(&tp[MISER_TEMPLATE_FLAGS]);
+
+    if (is_type(flags, MISER_WIDETAG_SIMPLE_VECTOR) && header_length(word_load(obj(flags))) == length) {
+        return obj(flags) + 1;
+    }
+    return NULL;
+}
+
+/* Arithmetic shortcuts must follow the live definition and respect
+ * the handler's stack limit and debugger entry checks, even for tail calls. */
+static inline const value *arithmetic_target(value name, unsigned arity, size_t available)
+{
+    value f;
+    const unsigned char *entry;
+
+    if (!is_type(name, MISER_WIDETAG_SYMBOL)) {
+        return NULL;
+    }
+    f = word_load(&obj(name)[MISER_SYMBOL_FUNCTION]);
+    if (!is_type(f, MISER_WIDETAG_TEMPLATE) || template_frame_size(obj(f)) > available ||
+        fixnum_value(obj(f)[MISER_TEMPLATE_BYTECODE_LENGTH]) <= 2) {
+        return NULL;
+    }
+    entry = template_code(obj(f));
+    return entry[0] == MISER_OP_ENTRY_EXACT && entry[1] == arity ? obj(f) : NULL;
+}
+
+/* Follow #(operation %binary) to #(*kinds* %complex-op i+ i- i*).
+ * Neither the definition nor the kind table is a compile-time constant. */
+static inline const value *arithmetic_path(const value *handler, size_t available,
+                                           value *operation, value *kinds)
+{
+    const value *wrapper = specialization(handler, 2);
+    const value *binary = wrapper ? arithmetic_target(word_load(&wrapper[1]), 3, available) : NULL;
+    const value *path = binary ? specialization(binary, 5) : NULL;
+    value name;
+
+    if (!path) {
+        return NULL;
+    }
+    name = word_load(path);
+    if (!is_type(name, MISER_WIDETAG_SYMBOL)) {
+        return NULL;
+    }
+    *operation = word_load(wrapper);
+    *kinds = word_load(&obj(name)[MISER_SYMBOL_VALUE]);
+    return is_type(*kinds, MISER_WIDETAG_S8_VECTOR) ? path : NULL;
+}
+
 /* A return can expose slots above a smaller callee's sp. Nothing live
  * across a call is above its header, and a collection may have freed the
  * objects in these unscanned slots. */
@@ -454,6 +505,11 @@ value make_cons(struct thread *th, value car, value cdr);
 value alloc_object(struct thread *th, unsigned widetag, uint64_t info);
 /* Return the double as a flonum or a new boxed double; 0 on failure. */
 value make_double(struct thread *th, double d);
+static inline int room_to_box(struct thread *th)
+{
+    return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
+}
+
 void heap_reset_regions(struct thread *th);
 
 /* gc.c */
@@ -623,6 +679,11 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
 /* A float or a fixnum in the exact integer range of a double. */
 int comparison_double(value v, double *d);
+/* Guarded shortcuts for the Lisp complex arithmetic handlers. Return
+ * zero to run the actual handler. Neither collects or calls Lisp. */
+const value *complex_ops(const value *tp);
+value complex_result(struct thread *th, const value *ops, value op, value a, value b);
+value complex_dispatch(struct thread *th, const value *handler, unsigned op, value a, value b);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
  * a trap. */
 int integer_from_s64(struct thread *th, int64_t x, value *result);

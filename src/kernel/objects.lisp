@@ -103,7 +103,7 @@ have the same number of active elements, and TEST is true of each pair."
 ;;;; Functions
 
 (defun mark-specialization (function descriptor)
-  "Attach a native shortcut to this definition, not to its global name."
+  "Attach a VM shortcut to this definition, not to its global name."
   (when (= (%type-code function) +widetag-template+)
     (%object-set function ':template ':flags descriptor)))
 

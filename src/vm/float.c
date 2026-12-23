@@ -280,3 +280,81 @@ int float_prim(struct thread *th, unsigned prim, value *args, value *result)
 
 #undef UNARY
 #undef BINARY
+
+/* %COMPLEX-OP supplies #(widetag kind add subtract multiply). The
+ * operation symbols and kind numbers belong to Lisp, not to the VM. */
+const value *complex_ops(const value *tp)
+{
+    const value *ops = specialization(tp, 5);
+
+    return ops && word_load(ops) == make_fixnum(MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) ? ops : NULL;
+}
+
+/* Keep both components unboxed, but decline any intermediate that
+ * would leave the ordinary VM's immediate arithmetic path. */
+value complex_result(struct thread *th, const value *ops, value op, value a, value b)
+{
+    double ar, ai, br, bi, real, imag;
+    value *p;
+
+    if (!room_to_box(th) || th->nhandles > THREAD_HANDLES - 2 ||
+        !is_type(a, MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) ||
+        !is_type(b, MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT)) {
+        return 0;
+    }
+    ar = bits_double(obj(a)[MISER_COMPLEX_DOUBLE_FLOAT_REAL]);
+    ai = bits_double(obj(a)[MISER_COMPLEX_DOUBLE_FLOAT_IMAG]);
+    br = bits_double(obj(b)[MISER_COMPLEX_DOUBLE_FLOAT_REAL]);
+    bi = bits_double(obj(b)[MISER_COMPLEX_DOUBLE_FLOAT_IMAG]);
+    if (!flonum_fits(ar) || !flonum_fits(ai) || !flonum_fits(br) || !flonum_fits(bi)) {
+        return 0;
+    }
+    if (op == word_load(&ops[2])) {
+        real = ar + br;
+        imag = ai + bi;
+    } else if (op == word_load(&ops[3])) {
+        real = ar - br;
+        imag = ai - bi;
+    } else if (op == word_load(&ops[4])) {
+        /* Round all four products separately, as the Lisp code does. */
+        double ac = ar * br, bd = ai * bi, ad = ar * bi, bc = ai * br;
+
+        if (!flonum_fits(ac) || !flonum_fits(bd) || !flonum_fits(ad) || !flonum_fits(bc)) {
+            return 0;
+        }
+        real = ac - bd;
+        imag = ad + bc;
+    } else {
+        return 0;
+    }
+    if (!flonum_fits(real) || !flonum_fits(imag)) {
+        return 0;
+    }
+    p = alloc_raw(th, MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS,
+                  make_header(MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT, 0, 0));
+    p[MISER_COMPLEX_DOUBLE_FLOAT_REAL] = double_bits(real);
+    p[MISER_COMPLEX_DOUBLE_FLOAT_IMAG] = double_bits(imag);
+    return tag_pointer(p, MISER_OBJECT_LOWTAG);
+}
+
+/* The trap vector and its function designator have already been resolved. */
+value complex_dispatch(struct thread *th, const value *handler, unsigned op, value a, value b)
+{
+    const value *path, *kernel, *ops;
+    size_t available = (size_t)(th->regs.fast - th->sp) - MISER_FRAME_HEADER_WORDS;
+    unsigned tag = MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT;
+    unsigned index = op == MISER_OP_MUL ? 4 : op == MISER_OP_SUB ? 3 : 2;
+    value kinds, operation;
+
+    path = arithmetic_path(handler, available, &operation, &kinds);
+    if (!path) {
+        return 0;
+    }
+    kernel = arithmetic_target(word_load(&path[1]), 5, available);
+    ops = kernel ? complex_ops(kernel) : NULL;
+    if (!ops || operation != word_load(&ops[index]) || header_length(obj(kinds)[0]) <= tag ||
+        make_fixnum(((const int8_t *)(obj(kinds) + 1))[tag]) != word_load(&ops[1])) {
+        return 0;
+    }
+    return complex_result(th, ops, operation, a, b);
+}
