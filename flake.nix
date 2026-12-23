@@ -25,6 +25,13 @@
       imports = [ inputs.treefmt-nix.flakeModule ];
 
       # A temporary measure until the packages are all supported properly.
+      # In another flake, when you use cl-nix-lite via flake-parts,
+      # configure the cl-nix-lite module like so:
+      #   cl-nix-lite = {
+      #     enable = true;
+      #     setPkgs = true;
+      #     packages = inputs.miser.overlays.cl-nix-lite;
+      #   };
       flake.overlays.cl-nix-lite = import ./patched-packages.nix;
       perSystem =
         {
