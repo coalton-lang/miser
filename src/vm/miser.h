@@ -348,6 +348,17 @@ static inline size_t template_frame_size(value *template)
     return (size_t)fixnum_value(template[MISER_TEMPLATE_FRAME_SIZE]);
 }
 
+/* A return can expose slots above a smaller callee's sp. Nothing live
+ * across a call is above its header, and a collection may have freed the
+ * objects in these unscanned slots. */
+static inline void raise_sp(struct thread *th, value *top, value nil)
+{
+    while (th->sp < top) {
+        *th->sp++ = nil;
+    }
+    th->sp = top;
+}
+
 /* Lower bound on the automatic collection threshold, in bytes. */
 #define GC_MIN_THRESHOLD ((size_t)1024 * 1024)
 
@@ -446,6 +457,7 @@ int weak_clear(value *p, int (*live)(value));
 _Noreturn void vm_fatal(const char *message);
 
 /* interp.c */
+int fixnum_arithmetic(unsigned op, value a, value b, value *result);
 /* Set up a thread and list it in the given state; thread_init lists it
  * as running, for the thread that calls it. */
 int thread_setup(struct thread *th, size_t stack_bytes, int state);
@@ -524,6 +536,23 @@ value string_layout(value s);
 value string_new_layout(value s);
 
 /* array.c */
+/* A simple or numeric vector with a valid index. As an unsigned word a
+ * negative fixnum exceeds every vector length. */
+static inline unsigned indexed_widetag(value v, value index)
+{
+    if (is_headered(v) && is_fixnum(index)) {
+        value h = word_load(obj(v));
+        unsigned w = header_widetag(h);
+
+        if ((w == MISER_WIDETAG_SIMPLE_VECTOR ||
+             (w >= MISER_WIDETAG_U8_VECTOR && w <= MISER_WIDETAG_DOUBLE_FLOAT_VECTOR)) &&
+            index < header_info(h) << MISER_FIXNUM_TAG_BITS) {
+            return w;
+        }
+    }
+    return 0;
+}
+
 /* Numeric vectors and unaligned foreign loads share the same little-endian
  * representation. Use constant-size copies, not casts through typed pointers.
  * On a miss leave *result untouched: it may be a callback argument on
@@ -596,6 +625,19 @@ static inline int immediate_element(unsigned w, const unsigned char *data, size_
 int element_load(struct thread *th, unsigned w, const unsigned char *b, size_t i, value *result);
 /* Store x at numeric element i of b; return 0 if it does not fit. */
 int element_store(unsigned w, unsigned char *b, size_t i, value x);
+/* No collection or change to the vector on failure. */
+static inline int store_element(value v, value index, value x, int simple_only)
+{
+    unsigned w = indexed_widetag(v, index);
+    size_t i = (size_t)(index >> MISER_FIXNUM_TAG_BITS);
+
+    if (w == MISER_WIDETAG_SIMPLE_VECTOR) {
+        store(&obj(v)[1 + i], x);
+        return 1;
+    }
+    return w && !simple_only && element_store(w, (unsigned char *)(obj(v) + 1), i, x);
+}
+
 /* General AREF1 and SET-AREF1, including displaced vectors. Return
  * PRIM_OK or a trap. */
 int vector_ref(struct thread *th, value v, value index, value *result);
