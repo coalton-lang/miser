@@ -105,15 +105,10 @@ when both have rational components."
   "Compare integers, returning -1, 0, or 1."
   (prim:%primitive 'integer-compare a b))
 
-(defun i-divide (a b)
-  "Return the integer quotient and remainder of A divided by B."
-  ;; Avoid a temporary pair in GCD and ratio reduction. Leave zero and
-  ;; the possible overflow of MOST-NEGATIVE-FIXNUM / -1 to the primitive.
-  (cond ((and (prim:%typep a ':fixnum) (prim:%typep b ':fixnum)
-              (not (eql b 0)) (not (eql b -1)))
-         (values (prim:%quotient a b) (rem a b)))
-        (t (let ((pair (prim:%primitive 'integer-truncate a b)))
-             (values (car pair) (cdr pair))))))
+(declaim (inline %short-divide))
+(defun %short-divide (a b)
+  (let ((pair (prim:%primitive 'integer-truncate a b)))
+    (values (car pair) (cdr pair))))
 
 (defun i-ash (a count)
   "Shift an integer without invoking generic arithmetic."
@@ -126,6 +121,62 @@ when both have rational components."
 (defun i-abs (a)
   "Return the absolute value of an integer."
   (if (eql (i-compare a 0) -1) (i-negate a) a))
+
+(defconstant +division-leaf-bits+ 8192
+  "Maximum divisor length in bits at a leaf of a recursive division.")
+
+(defun %divide-2n (a b n)
+  "Divide nonnegative A of at most 2N bits by positive B of exactly N bits."
+  (cond ((<= n +division-leaf-bits+) (%short-divide a b))
+        (t
+         (let* ((k (ash n -1))
+                (mask (i- (i-ash 1 k) 1))
+                (high (i-ash b (- k)))
+                (low (prim:%primitive 'integer-logand b mask)))
+           ;; Divide PREFIX by HIGH to estimate the quotient of
+           ;; (PREFIX * 2^K + DIGIT) by B. Restoring the low parts can
+           ;; only lower the estimate: the new remainder is less than B
+           ;; and greater than -4B, since Q < 2^(N-K+1) and LOW < 2^K.
+           (flet ((quotient-block (prefix digit)
+                    (multiple-value-bind (q r) (%divide-2n prefix high (- n k))
+                      (setq r (i- (i+ (i-ash r k) digit) (i* q low)))
+                      (loop
+                        (unless (eql (i-compare r 0) -1)
+                          (return (values q r)))
+                        (setq q (i- q 1) r (i+ r b))))))
+             (multiple-value-bind (upper remainder)
+                 (quotient-block (i-ash a (* -2 k))
+                                 (prim:%primitive 'integer-logand (i-ash a (- k)) mask))
+               (multiple-value-bind (lower rest)
+                   (quotient-block remainder (prim:%primitive 'integer-logand a mask))
+                 (values (i+ (i-ash upper k) lower) rest))))))))
+
+(defun i-divide (a b)
+  "Return the integer quotient and remainder of A divided by B."
+  ;; Avoid a temporary pair for fixnums. Leave zero and the possible
+  ;; overflow of MOST-NEGATIVE-FIXNUM / -1 to the primitive.
+  (when (and (prim:%typep a ':fixnum) (prim:%typep b ':fixnum)
+             (not (eql b 0)) (not (eql b -1)))
+    (return-from i-divide (values (prim:%quotient a b) (rem a b))))
+  ;; Split only when both halves are at least a leaf wide. Leave short
+  ;; quotients and very uneven divisions to Algorithm D.
+  (unless (and (eql (prim:%type-code b) tags:+widetag-bignum+)
+               (eql (prim:%type-code a) tags:+widetag-bignum+)
+               (let ((n (integer-length b)))
+                 (and (>= n (* 2 +division-leaf-bits+))
+                      (<= (+ n (ash n -1)) (integer-length a) (* 3 n)))))
+    (return-from i-divide (%short-divide a b)))
+  (let* ((negative-a (eql (i-compare a 0) -1))
+         (negative-b (eql (i-compare b 0) -1))
+         (x (if negative-a (i-negate a) a))
+         (y (if negative-b (i-negate b) b))
+         (n (integer-length y))
+         ;; Scale both arguments equally until the dividend fits in 2N bits.
+         (pad (max 0 (- (integer-length x) (* 2 n)))))
+    (multiple-value-bind (q r) (%divide-2n (i-ash x pad) (i-ash y pad) (+ n pad))
+      (setq r (i-ash r (- pad)))
+      (values (if (eq negative-a negative-b) q (i-negate q))
+              (if negative-a (i-negate r) r)))))
 
 (defun i-gcd (a b)
   "Return the nonnegative greatest common divisor of two integers."

@@ -230,6 +230,25 @@
     (check (equal (multiple-value-list (floor most-negative-fixnum -1))
                   (list (- most-negative-fixnum) 0)))))
 
+(deftest large-integer-division
+  ;; A small leading half and an all-ones low half make the first
+  ;; quotient block overshoot by several units.
+  (let ((a (1- (ash 1 32770)))
+        (b (+ (ash 1 16384) (1- (ash 1 8192)))))
+    (dolist (x (list a (- a)))
+      (dolist (y (list b (- b)))
+        (multiple-value-bind (q r) (truncate x y)
+          (check (= x (+ (* q y) r)))
+          (check (< (abs r) b))
+          (check (or (zerop r) (eq (minusp r) (minusp x))))))))
+  ;; An odd-width divisor and a longer quotient require padding.
+  (let* ((b (+ (ash 1 20000) 13))
+         (q (- (ash 1 40000) 7))
+         (product (* b q)))
+    (check (equal (multiple-value-list (truncate product b)) (list q 0)))
+    (check (equal (multiple-value-list (truncate (- 1 product) b))
+                  (list (- 1 q) (- 1 b))))))
+
 (deftest float-rounding-by-one
   (dolist (row '((floor 2.5d0 2 .5d0) (ceiling 2.5d0 3 -.5d0) (truncate -2.5d0 -2 -.5d0)
                  (round 2.5d0 2 .5d0) (round 3.5 4 -.5) (round -2.5 -2 -.5) (round -.3 0 -.3)
