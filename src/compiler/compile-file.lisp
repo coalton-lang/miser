@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/compiler/compile-file
   (:use #:cl)
   (:import-from #:miser-internal/reader/reader #:*source-positions* #:*source-stream*)
-  (:import-from #:miser-internal/compiler/load #:map-source-forms #:record-source-file)
+  (:import-from #:miser-internal/compiler/load
+                #:*diagnostic-file* #:map-source-forms #:record-source-file)
   (:local-nicknames (#:ir #:miser-internal/compiler/ir)
                     (#:env #:miser-internal/compiler/env)
                     (#:convert #:miser-internal/compiler/convert)
@@ -264,13 +265,14 @@ unit UNIT refers to that is still undefined: not defined as a function, not
 defined by the unit's code, not declared by an FTYPE proclamation, and not
 referred to only by calls that are open-coded."
   (dolist (name (reverse (convert:compilation-unit-names unit)))
-    (destructuring-bind (uses function file position)
+    (destructuring-bind (uses function file source position)
         (gethash name (convert:compilation-unit-references unit))
       (unless (or (gethash name (convert:compilation-unit-definitions unit))
                   (convert:defined-function-p name)
                   (prim:%global-ftype name)
                   (every (lambda (use) (and use (codegen:primitive-function-p name use))) uses))
-        (let ((codegen:*source-file* file)
+        (let ((*diagnostic-file* file)
+              (codegen:*source-file* source)
               (codegen:*source-position* position))
           (warn 'ir:undefined-function-warning :name name :user function :file file))))))
 
@@ -346,15 +348,15 @@ top-level form according to MISER-EXT:*SOURCE-TRACKING-POLICY*. An optimize
 proclamation that the file makes at compile time applies to the rest of the
 file, and ends when COMPILE-FILE returns. VERBOSE prints the file's name before
 compiling; PRINT prints how long compiling took and the size of the tape."
-  (let ((output (%output-pathname input-file output-file))
-        (truename (truename input-file))
-        (start (get-internal-real-time)))
+  (let* ((output (%output-pathname input-file output-file))
+         (truename (truename input-file))
+         (*diagnostic-file* (record-source-file input-file truename))
+         (start (get-internal-real-time)))
     (when verbose
       (format t "~&; compiling ~A~%" (namestring input-file)))
     (multiple-value-bind (tape warnings-p failure-p)
         (compile-source (lambda () (open input-file :external-format external-format))
-                        (pathname input-file) truename
-                        (record-source-file input-file truename) output)
+                        (pathname input-file) truename *diagnostic-file* output)
       (when print
         (%report-compilation input-file output start))
       (values (truename tape) warnings-p failure-p))))

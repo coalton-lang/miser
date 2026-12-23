@@ -4,6 +4,7 @@
                 #:macro-expander #:debug-lambda-list #:section-parameters)
   (:import-from #:miser-ext #:simple-program-error #:defglobal #:macroexpand-all)
   (:import-from #:miser-internal/reader/reader #:*source-positions*)
+  (:import-from #:miser-internal/compiler/load #:*diagnostic-file*)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:defstruct #:miser-internal/kernel/defstruct)
                     (#:target #:miser-internal/compiler/target))
@@ -80,9 +81,10 @@ the expansion is kept, latest first.")
   "What a compilation unit has seen of global functions. REFERENCES maps each
 function that its code refers to, and that was undefined then, to a list of
 its uses, each the number of arguments of a call or NIL for the function
-itself, followed by the name of the function that first referred to it and
-the source name and position of that reference. NAMES lists those functions,
-latest first. DEFINITIONS holds the functions that its code defines."
+itself, followed by the name of the function that first referred to it,
+the filename for diagnostics, and the source name and position of that
+reference. NAMES lists those functions, latest first. DEFINITIONS holds
+the functions that its code defines."
   (references (make-hash-table :test 'equal))
   (names '())
   (definitions (make-hash-table :test 'equal)))
@@ -115,12 +117,11 @@ converted, or NIL."
 (defun %record-reference (unit name use user position)
   (let ((entry (gethash name (compilation-unit-references unit))))
     (cond (entry (pushnew use (car entry)))
-          (t (setf (gethash name (compilation-unit-references unit))
-                   (list (list use) user
-                         (or prim:*source-file*
-                             (let ((file (or *compile-file-pathname* *load-pathname*)))
-                               (and file (namestring file))))
-                         position))
+          (t (let ((file (cond (prim:*source-file* *diagnostic-file*)
+                               (*compile-file-pathname* (namestring *compile-file-pathname*))
+                               (*load-pathname* (namestring *load-pathname*)))))
+               (setf (gethash name (compilation-unit-references unit))
+                     (list (list use) user file (or prim:*source-file* file) position)))
              (push name (compilation-unit-names unit))))))
 
 (defun note-function-reference (name use &optional (form *reference-form*))
