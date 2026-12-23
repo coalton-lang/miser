@@ -528,22 +528,28 @@ static inline size_t jit_set_index(const unsigned char *pc)
     return ((key >> 3) ^ (key >> 10) ^ (key << 4)) % JIT_SETS;
 }
 
-/* On a miss the caller can replace the first slot. Preserve its
- * warmup count or native body for alternating calls to the same set. */
+/* Use a different hash for displaced sites. A change in bytecode size
+ * can otherwise make three hot PCs compete for the same two slots. */
+static inline size_t jit_secondary_index(const unsigned char *pc)
+{
+    return ((uintptr_t)pc * UINT64_C(0x9E3779B97F4A7C15) >> 32) % JIT_SETS;
+}
+
 static inline struct jit_site *jit_site(struct thread *th, const unsigned char *pc, int insert)
 {
-    struct jit_site *pair = th->sites[jit_set_index(pc)];
+    struct jit_site *first = &th->sites[jit_set_index(pc)][0], *second;
 
-    if (pair[0].pc == pc) {
-        return pair;
+    if (first->pc == pc) {
+        return first;
     }
-    if (pair[1].pc == pc) {
-        return pair + 1;
+    second = &th->sites[jit_secondary_index(pc)][1];
+    if (second->pc == pc) {
+        return second;
     }
-    if (insert) {
-        pair[1] = pair[0];
+    if (insert && first->pc) {
+        th->sites[jit_secondary_index(first->pc)][1] = *first;
     }
-    return pair;
+    return first;
 }
 
 /* jit.c */
