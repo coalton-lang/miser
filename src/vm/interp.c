@@ -99,6 +99,14 @@ void vm_init(void)
 #endif
     os_init();
     memset(&vm, 0, sizeof vm);
+#ifdef MISER_JIT
+    {
+        char *jit = os_getenv("MISER_JIT");
+
+        vm.jit_enabled = !jit || strcmp(jit, "0") != 0;
+        free(jit);
+    }
+#endif
     vm.argv = os_arguments(&vm.argc, 0);
     vm.first_argument = 1;
     heap_init();
@@ -291,6 +299,13 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
 
     memset(th, 0, sizeof *th);
     atomic_init(&th->pending, 0);
+#ifdef MISER_JIT
+    /* Native code polls with an aligned load. MSVC reports "sometimes
+     * lock-free" even on targets where this particular word qualifies. */
+    if (!atomic_is_lock_free(&th->pending)) {
+        vm_fatal("the JIT requires lock-free interrupt flags");
+    }
+#endif
     atomic_init(&th->fn, vm.nil);
     th->mv_buf = malloc((MISER_MULTIPLE_VALUES_LIMIT - 1) * sizeof *th->mv_buf);
     th->tls = os_reserve(MISER_TLS_INDEX_LIMIT * WORD_BYTES, os_page_size());
@@ -377,6 +392,9 @@ static void unbind_to(struct thread *th, value *to)
 void thread_reset(struct thread *th)
 {
     unbind_to(th, th->binds.base);
+#ifdef MISER_JIT
+    th->jit_resume.pc = NULL;
+#endif
     th->sp = th->regs.base;
     th->csp = th->ctl.base;
     th->nhandles = 0;
@@ -621,6 +639,23 @@ static inline value global_function(value cell, value *name)
     return word_load(&obj(cell)[MISER_SYMBOL_FUNCTION]);
 }
 
+#ifdef MISER_JIT
+value jit_eql(value a, value b)
+{
+    return eql(a, b) ? vm.t : vm.nil;
+}
+
+value jit_type_code(value v)
+{
+    return make_fixnum(type_code(v));
+}
+
+value jit_typep(value v, unsigned class)
+{
+    return typep_class(v, class) ? vm.t : vm.nil;
+}
+#endif
+
 /* Multiply two fixnums; return 0 if the product is not a fixnum. */
 static int fixnum_multiply(value a, value b, value *product)
 {
@@ -846,6 +881,39 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
             goto poll;                                                    \
         }                                                                 \
     } while (0)
+
+#ifdef MISER_JIT
+/* Count short loops across invocations, even when they call other loops.
+ * Without warmup, only reuse a compiled body: a miss must not displace
+ * another site. A zero count with no code means compilation was declined. */
+static inline int hot_site(struct thread *th, const unsigned char *pc, int warmup)
+{
+    struct jit_site *site = jit_site(th, pc, warmup);
+
+    if (!warmup && (site->pc != pc || !site->compiled)) {
+        return 0;
+    }
+    if (site->pc != pc) {
+        *site = (struct jit_site){pc, NULL, JIT_THRESHOLD};
+    }
+    if (site->countdown > 1) {
+        site->countdown--;
+        return 0;
+    }
+    return site->countdown || site->compiled;
+}
+
+/* Only at the completion of operations which can split a native region,
+ * not in the dispatch loop. A nonlocal exit need not return here. */
+#define RESUME_NATIVE()                                                   \
+    do {                                                                  \
+        if (pc == th->jit_resume.pc && fp == th->jit_resume.fp) {         \
+            goto resume_native;                                           \
+        }                                                                 \
+    } while (0)
+#else
+#define RESUME_NATIVE() ((void)0)
+#endif
 
 #define TRAP1(number, a0)                                                 \
     do {                                                                  \
@@ -1085,6 +1153,9 @@ static int run(struct thread *th, value fn)
     unsigned op = 0, slot = 0;
     int64_t displacement;
     double x = 0, y = 0, d = 0;
+#ifdef MISER_JIT
+    int recursive = 0;
+#endif
 
     for (;;) {
 #ifdef MISER_PROFILE_DISPATCH
@@ -1220,6 +1291,7 @@ static int run(struct thread *th, value fn)
             }
             p[MISER_VALUE_CELL_VALUE] = acc;
             acc = tag_pointer(p, MISER_OBJECT_LOWTAG);
+            RESUME_NATIVE();
             continue;
         }
         case MISER_OP_CELL_REF:
@@ -1277,6 +1349,12 @@ static int run(struct thread *th, value fn)
             pc += displacement;
             if (displacement < 0) {
                 POLL();
+#ifdef MISER_JIT
+                if (vm.jit_enabled && hot_site(th, pc, 1)) {
+                    count = (size_t)-displacement;
+                    goto hot;
+                }
+#endif
                 FOLLOW(LD_LESS, ld_less);
                 FOLLOW(LDA, load_acc);
                 FOLLOW(LDA_FIXNUM, load_fixnum);
@@ -1412,6 +1490,7 @@ static int run(struct thread *th, value fn)
                 th->nread_deadlines = kept;
             }
             raise_sp(th, fp + template_frame_size(tp), nil);
+            RESUME_NATIVE();
             FOLLOW(JUMP_IF_NIL, conditional_jump);
             FOLLOW(STLD4, stld4);
             continue;
@@ -1444,6 +1523,17 @@ static int run(struct thread *th, value fn)
                 TRAP2(MISER_TRAP_WRONG_ARGUMENT_COUNT, fn, make_fixnum(nargs));
             }
             POLL();
+#ifdef MISER_JIT
+            /* Only self calls warm up here. Other calls can reuse a long
+             * body compiled by a native caller. Keeping a site live across
+             * frame setup can make Clang spill pc on every dispatch. */
+            if (vm.jit_enabled &&
+                (recursive || tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES)) &&
+                hot_site(th, code, recursive)) {
+                count = 0;
+                goto hot;
+            }
+#endif
             FOLLOW(MOVE4, move4);
             FOLLOW(LDA, load_acc);
             FOLLOW(LDA_FIXNUM, load_fixnum);
@@ -1476,6 +1566,7 @@ static int run(struct thread *th, value fn)
                 p[MISER_CLOSURE_FIXED_WORDS + i] = fp[first + i];
             }
             acc = tag_pointer(p, MISER_FUNCTION_LOWTAG);
+            RESUME_NATIVE();
             continue;
         }
 
@@ -1572,6 +1663,7 @@ static int run(struct thread *th, value fn)
             if (status != STACK_OK) {
                 goto stack_problem;
             }
+            RESUME_NATIVE();
             continue;
         case MISER_OP_UNBIND:
             unbind_to(th, th->bsp - 2 * (size_t)pc[0]);
@@ -1710,6 +1802,7 @@ static int run(struct thread *th, value fn)
                 goto exhausted;
             }
             acc = b;
+            RESUME_NATIVE();
             continue;
         case MISER_OP_SET_CAR:
         case MISER_OP_SET_CDR:
@@ -1974,6 +2067,7 @@ static int run(struct thread *th, value fn)
                 TRAP1(MISER_TRAP_HEAP_EXHAUSTED, make_fixnum((int64_t)bytes));
             }
             acc = b;
+            RESUME_NATIVE();
             continue;
         case MISER_OP_CALL_PRIM:
         case MISER_OP_CALL_PRIM_W: {
@@ -1997,6 +2091,7 @@ static int run(struct thread *th, value fn)
                 goto trap;
             }
             acc = b;
+            RESUME_NATIVE();
             continue;
         }
         case MISER_OP_CHAR_CODE:
@@ -2292,6 +2387,14 @@ static int run(struct thread *th, value fn)
             goto trap;
         }
         POLL();
+#ifdef MISER_JIT
+        /* Arguments from the interpreter, including APPLY's shared
+         * tail, are already in place. Only compile the body. */
+        if (code[0] == MISER_OP_ENTRY && vm.jit_enabled && hot_site(th, code, 1)) {
+            count = 0;
+            goto hot;
+        }
+#endif
         continue;
     }
 
@@ -2368,6 +2471,11 @@ static int run(struct thread *th, value fn)
         }
         nargs = (unsigned)count;
     enter:
+#ifdef MISER_JIT
+        /* A tail call keeps the caller's header, so compare before
+         * changing fn rather than looking at the saved function. */
+        recursive = fn == callee;
+#endif
         if (fn != callee) {
             fn = callee;
             tp = ctp;
@@ -2382,6 +2490,10 @@ static int run(struct thread *th, value fn)
         continue;
 
     unwind:
+#ifdef MISER_JIT
+        /* A later activation can reuse the abandoned frame and PC. */
+        th->jit_resume.pc = NULL;
+#endif
         /* Exit to control stack entry number target with the current
          * values, running the cleanups of unwind-protects on the way.
          * The target's own entry stays; the landing code removes it. */
@@ -2468,6 +2580,26 @@ static int run(struct thread *th, value fn)
         acc = v;
         continue;
     }
+
+#ifdef MISER_JIT
+    resume_native:
+        SAVE();
+        jit_resume(th);
+        goto native_exit;
+    hot:
+        SAVE();
+        jit_run(th, tp, count);
+    native_exit:
+        /* A side exit can be in a callee, or after a tail call. */
+        fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
+        tp = template_of(fn);
+        k = template_constants(tp);
+        code = template_code(tp);
+        fp = th->fp;
+        pc = th->pc;
+        acc = th->acc;
+        continue;
+#endif
 
     poll: {
         /* A safepoint. The handler of a pending interrupt or of pending

@@ -1364,6 +1364,135 @@ int test_compact_transfers(void)
     return 0;
 }
 
+#ifdef MISER_JIT
+/* A phase that stops one block short of filling the cache must not
+ * prevent the next phase from compiling two loops. ASM_END keeps every
+ * template live, so only the cold-code policy can make room. */
+int test_jit_cache(void)
+{
+    struct assembler a;
+    int loop, again, i;
+    value seen[JIT_SETS] = {0}, f, g, name, caller;
+    uint64_t entries;
+
+    boot(1 << 20);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    /* Alternate two loops that collide. Each call takes just one
+     * backward jump, so both counters must survive between calls. */
+    do {
+        size_t index;
+
+        f = asm_end(&a, 1);
+        index = jit_set_index(template_code(template_of(f)) + a.labels[loop]);
+        g = seen[index];
+        seen[index] = f;
+    } while (!g);
+    for (i = 0; i < JIT_THRESHOLD; i++) {
+        CHECK_RESULT(call(f, 1, FIX(2)), FIX(0));
+        CHECK_RESULT(call(g, 1, FIX(2)), FIX(0));
+    }
+    CHECK(th->jit_entries == 2);
+    for (i = 2; i < JIT_BLOCKS - 2; i++) {
+        CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+    }
+    /* The hot loop merits a block. A few calls on the way out should
+     * not consume the last free block. */
+    name = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_T); I(RETURN);
+    defun(name, asm_end(&a, 0));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    again = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, again);
+    I(TAIL_CALL_GLOBAL, K(name), 0, 0);
+    LABEL(again);
+    I(JUMP, loop);
+    caller = asm_end(&a, 1);
+    for (i = 0; i < 8; i++) {
+        CHECK_RESULT(call(caller, 1, FIX(2 * JIT_THRESHOLD)), vm.t);
+    }
+    CHECK(vm.njit == JIT_BLOCKS - 1);
+    collect();
+    collect();
+    entries = th->jit_entries;
+    for (i = 0; i < 2; i++) {
+        CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), vm.t);
+    }
+    CHECK(th->jit_entries == entries + 2);
+    /* New loops must still go native when a phase fills the cache
+     * without allocating enough Lisp data for another collection. */
+    entries = th->jit_entries;
+    for (i = 0; i < JIT_BLOCKS; i++) {
+        CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), vm.t);
+    }
+    CHECK(th->jit_entries == entries + JIT_BLOCKS);
+    end();
+    return 0;
+}
+
+/* Two closures share native code but not their stopping values. One
+ * takes a forward branch around CONS until the conditional back edge
+ * falls through. The other leaves native code at a CONS refill. */
+int test_jit_back_edge(void)
+{
+    struct assembler a;
+    int loop, skip;
+    size_t jump, after;
+    value f, first, second;
+    const unsigned char *code;
+
+    boot(1 << 20);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA_FIXNUM, 0); I(STA_1);
+    LABEL(loop);
+    I(LD_ADDI, 0, -1); I(STA_0);
+    I(LDA_CLOSED, 0); I(JUMP_IF_NOT_EQ, 0, skip);
+    I(LDA_T); I(CONS, 0); I(RETURN);
+    LABEL(skip);
+    I(LDA, 0);
+    jump = a.length;
+    I(JUMP_IF_NOT_EQ, 1, loop);
+    after = a.length;
+    I(RETURN);
+    f = asm_end(&a, 2);
+    first = keep(alloc_object(th, MISER_WIDETAG_CLOSURE, 1));
+    second = keep(alloc_object(th, MISER_WIDETAG_CLOSURE, 1));
+    obj(first)[MISER_CLOSURE_TEMPLATE] = obj(second)[MISER_CLOSURE_TEMPLATE] = f;
+    obj(first)[MISER_CLOSURE_FIXED_WORDS] = FIX(-1);
+    obj(second)[MISER_CLOSURE_FIXED_WORDS] = FIX(123);
+    CHECK_RESULT(call(first, 1, FIX(1000)), FIX(0));
+    heap_reset_regions(th);
+    CHECK(call(second, 1, FIX(1000)) == VM_RETURNED && is_cons(th->acc));
+    CHECK(car(th->acc) == FIX(123) && cdr(th->acc) == vm.t);
+    CHECK(th->jit_entries == 2 && vm.njit == 1);
+
+    /* A stop requested just after the interpreter's poll must get
+     * control back on the first native iteration, before the jump. */
+    code = template_code(template_of(f));
+    th->pc = code + a.labels[loop];
+    th->fp = th->regs.base;
+    th->sp = th->fp + 2;
+    th->fp[0] = FIX(5);
+    th->fp[1] = FIX(0);
+    atomic_store(&th->pending, PENDING_STOP);
+    jit_run(th, template_of(f), after - (size_t)a.labels[loop]);
+    CHECK(th->pc == code + jump && th->acc == FIX(4) && th->fp[0] == FIX(4));
+    CHECK(atomic_load(&th->pending) == PENDING_STOP);
+    end();
+    return 0;
+}
+#endif
+
 int test_branch_widths(void)
 {
     struct assembler a;
@@ -1412,6 +1541,13 @@ int test_branch_widths(void)
     I(JUMP_IF_UNBOUND_W, 3, hit);
     I(LDA_NIL); I(RETURN);
     f = asm_end(&a, 4);
+#ifdef MISER_JIT
+    /* Exercise each wide conditional in the same compiled body. */
+    for (i = 0; i < JIT_THRESHOLD; i++) {
+        CHECK_RESULT(call(f, 4, vm.nil, vm.nil, vm.t, vm.nil), vm.nil);
+    }
+    CHECK(th->jit_entries > 0);
+#endif
     CHECK_RESULT(call(f, 4, vm.nil, vm.nil, vm.t, vm.nil), vm.nil);
     CHECK_RESULT(call(f, 4, vm.t, vm.nil, vm.t, vm.nil), vm.t);
     CHECK_RESULT(call(f, 4, vm.nil, vm.t, vm.t, vm.nil), vm.t);
