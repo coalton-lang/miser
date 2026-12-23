@@ -63,6 +63,16 @@
   (check (= (prim:%quotient most-negative-fixnum -1) (- most-negative-fixnum)))
   (check (= (* (- most-negative-fixnum) -1) most-negative-fixnum)))
 
+(deftest fixnum-division
+  (ext:gc)
+  (let ((before (ext:get-bytes-consed))
+        (sum 0))
+    (dotimes (i 2048)
+      (multiple-value-bind (q r) (rep:i-divide (- i) 3)
+        (incf sum (+ (* q 3) r))))
+    (check (= sum (- (truncate (* 2048 2047) 2))))
+    (check (< (- (ext:get-bytes-consed) before) 16384))))
+
 (deftest rational-arithmetic-and-comparisons
   (check (= (+ (/ 1 3) (/ 1 6)) (/ 1 2)))
   (check (= (- (/ 7 11) (/ 2 11) (/ 3 11)) (/ 2 11)))
