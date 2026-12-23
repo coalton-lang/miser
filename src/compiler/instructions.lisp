@@ -3,15 +3,23 @@
   (:local-nicknames (#:target #:miser-internal/compiler/target))
   (:export
    #:area #:make-area #:area-p #:area-slots #:area-gap #:area-base #:area-use
-   #:do-operands #:defining-index #:register-roles
+   #:do-operands #:defining-index #:register-roles #:register-occurrences
    #:control-transfer #:branch-targets #:terminator-p #:plain-jump-p
-   #:accumulator-effect)
+   #:type-note-p #:accumulator-effect #:loaded-register)
   (:documentation
    "The symbolic instructions shared by code generation, analysis, allocation
 and assembly. Each is (opcode operand...). Before allocation registers are
 numbered from zero, parameters first. A register area replaces a (base count)
 operand pair. LABEL names a jump target and AREA-START marks the beginning
 of the code filling an area.
+
+These operations disappear before allocation:
+  (TYPE-NOTE assertion kind target) records the kind established by a
+    check. TARGET is the register or :ACC to refine on success.
+  (VECTOR-CALL name-index area start context) holds back the last argument
+    in acc. START is the AREA-START to cancel if no call is needed.
+  (COMPARE-CHARACTERS left scratch comparison) reserves SCRATCH for the
+    character code of the right operand, now in acc.
 
 TARGET describes the byte encoding. This package describes the effects of
 the instructions before fusion, including the compiler-only operations."))
@@ -46,6 +54,12 @@ MV-BIND writes an entire area instead."
     ((:sta :stld-arg :exit-point :protect :sta-w :protect-w) 0)
     ((:move :move-w) 1)))
 
+(declaim (inline type-note-p))
+
+(defun type-note-p (op)
+  "Only type propagation reads these notes. They impose no liveness requirements."
+  (eq op ':type-note))
+
 (defun register-roles (instruction)
   "Return the registers read and written by a lowered instruction and
 the area used, if any. Only LABEL and AREA-START have no encoding.
@@ -65,6 +79,14 @@ The lists can share tails with an area's slots; treat them as read-only."
                  (t (push operand uses)))))))
     (values uses defs area)))
 
+(defun register-occurrences (instructions vreg-count)
+  "Count both reads and writes, including implicit uses in register areas."
+  (let ((counts (make-array vreg-count :initial-element 0)))
+    (dolist (instruction instructions counts)
+      (multiple-value-bind (uses defs) (register-roles instruction)
+        (dolist (r uses) (incf (svref counts r)))
+        (dolist (r defs) (incf (svref counts r)))))))
+
 (defun accumulator-effect (op)
   "Classify the producer of the next accumulator value on normal return.
 Only a plain LOAD can itself be discarded. A lookup can trap. Calls and
@@ -79,8 +101,11 @@ load, so only PRESERVE lets us look through to the previous producer."
     ((:call :call-global :tail-call :tail-call-global
       :call-w :call-global-w :tail-call-w :tail-call-global-w) ':call)
     ((:apply :tail-apply :apply-w :tail-apply-w) ':apply)
-    ((:sta :area-start :check-class) ':preserve)
+    ((:sta :area-start :check-class :type-note) ':preserve)
     (otherwise nil)))
+
+(defun loaded-register (instruction)
+  (when (eq (first instruction) ':lda) (second instruction)))
 
 (defun control-transfer (op)
   "Return the kind of control transfer, or NIL for straight-line code.

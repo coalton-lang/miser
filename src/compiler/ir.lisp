@@ -7,7 +7,7 @@
    #:var-ignore #:var-uses #:var-local-function
    #:node #:node-p #:node-debug-site
    #:constant-node #:make-constant-node #:constant-node-p #:constant-node-value
-   #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var
+   #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var #:simple-operand-p
    #:set-node #:make-set-node #:set-node-p #:set-node-var #:set-node-value
    #:global-ref-node #:make-global-ref-node #:global-ref-node-p #:global-ref-node-symbol
    #:global-ref-node-global-p
@@ -154,6 +154,11 @@ if they are known."))
 (defstruct (ref-node (:include node) (:constructor make-ref-node (var)))
   "A reference to a lexical variable."
   var)
+
+(defun simple-operand-p (node)
+  "A literal or lexical read has no side effects. The variable can still
+be assigned between two reads."
+  (or (constant-node-p node) (ref-node-p node)))
 
 (defstruct (set-node (:include node) (:constructor make-set-node (var value)))
   "An assignment of a lexical variable."

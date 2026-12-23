@@ -905,10 +905,6 @@ function defined later, and is not recorded."
              (note-function-reference name (length arguments)))
            (make-call-node name arguments))))
 
-(defun %simple-argument-p (node)
-  "True if evaluating NODE has no effect, so that it may be evaluated out of order."
-  (or (constant-node-p node) (ref-node-p node)))
-
 (defun %structure-call (name arguments)
   "Return a call that open-codes the call of the global function NAME with the
 nodes ARGUMENTS as STRUCT-REF, STRUCT-SET, or STRUCT-TYPEP, if compiling a
@@ -931,8 +927,8 @@ order of STRUCT-SET's operands, so they must be simple."
                                       (make-constant-node (second record))))))
           ((and (third record)
                 (= (length arguments) 2)
-                (%simple-argument-p (first arguments))
-                (%simple-argument-p (second arguments)))
+                (simple-operand-p (first arguments))
+                (simple-operand-p (second arguments)))
            (make-call-node 'prim:%struct-set
                            (list (second arguments) (make-constant-node (first record))
                                  (make-constant-node (second record)) (first arguments))))
