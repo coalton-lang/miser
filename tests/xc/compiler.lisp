@@ -878,6 +878,15 @@ it call."
            (miser-internal/kernel/primitives:%set-global-ftype
             name (read-target "(function (double-float) double-float)"))
            (let ((ops (%opcodes (compile-file:compile-template
+                                 (read-target "(lambda (x) (+ x 1d0))") name))))
+             (check (equal (last ops 3) '(:add-f64 :check-class :return))
+                    "A checked scalar should return directly from the accumulator: ~S" ops))
+           (let ((ops (%opcodes (compile-file:compile-template
+                                 (read-target "(lambda (x) (declare (optimize (safety 3))) x)")
+                                 name))))
+             (check (equal ops '(:entry-exact :lda :check-class :return))
+                    "Returning a checked argument should not check it again: ~S" ops))
+           (let ((ops (%opcodes (compile-file:compile-template
                                  (read-target "(lambda (x) (setq x (f (+ x 1d0))) (+ x 1d0))")
                                  name))))
              (check (and (member ':add-f64 ops) (member ':add ops))

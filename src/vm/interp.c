@@ -1135,7 +1135,7 @@ static inline int hot_site(struct thread *th, const unsigned char *pc, int warmu
         if (isfinite(result)) {                                           \
             acc = make_single_float(result);                              \
             op = MISER_CLASS_SINGLE_FLOAT;                                \
-            goto numeric_result;                                          \
+            goto known_result;                                            \
         }                                                                 \
     }
 
@@ -1616,6 +1616,9 @@ static int run(struct thread *th, value fn)
     unsigned rest_tail = 0;
     /* What an instruction passes to the shared paths after the switch. */
     value f = nil, callee = nil, name = nil, a = nil, b = nil;
+    /* Passing &acc to an arithmetic helper can make the compiler spill
+     * the accumulator even in unrelated instructions. */
+    value arithmetic_result;
     value *ctp = tp;
     value *entry = 0;
     size_t first = 0, count = 0, target = 0;
@@ -1638,6 +1641,7 @@ static int run(struct thread *th, value fn)
         load_acc:
             acc = fp[pc[0]];
             pc += 1;
+            FOLLOW(CHECK_CLASS, check_class);
             goto test_result;
         case MISER_OP_STA:
             fp[pc[0]] = acc;
@@ -1947,9 +1951,13 @@ static int run(struct thread *th, value fn)
             /* fall through */
         case MISER_OP_RETURN:
         return_one:
+            op = MISER_CLASS_T;
+        return_checked:
             th->mv_count = 1;
-            /* fall through */
+            goto return_values;
         case MISER_OP_RETURN_MV:
+            op = MISER_CLASS_T;
+        return_values:
             f = fp[MISER_FRAME_CALLER_FUNCTION];
             if (f == nil) {
                 th->sp = fp - MISER_FRAME_HEADER_WORDS;
@@ -1978,8 +1986,7 @@ static int run(struct thread *th, value fn)
             raise_sp(th, fp + template_frame_size(tp), nil);
             RESUME_NATIVE();
             FOLLOW(JUMP_IF_NIL, conditional_jump);
-            FOLLOW(STLD4, stld4);
-            continue;
+            goto known_result;
 
         case MISER_OP_ENTRY_EXACT:
         entry_exact: {
@@ -2302,7 +2309,7 @@ static int run(struct thread *th, value fn)
         case MISER_OP_EQ:
             acc = fp[pc[0]] == acc ? t : nil;
             pc += 1;
-            continue;
+            goto test_result;
         case MISER_OP_EQL:
             acc = eql(fp[pc[0]], acc) ? t : nil;
             pc += 1;
@@ -2332,13 +2339,15 @@ static int run(struct thread *th, value fn)
         typed_float: {
             int single = op >= MISER_OP_ADD_F32;
             value result;
-            const unsigned char *end = float_sequence(op, pc, fp, acc, single, &result);
+            const unsigned char *end;
 
-            if (end) {
+            /* With no next step there is no intermediate to keep unboxed. */
+            if (float_step(pc[1], single) &&
+                (end = float_sequence(op, pc, fp, acc, single, &result)) != NULL) {
                 pc = end;
                 acc = result;
                 op = single ? MISER_CLASS_SINGLE_FLOAT : MISER_CLASS_DOUBLE_FLOAT;
-                goto numeric_result;
+                goto known_result;
             }
             if (op == MISER_OP_AREF1_F32 || op == MISER_OP_AREF1_F64) {
                 goto aref1;
@@ -2358,7 +2367,8 @@ static int run(struct thread *th, value fn)
             a = fp[pc[0]];
             b = acc;
             pc += 2;
-            if (word_binary(th, op, pc[-1], a, b, &acc)) {
+            if (word_binary(th, op, pc[-1], a, b, &arithmetic_result)) {
+                acc = arithmetic_result;
                 continue;
             }
             switch (op) {
@@ -2429,7 +2439,7 @@ static int run(struct thread *th, value fn)
                 x = flonum_value(acc);
                 acc = flonum_encode(unary ? -x : 0.0 - x);
                 op = MISER_CLASS_DOUBLE_FLOAT;
-                goto numeric_result;
+                goto known_result;
             }
             if (is_single_float(acc)) {
                 float s = single_float_value(acc);
@@ -2437,7 +2447,7 @@ static int run(struct thread *th, value fn)
                 if (isfinite(s)) {
                     acc = make_single_float(unary ? -s : 0.0f - s);
                     op = MISER_CLASS_SINGLE_FLOAT;
-                    goto numeric_result;
+                    goto known_result;
                 }
             }
             if (unary) {
@@ -2452,7 +2462,8 @@ static int run(struct thread *th, value fn)
             pc += 1;
         multiply:
             if (((a | b) & 3) == 0) {
-                if (fixnum_multiply(a, b, &acc)) {
+                if (fixnum_multiply(a, b, &arithmetic_result)) {
+                    acc = arithmetic_result;
                     goto fixnum_result;
                 }
             } else if (is_flonum(a) && is_flonum(b)) {
@@ -2485,12 +2496,17 @@ static int run(struct thread *th, value fn)
             TRAP2(MISER_TRAP_GENERIC_ADD, a, b);
         fixnum_result:
             op = MISER_CLASS_FIXNUM;
-        numeric_result:
+        known_result:
+            /* Carry the class actually established by the callee through
+             * an immediate return. An ordinary return promises only T. */
             if (*pc == MISER_OP_CHECK_CLASS && pc[1] == op) {
                 pc += 2;
             }
+            FOLLOW(RETURN, return_checked);
+            FOLLOW(RETURN_MV, return_values);
             FOLLOW(STORE_JUMP, store_jump);
             FOLLOW(STLD4, stld4);
+        store_result:
             if ((unsigned)(*pc - MISER_OP_STA_0) < 16) {
                 pc++;
                 goto short_store;
@@ -2519,7 +2535,9 @@ static int run(struct thread *th, value fn)
             f = fp[pc[0]];
             pc += 1;
             CHECK_INDEX(f, acc, MISER_WIDETAG_SIMPLE_VECTOR, MISER_CLASS_SIMPLE_VECTOR);
+        simple_vector_ref:
             acc = word_load(&obj(f)[1 + (acc >> MISER_FIXNUM_TAG_BITS)]);
+            FOLLOW(ADD, add_register);
             continue;
         case MISER_OP_SET_SVREF:
             f = fp[pc[0]];
@@ -2557,12 +2575,13 @@ static int run(struct thread *th, value fn)
             FOLLOW(JUMP_IF_NOT_NIL, conditional_jump);
             continue;
         case MISER_OP_CHECK_CLASS:
+        check_class:
             op = pc[0];
             pc += 1;
             if (!typep_class(acc, op)) {
                 TYPE_ERROR(acc, op);
             }
-            continue;
+            goto known_result;
         case MISER_OP_TYPE_CODE:
             acc = make_fixnum(type_code(acc));
             continue;
@@ -2576,9 +2595,10 @@ static int run(struct thread *th, value fn)
             }
             if (pc[-3] == MISER_OP_OBJECT_REF) {
                 acc = word_load(&obj(a)[slot]);
-            } else {
-                store(&obj(a)[slot], acc);
+                FOLLOW(JUMP_IF_NIL, conditional_jump);
+                goto store_result;
             }
+            store(&obj(a)[slot], acc);
             continue;
         case MISER_OP_OBJECT_REF_X:
             a = fp[pc[0]];
@@ -2669,7 +2689,8 @@ static int run(struct thread *th, value fn)
             b = acc;
             pc += 1;
         integer_binary:
-            if (((a | b) & 3) == 0 && fixnum_arithmetic(op, a, b, &acc)) {
+            if (((a | b) & 3) == 0 && fixnum_arithmetic(op, a, b, &arithmetic_result)) {
+                acc = arithmetic_result;
                 continue;
             }
             th->trap_args[0] = make_fixnum(op);
@@ -2726,9 +2747,7 @@ static int run(struct thread *th, value fn)
             pc += 1;
             op = indexed_widetag(f, acc);
             if (op == MISER_WIDETAG_SIMPLE_VECTOR) {
-                acc = word_load(&obj(f)[1 + (acc >> MISER_FIXNUM_TAG_BITS)]);
-                FOLLOW(ADD, add_register);
-                continue;
+                goto simple_vector_ref;
             }
             if (*pc == MISER_OP_STLD_ARG && map_words(th, pc, fp, op, f, acc)) {
                 pc += WORD_MAP_BYTES;
@@ -3123,7 +3142,7 @@ static int run(struct thread *th, value fn)
         if (v) {
             acc = v;
             op = MISER_CLASS_DOUBLE_FLOAT;
-            goto numeric_result;
+            goto known_result;
         }
         trapno = float_trap(d, x, y, 0, th->float_traps);
         if (trapno >= 0) {

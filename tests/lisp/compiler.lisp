@@ -2773,14 +2773,25 @@ TO."
       (check (= 4d0 (funcall caller 2d0)))
       ;; The current binding need not have been compiled with this FTYPE.
       (setf (symbol-function name) (lambda (x) (declare (ignore x)) 1))
-      (check (%signals-type-error-p (lambda () (funcall caller 2d0)) 1 'double-float)))
+      (check (%signals-type-error-p (lambda () (funcall caller 2d0)) 1 'double-float))
+      ;; Even a checked return may establish a different class.
+      (setf (symbol-function name) (lambda (x) (the fixnum (truncate x))))
+      (check (%signals-type-error-p (lambda () (funcall caller 2d0)) 2 'double-float)))
     (handler-bind ((miser-ext:type-conflict-warning (lambda (w) (push w warnings))))
       (check (nth-value 2 (compile nil `(lambda () (,name #\a)))))
       (check (nth-value 2 (compile name '(lambda (x) (declare (ignore x)) 42)))))
     (check (equal (mapcar #'miser-ext:type-conflict-warning-context warnings) '(:result :argument)))
     (check (every (lambda (w) (eq name (miser-ext:type-conflict-warning-function w))) warnings))
     (check (eql 1 (miser-ext:type-conflict-warning-argument (second warnings))))
-    (check (%signals-type-error-p (lambda () (funcall name 1d0)) 42 'double-float)))
+    (check (%signals-type-error-p (lambda () (funcall name 1d0)) 42 'double-float))
+    ;; A shared return check can also be reached with more than one value.
+    (compile name '(lambda (x)
+                     (block done
+                       (when (zerop x) (return-from done (values x 'extra)))
+                       (+ x 1d0))))
+    (let ((forward (compile nil `(lambda (x) (,name x)))))
+      (check (equal (multiple-value-list (funcall forward 0d0)) '(0d0 extra)))
+      (check (equal (multiple-value-list (funcall forward 2d0)) '(3d0)))))
   (eval '(declaim (inline %inline-ftype)
                   (ftype (function (character) fixnum) %inline-ftype)))
   (eval '(defun %inline-ftype (c) (declare (ignore c)) 7))
