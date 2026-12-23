@@ -184,7 +184,7 @@ they must expand to their generic implementations."
   "Observe the input before learning what normal completion establishes."
   (let ((kind (third instruction)) (target (fourth instruction))
         (conflict (unless (eq (first instruction) ':check-end)
-                    (conflict:observe instruction acc))))
+                    (conflict:observe instruction acc facts))))
     (when kind
       (cond ((eq target ':acc) (setq acc kind))
             (target (setq facts (assign target kind facts)))))

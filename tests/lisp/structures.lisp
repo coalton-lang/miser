@@ -112,6 +112,29 @@
       (check (handler-case (progn (classify x) nil)
                (type-error (e) (eq x (type-error-datum e))))))))
 
+(deftest structure-dispatch-with-checked-predicate
+  ;; A block-free inline expansion looks like the LET around a TYPEP
+  ;; test, but its parameter binding can also check a proclaimed type.
+  (let ((name (gensym "CHECKED-P")))
+    (proclaim `(ftype (function (fixnum) t) ,name))
+    (proclaim `(inline ,name))
+    (eval `(miser-internal/kernel/primitives:%defun ',name
+             (miser-internal/kernel/primitives:named-lambda ,name (x)
+               (miser-internal/kernel/primitives:%struct-typep x 'point))))
+    (let* ((body `(let ((key y))
+                    (cond ((,name key) 1)
+                          ((typep key '(or record base derived printed printed-child)) 2))))
+           (fn (compile nil `(lambda (y) ,body)))
+           (object (make-derived)))
+      (check (handler-case (progn (funcall fn object) nil)
+               (type-error (e) (and (eq object (type-error-datum e))
+                                    (eq 'fixnum (type-error-expected-type e))))))
+      (let ((*error-output* (make-broadcast-stream)))
+        (check (nth-value 2 (compile nil `(lambda (y)
+                                            (declare (string y))
+                                            (locally (declare (optimize (safety 0)))
+                                              ,body)))))))))
+
 (deftest typed-structures
   (let ((pair (make-pair :left 1 :right 2)))
     (check (equal pair '(pair 1 2)))
