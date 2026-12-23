@@ -38,6 +38,264 @@ static const struct {
 #undef X
 };
 
+static struct native_code *find_or_compile(struct thread *at_poll, struct jit_site *site, value *tp,
+                                           const unsigned char *pc, size_t bytes, const value *sample);
+
+/* A cache hit should not set up the compiler's stack frame. */
+static inline struct native_code *callee_code(struct thread *th, value *tp, const value *sample)
+{
+    const unsigned char *pc = template_code(tp);
+    struct jit_site *site = jit_site(th, pc, 1);
+
+    if (site->pc == pc) {
+        if (site->compiled || !site->countdown) {
+            return site->compiled;
+        }
+        if (site->countdown > 1) {
+            site->countdown--;
+            return NULL;
+        }
+    }
+    return find_or_compile(NULL, site, tp, pc, 0, sample);
+}
+
+static int arithmetic_call(unsigned op)
+{
+    return op == MISER_OP_ADD || op == MISER_OP_LD_ADD || op == MISER_OP_SUB || op == MISER_OP_MUL;
+}
+
+static int complex_float(value v)
+{
+    unsigned w = is_headered(v) ? widetag_of(v) : 0;
+
+    return w == MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT || w == MISER_WIDETAG_COMPLEX_SINGLE_FLOAT;
+}
+
+struct parameters {
+    const value *defaults;
+    size_t positional, keys;
+    int rest;
+};
+
+/* Leave keyword parsing and APPLY's shared list to ENTRY. An ordinary
+ * CALL can build a fresh rest list if no cons will need a refill. */
+static int entry_parameters(struct thread *th, value *tp, unsigned index, size_t count,
+                            struct parameters *params)
+{
+    value descriptor;
+    const value *d;
+    size_t length, required, optional, key_words;
+
+    if (index >= header_info(tp[0])) {
+        return 0;
+    }
+    descriptor = template_constants(tp)[index];
+    if (!is_type(descriptor, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return 0;
+    }
+    d = obj(descriptor);
+    length = header_length(d[0]);
+    if (length < 5 || !is_fixnum(d[1]) || !is_fixnum(d[2])) {
+        return 0;
+    }
+    required = (size_t)fixnum_value(d[1]);
+    optional = (size_t)fixnum_value(d[2]);
+    if (required > count || optional > length - 5) {
+        return 0;
+    }
+    key_words = length - 5 - optional;
+    if (key_words % 2 || (key_words && d[4] == vm.nil)) {
+        return 0;
+    }
+    params->positional = required + optional;
+    params->keys = key_words / 2;
+    params->rest = d[3] != vm.nil;
+    if (count > params->positional) {
+        if (!params->rest || d[4] != vm.nil ||
+            (count - params->positional) * 2 * WORD_BYTES > th->conses.limit - th->conses.ptr) {
+            return 0;
+        }
+        count = params->positional;
+    }
+    params->defaults = d + 6 + (count - required);
+    return 1;
+}
+
+static size_t supply_arguments(struct thread *th, value *dest, size_t count, struct parameters params)
+{
+    const value *defaults = params.defaults;
+    value rest = vm.nil;
+    size_t i;
+
+    while (count > params.positional) {
+        rest = make_cons(th, dest[--count], rest);
+    }
+    while (count < params.positional) {
+        dest[count++] = *defaults++;
+    }
+    if (params.rest) {
+        dest[count++] = rest;
+    }
+    for (i = 0; i < params.keys; i++) {
+        dest[count++] = defaults[2 * i + 1];
+    }
+    return count;
+}
+
+/* A tail call reuses the caller's header. Otherwise the return offset
+ * is sufficient to unwind even if we discard every native address. */
+static inline value *call_frame(struct thread *th, value caller, size_t first, size_t count,
+                                uintptr_t resume, size_t offset)
+{
+    value *fp = th->fp, *dest = fp + first;
+
+    if (!resume) {
+        if (first) {
+            memmove(fp, dest, count * sizeof *fp);
+        }
+        return fp;
+    }
+    th->jit_returns[th->jit_depth].address = resume;
+    th->jit_returns[th->jit_depth++].top = th->sp;
+    dest[MISER_FRAME_CALLER_FUNCTION] = caller;
+    dest[MISER_FRAME_RETURN_PC] = make_fixnum((int64_t)offset);
+    dest[MISER_FRAME_CALLER_FP] = make_fixnum(fp - th->regs.base);
+    return dest;
+}
+
+static inline void enter_frame(struct thread *th, value *dest, size_t count, size_t size)
+{
+    while (count < size) {
+        dest[count++] = vm.nil;
+    }
+    th->fp = dest;
+    th->sp = dest + size;
+}
+
+/* The caller has guarded the function identity and the compiler has
+ * checked the arity. Jump back to the same body, with no cache lookup. */
+static int SLJIT_FUNC recursive_call(struct thread *th, const unsigned char *pc,
+                                    uintptr_t resume, uintptr_t offset)
+{
+    size_t size = (size_t)(th->sp - th->fp);
+    value *dest;
+
+    if ((resume && (th->jit_depth == JIT_DEPTH || th->regs.fast - th->sp < pc[2])) ||
+        th->nread_deadlines || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+        return 0;
+    }
+    dest = call_frame(th, atomic_load_explicit(&th->fn, memory_order_relaxed),
+                      pc[2], pc[3], resume, offset);
+    enter_frame(th, dest, pc[3], size);
+    return 1;
+}
+
+/* Resolve the binding on every call. Before changing any frame, check
+ * everything that could require an interpreter slow path, including the
+ * entry poll. A numeric trap has its arguments just above the live frame. */
+static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *pc,
+                                       uintptr_t resume, value acc)
+{
+    value caller = atomic_load_explicit(&th->fn, memory_order_relaxed);
+    value *tp = template_of(caller), *fp = th->fp, *dest, *ctp;
+    struct parameters params = {0};
+    const unsigned char *entry;
+    unsigned op = *pc;
+    int trap = arithmetic_call(op);
+    size_t first, count, size, top;
+    value f, callee, a = 0, b = 0;
+    struct native_code *target;
+
+    if ((resume && th->jit_depth == JIT_DEPTH) || th->nread_deadlines) {
+        return 0;
+    }
+    if (trap) {
+        unsigned number = op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL
+                          : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB : MISER_TRAP_GENERIC_ADD;
+        value vector = vm.roots[MISER_ROOT_TRAP_VECTOR];
+
+        a = fp[pc[op == MISER_OP_LD_ADD ? 2 : 1]];
+        b = op == MISER_OP_LD_ADD ? fp[pc[1]] : acc;
+        if ((!complex_float(a) && !complex_float(b)) ||
+            !is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) ||
+            number >= header_length(obj(vector)[0])) {
+            return 0;
+        }
+        f = word_load(&obj(vector)[1 + number]);
+        if (f == vm.nil) {
+            return 0;
+        }
+        first = (size_t)(th->sp - fp) + MISER_FRAME_HEADER_WORDS;
+        count = 2;
+    } else {
+        f = op == MISER_OP_CALL_GLOBAL || op == MISER_OP_TAIL_CALL_GLOBAL
+                ? template_constants(tp)[pc[1]] : fp[pc[1]];
+        first = pc[2];
+        count = pc[3];
+    }
+    /* A recursive call can reuse the current template, but only after
+     * checking the live binding and the identity of the closure. */
+    if (is_type(f, MISER_WIDETAG_SYMBOL)) {
+        f = word_load(&obj(f)[MISER_SYMBOL_FUNCTION]);
+    }
+    if (f == caller) {
+        callee = caller;
+        ctp = tp;
+    } else {
+        callee = jit_callee(f);
+        if (!callee) {
+            return 0;
+        }
+        ctp = template_of(callee);
+    }
+    entry = template_code(ctp);
+    size = template_frame_size(ctp);
+    top = (size > count ? size : count) + (resume ? first : 0);
+    if (fixnum_value(ctp[MISER_TEMPLATE_BYTECODE_LENGTH]) <= 2 || top > (size_t)(th->regs.fast - fp)) {
+        return 0;
+    }
+    if (*entry == MISER_OP_ENTRY) {
+        /* Account for ENTRY's scratch register and keyword slots too. */
+        if (!entry_parameters(th, ctp, entry[1], count, &params) ||
+            params.positional + params.rest + params.keys > size ||
+            top + 1 + params.keys > (size_t)(th->regs.fast - fp)) {
+            return 0;
+        }
+    } else if (*entry != MISER_OP_ENTRY_EXACT || entry[1] != count || size < count) {
+        return 0;
+    }
+    target = callee_code(th, ctp, trap || params.defaults ? NULL : fp + first);
+    if (!target || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+        return 0;
+    }
+    dest = call_frame(th, caller, first, count, resume,
+                      (size_t)(pc - template_code(tp)) + instructions[op].length);
+    if (trap) {
+        dest[0] = a;
+        dest[1] = b;
+        th->acc = b;
+    }
+    if (params.defaults) {
+        count = supply_arguments(th, dest, count, params);
+    }
+    enter_frame(th, dest, count, size);
+    atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
+    return target->body;
+}
+
+static uintptr_t SLJIT_FUNC native_return(struct thread *th)
+{
+    value *fp = th->fp;
+
+    if (!th->jit_depth) {
+        return 0;
+    }
+    atomic_store_explicit(&th->fn, fp[MISER_FRAME_CALLER_FUNCTION], memory_order_relaxed);
+    th->fp = th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+    raise_sp(th, th->jit_returns[--th->jit_depth].top, vm.nil);
+    return th->jit_returns[th->jit_depth].address;
+}
+
 static int room_to_box(struct thread *th)
 {
     return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
@@ -129,6 +387,58 @@ static void guard(struct builder *b, struct sljit_jump *failure)
     patch(b, failure, b->pc, 0);
 }
 
+static void emit_call(struct builder *b, int tail, int recursive)
+{
+    struct sljit_compiler *c = b->c;
+    struct sljit_jump *resume = NULL;
+
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, B, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)(b->start + b->pc));
+    if (tail) {
+        sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_IMM, 0);
+    } else {
+        resume = sljit_emit_op_addr(c, SLJIT_MOV_ADDR, TMP, 0);
+    }
+    if (recursive) {
+        /* The body starts just past the two-byte ENTRY-EXACT. */
+        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_IMM, 2 + b->pc + b->points[b->pc].length);
+        CALL(c, SLJIT_ARGS4(32, P, P, W, W), recursive_call);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+        sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
+        sljit_set_label(sljit_emit_jump(c, SLJIT_JUMP), b->points[0].label);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, ACC, 0);
+        CALL(c, SLJIT_ARGS4(W, P, P, W, W), native_call);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+        sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
+        if (arithmetic_call(b->start[b->pc])) {
+            /* The handler's right argument, or the result on a direct hit. */
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
+        }
+        sljit_emit_ijump(c, SLJIT_JUMP, A, 0);
+    }
+    if (!tail) {
+        sljit_set_label(resume, sljit_emit_label(c));
+    }
+}
+
+static void emit_return(struct builder *b, unsigned op, const unsigned char *p)
+{
+    struct sljit_compiler *c = b->c;
+
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    CALL(c, SLJIT_ARGS1(W, P), native_return);
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+    if (op == MISER_OP_LD_RETURN) {
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(p[0]));
+    }
+    if (op != MISER_OP_RETURN_MV) {
+        sljit_emit_op1(c, SLJIT_MOV32, FIELD(mv_count), SLJIT_IMM, 1);
+    }
+    sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
+    sljit_emit_ijump(c, SLJIT_JUMP, A, 0);
+}
+
 static void check_fixnum(struct builder *b, int reg)
 {
     sljit_emit_op2u(b->c, SLJIT_AND | SLJIT_SET_Z, reg, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
@@ -149,6 +459,249 @@ static void compare(struct sljit_compiler *c, int condition)
 
     sljit_emit_op2u(c, SLJIT_SUB | flag, A, 0, B, 0);
     sljit_emit_select(c, condition, ACC, T_REG, 0, NIL_REG);
+}
+
+enum leaf {
+    NO_LEAF, LEAF_ARG, LEAF_EQ, LEAF_EQL, LEAF_TEST, LEAF_CDR, LEAF_CDDR, LEAF_ENDP
+};
+
+#define NIL_GUARDS 3
+
+struct short_path {
+    unsigned left, right;
+    unsigned test;              /* which NIL guard can also accept EQ */
+    unsigned ntests, nil[NIL_GUARDS];
+};
+
+/* A non-NIL test can replace the default EQL with a tail call on the
+ * same two arguments. Recognize EQ by the actual callback's code, not
+ * by the name or a previous invocation's test. */
+static value SLJIT_FUNC compare_with_test(value a, value b, value test)
+{
+    static const unsigned char eq_code[] = {
+        MISER_OP_ENTRY_EXACT, 2, MISER_OP_LDA, 1, MISER_OP_EQ, 0, MISER_OP_RETURN
+    };
+
+    if (test == vm.nil) {
+        return jit_eql(a, b);
+    }
+    if (is_type(test, MISER_WIDETAG_TEMPLATE) && template_frame_size(obj(test)) == 2 &&
+        obj(test)[MISER_TEMPLATE_BYTECODE_LENGTH] == make_fixnum(sizeof eq_code) &&
+        !memcmp(template_code(obj(test)), eq_code, sizeof eq_code) && jit_callee(test)) {
+        return a == b ? vm.t : vm.nil;
+    }
+    return 0;
+}
+
+/* Follow only the NIL arms of optional callbacks, e.g. %KEY and
+ * SATISFIES-TEST-P. Along this path the accumulator must always name
+ * an original argument, and no register may change. */
+static enum leaf recognize_path(const unsigned char *code, size_t length, unsigned nargs,
+                                struct short_path *path)
+{
+    unsigned acc = nargs;
+    const unsigned char *callback = NULL;
+    size_t pc = 2;
+
+    while (pc < length) {
+        unsigned op = code[pc];
+        const unsigned char *p = code + pc + 1;
+
+        if (op >= MISER_OP_COUNT || (pc += instructions[op].length) > length) {
+            return NO_LEAF;
+        }
+        switch (op) {
+        case MISER_OP_LDA:
+            acc = p[0];
+            break;
+        case MISER_OP_STLD4:
+            if (acc >= nargs || (p[0] & 15u) != acc) {
+                return NO_LEAF;
+            }
+            acc = p[0] >> 4;
+            break;
+        case MISER_OP_JUMP_IF_NIL: {
+            int delta = (int8_t)p[0];
+
+            if (delta <= 0 || acc >= nargs || path->ntests == NIL_GUARDS) {
+                return NO_LEAF;
+            }
+            path->nil[path->ntests++] = acc;
+            /* Two moves into fresh registers followed by a tail call. */
+            if (delta >= 8 && length - pc >= 8) {
+                const unsigned char *arm = code + pc;
+
+                if (arm[0] == MISER_OP_MOVE4 && arm[2] == MISER_OP_MOVE4 &&
+                    arm[4] == MISER_OP_TAIL_CALL && arm[5] == acc && arm[7] == 2 &&
+                    arm[6] >= nargs && (arm[1] >> 4) == arm[6] && (arm[3] >> 4) == arm[6] + 1) {
+                    callback = arm;
+                    path->test = path->ntests - 1;
+                }
+            }
+            pc += (size_t)delta;
+            break;
+        }
+        case MISER_OP_LD_RETURN:
+            acc = p[0];
+            /* fall through */
+        case MISER_OP_RETURN:
+            path->left = acc;
+            return acc < nargs ? LEAF_ARG : NO_LEAF;
+        case MISER_OP_EQ:
+        case MISER_OP_EQL:
+            if (acc >= nargs || p[0] >= nargs || pc == length || code[pc] != MISER_OP_RETURN) {
+                return NO_LEAF;
+            }
+            path->left = p[0];
+            path->right = acc;
+            if (op == MISER_OP_EQL && callback && (callback[1] & 15) == p[0] &&
+                (callback[3] & 15u) == acc) {
+                return LEAF_TEST;
+            }
+            return op == MISER_OP_EQ ? LEAF_EQ : LEAF_EQL;
+        default:
+            return NO_LEAF;
+        }
+        if (acc >= nargs) {
+            return NO_LEAF;
+        }
+    }
+    return NO_LEAF;
+}
+
+/* Recognize the bytecode, not a Lisp function name. For ENDP only
+ * inline the fall-through case (a cons). An image template's address
+ * cannot be recycled while the code is cached. */
+static enum leaf recognize_leaf(value f, unsigned nargs, struct short_path *path)
+{
+    static const unsigned char cdr_prefix[] = {
+        MISER_OP_ENTRY_EXACT, 1, MISER_OP_LD_CDR, 0
+    };
+    static const unsigned char endp_prefix[] = {
+        MISER_OP_ENTRY_EXACT, 1, MISER_OP_LD_TYPE, 0, MISER_CLASS_CONS, MISER_OP_JUMP_IF_NIL
+    };
+    const unsigned char *code;
+    size_t n;
+
+    if (!is_function(f) || !in_image(obj(f)) || widetag_of(f) != MISER_WIDETAG_TEMPLATE ||
+        !jit_callee(f)) {
+        return NO_LEAF;
+    }
+    code = template_code(obj(f));
+    n = (size_t)fixnum_value(obj(f)[MISER_TEMPLATE_BYTECODE_LENGTH]);
+    if (n < 2 || code[0] != MISER_OP_ENTRY_EXACT || code[1] != nargs ||
+        template_frame_size(obj(f)) < nargs) {
+        return NO_LEAF;
+    }
+    if (nargs == 1 && (n == 5 || n == 6) && !memcmp(code, cdr_prefix, sizeof cdr_prefix) &&
+        code[n - 1] == MISER_OP_RETURN && (n == 5 || code[4] == MISER_OP_CDR)) {
+        return n == 5 ? LEAF_CDR : LEAF_CDDR;
+    }
+    if (nargs == 1 && n >= 9 && !memcmp(code, endp_prefix, sizeof endp_prefix) &&
+        code[7] == MISER_OP_LDA_NIL && code[8] == MISER_OP_RETURN) {
+        return LEAF_ENDP;
+    }
+    return n <= 64 ? recognize_path(code, n, nargs, path) : NO_LEAF;
+}
+
+/* Sample only the live input registers. Recheck the actual function
+ * every time, and keep the regular call path for misses (including NIL
+ * at the end of a list) rather than abandoning the enclosing loop. */
+static void emit_lisp_call(struct builder *b, const unsigned char *p, const value *k, int tail)
+{
+    struct sljit_compiler *c = b->c;
+    struct short_path path = {0};
+    struct sljit_jump *miss[2 + NIL_GUARDS], *finish = NULL;
+    struct sljit_label *slow;
+    unsigned r = p[0], first = p[1], nmiss = 0, i;
+    const value *slot = NULL;
+    value f = 0;
+    enum leaf kind;
+    int recursive;
+
+    if (p[-1] == MISER_OP_CALL_GLOBAL || p[-1] == MISER_OP_TAIL_CALL_GLOBAL) {
+        if (is_type(k[r], MISER_WIDETAG_SYMBOL)) {
+            slot = &obj(k[r])[MISER_SYMBOL_FUNCTION];
+            f = word_load(slot);
+        }
+    } else if (b->sample && r < b->sampled) {
+        f = b->sample[r];
+    }
+    recursive = b->self && f == b->self && p[2] == b->start[-1];
+    kind = recursive ? NO_LEAF : recognize_leaf(f, p[2], &path);
+    if (!recursive && kind == NO_LEAF) {
+        emit_call(b, tail, 0);
+        return;
+    }
+    if (slot) {
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)slot);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(r));
+    }
+    if (recursive) {
+        guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, FIELD(fn)));
+        emit_call(b, tail, 1);
+        return;
+    }
+    miss[nmiss++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, SLJIT_IMM, to_signed(f));
+    for (i = 0; i < path.ntests; i++) {
+        if (kind != LEAF_TEST || i != path.test) {
+            miss[nmiss++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, SLOT(first + path.nil[i]), NIL_REG, 0);
+        }
+    }
+    guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, FIELD(pending), SLJIT_IMM, 0));
+    guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, FIELD(nread_deadlines), SLJIT_IMM, 0));
+    if (tail) {
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, FIELD(jit_depth), SLJIT_IMM, 0));
+    }
+    sljit_emit_op2(c, SLJIT_ADD, TMP, 0, FP, 0, SLJIT_IMM,
+                   (template_frame_size(obj(f)) + (tail ? 0 : first)) * WORD_BYTES);
+    guard(b, sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, FIELD(regs.fast)));
+    if (kind == LEAF_ARG) {
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(first + path.left));
+    } else if (kind == LEAF_EQ || kind == LEAF_EQL || kind == LEAF_TEST) {
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(first + path.left));
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(first + path.right));
+        if (kind == LEAF_EQ) {
+            compare(c, SLJIT_EQUAL);
+        } else {
+            if (kind == LEAF_TEST) {
+                sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLOT(first + path.nil[path.test]));
+                CALL(c, SLJIT_ARGS3(W, W, W, W), compare_with_test);
+                miss[nmiss++] = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0);
+            } else {
+                CALL(c, SLJIT_ARGS2(W, W, W), jit_eql);
+            }
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        }
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(first));
+        sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+        miss[nmiss++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+        if (kind == LEAF_ENDP) {
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+        } else {
+            if (kind == LEAF_CDDR) {
+                sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM1(A), WORD_BYTES - MISER_CONS_LOWTAG);
+                check_tag(b, A, MISER_LOWTAG_MASK, MISER_CONS_LOWTAG);
+            }
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), WORD_BYTES - MISER_CONS_LOWTAG);
+        }
+    }
+    if (tail) {
+        emit_return(b, MISER_OP_RETURN, p);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV32, FIELD(mv_count), SLJIT_IMM, 1);
+        finish = sljit_emit_jump(c, SLJIT_JUMP);
+    }
+    slow = sljit_emit_label(c);
+    for (i = 0; i < nmiss; i++) {
+        sljit_set_label(miss[i], slow);
+    }
+    emit_call(b, tail, 0);
+    if (finish) {
+        sljit_set_label(finish, sljit_emit_label(c));
+    }
 }
 
 static void checked_arithmetic(struct builder *b, int op, int rhs, sljit_sw arg)
@@ -213,6 +766,33 @@ static void load_length(struct builder *b, int lowtag, unsigned widetag)
     sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -lowtag);
     check_tag(b, HEADER, MISER_HEADER_WIDETAG_MASK, widetag);
     sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+}
+
+static void multiple_values(struct builder *b, unsigned op, unsigned first, unsigned count)
+{
+    struct sljit_compiler *c = b->c;
+    unsigned i;
+
+    if (count > 1) {
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(mv_buf));
+    }
+    if (op == MISER_OP_VALUES) {
+        if (count) {
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(first));
+        } else {
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+        }
+        for (i = 1; i < count; i++) {
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), (i - 1) * WORD_BYTES, SLOT(first + i));
+        }
+        sljit_emit_op1(c, SLJIT_MOV32, FIELD(mv_count), SLJIT_IMM, count);
+    } else if (count) {
+        guard(b, sljit_emit_cmp(c, SLJIT_LESS | SLJIT_32, FIELD(mv_count), SLJIT_IMM, count));
+        sljit_emit_op1(c, SLJIT_MOV, SLOT(first), ACC, 0);
+        for (i = 1; i < count; i++) {
+            sljit_emit_op1(c, SLJIT_MOV, SLOT(first + i), SLJIT_MEM1(A), (i - 1) * WORD_BYTES);
+        }
+    }
 }
 
 /* Emit a non-branch, or return 0 to resume interpretation here. */
@@ -385,6 +965,13 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
         } else {
             binary(b, op);
         }
+        break;
+    case MISER_OP_VALUES:
+    case MISER_OP_MV_BIND:
+        if (p[1] > 4) {
+            return 0;
+        }
+        multiple_values(b, op, p[0], p[1]);
         break;
     default:
         return 0;
@@ -572,9 +1159,15 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             }
             patch(&b, branch(c, op, p), (unsigned)target, target < bytes);
             fallthrough = op != MISER_OP_JUMP && op != MISER_OP_STORE_JUMP;
+        } else if (op >= MISER_OP_CALL && op <= MISER_OP_TAIL_CALL_GLOBAL) {
+            int tail = op == MISER_OP_TAIL_CALL || op == MISER_OP_TAIL_CALL_GLOBAL;
+
+            emit_lisp_call(&b, p, k, tail);
+            complete |= !loop && tail;
+            fallthrough = !tail;
         } else if (!loop && (op == MISER_OP_RETURN || op == MISER_OP_LD_RETURN ||
                              op == MISER_OP_RETURN_MV)) {
-            resume_at(&b, b.pc);
+            emit_return(&b, op, p);
             complete = 1;
             fallthrough = 0;
         } else if (!instruction(&b, op, p, k)) {
@@ -655,6 +1248,7 @@ static void invalidate_sites(void)
     for (t = vm.threads; t; t = t->next) {
         memset(t->sites, 0, sizeof t->sites);
         t->jit_resume = (struct jit_continuation){0};
+        t->jit_depth = 0;
     }
 }
 
@@ -731,7 +1325,9 @@ static int retry_later(struct thread *th, const unsigned char *key, size_t bytes
            (!bytes || (uintptr_t)th->pc - (uintptr_t)key < bytes);
 }
 
-/* Resume after the interpreter completes a side exit. */
+/* All fragments have the same entry prologue. On falling back inside a
+ * callee, we can still pick up its caller when the interpreter returns.
+ * The actual call chain and all its return PCs remain ordinary Lisp data. */
 static int execute(struct thread *th, void *code, uintptr_t address)
 {
     native_fn run;
@@ -745,6 +1341,13 @@ static int execute(struct thread *th, void *code, uintptr_t address)
         next.fp = th->fp;
         next.address = th->jit_next;
         th->jit_next = 0;
+    } else if (th->jit_depth) {
+        value *fp = th->fp;
+        value *caller = template_of(fp[MISER_FRAME_CALLER_FUNCTION]);
+
+        next.pc = template_code(caller) + fixnum_value(fp[MISER_FRAME_RETURN_PC]);
+        next.fp = th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+        next.address = th->jit_returns[--th->jit_depth].address;
     } else {
         return 0;
     }
@@ -774,6 +1377,9 @@ void jit_run(struct thread *th, value *tp, size_t bytes)
             return;
         }
     }
+    /* A fresh entry can overwrite the pending return stack. Its
+     * innermost continuation still has a self-contained address. */
+    th->jit_depth = 0;
     if (!execute(th, block->code, block->body) && retry_later(th, key, block->loop_bytes) &&
         site->pc == key) {
         site->countdown = JIT_THRESHOLD;

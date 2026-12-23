@@ -93,6 +93,7 @@ struct native_code {
 #define JIT_BLOCKS 128
 #define JIT_THRESHOLD 256
 #define JIT_REUSE_BYTES 128
+#define JIT_DEPTH 64
 
 struct jit_site {
     const unsigned char *pc;
@@ -161,6 +162,13 @@ struct thread {
     struct jit_site sites[JIT_SETS][2];
     struct jit_continuation jit_resume;
     uintptr_t jit_next;         /* a side exit's successor, or zero */
+    /* Native returns belong to the running code or its continuation.
+     * The Lisp frames always contain ordinary bytecode return offsets. */
+    struct {
+        uintptr_t address;
+        value *top;
+    } jit_returns[JIT_DEPTH];
+    unsigned jit_depth;
     uint64_t jit_entries;
 #endif
     /* The thread's values of special variables, by thread-local index,
@@ -500,6 +508,7 @@ _Noreturn void vm_fatal(const char *message);
 
 #ifdef MISER_JIT
 /* Interpreter operations that cannot trigger a collection. */
+value jit_callee(value f);
 value jit_eql(value a, value b);
 value jit_type_code(value v);
 value jit_typep(value v, unsigned class);

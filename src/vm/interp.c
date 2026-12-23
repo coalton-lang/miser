@@ -640,6 +640,14 @@ static inline value global_function(value cell, value *name)
 }
 
 #ifdef MISER_JIT
+/* Leave traps, including the name of an undefined function, to run(). */
+value jit_callee(value f)
+{
+    value name, callee = callable(f, &name);
+
+    return callee && template_of(callee) != undefined_template() ? callee : 0;
+}
+
 value jit_eql(value a, value b)
 {
     return eql(a, b) ? vm.t : vm.nil;

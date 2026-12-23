@@ -429,11 +429,25 @@ build/lisp-test-compiler/."))
 (defun %entry-caller (x)
   (multiple-value-list (%entry-target x)))
 
+(defun %walk-entries (list step)
+  (let ((count 0))
+    (do () ((endp list) count)
+      (setq list (funcall step (%entry-target list)))
+      (incf count))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect
          (progn
            (check (equal '(5 4) (%entry-caller 4)))
+           ;; Both the global and the indirect target can change after
+           ;; a loop has inlined calls to CDR.
+           (let ((list (make-list 2400)))
+             (setf (symbol-function '%entry-target) #'cdr)
+             (check (= 1200 (%walk-entries list #'cdr)))
+             (check (= 800 (%walk-entries list #'cddr)))
+             (setf (symbol-function '%entry-target) #'cddr)
+             (check (= 600 (%walk-entries list #'cddr))))
            (setf (symbol-function '%entry-target) (lambda (x &optional (y 5)) (+ x y)))
            (check (equal '(9) (%entry-caller 4)))
            (let ((n 7))

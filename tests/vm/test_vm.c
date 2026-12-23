@@ -1491,6 +1491,203 @@ int test_jit_back_edge(void)
     end();
     return 0;
 }
+
+/* Call a global function which tail-calls its first argument. Accumulate
+ * the secondary return values. A redefinition changes those values and
+ * exits native code inside the new callee to collect on its last call. */
+int test_jit_calls(void)
+{
+    struct assembler a;
+    value name, inc, sum;
+    int loop, done;
+    unsigned long collections;
+
+    boot(1 << 20);
+    exit_on_traps();
+    name = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LD_ADDI, 0, 1); I(STA_1); I(VALUES, 0, 2); I(RETURN_MV);
+    inc = asm_end(&a, 2);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(TAIL_CALL, 0, 1, 1);
+    defun(name, asm_end(&a, 2));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2); I(LDA_FIXNUM, 0); I(STA_2);
+    LABEL(loop);
+    I(MOVE4, 0x61); I(MOVE4, 0x70); I(CALL_GLOBAL, K(name), 6, 2);
+    I(MV_BIND, 3, 2); I(LD_ADD, 4, 2); I(STA_2);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 2);
+    sum = asm_end(&a, 8);
+    CHECK_RESULT(call(sum, 2, FIX(1024), inc), FIX(525824));
+    CHECK(th->jit_entries == 1 && vm.njit == 3);
+
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 2); I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 1, done);
+    I(CALL_PRIM, MISER_PRIM_GC, 1, 1);
+    LABEL(done);
+    I(VALUES, 0, 2); I(RETURN_MV);
+    defun(name, asm_end(&a, 2));
+    collections = vm.heap.collections;
+    CHECK_RESULT(call(sum, 2, FIX(1024), inc), FIX(524800));
+    CHECK(vm.heap.collections == collections + 1 && th->sp == th->regs.base);
+    CHECK(th->jit_entries == 2 && vm.njit == 4);
+
+    defun(name, inc);
+    CHECK(call(sum, 2, FIX(1024), inc) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
+    thread_reset(th);
+
+    /* Rebind a recursive call after the body is hot. The replacement
+     * returns two values and the original caller must still resume. */
+    asm_begin(&a);
+    done = asm_label(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA_FIXNUM, 10); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LDA_CONST, K(name)); I(STA_1); I(LDA_CONST, K(inc));
+    I(OBJECT_SET, 1, MISER_SYMBOL_FUNCTION);
+    LABEL(loop);
+    I(LD_ADDI, 0, -1); I(STA_4); I(CALL_GLOBAL, K(name), 4, 1); I(ADD_FIXNUM, 2);
+    LABEL(done);
+    I(RETURN);
+    defun(name, asm_end(&a, 5));
+    CHECK_RESULT(call(name, 1, FIX(300)), FIX(9 + 291 * 2));
+    CHECK(th->mv_count == 1 && th->sp == th->regs.base);
+    end();
+    return 0;
+}
+
+/* The callee's entire frame is one rest parameter, smaller than the
+ * incoming arguments. A refill must not expose a partially built list. */
+int test_jit_rest(void)
+{
+    struct assembler a;
+    value name, caller, previous;
+    uint64_t entries;
+    int loop;
+
+    boot(1 << 20);
+    name = symbol();
+    asm_begin(&a);
+    I(ENTRY, K(descriptor(0, 0, 1, 0, 0, 0))); I(LD_RETURN, 0);
+    defun(name, asm_end(&a, 1));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(MOVE, 0, 5); I(LDA_FIXNUM, 17); I(STA_6);
+    I(CALL_GLOBAL, K(name), 5, 2); I(STA_1);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 1);
+    caller = asm_end(&a, 7);
+    CHECK_LIST(call(caller, 1, FIX(512)), FIX(1), FIX(17));
+    previous = keep(th->acc);
+    entries = th->jit_entries;
+    CHECK_LIST(call(caller, 1, FIX(100)), FIX(1), FIX(17));
+    CHECK(th->acc != previous && th->jit_entries == entries + 2);
+    vm.heap.stress = 1;
+    heap_reset_regions(th);
+    CHECK_LIST(call(caller, 1, FIX(5)), FIX(1), FIX(17));
+    end();
+    return 0;
+}
+
+/* Argument parsing must still supply the defaults and check the keys
+ * when the body goes native. The large callee compiled by that body
+ * can then be entered directly by an interpreted caller. */
+int test_jit_entries(void)
+{
+    struct assembler a;
+    value key, name, add, caller;
+    uint64_t entries;
+    int i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    key = symbol();
+    name = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0);
+    for (i = 0; i < 64; i++) {
+        I(ADD_FIXNUM, 1);
+    }
+    I(RETURN);
+    add = asm_end(&a, 1);
+    defun(name, add);
+    asm_begin(&a);
+    I(ENTRY, K(descriptor(1, 1, 0, 1, 0, 3, FIX(3), key, FIX(4))));
+    I(LD_ADD, 1, 0); I(ADD, 2); I(STA_6);
+    I(CALL_GLOBAL, K(name), 6, 1); I(RETURN);
+    caller = asm_end(&a, 7);
+    for (i = 0; i < 512; i++) {
+        CHECK_RESULT(call(caller, 1, FIX(1)), FIX(72));
+    }
+    entries = th->jit_entries;
+    CHECK(entries > 0);
+    CHECK_RESULT(call(add, 1, FIX(-10)), FIX(54));
+    CHECK(th->jit_entries == entries + 1);
+    CHECK_RESULT(call(caller, 4, FIX(10), FIX(20), key, FIX(30)), FIX(124));
+    CHECK(call(caller, 3, FIX(1), FIX(2), key) == 100 + MISER_TRAP_ODD_KEYWORD_ARGUMENTS);
+    end();
+    return 0;
+}
+
+/* Entry skips the step block. Only the backward jump reaches it, and
+ * the step then falls through to a test we have already emitted.
+ * SUM takes (end &optional (step 2) (sum 5) &key (start 1)). */
+int test_jit_loop_step(void)
+{
+    struct assembler a;
+    value name, start, sum, caller;
+    int step, test, done, loop, i;
+    uint64_t entries;
+
+    boot(1 << 20);
+    name = symbol();
+    start = symbol();
+    asm_begin(&a);
+    step = asm_label(&a);
+    test = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY, K(descriptor(1, 2, 0, 1, 0, 4, FIX(2), FIX(5), start, FIX(1))));
+    I(LDA, 3); I(STORE_JUMP_W, 4, test);
+    LABEL(step);
+    I(LD_ADDI, 4, 1); I(STA_4);
+    LABEL(test);
+    I(LD_LESS, 0, 4); I(JUMP_IF_NIL_W, done);
+    I(LD_ADD, 1, 2); I(STA_2); I(JUMP, step);
+    LABEL(done);
+    I(LD_RETURN, 2);
+    sum = asm_end(&a, 5);
+    defun(name, sum);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA_FIXNUM, 0); I(STA_1);
+    LABEL(loop);
+    I(LDA_FIXNUM, 3); I(STA_5); I(LDA_FIXNUM, 7); I(STA_6);
+    I(CALL_GLOBAL, K(name), 5, 2);
+    /* Make the caller's loop long enough to require a wide back edge. */
+    for (i = 0; i < 64; i++) {
+        I(ADD_FIXNUM, 1);
+    }
+    I(ADD, 1); I(STA_1);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ_W, 0, loop);
+    I(LD_RETURN, 1);
+    caller = asm_end(&a, 7);
+    CHECK_RESULT(call(caller, 1, FIX(1024)), FIX(1024 * (19 + 64)));
+    entries = th->jit_entries;
+    /* The first iteration enters SUM from the interpreter. At the back
+     * edge we stay native for all 99 calls, including both defaults. */
+    CHECK_RESULT(call(caller, 1, FIX(100)), FIX(100 * (19 + 64)));
+    CHECK(th->jit_entries == entries + 2);
+    CHECK_RESULT(call(sum, 1, FIX(4)), FIX(11));
+    CHECK_RESULT(call(sum, 5, FIX(4), FIX(1), FIX(7), start, FIX(2)), FIX(9));
+    end();
+    return 0;
+}
 #endif
 
 int test_branch_widths(void)
