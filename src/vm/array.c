@@ -412,13 +412,70 @@ int fill_vector(struct thread *th, value *args, value *result)
     return status;
 }
 
+static int replacement_range(struct thread *th, const value *args, size_t *to, size_t *start,
+                             size_t *end)
+{
+    size_t limit;
+    int status = check_range(th, args[2], args[3], args[4], start, end);
+
+    if (status != PRIM_OK) {
+        return status;
+    }
+    if (!is_fixnum(args[1])) {
+        return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
+    }
+    return check_range(th, args[0], args[1], args[1] + make_fixnum((int64_t)(*end - *start)),
+                       to, &limit);
+}
+
+/* Only matching numeric formats and inline ASCII strings can be moved
+ * as raw bytes. Tagged elements need a write barrier. */
+static int move_elements(value target, size_t to, value source, size_t start, size_t count)
+{
+    unsigned w = widetag_of(target);
+    size_t n;
+
+    if (w != widetag_of(source)) {
+        return 0;
+    }
+    if (w >= MISER_WIDETAG_U8_VECTOR) {
+        n = element_bytes(w);
+    } else if (w == MISER_WIDETAG_STRING) {
+        value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
+
+        if ((word_load(obj(target)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII) ||
+            (word_load(obj(source)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII)) {
+            return 0;
+        }
+        n = 1;
+    } else {
+        return 0;
+    }
+    memmove((unsigned char *)(obj(target) + 1) + to * n,
+            (unsigned char *)(obj(source) + 1) + start * n, count * n);
+    return 1;
+}
+
+#ifdef MISER_JIT
+int jit_replace_vector(struct thread *th, const value *args)
+{
+    size_t to, start, end;
+
+    if (replacement_range(th, args, &to, &start, &end) != PRIM_OK ||
+        !move_elements(args[0], to, args[2], start, end - start)) {
+        return 0;
+    }
+    th->acc = args[0];
+    return 1;
+}
+#endif
+
 /* REPLACE-VECTOR: (target target-start source source-start source-end). */
 int replace_vector(struct thread *th, value *args, value *result)
 {
     value target = args[0], source = args[2], x = vm.nil;
-    size_t target_start, target_end, start, end, count, i, at, length;
+    size_t target_start, start, end, count, i, at, length;
     int status;
-    unsigned w;
 
     *result = target;
     if (target == vm.nil || source == vm.nil) {
@@ -429,29 +486,16 @@ int replace_vector(struct thread *th, value *args, value *result)
         status = source == vm.nil ? PRIM_OK : vector_ref(th, source, args[3], &x);
         return status == PRIM_OK ? element_error(th, x, vm.nil) : status;
     }
-    status = check_range(th, source, args[3], args[4], &start, &end);
+    status = replacement_range(th, args, &target_start, &start, &end);
     if (status != PRIM_OK) {
         return status;
     }
     count = end - start;
-    if (!is_fixnum(args[1])) {
-        return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
-    }
-    status = check_range(th, target, args[1], args[1] + make_fixnum((int64_t)count),
-                         &target_start, &target_end);
-    if (status != PRIM_OK || count == 0) {
-        return status;
-    }
-    w = widetag_of(target);
-    if (w == MISER_WIDETAG_STRING) {
-        return string_replace(th, target, target_start, source, start, end);
-    }
-    if (w == widetag_of(source) && w >= MISER_WIDETAG_U8_VECTOR) {
-        size_t n = element_bytes(w);
-
-        memmove((unsigned char *)(obj(target) + 1) + target_start * n,
-                (unsigned char *)(obj(source) + 1) + start * n, count * n);
+    if (!count || move_elements(target, target_start, source, start, count)) {
         return PRIM_OK;
+    }
+    if (is_type(target, MISER_WIDETAG_STRING)) {
+        return string_replace(th, target, target_start, source, start, end);
     }
     if (is_type(source, MISER_WIDETAG_STRING)) {
         const unsigned char *bytes = string_bytes(source, &length);

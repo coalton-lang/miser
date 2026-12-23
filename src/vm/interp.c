@@ -1092,6 +1092,178 @@ static inline int store_structure_slot(value object, value name, size_t index, v
     return 1;
 }
 
+#ifdef MISER_JIT
+/* A miss must precede any store. Leave traps, assigning a TLS index and
+ * growing a stack or allocation region to the interpreter at this PC. */
+int jit_step(struct thread *th, const unsigned char *pc, value acc)
+{
+    value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
+    const value *k = template_constants(template_of(fn));
+    value v = acc, name, object;
+    size_t slots;
+
+    switch (*pc) {
+    case MISER_OP_BIND:
+    case MISER_OP_BIND_X: {
+        unsigned slot;
+
+        name = *pc == MISER_OP_BIND ? k[pc[1]] : th->fp[pc[1]];
+        if (!is_type(name, MISER_WIDETAG_SYMBOL) || !(slot = tls_index(name)) ||
+            th->binds.fast - th->bsp < 2) {
+            return 0;
+        }
+        bind_special(th, name, slot, acc);
+        break;
+    }
+    case MISER_OP_UNBIND:
+        if (th->bsp - th->binds.base < 2 * pc[1]) {
+            return 0;
+        }
+        unbind_to(th, th->bsp - 2 * pc[1]);
+        break;
+    case MISER_OP_STA_SPECIAL:
+        store(special_cell(th, k[pc[1]]), acc);
+        break;
+    case MISER_OP_LDA_SPECIAL:
+        v = word_load(special_cell(th, k[pc[1]]));
+        if (v == MISER_UNBOUND_MARKER) {
+            return 0;
+        }
+        break;
+    case MISER_OP_LDA_FUNCTION:
+        v = global_function(k[pc[1]], &name);
+        if (is_function(v) && template_of(v) == undefined_template()) {
+            return 0;
+        }
+        break;
+    case MISER_OP_CELL_REF:
+        if (!is_type(acc, MISER_WIDETAG_VALUE_CELL)) {
+            return 0;
+        }
+        v = word_load(&obj(acc)[MISER_VALUE_CELL_VALUE]);
+        break;
+    case MISER_OP_ALLOCATE:
+    case MISER_OP_ALLOCATE_VECTOR: {
+        uint64_t info;
+        size_t words;
+
+        /* Only alloc_raw's bump path is safe with native returns. */
+        if (!is_fixnum(acc) || word_less(acc, 0)) {
+            return 0;
+        }
+        info = (uint64_t)fixnum_value(acc);
+        words = layout_words(pc[1], info);
+        if (!words || words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
+            words > (th->small.limit - th->small.ptr) / WORD_BYTES) {
+            return 0;
+        }
+        v = alloc_object(th, pc[1], info);
+        break;
+    }
+    case MISER_OP_OBJECT_REF:
+    case MISER_OP_OBJECT_SET:
+    case MISER_OP_OBJECT_REF_X: {
+        int64_t index = *pc == MISER_OP_OBJECT_REF_X ? fixnum_value(acc) : pc[2];
+
+        object = th->fp[pc[1]];
+        if ((*pc == MISER_OP_OBJECT_REF_X && !is_fixnum(acc)) || !object_word(object, index)) {
+            return 0;
+        }
+        if (*pc == MISER_OP_OBJECT_SET) {
+            store(&obj(object)[index], acc);
+        } else {
+            v = word_load(&obj(object)[index]);
+        }
+        break;
+    }
+    case MISER_OP_HEADER_INFO:
+        if (!is_headered(acc)) {
+            return 0;
+        }
+        v = make_fixnum((int64_t)header_info(word_load(obj(acc))));
+        break;
+    case MISER_OP_STRUCT_TYPEP:
+        v = structure_of(acc, k[pc[1]], &slots) ? vm.t : vm.nil;
+        break;
+    case MISER_OP_STRUCT_REF:
+        if (!structure_of(acc, k[pc[1]], &slots) || pc[2] >= slots) {
+            return 0;
+        }
+        v = word_load(&obj(acc)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + pc[2]]);
+        break;
+    case MISER_OP_STRUCT_SET:
+        if (!store_structure_slot(th->fp[pc[1]], k[pc[2]], pc[3], acc)) {
+            return 0;
+        }
+        break;
+    case MISER_OP_CONS:
+        if (th->conses.limit - th->conses.ptr < 2 * WORD_BYTES) {
+            return 0;
+        }
+        v = make_cons(th, th->fp[pc[1]], acc);
+        break;
+    case MISER_OP_SET_CAR:
+    case MISER_OP_SET_CDR:
+        object = th->fp[pc[1]];
+        if (!is_cons(object)) {
+            return 0;
+        }
+        store(&obj(object)[*pc == MISER_OP_SET_CDR], acc);
+        break;
+    case MISER_OP_ASH:
+    case MISER_OP_QUOTIENT:
+    case MISER_OP_REMAINDER:
+        object = th->fp[pc[1]];
+        return is_fixnum(object) && is_fixnum(acc) &&
+               fixnum_arithmetic(*pc, object, acc, &th->acc);
+    case MISER_OP_BYTE_REF:
+    case MISER_OP_BYTE_LENGTH: {
+        size_t length;
+        const unsigned char *bytes = byte_data(*pc == MISER_OP_BYTE_REF ? th->fp[pc[1]] : acc,
+                                               &length);
+
+        if (!bytes) {
+            return 0;
+        }
+        if (*pc == MISER_OP_BYTE_LENGTH) {
+            v = make_fixnum((int64_t)length);
+        } else {
+            if (!is_fixnum(acc) || acc >= make_fixnum((int64_t)length)) {
+                return 0;
+            }
+            v = make_fixnum(bytes[acc >> MISER_FIXNUM_TAG_BITS]);
+        }
+        break;
+    }
+    case MISER_OP_BYTE_SET:
+        object = th->fp[pc[1]];
+        if (!is_type(object, MISER_WIDETAG_U8_VECTOR) ||
+            !store_element(object, th->fp[pc[2]], acc, 0)) {
+            return 0;
+        }
+        break;
+    case MISER_OP_SCHAR:
+        object = th->fp[pc[1]];
+        if (!is_type(object, MISER_WIDETAG_STRING) || !is_fixnum(acc) ||
+            acc >= header_info(obj(object)[0]) << MISER_FIXNUM_TAG_BITS) {
+            return 0;
+        }
+        v = make_character(string_char(th, object, (size_t)fixnum_value(acc)));
+        break;
+    case MISER_OP_VECTOR_LENGTH:
+        if (!is_data_vector(acc)) {
+            return 0;
+        }
+        v = make_fixnum((int64_t)header_info(obj(acc)[0]));
+        break;
+    default:
+        return 0;
+    }
+    th->acc = v;
+    return 1;
+}
+#endif
+
 /* Set *length to the number of elements of list, which APPLY of function
  * spreads after fixed other arguments, and return -1; or, if list is
  * improper, circular, or makes CALL-ARGUMENTS-LIMIT arguments or more,

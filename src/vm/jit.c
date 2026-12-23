@@ -296,9 +296,59 @@ static uintptr_t SLJIT_FUNC native_return(struct thread *th)
     return th->jit_returns[th->jit_depth].address;
 }
 
+/* These primitives allocate at most one boxed double or complex. With
+ * this much room alloc_raw cannot take its slow path. */
+static int float_primitive(unsigned prim)
+{
+    return prim == MISER_PRIM_INTEGER_TO_DOUBLE || prim == MISER_PRIM_INTEGER_TO_SINGLE ||
+           (prim >= MISER_PRIM_FLOAT_ADD && prim <= MISER_PRIM_FLOAT_CLASSIFY) ||
+           prim == MISER_PRIM_COMPLEX_PART || prim == MISER_PRIM_FLOAT_COMPLEX;
+}
+
 static int room_to_box(struct thread *th)
 {
     return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
+}
+
+static int supported_primitive(unsigned prim)
+{
+    switch (prim) {
+    case MISER_PRIM_SYMBOL_VALUE:
+    case MISER_PRIM_SET_SYMBOL_VALUE:
+    case MISER_PRIM_SYMBOL_GLOBAL_P:
+    case MISER_PRIM_CLOS_LOOKUP_1:
+    case MISER_PRIM_CLOS_LOOKUP_2:
+    case MISER_PRIM_MEMORY_BARRIER:
+    case MISER_PRIM_ADDRESS:
+    case MISER_PRIM_RELOCATION_COUNTER:
+    case MISER_PRIM_REPLACE_VECTOR:
+    case MISER_PRIM_COMPARE_BYTES:
+    case MISER_PRIM_FNV1A_BYTES:
+    case MISER_PRIM_REPLACE_BYTES:
+    case MISER_PRIM_INTEGER_COMPARE:
+    case MISER_PRIM_INTEGER_ASH:
+    case MISER_PRIM_INTEGER_LOGAND:
+        return 1;
+    default:
+        return float_primitive(prim);
+    }
+}
+
+static int SLJIT_FUNC native_primitive(struct thread *th, unsigned prim, value *args)
+{
+    if (prim == MISER_PRIM_REPLACE_VECTOR) {
+        return jit_replace_vector(th, args);
+    }
+    /* The integer primitives can allocate bignums even though the
+     * bytecode fast paths for these same operations never do. */
+    if (prim == MISER_PRIM_INTEGER_ASH || prim == MISER_PRIM_INTEGER_LOGAND) {
+        unsigned op = prim == MISER_PRIM_INTEGER_ASH ? MISER_OP_ASH : MISER_OP_LOGAND;
+
+        return th->nhandles <= THREAD_HANDLES - 2 && is_fixnum(args[0]) && is_fixnum(args[1]) &&
+               fixnum_arithmetic(op, args[0], args[1], &th->acc);
+    }
+    return (!float_primitive(prim) || room_to_box(th)) &&
+           prim_call(th, prim, args, &th->acc) == PRIM_OK;
 }
 
 /* Only narrow registers and constants are translated. Check their
@@ -830,6 +880,40 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
     case MISER_OP_LDA_CONST:
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&k[p[0]]);
         break;
+    case MISER_OP_LDA_SPECIAL:
+    case MISER_OP_STA_SPECIAL:
+    case MISER_OP_BIND:
+    case MISER_OP_BIND_X:
+    case MISER_OP_UNBIND:
+    case MISER_OP_LDA_FUNCTION:
+    case MISER_OP_CELL_REF:
+    case MISER_OP_ALLOCATE:
+    case MISER_OP_ALLOCATE_VECTOR:
+    case MISER_OP_OBJECT_REF:
+    case MISER_OP_OBJECT_SET:
+    case MISER_OP_OBJECT_REF_X:
+    case MISER_OP_HEADER_INFO:
+    case MISER_OP_STRUCT_TYPEP:
+    case MISER_OP_STRUCT_REF:
+    case MISER_OP_STRUCT_SET:
+    case MISER_OP_CONS:
+    case MISER_OP_SET_CAR:
+    case MISER_OP_SET_CDR:
+    case MISER_OP_ASH:
+    case MISER_OP_QUOTIENT:
+    case MISER_OP_REMAINDER:
+    case MISER_OP_BYTE_REF:
+    case MISER_OP_BYTE_SET:
+    case MISER_OP_BYTE_LENGTH:
+    case MISER_OP_SCHAR:
+    case MISER_OP_VECTOR_LENGTH:
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+        sljit_emit_op1(c, SLJIT_MOV_P, B, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)(p - 1));
+        sljit_emit_op1(c, SLJIT_MOV, TMP, 0, ACC, 0);
+        CALL(c, SLJIT_ARGS3(32, P, P, W), jit_step);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
+        break;
     case MISER_OP_LDA_GLOBAL:
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&k[p[0]]);
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM1(A),
@@ -973,6 +1057,20 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
         }
         multiple_values(b, op, p[0], p[1]);
         break;
+    case MISER_OP_CALL_PRIM: {
+        unsigned prim = p[0] | (unsigned)p[1] << 8;
+
+        if (!supported_primitive(prim) || prim_arg_counts[prim] != p[3]) {
+            return 0;
+        }
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+        sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, prim);
+        sljit_emit_op2(c, SLJIT_ADD, TMP, 0, FP, 0, SLJIT_IMM, p[2] * WORD_BYTES);
+        CALL(c, SLJIT_ARGS3(32, P, 32, P), native_primitive);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
+        break;
+    }
     default:
         return 0;
     }

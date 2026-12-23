@@ -512,6 +512,8 @@ value jit_callee(value f);
 value jit_eql(value a, value b);
 value jit_type_code(value v);
 value jit_typep(value v, unsigned class);
+int jit_step(struct thread *th, const unsigned char *pc, value acc);
+int jit_replace_vector(struct thread *th, const value *args);
 
 /* Include the low bits: an entry and its loop can be two bytes apart. */
 static inline size_t jit_set_index(const unsigned char *pc)
