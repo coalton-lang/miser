@@ -328,6 +328,8 @@ header. Their numbers follow the widetags, starting at 200.")
     (complex-rational (:slots (real :tagged) (imag :tagged)))
     (complex-single-float (:slots (parts :raw)))
     (complex-double-float (:slots (real :raw) (imag :raw)))
+    ;; FLAGS is normally 0. A vector describes an optional specialization
+    ;; of this definition (see arrays/access.lisp and numbers/arithmetic.lisp).
     (template (:info "number of constants")
      (:slots (name :tagged) (frame-size :tagged) (bytecode-length :tagged)
              (debug-info :tagged) (flags :tagged))

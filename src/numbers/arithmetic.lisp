@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/numbers/arithmetic
   (:use #:cl)
+  (:import-from #:miser-internal/kernel/objects #:mark-specialization)
   (:local-nicknames (#:rep #:miser-internal/numbers/representation)
                     (#:prim #:miser-internal/kernel/primitives)
                     (#:traps #:miser-internal/kernel/traps))
@@ -136,6 +137,15 @@ the result is in lowest terms without the GCD of its large terms."
 (defun multiply2 (a b)
   "Multiply two numbers."
   (%binary ':multiply a b))
+
+;; Describe the path from a generic trap to the double-complex kernel.
+;; The VM follows the live bindings and declines if any link has changed.
+(mark-specialization #'add2 '#(:add %binary))
+(mark-specialization #'subtract2 '#(:subtract %binary))
+(mark-specialization #'multiply2 '#(:multiply %binary))
+(mark-specialization #'%binary '#(rep::*kinds* %complex-op))
+(mark-specialization #'%complex-op '#(#.miser-internal/kernel/widetags:+widetag-complex-double-float+
+                                     6 :add :subtract :multiply))
 
 (defun divide2 (a b)
   "Divide two numbers, retaining exact rational results."
