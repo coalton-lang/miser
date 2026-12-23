@@ -40,6 +40,7 @@ static const struct {
 
 static struct native_code *find_or_compile(struct thread *at_poll, struct jit_site *site, value *tp,
                                            const unsigned char *pc, size_t bytes, const value *sample);
+static value complex_dispatch(struct thread *th, const value *handler, unsigned op, value a, value b);
 
 /* A cache hit should not set up the compiler's stack frame. */
 static inline struct native_code *callee_code(struct thread *th, value *tp, const value *sample)
@@ -263,6 +264,14 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
         }
     } else if (*entry != MISER_OP_ENTRY_EXACT || entry[1] != count || size < count) {
         return 0;
+    } else if (trap && !atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+        value result = complex_dispatch(th, ctp, op, a, b);
+
+        if (result) {
+            th->acc = result;
+            th->mv_count = 1;
+            return resume;
+        }
     }
     target = callee_code(th, ctp, trap || params.defaults ? NULL : fp + first);
     if (!target || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
@@ -308,6 +317,136 @@ static int float_primitive(unsigned prim)
 static int room_to_box(struct thread *th)
 {
     return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
+}
+
+static const value *specialization(const value *tp, size_t length)
+{
+    value flags = word_load(&tp[MISER_TEMPLATE_FLAGS]);
+
+    if (is_type(flags, MISER_WIDETAG_SIMPLE_VECTOR) && header_length(word_load(obj(flags))) == length) {
+        return obj(flags) + 1;
+    }
+    return NULL;
+}
+
+/* %COMPLEX-OP supplies #(widetag kind add subtract multiply). The
+ * operation symbols and kind numbers belong to Lisp, not to the VM. */
+static const value *complex_ops(const value *tp)
+{
+    const value *ops = specialization(tp, 5);
+
+    return ops && word_load(ops) == make_fixnum(MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) ? ops : NULL;
+}
+
+/* Keep both components unboxed, but decline any intermediate that
+ * would leave the ordinary VM's immediate arithmetic path. */
+static value complex_result(struct thread *th, const value *ops, value op, value a, value b)
+{
+    double ar, ai, br, bi, real, imag;
+    value *p;
+
+    if (!room_to_box(th) || th->nhandles > THREAD_HANDLES - 2 ||
+        !is_type(a, MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) ||
+        !is_type(b, MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT)) {
+        return 0;
+    }
+    ar = bits_double(obj(a)[MISER_COMPLEX_DOUBLE_FLOAT_REAL]);
+    ai = bits_double(obj(a)[MISER_COMPLEX_DOUBLE_FLOAT_IMAG]);
+    br = bits_double(obj(b)[MISER_COMPLEX_DOUBLE_FLOAT_REAL]);
+    bi = bits_double(obj(b)[MISER_COMPLEX_DOUBLE_FLOAT_IMAG]);
+    if (!flonum_encode(ar) || !flonum_encode(ai) || !flonum_encode(br) || !flonum_encode(bi)) {
+        return 0;
+    }
+    if (op == word_load(&ops[2])) {
+        real = ar + br;
+        imag = ai + bi;
+    } else if (op == word_load(&ops[3])) {
+        real = ar - br;
+        imag = ai - bi;
+    } else if (op == word_load(&ops[4])) {
+        /* Round all four products separately, as the Lisp code does. */
+        double ac = ar * br, bd = ai * bi, ad = ar * bi, bc = ai * br;
+
+        if (!flonum_encode(ac) || !flonum_encode(bd) || !flonum_encode(ad) || !flonum_encode(bc)) {
+            return 0;
+        }
+        real = ac - bd;
+        imag = ad + bc;
+    } else {
+        return 0;
+    }
+    if (!flonum_encode(real) || !flonum_encode(imag)) {
+        return 0;
+    }
+    p = alloc_raw(th, MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS,
+                  make_header(MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT, 0, 0));
+    p[MISER_COMPLEX_DOUBLE_FLOAT_REAL] = double_bits(real);
+    p[MISER_COMPLEX_DOUBLE_FLOAT_IMAG] = double_bits(imag);
+    return tag_pointer(p, MISER_OBJECT_LOWTAG);
+}
+
+static value SLJIT_FUNC complex_double(struct thread *th)
+{
+    const value *args = th->fp;
+    value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
+    const value *ops = complex_ops(template_of(fn));
+
+    if (!ops || args[3] != word_load(&ops[1]) || args[4] != args[3]) {
+        return 0;
+    }
+    return complex_result(th, ops, args[0], args[1], args[2]);
+}
+
+/* Both calls in the standard handler are tail calls. Even when we omit
+ * their frames, respect the stack limit and debugger entry checks. */
+static const value *arithmetic_target(value name, unsigned arity, size_t available)
+{
+    value f;
+    const unsigned char *entry;
+
+    if (!is_type(name, MISER_WIDETAG_SYMBOL)) {
+        return NULL;
+    }
+    f = word_load(&obj(name)[MISER_SYMBOL_FUNCTION]);
+    if (!is_type(f, MISER_WIDETAG_TEMPLATE) || template_frame_size(obj(f)) > available ||
+        fixnum_value(obj(f)[MISER_TEMPLATE_BYTECODE_LENGTH]) <= 2) {
+        return NULL;
+    }
+    entry = template_code(obj(f));
+    return entry[0] == MISER_OP_ENTRY_EXACT && entry[1] == arity ? obj(f) : NULL;
+}
+
+/* The trap vector and its function designator have already been resolved.
+ * Follow #(operation %binary) and #(*kinds* %complex-op) afresh. */
+static value complex_dispatch(struct thread *th, const value *handler, unsigned op, value a, value b)
+{
+    const value *wrapper = specialization(handler, 2), *binary, *path, *kernel, *ops;
+    size_t available = (size_t)(th->regs.fast - th->sp) - MISER_FRAME_HEADER_WORDS;
+    unsigned tag = MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT;
+    unsigned index = op == MISER_OP_MUL ? 4 : op == MISER_OP_SUB ? 3 : 2;
+    value kinds, operation;
+
+    if (!wrapper) {
+        return 0;
+    }
+    binary = arithmetic_target(word_load(&wrapper[1]), 3, available);
+    path = binary ? specialization(binary, 2) : NULL;
+    if (!path) {
+        return 0;
+    }
+    kernel = arithmetic_target(word_load(&path[1]), 5, available);
+    ops = kernel ? complex_ops(kernel) : NULL;
+    operation = word_load(wrapper);
+    kinds = word_load(path);
+    if (!ops || operation != word_load(&ops[index]) || !is_type(kinds, MISER_WIDETAG_SYMBOL)) {
+        return 0;
+    }
+    kinds = word_load(&obj(kinds)[MISER_SYMBOL_VALUE]);
+    if (!is_type(kinds, MISER_WIDETAG_S8_VECTOR) || header_length(obj(kinds)[0]) <= tag ||
+        make_fixnum(((const int8_t *)(obj(kinds) + 1))[tag]) != word_load(&ops[1])) {
+        return 0;
+    }
+    return complex_result(th, ops, operation, a, b);
 }
 
 static int supported_primitive(unsigned prim)
@@ -544,8 +683,41 @@ static void compare(struct sljit_compiler *c, int condition)
 }
 
 enum leaf {
-    NO_LEAF, LEAF_ARG, LEAF_EQ, LEAF_EQL, LEAF_TEST, LEAF_CDR, LEAF_CDDR, LEAF_ENDP
+    NO_LEAF, LEAF_ARG, LEAF_EQ, LEAF_EQL, LEAF_TEST, LEAF_CDR, LEAF_CDDR, LEAF_ENDP,
+    LEAF_MATRIX_REF, LEAF_MATRIX_SET
 };
+
+/* %RANK-2-DATA calls ARRAY-DATA for displaced arrays. Keep that call
+ * and all error handling in Lisp. The column must fit its own axis,
+ * not just the enclosing vector. */
+static int SLJIT_FUNC matrix_element(struct thread *th, const value *args, int set)
+{
+    value array = args[set], row = args[set + 1], column = args[set + 2];
+    const value *p;
+    value columns, data, index;
+
+    if (!is_type(array, MISER_WIDETAG_ARRAY_HEADER) || !is_fixnum(row | column)) {
+        return 0;
+    }
+    p = obj(array);
+    if (header_info(word_load(p)) != 2 || is_fixnum(word_load(&p[MISER_ARRAY_HEADER_DISPLACEMENT]))) {
+        return 0;
+    }
+    columns = word_load(&p[MISER_ARRAY_HEADER_FIXED_WORDS + 1]);
+    if (row >= word_load(&p[MISER_ARRAY_HEADER_FIXED_WORDS]) || column >= columns) {
+        return 0;
+    }
+    data = word_load(&p[MISER_ARRAY_HEADER_DATA]);
+    index = (row >> MISER_FIXNUM_TAG_BITS) * columns + column;
+    if (!set) {
+        return jit_vector_ref(data, index, th);
+    }
+    if (!jit_vector_set(data, index, args[0], th)) {
+        return 0;
+    }
+    th->acc = args[0];
+    return 1;
+}
 
 #define NIL_GUARDS 3
 
@@ -675,6 +847,13 @@ static enum leaf recognize_leaf(value f, unsigned nargs, struct short_path *path
         template_frame_size(obj(f)) < nargs) {
         return NO_LEAF;
     }
+    if (nargs == 3 || nargs == 4) {
+        const value *op = specialization(obj(f), 1);
+
+        if (op && word_load(op) == make_fixnum(nargs == 3 ? MISER_OP_AREF1 : MISER_OP_SET_AREF1)) {
+            return nargs == 3 ? LEAF_MATRIX_REF : LEAF_MATRIX_SET;
+        }
+    }
     if (nargs == 1 && (n == 5 || n == 6) && !memcmp(code, cdr_prefix, sizeof cdr_prefix) &&
         code[n - 1] == MISER_OP_RETURN && (n == 5 || code[4] == MISER_OP_CDR)) {
         return n == 5 ? LEAF_CDR : LEAF_CDDR;
@@ -741,6 +920,13 @@ static void emit_lisp_call(struct builder *b, const unsigned char *p, const valu
     guard(b, sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, FIELD(regs.fast)));
     if (kind == LEAF_ARG) {
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(first + path.left));
+    } else if (kind == LEAF_MATRIX_REF || kind == LEAF_MATRIX_SET) {
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+        sljit_emit_op2(c, SLJIT_ADD, B, 0, FP, 0, SLJIT_IMM, first * WORD_BYTES);
+        sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, kind == LEAF_MATRIX_SET);
+        CALL(c, SLJIT_ARGS3(32, P, P, 32), matrix_element);
+        miss[nmiss++] = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0);
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
     } else if (kind == LEAF_EQ || kind == LEAF_EQL || kind == LEAF_TEST) {
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(first + path.left));
         sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(first + path.right));
@@ -1492,6 +1678,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     unsigned next;
     int complete = 0;
     struct sljit_label *body;
+    struct sljit_jump *fast_return = NULL;
 
     if (offset > length || bytes > length - offset) {
         return 0;
@@ -1522,6 +1709,16 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     /* The second argument selects the body or a continuation. */
     sljit_emit_ijump(c, SLJIT_JUMP, B, 0);
     body = sljit_emit_label(c);
+    if (!loop && entry[0] == MISER_OP_ENTRY_EXACT && entry[1] == 5 && complex_ops(tp)) {
+        struct sljit_jump *ordinary;
+
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+        CALL(c, SLJIT_ARGS1(W, P), complex_double);
+        ordinary = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0);
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        fast_return = sljit_emit_jump(c, SLJIT_JUMP);
+        sljit_set_label(ordinary, sljit_emit_label(c));
+    }
     for (;;) {
         unsigned op = start[b.pc];
         const unsigned char *p = start + b.pc + 1;
@@ -1566,6 +1763,12 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             fallthrough = !tail;
         } else if (!loop && (op == MISER_OP_RETURN || op == MISER_OP_LD_RETURN ||
                              op == MISER_OP_RETURN_MV)) {
+            /* Reuse a real single-value return, including its bytecode
+             * PC when we must return to an interpreted caller. */
+            if (op == MISER_OP_RETURN && fast_return) {
+                sljit_set_label(fast_return, points[b.pc].label);
+                fast_return = NULL;
+            }
             emit_return(&b, op, p);
             complete = 1;
             fallthrough = 0;
@@ -1594,7 +1797,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             break;
         }
     }
-    if (!complete) {
+    if (fast_return || !complete) {
         return 0;
     }
     link_exits(&b, bytes);
