@@ -5,7 +5,7 @@
 #   make CC=clang
 #   make CC=musl-gcc LDFLAGS=-static      # fully static Linux build (FFI=0)
 #   make FFI=0                            # without libffi (fixed signature table)
-#   make JIT=1                            # compile hot bytecode with SLJIT
+#   make JIT=0                            # interpreter only, without SLJIT
 
 CC      ?= cc
 EMCC    ?= emcc
@@ -94,7 +94,7 @@ JIT_ARCH := $(shell $(CC) $(CFLAGS) -dM -E -x c /dev/null | \
 	     $$2 == "__x86_64__" { arch = "x64" } \
 	     $$2 == "__aarch64__" { arch = "arm64" } \
 	     END { if (bytes == 8) print arch }')
-JIT ?= 0
+JIT ?= $(if $(JIT_ARCH),1,0)
 ifeq ($(JIT),1)
 ifeq ($(JIT_ARCH),)
 $(error JIT=1 requires a 64-bit x86-64 or ARM64 target)
