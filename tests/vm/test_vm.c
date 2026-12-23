@@ -1395,6 +1395,9 @@ int test_typed_arithmetic(void)
         CHECK_RESULT(call(f, 3, flonum_encode(1.5), flonum_encode(2.0), vm.nil), flonum_encode(7.0));
     }
     CHECK_RESULT(call(f, 3, vm.nil, flonum_encode(2.0), flonum_encode(4.0)), flonum_encode(8.0));
+#ifdef MISER_JIT
+    CHECK(th->jit_entries > 1);
+#endif
     big = flonum_encode(0x1p200);
     CHECK(call(f, 3, big, big, vm.nil) == VM_RETURNED);
     CHECK(is_type(th->acc, MISER_WIDETAG_DOUBLE_FLOAT));
@@ -1450,6 +1453,9 @@ int test_word_map(void)
     before = th->small.ptr;
     CHECK_RESULT(call(f, 3, left, right, FIX(1024)), left);
     CHECK(th->small.ptr == before && obj(left)[1024] == UINT64_C(0xbffffffffffffbff));
+#ifdef MISER_JIT
+    CHECK(th->jit_entries == 1);
+#endif
     asm_begin(&a);
     I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_GC, 0, 1); I(LD_RETURN, 1);
     defun(name, asm_end(&a, 3));
@@ -1460,6 +1466,67 @@ int test_word_map(void)
 }
 
 #ifdef MISER_JIT
+/* Enter in the middle of a reduction. On a failed element guard the
+ * previous sum is live; at the backedge poll the new sum is live, but
+ * the STORE-JUMP of the new index hasn't happened yet. */
+int test_jit_reduction(void)
+{
+    struct assembler a;
+    int loop, done, i;
+    size_t load, back, span;
+    value f, v, boxed;
+    const unsigned char *code;
+
+    boot(1 << 20);
+    exit_on_traps();
+    v = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 1024));
+    for (i = 0; i < 1024; i++) {
+        CHECK(vector_set(th, v, FIX(i), flonum_encode(1.0)) == PRIM_OK);
+    }
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 4);
+    LABEL(loop);
+    I(LD_LESS, 1, 3); I(JUMP_IF_NIL, done);
+    load = a.length;
+    I(LD_AREF1_F64, 3, 0); I(ADD_F64, 2); I(CHECK_CLASS, MISER_CLASS_DOUBLE_FLOAT);
+    I(STLD4, 0x32); I(ADD_FIXNUM, 1);
+    back = a.length;
+    I(STORE_JUMP, 3, loop);
+    LABEL(done);
+    span = a.length - (size_t)a.labels[loop];
+    I(LD_RETURN, 2);
+    f = asm_end(&a, 4);
+    CHECK_RESULT(call(f, 4, v, FIX(1024), flonum_encode(0.5), FIX(0)), flonum_encode(1024.5));
+    CHECK(th->jit_entries == 1);
+    boxed = keep(make_double(th, 1e300));
+    CHECK(vector_set(th, v, FIX(5), boxed) == PRIM_OK);
+    code = template_code(template_of(f));
+    th->fp = th->regs.base;
+    th->sp = th->fp + 4;
+    th->fp[0] = v;
+    th->fp[1] = FIX(10);
+    th->fp[2] = flonum_encode(1.5);
+    th->fp[3] = FIX(2);
+    th->pc = code + a.labels[loop];
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + load && th->acc == vm.t);
+    CHECK(th->fp[2] == flonum_encode(4.5) && th->fp[3] == FIX(5));
+    th->pc = code + a.labels[loop];
+    th->fp[2] = boxed;
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + a.labels[loop] && th->fp[2] == boxed);
+    th->fp[2] = flonum_encode(-1.0);
+    th->fp[3] = FIX(0);
+    atomic_store(&th->pending, PENDING_STOP);
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + back && th->acc == FIX(1));
+    CHECK(th->fp[2] == MISER_FLONUM_POSITIVE_ZERO && th->fp[3] == FIX(0));
+    end();
+    return 0;
+}
+
 /* A phase that stops one block short of filling the cache must not
  * prevent the next phase from compiling two loops. ASM_END keeps every
  * template live, so only the cold-code policy can make room. */
@@ -1924,6 +1991,48 @@ int test_jit_resume(void)
     return 0;
 }
 
+/* Exercise both uses of the tagged unsigned masks in native code.
+ * Swap in the final check operand only after entering the hot loop. */
+int test_jit_unsigned_checks(void)
+{
+    static const struct {
+        int type;
+        int64_t max;
+    } cases[] = {{MISER_CLASS_U8, UINT8_MAX}, {MISER_CLASS_U16, UINT16_MAX},
+                 {MISER_CLASS_U32, UINT32_MAX}};
+    struct assembler a;
+    size_t i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        value f, max = FIX(cases[i].max), over = FIX(cases[i].max + 1);
+        uint64_t entries = th->jit_entries;
+        int loop, check;
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        check = asm_label(&a);
+        I(ENTRY_EXACT, 4);
+        LABEL(loop);
+        I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, check); I(MOVE, 3, 1);
+        LABEL(check);
+        I(LDA, 1); I(CHECK_CLASS, cases[i].type); I(LD_TYPE, 2, cases[i].type); I(STA_4);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LD_RETURN, 4);
+        f = asm_end(&a, 5);
+        CHECK_RESULT(call(f, 4, FIX(1024), max, max, max), vm.t);
+        CHECK_RESULT(call(f, 4, FIX(4), max, over, max), vm.nil);
+        CHECK_RESULT(call(f, 4, FIX(4), max, FIX(-1), max), vm.nil);
+        CHECK_RESULT(call(f, 4, FIX(4), max, make_character(0), max), vm.nil);
+        CHECK(call(f, 4, FIX(4), max, max, over) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK(th->jit_entries == entries + 5);
+        thread_reset(th);
+    }
+    end();
+    return 0;
+}
+
 /* Convert octets through character codes. The last code fits a character
  * but not a byte when the divisor changes. Don't truncate it on a miss. */
 int test_jit_bytes(void)
@@ -1995,6 +2104,39 @@ int test_jit_vector_copy(void)
     CHECK(vector_set(th, source, FIX(7), make_character(0x3BB)) == PRIM_OK);
     CHECK(call(f, 3, FIX(2), source, FIX(8)) == VM_RETURNED);
     CHECK(string_char(th, th->acc, 7) == 0x3BB);
+    end();
+    return 0;
+}
+
+/* A sampled 64-bit vector can hold a fixnum at warm-up and a bignum on
+ * the next read. In particular, a high unsigned bit is never a sign. */
+int test_jit_wide_elements(void)
+{
+    struct assembler a;
+    int signedp, i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    for (signedp = 0; signedp <= 1; signedp++) {
+        unsigned tag = signedp ? MISER_WIDETAG_S64_VECTOR : MISER_WIDETAG_U64_VECTOR;
+        value v = keep(alloc_object(th, tag, 2)), f;
+        int64_t small = signedp ? MISER_MOST_NEGATIVE_FIXNUM : (int64_t)MISER_MOST_POSITIVE_FIXNUM;
+        uint64_t large = signedp ? (uint64_t)(small - 1) : UINT64_MAX;
+        uint64_t entries = th->jit_entries;
+
+        obj(v)[1] = (uint64_t)small;
+        obj(v)[2] = large;
+        asm_begin(&a);
+        I(ENTRY, K(descriptor(2, 0, 0, 0, 0, 0)));
+        I(LDA, 1); I(AREF1, 0); I(RETURN);
+        f = asm_end(&a, 2);
+        for (i = 0; i < JIT_THRESHOLD; i++) {
+            CHECK_RESULT(call(f, 2, v, FIX(0)), FIX(small));
+        }
+        CHECK(call(f, 2, v, FIX(1)) == VM_RETURNED && is_type(th->acc, MISER_WIDETAG_BIGNUM));
+        CHECK(th->jit_entries == entries + 2 && obj(th->acc)[1] == large);
+        CHECK(signedp || (header_info(obj(th->acc)[0]) == 2 && obj(th->acc)[2] == 0));
+    }
     end();
     return 0;
 }
