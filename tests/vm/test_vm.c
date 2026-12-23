@@ -1743,7 +1743,7 @@ int test_jit_resume(void)
 {
     struct assembler a;
     value x, y, name, f;
-    int skip, i;
+    int skip, loop, i;
     uint64_t entries;
     unsigned long collections;
 
@@ -1795,6 +1795,22 @@ int test_jit_resume(void)
     CHECK_RESULT(call(f, 2, x, FIX(MISER_ROOT_T)), FIX(25));
     CHECK(vm.heap.collections == collections + 1 && th->jit_entries == entries + 2);
     CHECK(th->bsp == th->binds.base && !th->jit_resume.pc);
+
+    /* Disable from inside a native loop. The primitive must not jump
+     * straight back into the code it just disabled. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA_NIL); I(STA_1);
+    LABEL(loop);
+    I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, skip);
+    I(CALL_PRIM, MISER_PRIM_SET_JIT_ENABLED, 1, 1);
+    LABEL(skip);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    entries = th->jit_entries;
+    CHECK_RESULT(call(asm_end(&a, 2), 1, FIX(1024)), FIX(0));
+    CHECK(th->jit_entries == entries + 1 && !jit_enabled(th));
     end();
     return 0;
 }

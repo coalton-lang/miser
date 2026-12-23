@@ -93,9 +93,9 @@ jobs:
           codesign --verify --strict --verbose=2 build/miser build/hello
           codesign --display --verbose=2 build/hello
           cp build/hello build/hello-resigned
-          codesign --force --sign - build/hello-resigned
+          codesign --force --sign - --options runtime build/hello-resigned
           codesign --verify --strict build/hello-resigned
-          test "$(./build/hello-resigned)" = "Hello, world!"
+          test "$(MISER_JIT=0 ./build/hello-resigned)" = "Hello, world!"
       - name: Stripped executables
         if: runner.os == 'Linux'
         run: |

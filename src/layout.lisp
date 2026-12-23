@@ -1132,7 +1132,17 @@ at relative byte offset k, or +(k + 1) if A > B at relative byte offset k.")
      "Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0.")
     (os-open-temporary-file ()
      "Return a new temporary file descriptor open for reading and writing, or a negative error code.
-The system removes the file when its last handle and mapping are gone."))
+The system removes the file when its last handle and mapping are gone.")
+    ;; Both builds accept the same primitives. Without a JIT these all return NIL.
+    (jit-available-p () "Return true if the running VM includes the JIT.")
+    (jit-enabled-p () "Return true if this thread may enter native code.")
+    (set-jit-enabled (enabled) "Enable or disable native execution in this VM. Return NIL.")
+    (set-jit-inhibited (inhibited) "Set the thread's local JIT inhibition and return the old setting.")
+    (jit-clear-cache () "Discard the shared native code and all threads' cached entries. Return NIL.")
+    (jit-compiled-p (function) "Return true if a body or loop of FUNCTION has native code.")
+    (jit-debug-info (function)
+     "For NIL return #(blocks bytes compilations evictions thread-entries); for a function,
+return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
