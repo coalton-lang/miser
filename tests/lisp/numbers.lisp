@@ -78,6 +78,16 @@
     (check (= sum (- (truncate (* 2048 2047) 2))))
     (check (< (- (ext:get-bytes-consed) before) 16384))))
 
+(deftest large-integer-products
+  ;; Exercise the transform on all-ones digits and on a negative operand
+  ;; whose low word is zero, without a second multiplication as the oracle.
+  (let* ((bits 3400003)
+         (power (ash 1 bits))
+         (x (1- power))
+         (y (ash (- x) 73)))
+    (check (= (* x x) (- (ash x bits) x)))
+    (check (= (* y (1+ power)) (+ (ash y bits) y)))))
+
 (deftest rational-arithmetic-and-comparisons
   (check (= (+ (/ 1 3) (/ 1 6)) (/ 1 2)))
   (check (= (- (/ 7 11) (/ 2 11) (/ 3 11)) (/ 2 11)))
