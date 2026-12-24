@@ -1483,7 +1483,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
         return word_binary(th, word_operation(*pc), pc[2], th->fp[pc[1]], acc, &th->acc);
-    case MISER_OP_ASH:
     case MISER_OP_QUOTIENT:
     case MISER_OP_REMAINDER:
         object = th->fp[pc[1]];

@@ -2055,6 +2055,37 @@ int test_jit_unsigned_checks(void)
     return 0;
 }
 
+/* Start with a zero shift. Only the native loop sees the second count.
+ * An overflowing left shift must deliver both operands to the handler. */
+int test_jit_shift(void)
+{
+    struct assembler a;
+    value f;
+    int loop;
+
+    boot(1 << 20);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(LDA, 2); I(CONS, 1); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_ARITHMETIC, asm_end(&a, 3));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 0); I(STA_3);
+    LABEL(loop);
+    I(LDA, 3); I(ASH, 0); I(STA_4); I(MOVE, 1, 3);
+    I(LD_ADDI, 2, -1); I(STA_2); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop);
+    I(LD_RETURN, 4);
+    f = asm_end(&a, 5);
+    CHECK_RESULT(call(f, 3, FIX(-3), FIX(-1), FIX(1024)), FIX(-2));
+    CHECK_RESULT(call(f, 3, FIX(-1), FIX(61), FIX(2)), FIX(MISER_MOST_NEGATIVE_FIXNUM));
+    CHECK_RESULT(call(f, 3, FIX(-7), FIX(MISER_MOST_NEGATIVE_FIXNUM), FIX(2)), FIX(-1));
+    CHECK_RESULT(call(f, 3, FIX(1), FIX(-64), FIX(2)), FIX(0));
+    CHECK(call(f, 3, FIX(1), FIX(61), FIX(2)) == VM_RETURNED);
+    CHECK(is_cons(th->acc) && car(th->acc) == FIX(1) && cdr(th->acc) == FIX(61));
+    CHECK(th->jit_entries == 5);
+    end();
+    return 0;
+}
+
 /* Convert octets through character codes. The last code fits a character
  * but not a byte when the divisor changes. Don't truncate it on a miss. */
 int test_jit_bytes(void)
