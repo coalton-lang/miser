@@ -570,6 +570,7 @@ enum {
 
 struct point {
     unsigned length;            /* zero between instruction boundaries */
+    unsigned destination;       /* bytecode offset for a switch entry */
     struct sljit_label *label;  /* non-NULL once emitted */
 };
 
@@ -577,6 +578,12 @@ struct patch {
     struct sljit_jump *jump;
     unsigned target;
     struct patch *next;
+};
+
+struct jump_table {
+    struct sljit_read_only_buffer data;
+    unsigned first, stride;
+    struct jump_table *next;
 };
 
 struct builder {
@@ -1619,10 +1626,134 @@ static int next_block(struct builder *b)
             b->pc = p->target;
             return 1;
         }
-        sljit_set_label(p->jump, label);
+        if (p->jump) {
+            sljit_set_label(p->jump, label);
+        }
         b->branches = p->next;
     }
     return 0;
+}
+
+static int32_t branch_delta(const unsigned char *end, int wide)
+{
+    int32_t delta;
+
+    if (!wide) {
+        return (int8_t)end[-1];
+    }
+    memcpy(&delta, end - sizeof delta, sizeof delta);
+    return delta;
+}
+
+/* Use native labels directly for forward branches within the fragment.
+ * Schedule the jump itself for an exit or a back edge that must poll. */
+static int emit_switch(struct builder *b, const value *k, size_t constants,
+                       unsigned *next, struct jump_table **tables)
+{
+    struct sljit_compiler *c = b->c;
+    const unsigned char *p = b->start + b->pc + 1;
+    unsigned index = p[0] | (unsigned)p[1] << 8;
+    unsigned n = p[2] | (unsigned)p[3] << 8;
+    unsigned first = *next, stride, op, i;
+    struct jump_table *table;
+    struct sljit_jump *base, *miss, *wrong_type = NULL;
+    value selector;
+
+    if (index >= constants || !n || first >= b->bytes) {
+        return 0;
+    }
+    op = b->start[first];
+    if (op != MISER_OP_JUMP && op != MISER_OP_JUMP_W) {
+        return 0;
+    }
+    stride = instructions[op].length;
+    *next = first + n * stride;
+    if (*next > b->bytes) {
+        return 0;
+    }
+    for (i = first; i < *next; i += stride) {
+        int32_t delta;
+        unsigned dest;
+
+        if (b->start[i] != op) {
+            return 0;
+        }
+        delta = branch_delta(b->start + i + stride, op == MISER_OP_JUMP_W);
+        dest = i + stride + (unsigned)delta;
+        b->points[i].destination = delta >= 0 && dest < b->bytes && b->points[dest].length ? dest : i;
+    }
+    selector = k[index];
+    /* For a short run of single symbol keys, native comparisons cost
+     * less than a call to the hash probe. Keys are in clause order. */
+    if (n <= 16 && is_type(selector, MISER_WIDETAG_SIMPLE_VECTOR) &&
+        header_length(obj(selector)[0]) == n + 2 && obj(selector)[1] == vm.nil) {
+        for (i = 0; i < n; i++) {
+            patch(b, sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, SLJIT_IMM, to_signed(obj(selector)[3 + i])),
+                  b->points[first + i * stride].destination, 1);
+        }
+        return 1;
+    }
+    if (n > 3 && (is_fixnum(selector) || is_character(selector))) {
+        /* Subtraction cancels the tag only when the key has the right type.
+         * The unsigned range check below also rejects keys below the base. */
+        int chars = is_character(selector);
+        sljit_emit_op2(c, SLJIT_SUB, A, 0, ACC, 0, SLJIT_IMM, to_signed(selector));
+        sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, A, 0, SLJIT_IMM,
+                        chars ? MISER_IMMEDIATE_SUBTAG_MASK : MISER_FIXNUM_TAG_MASK);
+        wrong_type = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+        sljit_emit_op2(c, SLJIT_LSHR, A, 0, A, 0, SLJIT_IMM,
+                       chars ? MISER_IMMEDIATE_PAYLOAD_SHIFT : MISER_FIXNUM_TAG_BITS);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_IMM, to_signed(selector));
+        sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, n);
+        CALL(c, SLJIT_ARGS3(32, W, W, 32), switch_index);
+        sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, A, 0);
+    }
+    /* Several keys often share a single arm. */
+    if (n <= 3) {
+        for (i = 0; i < n; i++) {
+            patch(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, i),
+                  b->points[first + i * stride].destination, 1);
+        }
+        return 1;
+    }
+    table = sljit_alloc_memory(c, sizeof *table);
+    if (!table) {
+        return 0;
+    }
+    *table = (struct jump_table){.data.size = n * sizeof(sljit_uw), .first = first,
+                                 .stride = stride, .next = *tables};
+    *tables = table;
+    for (i = first; i < *next; i += stride) {
+        patch(b, NULL, b->points[i].destination, 1);
+    }
+    miss = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, A, 0, SLJIT_IMM, n);
+    base = sljit_emit_op_addr(c, SLJIT_MOV_ABS_ADDR, B, 0);
+    sljit_emit_ijump(c, SLJIT_JUMP, SLJIT_MEM2(B, A), SLJIT_WORD_SHIFT);
+    sljit_set_label(base, sljit_emit_aligned_label(c, SLJIT_LABEL_ALIGN_W, &table->data));
+    sljit_set_label(miss, sljit_emit_label(c));
+    if (wrong_type) {
+        sljit_set_label(wrong_type, sljit_emit_label(c));
+    }
+    return 1;
+}
+
+static void fill_tables(struct sljit_compiler *c, struct jump_table *table, struct point *points)
+{
+    sljit_sw offset = sljit_get_executable_offset(c);
+
+    for (; table; table = table->next) {
+        sljit_uw addr = sljit_get_label_abs_addr(table->data.u.label);
+        sljit_uw size = table->data.size, i;
+        sljit_uw *entries = sljit_read_only_buffer_start_writing(addr, size, offset);
+
+        for (i = 0; i < size / sizeof *entries; i++) {
+            unsigned target = points[table->first + i * table->stride].destination;
+            entries[i] = sljit_get_label_addr(points[target].label);
+        }
+        sljit_read_only_buffer_end_writing(addr, size, offset);
+    }
 }
 
 /* The interpreter can hand control back after these instructions. Don't
@@ -1668,7 +1799,8 @@ static void link_exits(struct builder *b, unsigned bytes)
  * starts after argument setup and must have a return or tail call. */
 static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
                                      const unsigned char *start, unsigned bytes, int loop,
-                                     const value *sample, struct point *points)
+                                     const value *sample, struct point *points,
+                                     struct jump_table **tables)
 {
     struct builder b = {0};
     const value *k = template_constants(tp);
@@ -1734,15 +1866,8 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
         }
         op = narrow_branch(op);
         if ((op >= MISER_OP_JUMP && op <= MISER_OP_JUMP_IF_UNBOUND) || op == MISER_OP_STORE_JUMP) {
-            int32_t delta;
-            int64_t target;
-
-            if (op != start[b.pc]) {
-                memcpy(&delta, start + next - sizeof delta, sizeof delta);
-            } else {
-                delta = (int8_t)start[next - 1];
-            }
-            target = (int64_t)next + delta;
+            int32_t delta = branch_delta(start + next, op != start[b.pc]);
+            int64_t target = (int64_t)next + delta;
             if (target < 0 || (size_t)target >= length - offset ||
                 (target < bytes && !points[target].length)) {
                 return 0;
@@ -1755,6 +1880,10 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             }
             patch(&b, branch(c, op, p), (unsigned)target, target < bytes);
             fallthrough = op != MISER_OP_JUMP && op != MISER_OP_STORE_JUMP;
+        } else if (op == MISER_OP_SWITCH) {
+            if (!emit_switch(&b, k, header_info(tp[0]), &next, tables)) {
+                return 0;
+            }
         } else if (op >= MISER_OP_CALL && op <= MISER_OP_TAIL_CALL_GLOBAL) {
             int tail = op == MISER_OP_TAIL_CALL || op == MISER_OP_TAIL_CALL_GLOBAL;
 
@@ -1811,6 +1940,7 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
     struct sljit_label *body;
     void *code = NULL;
     struct point *points;
+    struct jump_table *tables = NULL;
     size_t length = (size_t)fixnum_value(tp[MISER_TEMPLATE_BYTECODE_LENGTH]);
     int loop = bytes != 0;
     unsigned span;
@@ -1827,9 +1957,9 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         return 0;
     }
     /* SLJIT remembers an emission error through code generation. */
-    body = emit_code(c, tp, loop ? pc : pc + 2, span, loop, sample, points);
-    free(points);
+    body = emit_code(c, tp, loop ? pc : pc + 2, span, loop, sample, points, &tables);
     if (body && (code = sljit_generate_code(c, 0, NULL))) {
+        fill_tables(c, tables, points);
         block->template = tag_pointer(tp, MISER_FUNCTION_LOWTAG);
         block->pc = pc;
         block->loop_bytes = bytes;
@@ -1839,6 +1969,7 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
     } else if (sljit_get_compiler_error(c)) {
         fprintf(stderr, "miser: SLJIT error %d; interpreting bytecode\n", sljit_get_compiler_error(c));
     }
+    free(points);
     sljit_free_compiler(c);
     return code != NULL;
 }

@@ -98,6 +98,9 @@ themselves if NUMBERS is NIL."
         (op (first instruction)))
     (case op
       ((:jump :jump-w) (list (svref labels (second instruction))))
+      ((:switch)
+       (dolist (label (third instruction) next)
+         (push (svref labels label) next)))
       ((:jump-if-nil :jump-if-not-nil :jump-if-nil-w :jump-if-not-nil-w)
        (cons (svref labels (second instruction)) next))
       ((:jump-if-eq :jump-if-not-eq :jump-if-unbound :jump-if-eq-w :jump-if-not-eq-w :jump-if-unbound-w

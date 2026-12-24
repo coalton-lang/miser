@@ -336,7 +336,9 @@
 #define MISER_OP_JUMP_IF_UNBOUND_W 164
 /* Wide STORE-JUMP. */
 #define MISER_OP_STORE_JUMP_W 165
-#define MISER_OP_COUNT 166
+/* Select one of the following count jumps, all JUMP or all JUMP-W, by acc. On a miss continue past them. The constant is the lowest fixnum or character, or #(structurep slots key...) for symbols or structure names in clause order. SLOTS holds a power of two one-based key indices (zero if empty), then one zero-based jump index per key. Elements are bytes up to 255 keys, then u16. Probe linearly by name hash; take the earliest matching arm. */
+#define MISER_OP_SWITCH 166
+#define MISER_OP_COUNT 167
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -505,6 +507,7 @@
     X(JUMP_IF_EQ_W, 162, "rJ", 6) \
     X(JUMP_IF_NOT_EQ_W, 163, "rJ", 6) \
     X(JUMP_IF_UNBOUND_W, 164, "rJ", 6) \
-    X(STORE_JUMP_W, 165, "rJ", 6)
+    X(STORE_JUMP_W, 165, "rJ", 6) \
+    X(SWITCH, 166, "KN", 5)
 
 #endif
