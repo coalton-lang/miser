@@ -85,16 +85,11 @@ definitions here serve FUNCALL and APPLY."))
         ((null list) t)
         (t (error 'type-error :datum list :expected-type 'list))))
 
-(defun %check-list-end (object)
-  "Signal a TYPE-ERROR unless OBJECT, the end of a list, is NIL."
-  (when object
-    (error 'type-error :datum object :expected-type 'list)))
-
 (defmacro %dolist ((var list &optional result) &body body)
   "Like DOLIST, but signal a TYPE-ERROR if LIST does not end in NIL."
   (let ((tail (gensym "TAIL")))
     `(do ((,tail ,list (cdr ,tail)))
-         ((atom ,tail) (%check-list-end ,tail) ,result)
+         ((endp ,tail) ,result)
        (let ((,var (car ,tail)))
          ,@body))))
 
@@ -170,8 +165,7 @@ definitions here serve FUNCALL and APPLY."))
 (defun nreconc (list tail)
   "Return the elements of LIST, destructively reversed, followed by TAIL."
   (loop
-    (when (atom list)
-      (%check-list-end list)
+    (when (endp list)
       (return tail))
     (let ((next (cdr list)))
       (rplacd list tail)
@@ -291,15 +285,14 @@ satisfy TEST-NOT, or are EQL if both are NIL."
 
 (defun member (item list &key key test test-not)
   "Return the tail of LIST whose first element satisfies the test with ITEM."
-  (cond ((or key test test-not)
-         (do ((tail list (cdr tail)))
-             ((endp tail) nil)
-           (when (satisfies-test-p item (car tail) key test test-not)
-             (return tail))))
-        (t (do ((tail list (cdr tail)))
-               ((endp tail) nil)
-             (when (eql item (car tail))
-               (return tail))))))
+  (macrolet ((scan (match)
+               `(do ((tail list (cdr tail)))
+                    ((endp tail) nil)
+                  (when ,match (return tail)))))
+    (cond ((or key test-not) (scan (satisfies-test-p item (car tail) key test test-not)))
+          ((or (null test) (eq test 'eql) (eq test #'eql)) (scan (eql item (car tail))))
+          ((or (eq test 'eq) (eq test #'eq)) (scan (eq item (car tail))))
+          (t (scan (funcall test item (car tail)))))))
 
 (defun member-if (predicate list &key key)
   "Return the tail of LIST whose first element satisfies PREDICATE."
@@ -548,7 +541,7 @@ or else the values as %ACCUMULATE builds them."
          (end head)
          (tails-p (member accumulate '(:tails :tails-list :tails-nconc))))
     (do ((tail list (cdr tail)))
-        ((atom tail) (%check-list-end tail))
+        ((endp tail))
       (setq end (%accumulate end
                              (funcall function (cond (tails-p tail) (t (car tail))))
                              accumulate)))
@@ -564,8 +557,7 @@ or else the values as %ACCUMULATE builds them."
                   (tails (copy-list lists)))
              (loop
                (dolist (tail tails)
-                 (when (atom tail)
-                   (%check-list-end tail)
+                 (when (endp tail)
                    (return-from %map (case accumulate
                                        ((:each :tails) (car lists))
                                        (otherwise (cdr head))))))
@@ -611,7 +603,7 @@ or else the values as %ACCUMULATE builds them."
 (defun getf (plist indicator &optional default)
   "Return the value of the property INDICATOR in PLIST, or DEFAULT."
   (loop
-    (cond ((atom plist) (%check-list-end plist) (return default))
+    (cond ((endp plist) (return default))
           ((eq (car plist) indicator) (return (car (cdr plist))))
           (t (setq plist (cdr (cdr plist)))))))
 
@@ -619,7 +611,7 @@ or else the values as %ACCUMULATE builds them."
   "Return the first property of PLIST whose indicator is in INDICATORS: its
 indicator, its value, and the tail of PLIST that starts with it."
   (loop
-    (cond ((atom plist) (%check-list-end plist) (return (values nil nil nil)))
+    (cond ((endp plist) (return (values nil nil nil)))
           ((member (car plist) indicators :test 'eq)
            (return (values (car plist) (car (cdr plist)) plist)))
           (t (setq plist (cdr (cdr plist)))))))
