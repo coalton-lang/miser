@@ -517,6 +517,20 @@ static int eql(value a, value b)
     }
 }
 
+unsigned class_widetag(unsigned class)
+{
+    switch (class) {
+    case MISER_CLASS_SYMBOL:        return MISER_WIDETAG_SYMBOL;
+    case MISER_CLASS_SIMPLE_VECTOR: return MISER_WIDETAG_SIMPLE_VECTOR;
+    case MISER_CLASS_SIMPLE_STRING: return MISER_WIDETAG_STRING;
+    case MISER_CLASS_STRUCTURE:     return MISER_WIDETAG_STRUCTURE_INSTANCE;
+    case MISER_CLASS_VALUE_CELL:    return MISER_WIDETAG_VALUE_CELL;
+    case MISER_CLASS_EXIT_POINT:    return MISER_WIDETAG_EXIT_POINT;
+    case MISER_CLASS_U8_VECTOR:     return MISER_WIDETAG_U8_VECTOR;
+    default:                        return 0;
+    }
+}
+
 static int typep_class(value v, unsigned class)
 {
     switch (class) {
@@ -540,8 +554,6 @@ static int typep_class(value v, unsigned class)
         return is_cons(v) || v == vm.nil;
     case MISER_CLASS_NULL:
         return v == vm.nil;
-    case MISER_CLASS_SYMBOL:
-        return is_type(v, MISER_WIDETAG_SYMBOL);
     case MISER_CLASS_FUNCTION:
         return is_function(v);
     case MISER_CLASS_CHARACTER:
@@ -552,18 +564,6 @@ static int typep_class(value v, unsigned class)
         return is_flonum(v) || is_type(v, MISER_WIDETAG_DOUBLE_FLOAT);
     case MISER_CLASS_INTEGER:
         return is_fixnum(v) || is_type(v, MISER_WIDETAG_BIGNUM);
-    case MISER_CLASS_SIMPLE_VECTOR:
-        return is_type(v, MISER_WIDETAG_SIMPLE_VECTOR);
-    case MISER_CLASS_SIMPLE_STRING:
-        return is_type(v, MISER_WIDETAG_STRING);
-    case MISER_CLASS_STRUCTURE:
-        return is_type(v, MISER_WIDETAG_STRUCTURE_INSTANCE);
-    case MISER_CLASS_VALUE_CELL:
-        return is_type(v, MISER_WIDETAG_VALUE_CELL);
-    case MISER_CLASS_EXIT_POINT:
-        return is_type(v, MISER_WIDETAG_EXIT_POINT);
-    case MISER_CLASS_U8_VECTOR:
-        return is_type(v, MISER_WIDETAG_U8_VECTOR);
     case MISER_CLASS_ARRAY:
         return is_data_vector(v) || is_type(v, MISER_WIDETAG_ARRAY_HEADER);
     case MISER_CLASS_VECTOR:
@@ -581,8 +581,11 @@ static int typep_class(value v, unsigned class)
                    tag <= MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT;
         }
         return 0;
-    default:
-        return 0;
+    default: {
+        unsigned tag = class_widetag(class);
+
+        return tag && is_type(v, tag);
+    }
     }
 }
 
@@ -1309,7 +1312,7 @@ unsigned switch_index(value key, value selector, unsigned count)
         return is_type(key, MISER_WIDETAG_SYMBOL) ? symbol_arm(key, table, count) : count;
     }
     if (!is_type(key, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
-        !(layout = layout_slots(obj(key)[MISER_STRUCTURE_INSTANCE_LAYOUT]))) {
+        !(layout = layout_slots(word_load(&obj(key)[MISER_STRUCTURE_INSTANCE_LAYOUT])))) {
         return count;
     }
     if (layout[MISER_LAYOUT_NAME_SLOT] == table[3]) {
@@ -1332,24 +1335,21 @@ unsigned switch_index(value key, value selector, unsigned count)
     return count;
 }
 
-/* Whether v is an instance of the structure named name: whether its
- * layout, or a layout that its layout inherits, has that name. If so,
- * set *slots to the number of slots its layout allows. Each object read
- * on the way is checked first. */
-static int structure_of(value v, value name, size_t *slots)
+/* A type test needs no slots, even for an obsolete layout. For an
+ * access, both the instance and its current layout must allow it. */
+value *structure_slots(value v, value name, size_t need)
 {
     value *l, *e, inherits;
     size_t i, n;
-    int64_t length;
 
     if (!is_type(v, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
-        !(l = layout_slots(obj(v)[MISER_STRUCTURE_INSTANCE_LAYOUT]))) {
-        return 0;
+        !(l = layout_slots(word_load(&obj(v)[MISER_STRUCTURE_INSTANCE_LAYOUT])))) {
+        return NULL;
     }
     if (l[MISER_LAYOUT_NAME_SLOT] != name) {
         inherits = l[MISER_LAYOUT_INHERITS_SLOT];
         if (!is_type(inherits, MISER_WIDETAG_SIMPLE_VECTOR)) {
-            return 0;
+            return NULL;
         }
         n = header_length(obj(inherits)[0]);
         for (i = 0; i < n; i++) {
@@ -1359,23 +1359,28 @@ static int structure_of(value v, value name, size_t *slots)
             }
         }
         if (i == n) {
-            return 0;
+            return NULL;
         }
     }
-    n = header_length(obj(v)[0]);
-    length = is_fixnum(l[MISER_LAYOUT_LENGTH_SLOT]) ? fixnum_value(l[MISER_LAYOUT_LENGTH_SLOT]) : 0;
-    *slots = length <= 0 ? 0 : (uint64_t)length < n ? (size_t)length : n;
-    return 1;
+    if (need) {
+        value length = word_load(&l[MISER_LAYOUT_LENGTH_SLOT]);
+
+        if (header_length(obj(v)[0]) < need || !is_fixnum(length) ||
+            fixnum_value(length) < (int64_t)need) {
+            return NULL;
+        }
+    }
+    return obj(v) + MISER_STRUCTURE_INSTANCE_FIXED_WORDS;
 }
 
 static inline int store_structure_slot(value object, value name, size_t index, value x)
 {
-    size_t slots;
+    value *slots = structure_slots(object, name, index + 1);
 
-    if (!structure_of(object, name, &slots) || index >= slots) {
+    if (!slots) {
         return 0;
     }
-    store(&obj(object)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + index], x);
+    store(&slots[index], x);
     return 1;
 }
 
@@ -1387,7 +1392,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
     const value *k = template_constants(template_of(fn));
     value v = acc, name, object;
-    size_t slots;
 
     switch (*pc) {
     case MISER_OP_BIND:
@@ -1423,12 +1427,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             return 0;
         }
         break;
-    case MISER_OP_CELL_REF:
-        if (!is_type(acc, MISER_WIDETAG_VALUE_CELL)) {
-            return 0;
-        }
-        v = word_load(&obj(acc)[MISER_VALUE_CELL_VALUE]);
-        break;
     case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR: {
         uint64_t info;
@@ -1463,21 +1461,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         }
         break;
     }
-    case MISER_OP_HEADER_INFO:
-        if (!is_headered(acc)) {
-            return 0;
-        }
-        v = make_fixnum((int64_t)header_info(word_load(obj(acc))));
-        break;
-    case MISER_OP_STRUCT_TYPEP:
-        v = structure_of(acc, k[pc[1]], &slots) ? vm.t : vm.nil;
-        break;
-    case MISER_OP_STRUCT_REF:
-        if (!structure_of(acc, k[pc[1]], &slots) || pc[2] >= slots) {
-            return 0;
-        }
-        v = word_load(&obj(acc)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + pc[2]]);
-        break;
     case MISER_OP_STRUCT_SET:
         if (!store_structure_slot(th->fp[pc[1]], k[pc[2]], pc[3], acc)) {
             return 0;
@@ -1531,14 +1514,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             !store_element(object, th->fp[pc[2]], acc, 0)) {
             return 0;
         }
-        break;
-    case MISER_OP_SCHAR:
-        object = th->fp[pc[1]];
-        if (!is_type(object, MISER_WIDETAG_STRING) || !is_fixnum(acc) ||
-            acc >= header_info(obj(object)[0]) << MISER_FIXNUM_TAG_BITS) {
-            return 0;
-        }
-        v = make_character(string_char(th, object, (size_t)fixnum_value(acc)));
         break;
     case MISER_OP_VECTOR_LENGTH:
         if (!is_data_vector(acc)) {
@@ -1709,11 +1684,14 @@ static int run(struct thread *th, value fn)
         case MISER_OP_LDA_CONST:
             acc = k[pc[0]];
             pc += 1;
+            FOLLOW(EQ, compare_words);
+            FOLLOW(JUMP_IF_NOT_EQ, compare_jump);
             continue;
         case MISER_OP_LDA_FIXNUM:
         load_fixnum:
             acc = make_fixnum(S8(0));
             pc += 1;
+            FOLLOW(JUMP_IF_NOT_EQ, compare_jump);
             FOLLOW(LESS, less);
             continue;
         case MISER_OP_LDA_NIL:
@@ -1898,7 +1876,8 @@ static int run(struct thread *th, value fn)
         case MISER_OP_JUMP_IF_UNBOUND:
         case MISER_OP_JUMP_IF_EQ_W:
         case MISER_OP_JUMP_IF_NOT_EQ_W:
-        case MISER_OP_JUMP_IF_UNBOUND_W: {
+        case MISER_OP_JUMP_IF_UNBOUND_W:
+        compare_jump: {
             unsigned opcode = pc[-1];
             value r = fp[*pc++];
             int wide = opcode >= MISER_OP_JUMP_IF_EQ_W;
@@ -2335,6 +2314,7 @@ static int run(struct thread *th, value fn)
             store(&obj(f)[pc[-2] == MISER_OP_SET_CDR], acc);
             continue;
         case MISER_OP_EQ:
+        compare_words:
             acc = fp[pc[0]] == acc ? t : nil;
             pc += 1;
             goto test_result;
@@ -2344,7 +2324,7 @@ static int run(struct thread *th, value fn)
             goto test_result;
         case MISER_OP_NOT:
             acc = acc == nil ? t : nil;
-            continue;
+            goto test_result;
 
         case MISER_OP_LD_ADD_F64:
         case MISER_OP_LD_ADD_F32:
@@ -2817,12 +2797,15 @@ static int run(struct thread *th, value fn)
             b = k[pc[0]];
             count = pc[1];
             pc += 2;
-        struct_ref:
-            if (!structure_of(acc, b, &first) || count >= first) {
+        struct_ref: {
+            value *slots = structure_slots(acc, b, count + 1);
+
+            if (!slots) {
                 TRAP2(MISER_TRAP_STRUCTURE_TYPE_ERROR, acc, b);
             }
-            acc = word_load(&obj(acc)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count]);
+            acc = word_load(&slots[count]);
             continue;
+        }
         case MISER_OP_STRUCT_SET_W:
             a = fp[U16(0)];
             b = k[U16(2)];
@@ -2840,11 +2823,11 @@ static int run(struct thread *th, value fn)
             }
             continue;
         case MISER_OP_STRUCT_TYPEP:
-            acc = structure_of(acc, k[pc[0]], &first) ? t : nil;
+            acc = structure_slots(acc, k[pc[0]], 0) ? t : nil;
             pc += 1;
-            continue;
+            goto test_result;
         case MISER_OP_STRUCT_TYPEP_W:
-            acc = structure_of(acc, k[U16(0)], &first) ? t : nil;
+            acc = structure_slots(acc, k[U16(0)], 0) ? t : nil;
             pc += 2;
             continue;
         case MISER_OP_STLD4:

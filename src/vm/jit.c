@@ -580,6 +580,21 @@ static void check_tag(struct builder *b, int reg, unsigned mask, unsigned tag)
     guard(b, sljit_emit_cmp(b->c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, tag));
 }
 
+/* As in is_headered, both object (011) and function (111) pointers
+ * have a header. Strip all three tag bits before addressing its words. */
+static void header_address(struct builder *b, int reg)
+{
+    check_tag(b, reg, 3, 3);
+    sljit_emit_op2(b->c, SLJIT_AND, A, 0, reg, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+}
+
+static void check_object(struct builder *b, unsigned widetag)
+{
+    check_tag(b, ACC, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(b->c, SLJIT_MOV, A, 0, SLJIT_MEM1(ACC), -MISER_OBJECT_LOWTAG);
+    check_tag(b, A, MISER_HEADER_WIDETAG_MASK, widetag);
+}
+
 /* Compare A and B and put a Lisp boolean in ACC. SLJIT's condition
  * pairs share a flag, selected by the even member of the pair. */
 static void compare(struct sljit_compiler *c, int condition)
@@ -588,6 +603,50 @@ static void compare(struct sljit_compiler *c, int condition)
 
     sljit_emit_op2u(c, SLJIT_SUB | flag, A, 0, B, 0);
     sljit_emit_select(c, condition, ACC, T_REG, 0, NIL_REG);
+}
+
+/* A failed predicate is a normal result, not an exit. Test the lowtag
+ * before accessing a header, even when the sampled value has one. */
+static void type_test(struct sljit_compiler *c, unsigned class)
+{
+    struct sljit_jump *done = NULL;
+    unsigned tag = class_widetag(class);
+
+    if (tag) {
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+        sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+        done = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+        sljit_emit_op2(c, SLJIT_AND, A, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG,
+                       SLJIT_IMM, MISER_HEADER_WIDETAG_MASK);
+    } else if (class == MISER_CLASS_LIST || class == MISER_CLASS_CONS ||
+               class == MISER_CLASS_FUNCTION) {
+        if (class == MISER_CLASS_LIST) {
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, T_REG, 0);
+            done = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, NIL_REG, 0);
+        }
+        sljit_emit_op2(c, SLJIT_AND, A, 0, A, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+        tag = class == MISER_CLASS_FUNCTION ? MISER_FUNCTION_LOWTAG : MISER_CONS_LOWTAG;
+    } else if (class == MISER_CLASS_CHARACTER || class == MISER_CLASS_SINGLE_FLOAT) {
+        sljit_emit_op2(c, SLJIT_AND, A, 0, A, 0, SLJIT_IMM, MISER_IMMEDIATE_SUBTAG_MASK);
+        tag = class == MISER_CLASS_CHARACTER ? MISER_CHARACTER_SUBTAG : MISER_SINGLE_FLOAT_SUBTAG;
+    } else if (class == MISER_CLASS_FIXNUM || unsigned_byte_mask(class)) {
+        sljit_sw mask = class == MISER_CLASS_FIXNUM ? MISER_FIXNUM_TAG_MASK
+                                                    : to_signed(~unsigned_byte_mask(class));
+
+        sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, A, 0, SLJIT_IMM, mask);
+        sljit_emit_select(c, SLJIT_ZERO, ACC, T_REG, 0, NIL_REG);
+        return;
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, class);
+        CALL(c, SLJIT_ARGS2(W, W, 32), jit_typep);
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        return;
+    }
+    sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET_Z, A, 0, SLJIT_IMM, tag);
+    sljit_emit_select(c, SLJIT_EQUAL, ACC, T_REG, 0, NIL_REG);
+    if (done) {
+        sljit_set_label(done, sljit_emit_label(c));
+    }
 }
 
 enum leaf {
@@ -1089,6 +1148,44 @@ static void vector_address(struct builder *b)
     sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
 }
 
+/* Check the current layout on each read: a store can move the bytes to
+ * a buffer. Leave the original index in ACC until every guard succeeds. */
+static unsigned string_read(struct builder *b, unsigned slot, unsigned next)
+{
+    struct sljit_compiler *c = b->c;
+    struct sljit_jump *other, *done;
+
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(slot));
+    check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG);
+    check_tag(b, HEADER, MISER_HEADER_WIDETAG_MASK, MISER_WIDETAG_STRING);
+    check_fixnum(b, ACC);
+    sljit_emit_op2(c, SLJIT_LSHR, B, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+    guard(b, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, TMP, 0));
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, HEADER, 0, SLJIT_IMM,
+                   HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT));
+    other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, HEADER_FLAG(MISER_FLAG_ASCII));
+    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV_U8, A, 0, SLJIT_MEM2(A, B), 0);
+    done = sljit_emit_jump(c, SLJIT_JUMP);
+
+    sljit_set_label(other, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, B, 0);
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, A, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    CALL(c, SLJIT_ARGS3(32, P, W, W), string_char);
+    sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, A, 0);
+    sljit_set_label(done, sljit_emit_label(c));
+    if (next < b->bytes && b->start[next] == MISER_OP_CHAR_CODE) {
+        sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+        return next + b->points[next].length;
+    }
+    sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_IMMEDIATE_PAYLOAD_SHIFT);
+    sljit_emit_op2(c, SLJIT_OR, ACC, 0, ACC, 0, SLJIT_IMM, MISER_CHARACTER_SUBTAG);
+    return next;
+}
+
 /* B can hold the previous load or the result until the header checks
  * have finished using TMP. Leave ACC and the entire frame replayable. */
 static void word_address(struct builder *b, unsigned vector, int index, unsigned tag, int save)
@@ -1467,21 +1564,49 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
     case MISER_OP_LDA_CONST:
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&k[p[0]]);
         break;
+    case MISER_OP_HEADER_INFO:
+        header_address(b, ACC);
+        sljit_emit_op2(c, SLJIT_LSHR, A, 0, SLJIT_MEM1(A), 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+        sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+        break;
+    case MISER_OP_CELL_REF:
+        check_object(b, MISER_WIDETAG_VALUE_CELL);
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(ACC),
+                       MISER_VALUE_CELL_VALUE * WORD_BYTES - MISER_OBJECT_LOWTAG);
+        break;
+    case MISER_OP_STRUCT_TYPEP:
+    case MISER_OP_STRUCT_REF:
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&k[p[0]]);
+        sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_IMM, op == MISER_OP_STRUCT_REF ? p[1] + 1 : 0);
+        CALL(c, SLJIT_ARGS3(P, W, W, W), structure_slots);
+        if (op == MISER_OP_STRUCT_REF) {
+            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), p[1] * WORD_BYTES);
+        } else {
+            sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET_Z, A, 0, SLJIT_IMM, 0);
+            sljit_emit_select(c, SLJIT_NOT_ZERO, ACC, T_REG, 0, NIL_REG);
+        }
+        break;
+    case MISER_OP_OBJECT_REF:
+        if (!vm.heap.verify) {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+            header_address(b, A);
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), p[1] * WORD_BYTES);
+            break;
+        }
+        /* With MISER_GC_VERIFY, let object_word check the slot too. */
+        /* fall through */
     case MISER_OP_LDA_SPECIAL:
     case MISER_OP_STA_SPECIAL:
     case MISER_OP_BIND:
     case MISER_OP_BIND_X:
     case MISER_OP_UNBIND:
     case MISER_OP_LDA_FUNCTION:
-    case MISER_OP_CELL_REF:
     case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR:
-    case MISER_OP_OBJECT_REF:
     case MISER_OP_OBJECT_SET:
     case MISER_OP_OBJECT_REF_X:
-    case MISER_OP_HEADER_INFO:
-    case MISER_OP_STRUCT_TYPEP:
-    case MISER_OP_STRUCT_REF:
     case MISER_OP_STRUCT_SET:
     case MISER_OP_CONS:
     case MISER_OP_SET_CAR:
@@ -1494,7 +1619,6 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
     case MISER_OP_BYTE_REF:
     case MISER_OP_BYTE_SET:
     case MISER_OP_BYTE_LENGTH:
-    case MISER_OP_SCHAR:
     case MISER_OP_VECTOR_LENGTH:
         sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
         sljit_emit_op1(c, SLJIT_MOV_P, B, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)(p - 1));
@@ -1538,9 +1662,18 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
     case MISER_OP_LDA_T:
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, op == MISER_OP_LDA_NIL ? NIL_REG : T_REG, 0);
         break;
-    case MISER_OP_CHECK_CLASS:
+    case MISER_OP_CHECK_CLASS: {
+        unsigned tag = class_widetag(p[0]);
+
         if (p[0] == MISER_CLASS_FIXNUM) {
             check_fixnum(b, ACC);
+        } else if (p[0] == MISER_CLASS_LIST) {
+            struct sljit_jump *empty = sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, NIL_REG, 0);
+
+            check_tag(b, ACC, MISER_LOWTAG_MASK, MISER_CONS_LOWTAG);
+            sljit_set_label(empty, sljit_emit_label(c));
+        } else if (p[0] == MISER_CLASS_CHARACTER) {
+            check_tag(b, ACC, MISER_IMMEDIATE_SUBTAG_MASK, MISER_CHARACTER_SUBTAG);
         } else if (unsigned_byte_mask(p[0])) {
             sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM,
                             to_signed(~unsigned_byte_mask(p[0])));
@@ -1550,6 +1683,8 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
         } else if (p[0] == MISER_CLASS_DOUBLE_FLOAT) {
             /* The interpreter accepts boxed doubles as well. */
             check_tag(b, ACC, MISER_FIXNUM_TAG_MASK, MISER_FLONUM_TAG);
+        } else if (tag) {
+            check_object(b, tag);
         } else {
             sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
             sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, p[0]);
@@ -1557,6 +1692,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
             guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, NIL_REG, 0));
         }
         break;
+    }
     case MISER_OP_TYPE_CODE:
         sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
         CALL(c, SLJIT_ARGS1(W, W), jit_type_code);
@@ -1579,23 +1715,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
         } else {
             sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
         }
-        if (unsigned_byte_mask(*p)) {
-            sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, A, 0, SLJIT_IMM,
-                            to_signed(~unsigned_byte_mask(*p)));
-            sljit_emit_select(c, SLJIT_ZERO, ACC, T_REG, 0, NIL_REG);
-            break;
-        }
-        if (*p != MISER_CLASS_CONS && *p != MISER_CLASS_FIXNUM) {
-            sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, *p);
-            CALL(c, SLJIT_ARGS2(W, W, 32), jit_typep);
-            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
-            break;
-        }
-        sljit_emit_op2(c, SLJIT_AND, A, 0, A, 0, SLJIT_IMM,
-                       *p == MISER_CLASS_CONS ? MISER_LOWTAG_MASK : MISER_FIXNUM_TAG_MASK);
-        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_IMM,
-                       *p == MISER_CLASS_CONS ? MISER_CONS_LOWTAG : MISER_FIXNUM_TAG);
-        compare(c, SLJIT_EQUAL);
+        type_test(c, *p);
         break;
     case MISER_OP_LD_CAR:
     case MISER_OP_LD_CDR:
@@ -2171,6 +2291,8 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             emit_return(&b, op, p);
             complete = 1;
             fallthrough = 0;
+        } else if (op == MISER_OP_SCHAR) {
+            next = string_read(&b, p[0], next);
         } else if (op >= MISER_OP_ADD_F64 && op <= MISER_OP_LD_AREF1_F32) {
             next = typed_float(&b, op, p, next);
         } else if ((op == MISER_OP_AREF1 || op == MISER_OP_LD_AREF1) &&

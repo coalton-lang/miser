@@ -2093,6 +2093,60 @@ int test_jit_bytes(void)
     return 0;
 }
 
+/* Switch from inline ASCII to an indirect UTF-8 buffer after warm-up.
+ * The alternate entry to CHAR-CODE still takes a tagged character. */
+int test_jit_characters(void)
+{
+    struct assembler a;
+    int loop, read_string, code;
+    size_t span;
+    const unsigned char *header;
+    value f, s, unicode;
+
+    boot(1 << 20);
+    exit_on_traps();
+    s = keep(make_string(th, "az", 2));
+    unicode = keep(make_string(th, "a\xce\xbb", 3));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    read_string = asm_label(&a);
+    code = asm_label(&a);
+    I(ENTRY_EXACT, 4);
+    LABEL(loop);
+    I(LDA, 1); I(SCHAR, 0); I(CHECK_CLASS, MISER_CLASS_CHARACTER);
+    I(LD_TYPE, 2, MISER_CLASS_CHARACTER); I(JUMP_IF_NIL, read_string);
+    I(LDA, 2); I(JUMP, code);
+    LABEL(read_string);
+    I(LDA, 1); I(SCHAR, 0);
+    LABEL(code);
+    I(CHAR_CODE); I(STA_4);
+    I(LD_ADDI, 3, -1); I(STA_3); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 3, loop);
+    span = a.length - (size_t)a.labels[loop];
+    I(LD_RETURN, 4);
+    f = asm_end(&a, 5);
+    CHECK_RESULT(call(f, 4, s, FIX(1), vm.nil, FIX(1024)), FIX('z'));
+    CHECK(th->jit_entries == 1);
+    CHECK_RESULT(call(f, 4, unicode, FIX(1), FIX(0), FIX(8)), FIX(0x3bb));
+    CHECK(vector_set(th, s, FIX(1), make_character(0x10000)) == PRIM_OK);
+    CHECK(obj(s)[0] & HEADER_FLAG(MISER_FLAG_INDIRECT));
+    CHECK_RESULT(call(f, 4, s, FIX(1), vm.nil, FIX(8)), FIX(0x10000));
+    CHECK_RESULT(call(f, 4, s, FIX(1), make_character('!'), FIX(8)), FIX('!'));
+    CHECK(th->jit_entries == 4);
+    header = template_code(template_of(f)) + a.labels[loop];
+    th->pc = header;
+    th->fp = th->regs.base;
+    th->sp = th->fp + 5;
+    th->fp[0] = s;
+    th->fp[1] = FIX(-1);
+    th->fp[2] = vm.nil;
+    th->fp[3] = FIX(8);
+    th->fp[4] = vm.nil;
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == header + 2 && *th->pc == MISER_OP_SCHAR && th->acc == FIX(-1));
+    end();
+    return 0;
+}
+
 /* Copy into a fresh string. The last allocation can require the large
  * object path, and a change of encoding can require a string buffer. */
 int test_jit_vector_copy(void)
@@ -2689,6 +2743,26 @@ int test_jit_loads(void)
         list = cdr(list);
     }
     CHECK(list == vm.nil);
+
+    /* NIL is both a list and a symbol. A cons should fail the predicate
+     * without leaving native code; a fixnum must fail the list check. */
+    {
+        uint64_t entries = th->jit_entries;
+        value pair = keep(make_cons(th, vm.nil, vm.nil));
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 3);
+        LABEL(loop);
+        I(LDA, 0); I(CHECK_CLASS, MISER_CLASS_LIST); I(TYPEP_CLASS, MISER_CLASS_SYMBOL);
+        I(STA_3); I(MOVE, 1, 0); I(LD_ADDI, 2, -1); I(STA_2);
+        I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop); I(LD_RETURN, 3);
+        f = asm_end(&a, 4);
+        CHECK_RESULT(call(f, 3, pair, vm.nil, FIX(1024)), vm.t);
+        CHECK_RESULT(call(f, 3, vm.nil, pair, FIX(20)), vm.nil);
+        CHECK(call(f, 3, pair, FIX(7), FIX(2)) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK(th->jit_entries == entries + 3);
+    }
     end();
     return 0;
 }
@@ -2790,6 +2864,27 @@ int test_structures(void)
     obj(l2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_LENGTH_SLOT] = FIX(0);
     CHECK(structure_trap(call(struct_ref(point, 0), 1, p2), p2, point));
     CHECK_RESULT(call(struct_typep(point), 1, p2), vm.t);
+#ifdef MISER_JIT
+    /* Read an inherited slot, then change to an obsolete instance on
+     * the back edge. The trap must still see that instance and name. */
+    {
+        uint64_t entries = th->jit_entries;
+        value read_slot;
+        int loop;
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 3);
+        LABEL(loop);
+        I(LDA, 0); I(STRUCT_REF, K(point), 1); I(STA_3);
+        I(MOVE, 1, 0); I(LD_ADDI, 2, -1); I(STA_2);
+        I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop); I(LD_RETURN, 3);
+        read_slot = asm_end(&a, 4);
+        CHECK_RESULT(call(read_slot, 3, p3, p3, FIX(1024)), FIX(11));
+        CHECK(structure_trap(call(read_slot, 3, p3, p2, FIX(2)), p2, point));
+        CHECK(th->jit_entries == entries + 2);
+    }
+#endif
     end();
     return 0;
 }
