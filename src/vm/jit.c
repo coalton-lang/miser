@@ -1605,6 +1605,17 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(ACC),
                        MISER_VALUE_CELL_VALUE * WORD_BYTES - MISER_OBJECT_LOWTAG);
         break;
+    case MISER_OP_CONS:
+        /* Only the bump path of make_cons. A refill must see the
+         * original operands, before either word has been written. */
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(conses.ptr));
+        sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(conses.limit), A, 0);
+        guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, 2 * WORD_BYTES));
+        sljit_emit_op2(c, SLJIT_ADD, FIELD(conses.ptr), A, 0, SLJIT_IMM, 2 * WORD_BYTES);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLOT(p[0]));
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), WORD_BYTES, ACC, 0);
+        sljit_emit_op2(c, SLJIT_OR, ACC, 0, A, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+        break;
     case MISER_OP_STRUCT_TYPEP:
     case MISER_OP_STRUCT_REF:
         sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
@@ -1639,7 +1650,6 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
     case MISER_OP_OBJECT_SET:
     case MISER_OP_OBJECT_REF_X:
     case MISER_OP_STRUCT_SET:
-    case MISER_OP_CONS:
     case MISER_OP_SET_CAR:
     case MISER_OP_SET_CDR:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:

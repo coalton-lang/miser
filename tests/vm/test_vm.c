@@ -310,13 +310,23 @@ static size_t heap_bytes(void)
  * vectors, boxed doubles, strings, and conses. */
 int test_gc_stress(void)
 {
-    value *chain, v;
+    struct assembler a;
+    value *chain, v, pair;
     int i, j;
 
     boot(1 << 20);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA_NIL); I(CONS, 0); I(STA_0);
+    I(LDA_NIL); I(CONS, 1); I(CONS, 0); I(RETURN);
+    pair = asm_end(&a, 2);
     chain = root();
     vm.heap.stress = 1;
     heap_reset_regions(th);
+    /* At the last refill only the frame holds the car and only the
+     * accumulator holds the cdr. Both are freshly allocated lists. */
+    CHECK(call(pair, 2, FIX(1), FIX(2)) == VM_RETURNED && is_cons(th->acc));
+    CHECK(is_cons(car(th->acc)) && car(car(th->acc)) == FIX(1));
+    CHECK(is_cons(cdr(th->acc)) && car(cdr(th->acc)) == FIX(2));
     for (i = 0; i < 400; i++) {
         v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5);
         handle_push(th, v);

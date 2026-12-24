@@ -1466,12 +1466,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             return 0;
         }
         break;
-    case MISER_OP_CONS:
-        if (th->conses.limit - th->conses.ptr < 2 * WORD_BYTES) {
-            return 0;
-        }
-        v = make_cons(th, th->fp[pc[1]], acc);
-        break;
     case MISER_OP_SET_CAR:
     case MISER_OP_SET_CDR:
         object = th->fp[pc[1]];
@@ -2291,18 +2285,24 @@ static int run(struct thread *th, value fn)
             FOLLOW(STORE_JUMP, store_jump);
             FOLLOW(STLD4, stld4);
             continue;
-        case MISER_OP_CONS:
+        case MISER_OP_CONS: {
+            value *cell = try_alloc_cons(th);
+
             f = fp[pc[0]];
             pc += 1;
-            SAVE();
-            b = make_cons(th, f, acc);
-            if (!b) {
-                count = 2 * WORD_BYTES;
-                goto exhausted;
+            if (!cell) {
+                /* SAVE roots both operands in the frame and acc. */
+                SAVE();
+                cell = alloc_cons_slow(th);
+                if (!cell) {
+                    count = 2 * WORD_BYTES;
+                    goto exhausted;
+                }
             }
-            acc = b;
+            acc = init_cons(cell, f, acc);
             RESUME_NATIVE();
             continue;
+        }
         case MISER_OP_SET_CAR:
         case MISER_OP_SET_CDR:
             f = fp[pc[0]];
