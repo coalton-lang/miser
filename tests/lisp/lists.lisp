@@ -54,7 +54,11 @@
     (check (null (member (copy-list item) items :test #'eq)))
     (check (eq tail (member (copy-list item) items :test #'equal)))
     (check (eq tail (member 'needle items :key #'car :test #'eq)))
-    (check (eq tail (member '(other) items :test-not #'equal)))))
+    (check (eq tail (member '(other) items :test-not #'equal))))
+  (let ((tail (cons (ash 1 80) 'dotted)))
+    (check (eq tail (member (ash 1 80) tail :test #'eql)))
+    (check (handler-case (progn (member 'absent tail :test 'eq) nil)
+             (type-error (c) (eq 'dotted (type-error-datum c)))))))
 
 (deftest mapping
   (check (equal (mapcar '1+ '(1 2 3)) '(2 3 4)))
