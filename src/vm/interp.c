@@ -1596,6 +1596,35 @@ static int can_forward_rest(value *tp, size_t fixed)
     return is_fixnum(rest) && (uint64_t)fixnum_value(rest) <= fixed;
 }
 
+size_t collect_keywords(const value *args, size_t count, const value *keys, size_t nkeys,
+                        int allow, value *values)
+{
+    value allow_other_keys = vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS];
+    size_t i, j, unknown = count;
+    int allow_argument = 0;
+
+    for (j = 0; j < nkeys; j++) {
+        values[j] = keys[2 * j + 1];
+    }
+    /* Right to left so the leftmost occurrence wins, including for
+     * :allow-other-keys, which can itself be a declared parameter. */
+    for (i = count; i > 0; i -= 2) {
+        value key = args[i - 2];
+
+        if (key == allow_other_keys) {
+            allow_argument = args[i - 1] != vm.nil;
+        }
+        for (j = 0; j < nkeys && keys[2 * j] != key; j++) {
+        }
+        if (j < nkeys) {
+            values[j] = args[i - 1];
+        } else if (key != allow_other_keys) {
+            unknown = i - 2;
+        }
+    }
+    return allow || allow_argument ? count : unknown;
+}
+
 /* Pass fn rather than reloading it next to th->acc. Otherwise GCC can
  * keep the pair in a vector and repack it on every trip to dispatch. */
 static int run(struct thread *th, value fn)
@@ -1605,7 +1634,6 @@ static int run(struct thread *th, value fn)
     value *const undefined = undefined_template();
     const value nil = vm.nil;
     const value t = vm.t;
-    const value allow_other_keys = vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS];
     value acc = th->acc;
     value *fp = th->fp;
     value *tp = template_of(fn);
@@ -2883,35 +2911,12 @@ static int run(struct thread *th, value fn)
             }
         } else if (desc[4] != nil) {
             value *args = fp + req + opt;
-            int allow = desc[5] != nil;
-            int allow_argument = -1;
-            int unknown = 0;
+            size_t bad = collect_keywords(args, extra, defaults + opt, nkeys,
+                                          desc[5] != nil, scratch + 1);
 
-            for (j = 0; j < nkeys; j++) {
-                scratch[1 + j] = defaults[opt + 2 * j + 1];
-            }
-            /* Right to left, so that the leftmost occurrence wins. */
-            for (i = extra; i > 0; i -= 2) {
-                value key = args[i - 2];
-                int known = key == allow_other_keys;
-
-                if (known) {
-                    allow_argument = args[i - 1] != nil;
-                }
-                for (j = 0; j < nkeys && defaults[opt + 2 * j] != key; j++) {
-                }
-                if (j < nkeys) {
-                    scratch[1 + j] = args[i - 1];
-                    known = 1;
-                }
-                if (!known) {
-                    unknown = 1;
-                    a = key;
-                }
-            }
-            if (unknown && !allow && allow_argument != 1 && trapno < 0) {
+            if (bad < extra && trapno < 0) {
                 th->trap_args[0] = fn;
-                th->trap_args[1] = a;
+                th->trap_args[1] = args[bad];
                 trapno = MISER_TRAP_UNKNOWN_KEYWORD_ARGUMENT;
             }
         }

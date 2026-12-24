@@ -72,15 +72,15 @@ static int complex_float(value v)
 }
 
 struct parameters {
-    const value *defaults;
+    const value *defaults, *keywords;
     size_t positional, keys;
     int rest;
 };
 
-/* Leave keyword parsing and APPLY's shared list to ENTRY. An ordinary
- * CALL can build a fresh rest list if no cons will need a refill. */
-static int entry_parameters(struct thread *th, value *tp, unsigned index, size_t count,
-                            struct parameters *params)
+/* Check an ordinary call before changing either frame. Leave APPLY's
+ * shared list, argument errors and allocation refills to ENTRY. */
+static int entry_parameters(struct thread *th, value *tp, unsigned index, const value *args,
+                            size_t count, struct parameters *params)
 {
     value descriptor;
     const value *d;
@@ -111,8 +111,22 @@ static int entry_parameters(struct thread *th, value *tp, unsigned index, size_t
     params->keys = key_words / 2;
     params->rest = d[3] != vm.nil;
     if (count > params->positional) {
-        if (!params->rest || d[4] != vm.nil ||
-            (count - params->positional) * 2 * WORD_BYTES > th->conses.limit - th->conses.ptr) {
+        size_t extra = count - params->positional;
+
+        if (params->rest && extra * 2 * WORD_BYTES > th->conses.limit - th->conses.ptr) {
+            return 0;
+        }
+        if (d[4] != vm.nil) {
+            /* Scratch starts above the live caller, even for a tail call
+             * whose arguments will move down. No GC until entry. */
+            if (!args || extra % 2 || th->sp > th->regs.fast ||
+                params->keys > (size_t)(th->regs.fast - th->sp) ||
+                collect_keywords(args + params->positional, extra, d + 6 + optional,
+                                 params->keys, d[5] != vm.nil, th->sp) < extra) {
+                return 0;
+            }
+            params->keywords = th->sp;
+        } else if (!params->rest) {
             return 0;
         }
         count = params->positional;
@@ -127,8 +141,12 @@ static size_t supply_arguments(struct thread *th, value *dest, size_t count, str
     value rest = vm.nil;
     size_t i;
 
-    while (count > params.positional) {
-        rest = make_cons(th, dest[--count], rest);
+    if (params.rest) {
+        while (count > params.positional) {
+            rest = make_cons(th, dest[--count], rest);
+        }
+    } else if (count > params.positional) {
+        count = params.positional;
     }
     while (count < params.positional) {
         dest[count++] = *defaults++;
@@ -137,7 +155,7 @@ static size_t supply_arguments(struct thread *th, value *dest, size_t count, str
         dest[count++] = rest;
     }
     for (i = 0; i < params.keys; i++) {
-        dest[count++] = defaults[2 * i + 1];
+        dest[count++] = params.keywords ? params.keywords[i] : defaults[2 * i + 1];
     }
     return count;
 }
@@ -256,7 +274,7 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
     }
     if (*entry == MISER_OP_ENTRY) {
         /* Account for ENTRY's scratch register and keyword slots too. */
-        if (!entry_parameters(th, ctp, entry[1], count, &params) ||
+        if (!entry_parameters(th, ctp, entry[1], trap ? NULL : fp + first, count, &params) ||
             params.positional + params.rest + params.keys > size ||
             top + 1 + params.keys > (size_t)(th->regs.fast - fp)) {
             return 0;

@@ -625,6 +625,10 @@ int jit_prim(struct thread *th, unsigned prim, const value *args, value *result)
 /* Index of the selected jump, or count for the fall-through path. */
 unsigned switch_index(value key, value selector, unsigned count);
 int fixnum_arithmetic(unsigned op, value a, value b, value *result);
+/* Collect an even COUNT of keyword arguments, returning the index of
+ * the first unrecognized key, or COUNT if the arguments are valid. */
+size_t collect_keywords(const value *args, size_t count, const value *keys, size_t nkeys,
+                        int allow, value *values);
 /* Set up a thread and list it in the given state; thread_init lists it
  * as running, for the thread that calls it. */
 int thread_setup(struct thread *th, size_t stack_bytes, int state);

@@ -2017,6 +2017,15 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
                   (macroexpand '(defun sample (x) x))))))
 
 (deftest keyword-arguments
+  ;; More parameters than supplied arguments: keep the rest list and all
+  ;; defaults intact while installing the last keyword in a hot call.
+  (let ((run (compile nil '(lambda (f)
+                             (let ((result nil))
+                               (dotimes (i 1024 result)
+                                 (setq result (funcall f :d i))))))))
+    (check (equal (funcall run (lambda (&rest args &key (a 1) (b 2) (c 3) d)
+                                 (list a b c d args)))
+                  '(1 2 3 1023 (:d 1023)))))
   (eval '(defmacro %keyed (&key x) `',x))
   (check (eql (eval '(%keyed :x 1 :allow-other-keys nil)) 1))
   (check (eql (destructuring-bind (&key x) '(:allow-other-keys nil :x 2) x) 2))
