@@ -106,7 +106,6 @@ this file."
     (header-info-shift 16 "Shift of the 48-bit info field of a header.")
     (header-info-bits 48 "Width of the info field of a header.")
     (flag-large 0 "Header flag: the object is a large object with its own allocation.")
-    (flag-pinned 1 "Header flag: the object must not move.")
     (flag-ascii 2 "Header flag of a string: every character is below 128.")
     (flag-indirect 3 "Header flag of a string: its first data word points to a string buffer.")
     (flag-global 7 "Header flag of a symbol: the symbol is a global variable (DEFGLOBAL) and cannot be dynamically bound.")
@@ -1006,7 +1005,8 @@ u8-vector, to the u8-vector TARGET from TARGET-START, as memmove does, and retur
      "Open the shared library named by the string PATH, or the program itself if PATH is NIL,
 and return a foreign pointer to it, or a string that says why it cannot be opened.")
     (foreign-library-symbol (library name)
-     "Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL.")
+     "Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL.
+If LIBRARY is NIL, search only the VM's built-in symbols.")
     (foreign-library-close (library) "Close LIBRARY, and return T, or NIL if it cannot be closed.")
     (make-foreign-pointer (address) "Return a new foreign pointer to the integer ADDRESS.")
     (foreign-pointer-address (pointer) "Return the address of the foreign POINTER, an integer.")
@@ -1019,8 +1019,8 @@ VALUE.")
      "Return a foreign pointer to BYTES bytes of new foreign memory, or NIL if there is none.")
     (foreign-free (pointer) "Free the foreign memory that FOREIGN-ALLOC gave, and return NIL.")
     (vector-data-pointer (vector)
-     "Pin VECTOR, a specialized vector or a string, and return a foreign pointer to its first
-element, or to the string's UTF-8 bytes, which end with a zero byte.")
+     "Return a foreign pointer to the data of a simple specialized vector or the
+NUL-terminated UTF-8 bytes of a simple string. The pointer does not keep VECTOR alive.")
     (foreign-call (function signature arguments)
      "Call the foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a u8-vector of
 the FOREIGN-TYPE- result type and argument types, says, and return its result, NIL for VOID.")

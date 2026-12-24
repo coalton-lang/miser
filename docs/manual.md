@@ -615,14 +615,24 @@ directly or building higher-level interfaces such as CFFI.
   `miser-ffi:foreign-symbol-pointer` searches named libraries in reverse
   order of opening. It searches the process's global scope first on POSIX.
   On Windows it tries the process last: the executable, `kernel32.dll`,
-  then the system `ucrtbase.dll` if available. Use the same explicit
+  then the system `ucrtbase.dll` if available. Without an explicit handle,
+  `memcpy`, `memmove`, and `memset` are always available: the VM supplies
+  them if lookup fails, even on static musl builds. Use the same explicit
   library for operations that share C runtime state, such as `fopen` and
   `fclose`.
-- **Memory and pinning.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
+- **Foreign memory.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
   and `(setf) miser-ffi:foreign-ref` manage raw memory. On Windows (`/MT`),
   `foreign-free` must only be passed pointers returned by `foreign-alloc`.
-  `miser-ffi:with-vector-data-pointer` pins a specialized vector or string
-  and keeps it live across its body.
+- **Vector data.** `miser-ffi:vector-data-pointer` returns a pointer to the
+  storage of a simple one-dimensional array specialized for bits, integers,
+  or floats. Its address is stable across garbage collections, but the
+  pointer does not keep the vector alive. Keep a reference to the vector
+  for as long as foreign code uses the pointer. Never free the pointer.
+
+  For temporary access, `miser-ffi:with-vector-data-pointer` keeps the
+  vector alive and guarantees the pointer only during its body. It also
+  accepts a simple string, exposing its NUL-terminated UTF-8 bytes. Do not
+  modify the string or its bytes during the body: an edit can move the data.
 - **Callbacks, structs by value, and `libffi`.** Dynamic builds link
   `libffi` by default (`:miser-ffi-full` in `*features*`), supporting
   `single-float`, variadic calls, passing and returning C structs by value,
@@ -634,8 +644,11 @@ directly or building higher-level interfaces such as CFFI.
   and cannot unwind across C frames. Builds without `:miser-ffi-full` use
   a fixed signature table without `float`, varargs, structs by value, or
   callbacks. On 32-bit VMs this table cannot pass or return 64-bit
-  integers. Static musl builds cannot load shared libraries (no
-  `:miser-ffi-libraries`).
+  integers. On wasm64, integer arguments and results must be 64 bits,
+  except for the `int` argument in the `void *memset(void *, int, size_t)`
+  signature. Calls with unsupported signatures signal
+  `miser-ffi:unsupported-foreign-type`. Static musl builds cannot load
+  shared libraries (no `:miser-ffi-libraries`).
 - **Saved worlds.** Saving a world zeroes every `miser-ffi:foreign-pointer`
   address in the image and marks saved `miser-ffi:foreign-library` handles
   closed when the world restarts. Reopen libraries from
