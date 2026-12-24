@@ -498,6 +498,25 @@ static inline value *alloc_raw(struct thread *th, size_t words, value header)
     }
     return object;
 }
+
+static inline value *try_alloc_cons(struct thread *th)
+{
+    uintptr_t p = th->conses.ptr;
+
+    if (th->conses.limit - p < 2 * WORD_BYTES) {
+        return NULL;
+    }
+    th->conses.ptr = p + 2 * WORD_BYTES;
+    return (value *)p;
+}
+
+static inline value init_cons(value *cell, value a, value d)
+{
+    cell[0] = a;
+    cell[1] = d;
+    return tag_pointer(cell, MISER_CONS_LOWTAG);
+}
+
 value make_cons(struct thread *th, value car, value cdr);
 /* Allocate an object of the widetag with the header info, sized by its
  * layout, with tagged words NIL and other words zero; 0 on failure. A
