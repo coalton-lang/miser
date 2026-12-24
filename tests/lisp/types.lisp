@@ -443,6 +443,57 @@
   (let ((place 1))
     (check (%signals-p 'type-error (lambda () (ccase place (otherwise nil)))))))
 
+(deftest case-symbols
+  ;; Keys with the same name have the same hash, not necessarily the same arm.
+  (let ((calls 0))
+    (flet ((select (x)
+             (ecase (progn (incf calls) x)
+               ((a b c) (values 'first x))
+               ((:a :b c) (values 'second x))
+               ((nil) 'empty)
+               (t 'true)
+               (otherwise 'other))))
+      (check (equal (multiple-value-list (select 'c)) '(first c)))
+      (check (equal (multiple-value-list (select ':a)) '(second :a)))
+      (check (eq (select nil) 'empty))
+      (check (eq (select t) 'true))
+      (check (eq (select 'otherwise) 'other))
+      (let ((key (make-symbol "A")))
+        (check (handler-case (progn (select key) nil)
+                 (type-error (e)
+                   (and (eq key (type-error-datum e))
+                        (type= (type-error-expected-type e)
+                               '(member a b c :a :b nil t otherwise)))))))
+      (check (= calls 6))))
+  (let* ((keys (loop :repeat 257 :collect (gensym)))
+         (fn (compile nil `(lambda (x)
+                             (case x
+                               ,@(loop :for k :in keys :for i :from 0 :collect (list k i)))))))
+    (check (eql 256 (funcall fn (car (last keys)))))
+    (check (null (funcall fn (make-symbol (symbol-name (first keys))))))))
+
+(deftest case-ranges
+  (flet ((select (x)
+           (case x
+             ((-3 -1 1) 'odd)
+             ((0 1 2) 'other)
+             (3 (values))
+             (otherwise 'miss))))
+    (check (eq (select 1) 'odd))
+    (check (eq (select 0) 'other))
+    (check (null (multiple-value-list (select 3))))
+    (dolist (x (list -4 -2 4 1d0 #\A (ash 1 80) most-negative-fixnum most-positive-fixnum))
+      (check (eq (select x) 'miss))))
+  (let ((fn (compile nil `(lambda (x)
+                            (case x
+                              ,@(loop :for i :below 48 :collect (list (code-char (+ #x3b1 i)) i)))))))
+    (dotimes (i 1024)
+      (let ((offset (mod i 48)))
+        (check (eql (funcall fn (code-char (+ #x3b1 offset))) offset))))
+    (check (null (funcall fn #x3b1)))
+    (check (null (funcall fn (code-char #x3b0))))
+    (check (null (funcall fn (code-char (+ #x3b1 48)))))))
+
 (deftest float-bound-projection-and-adjacency
   (multiple-value-bind (s c) (subtypep '(eql 1.0f0) '(real 16777217/16777216 *))
     (check (and (null s) c)))

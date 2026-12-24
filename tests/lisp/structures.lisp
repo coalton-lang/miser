@@ -93,6 +93,25 @@
     (setf (shared-x derived) 4)
     (check (equal (list (shared-x derived) (only-y derived)) '(4 3)))))
 
+(deftest structure-typecase
+  (flet ((classify (x)
+           (etypecase x
+             ((or record base) 'base)
+             (derived 'derived)
+             (printed-child 'child)
+             (printed 'parent)
+             (point 'point)
+             (point3 'point3)
+             (integer 'integer))))
+    ;; A parent may come before or after a child, or be the only match.
+    (check (eq (classify (make-derived)) 'base))
+    (check (eq (classify (make-printed-child)) 'child))
+    (check (eq (classify (make-point5 3)) 'point))
+    (check (eq (classify 42) 'integer))
+    (let ((x (make-boa)))
+      (check (handler-case (progn (classify x) nil)
+               (type-error (e) (eq x (type-error-datum e))))))))
+
 (deftest typed-structures
   (let ((pair (make-pair :left 1 :right 2)))
     (check (equal pair '(pair 1 2)))

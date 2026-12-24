@@ -560,6 +560,8 @@ int jit_prim(struct thread *th, unsigned prim, const value *args, value *result)
 #endif
 
 /* interp.c */
+/* Index of the selected jump, or count for the fall-through path. */
+unsigned switch_index(value key, value selector, unsigned count);
 int fixnum_arithmetic(unsigned op, value a, value b, value *result);
 /* Set up a thread and list it in the given state; thread_init lists it
  * as running, for the thread that calls it. */

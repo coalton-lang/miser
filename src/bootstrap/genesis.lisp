@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/bootstrap/genesis
   (:use #:cl)
+  #-miser (:import-from #:miser-internal/compiler/tape #:fnv-1a)
   (:local-nicknames (#:layout #:miser-internal/layout)
                     (#:target #:miser-internal/compiler/target)
                     (#:assemble #:miser-internal/compiler/assemble)
@@ -118,12 +119,9 @@ tagged pointers, or :undefined-function."
 (defun %immediate (payload subtag)
   (logior (ash payload (layout-constant ':immediate-payload-shift)) subtag))
 
+#+miser
 (defun fnv-1a (string)
-  "Return the 32-bit FNV-1a hash of the UTF-8 bytes of STRING."
-  (let ((hash 2166136261))
-    (loop :for byte :across (tape:utf-8-encode string)
-          :do (setf hash (ldb (byte 32 0) (* (logxor hash byte) 16777619))))
-    hash))
+  (miser-internal/kernel/symbols:name-hash string))
 
 (defun flonum-word (double)
   "Return the flonum word for DOUBLE, or NIL if it must be boxed."

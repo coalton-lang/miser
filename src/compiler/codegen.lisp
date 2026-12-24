@@ -395,6 +395,144 @@ branch leaves the second operand."
       (unless (eq context ':tail)
         (%emit ':label end)))))
 
+;;;; Multiway branches
+
+(defconstant +switch-min-keys+ 6)
+
+(defun %plain-binding (node)
+  "The single immutable lexical binding of NODE, if safe to look through."
+  (when (and (let-node-p node) (not (node-debug-site node))
+             (not (let-node-functions-p node))
+             (null (rest (let-node-vars node))))
+    (let ((var (first (let-node-vars node))))
+      (and var (not (var-special-p var)) (not (var-assigned-p var))
+           (not (var-type var)) (not (var-constant var)) var))))
+
+(defun %refers-to-p (node var)
+  (and (ref-node-p node) (not (node-debug-site node)) (eq var (ref-node-var node))))
+
+(defun %switch-keys (test key structures)
+  "Recognize one CASE or TYPECASE test after expansion. Only accept calls
+on the same binding, including the ORs for a group of keys. The compiler
+macro of TYPEP binds the object once around its structure tests."
+  (when structures
+    (let ((object (%plain-binding test)))
+      (unless (and object (%refers-to-p (first (let-node-values test)) key))
+        (return-from %switch-keys nil))
+      (setq key object test (let-node-body test))))
+  (let ((keys '()))
+    (loop
+      (let* ((var (%plain-binding test))
+             (part (if var (first (let-node-values test)) test)))
+        (unless (and (%global-call-p part (if structures 'prim:%struct-typep 'eql) 2)
+                     (%refers-to-p (first (call-node-args part)) key)
+                     (constant-node-p (second (call-node-args part)))
+                     (not (node-debug-site (second (call-node-args part)))))
+          (return nil))
+        (push (constant-node-value (second (call-node-args part))) keys)
+        (unless var (return (nreverse keys)))
+        ;; OR expands to (let ((v part)) (if v v rest)).
+        (let ((body (let-node-body test)))
+          (unless (and (if-node-p body) (not (node-debug-site body))
+                       (%refers-to-p (if-node-test body) var)
+                       (%refers-to-p (if-node-then body) var))
+            (return nil))
+          (setq test (if-node-else body)))))))
+
+(defun %symbol-switch (entries structures)
+  "Keep the keys packed. An integer vector holds the open-addressed index,
+then one arm number per key. Insert in source order for repeated keys."
+  (let* ((count (length entries))
+         ;; Keep at least a quarter of the slots empty for misses.
+         (size (ash 1 (integer-length (1- (ceiling (* 4 count) 3)))))
+         (width (if (<= count 255) 8 16))
+         (slots (make-array (+ size count) :element-type `(unsigned-byte ,width) :initial-element 0))
+         (table (make-array (+ 2 count))))
+    (setf (svref table 0) structures
+          (svref table 1) slots)
+    (loop :for (key . arm) :in entries
+          :for index :from 1
+          :for hash := #+miser (target:symbol-hash key)
+                       #-miser (tape:fnv-1a (symbol-name key))
+          :for slot := (logand hash (1- size))
+          :do (do () ((zerop (aref slots slot)))
+                (setq slot (logand (1+ slot) (1- size))))
+              (setf (svref table (1+ index)) key
+                    (aref slots slot) index
+                    (aref slots (+ (1- size) index)) arm))
+    table))
+
+(defun %dense-switch (entries count)
+  "For a dense range of fixnums or characters return its base and arm
+indices, with NIL at holes. Fill backwards so the earliest clause wins."
+  (let ((chars (characterp (caar entries))) (low nil) (high nil))
+    (dolist (entry entries)
+      (let ((key (car entry)))
+        (unless (if chars (characterp key) (typep key 'fixnum))
+          (return-from %dense-switch nil))
+        (when chars
+          (setq key (char-code key))
+          (setf (car entry) key))
+        (when (or (not low) (< key low)) (setq low key))
+        (when (or (not high) (> key high)) (setq high key))))
+    (let ((span (1+ (- high low))))
+      (when (and (<= span #xffff) (<= span (+ count (floor count 2))))
+        (let ((arms (make-array span :initial-element nil)))
+          (dolist (entry entries)
+            (setf (svref arms (- (car entry) low)) (cdr entry)))
+          (values (if chars (code-char low) low) arms))))))
+
+(defun %switch-selector (entries structures arms)
+  "Select a table for (key . arm) pairs in reverse order, or NIL to
+keep the tests. Single symbol keys already compile to direct EQ jumps;
+require a longer chain before paying for an index in that case."
+  (let ((count (length entries)))
+    (when (>= count +switch-min-keys+)
+      (cond ((symbolp (caar entries))
+             (and (<= count #xffff) (or structures (> count arms) (>= count 12))
+                  (every (lambda (e) (symbolp (car e))) entries)
+                  (%symbol-switch (nreverse entries) structures)))
+            ((not structures) (%dense-switch entries count))))))
+
+(defun %gen-switch (binding node context)
+  "Try a jump table for a chain of tests on BINDING. A miss falls through
+to the rest of the chain, including any ECASE or ETYPECASE error."
+  (let* ((key (%plain-binding binding))
+         (test (if-node-test node))
+         (structures (and (let-node-p test) (%refers-to-p (first (let-node-values test)) key)))
+         (entries '())
+         (bodies '()))
+    ;; A single TYPEP can test several structure names with just one read.
+    (unless (and key (or structures (>= (var-uses key) +switch-min-keys+)))
+      (return-from %gen-switch nil))
+    (loop :for arm :from 0
+          :for keys := (and (if-node-p node) (not (node-debug-site node))
+                            (%switch-keys (if-node-test node) key structures))
+          :while keys
+          :do (dolist (k keys) (push (cons k arm) entries))
+              (push (if-node-then node) bodies)
+              (setq node (if-node-else node)))
+    (multiple-value-bind (selector indices) (%switch-selector entries structures (length bodies))
+      (when selector
+        (let* ((labels (make-array (length bodies)))
+               (miss (%label))
+               (end (%label)))
+          (dotimes (i (length labels)) (setf (svref labels i) (%label)))
+          (%load-location key)
+          (%emit ':switch (%constant selector)
+                 (cond (indices (map 'list (lambda (i) (if i (svref labels i) miss)) indices))
+                       (t (coerce labels 'list))))
+          (%emit ':label miss)
+          (%gen node context)
+          (loop :for body :in (nreverse bodies) :for label :across labels
+                :do (unless (eq context ':tail) (%emit ':jump end))
+                    (%emit ':label label)
+                    (%gen body context))
+          (unless (eq context ':tail) (%emit ':label end))
+          t)))))
+
+;;;; Bindings
+
 (defun %gen-body-with-bindings (count body context)
   "Generate BODY inside COUNT special bindings, which it then undoes."
   (cond ((zerop count) (%gen body context))
@@ -439,9 +577,10 @@ branch leaves the second operand."
                    (let-node-vars node) (let-node-values node))
              (dolist (entry (reverse specials))
                (%bind-special (car entry) (cdr entry)))
-             (cond ((let-node-functions-p node) (%gen-local-functions-body node context))
-                   (t (%gen-body-with-bindings (length specials) (let-node-body node)
-                                               context)))))))
+             (let ((body (let-node-body node)))
+               (cond ((let-node-functions-p node) (%gen-local-functions-body node context))
+                     ((and (if-node-p body) (%gen-switch node body context)))
+                     (t (%gen-body-with-bindings (length specials) body context))))))))
 
 (defun %gen-labels (node context)
   (dolist (var (let-node-vars node))

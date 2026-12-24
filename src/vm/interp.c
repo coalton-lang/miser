@@ -1046,6 +1046,77 @@ static value *layout_slots(value x)
                : 0;
 }
 
+static unsigned switch_slot(const unsigned char *bytes, size_t i, size_t keys)
+{
+    return keys <= 255 ? bytes[i] : bytes[2 * i] | (unsigned)bytes[2 * i + 1] << 8;
+}
+
+/* The low 32 bits of a symbol's header info hold the hash of its name.
+ * Different packages and uninterned symbols can give the same name. */
+static unsigned symbol_arm(value key, const value *table, unsigned best)
+{
+    const value *slots = obj(table[2]);
+    size_t keys = header_length(table[0]) - 2;
+    size_t mask = header_length(slots[0]) - keys - 1;
+    const unsigned char *bytes = (const unsigned char *)(slots + 1);
+    size_t i = header_info(word_load(obj(key))) & mask;
+    unsigned index;
+
+    while ((index = switch_slot(bytes, i, keys)) != 0) {
+        if (table[2 + index] == key) {
+            unsigned arm = switch_slot(bytes, mask + index, keys);
+            return arm < best ? arm : best;
+        }
+        i = (i + 1) & mask;
+    }
+    return best;
+}
+
+unsigned switch_index(value key, value selector, unsigned count)
+{
+    const value *table, *layout, *parents;
+    value inherits;
+    size_t i;
+
+    if (is_fixnum(selector)) {
+        uint64_t index = (key - selector) >> MISER_FIXNUM_TAG_BITS;
+        return is_fixnum(key) && index < count ? (unsigned)index : count;
+    }
+    if (is_character(selector)) {
+        uint32_t index = character_code(key) - character_code(selector);
+        return is_character(key) && index < count ? index : count;
+    }
+    table = obj(selector);
+    if (table[1] == vm.nil) {
+        if (key == table[3]) {
+            return 0;
+        }
+        return is_type(key, MISER_WIDETAG_SYMBOL) ? symbol_arm(key, table, count) : count;
+    }
+    if (!is_type(key, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
+        !(layout = layout_slots(obj(key)[MISER_STRUCTURE_INSTANCE_LAYOUT]))) {
+        return count;
+    }
+    if (layout[MISER_LAYOUT_NAME_SLOT] == table[3]) {
+        return 0;
+    }
+    inherits = layout[MISER_LAYOUT_INHERITS_SLOT];
+    if (!is_type(inherits, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return count;
+    }
+    /* INHERITS contains the layout itself, last. A parent can precede
+     * a more specific type in the source, so take the lowest arm number. */
+    parents = obj(inherits);
+    for (i = header_length(parents[0]); i && count; i--) {
+        const value *parent = layout_slots(parents[i]);
+
+        if (parent && is_type(parent[MISER_LAYOUT_NAME_SLOT], MISER_WIDETAG_SYMBOL)) {
+            count = symbol_arm(parent[MISER_LAYOUT_NAME_SLOT], table, count);
+        }
+    }
+    return count;
+}
+
 /* Whether v is an instance of the structure named name: whether its
  * layout, or a layout that its layout inherits, has that name. If so,
  * set *slots to the number of slots its layout allows. Each object read
@@ -1510,6 +1581,21 @@ static int run(struct thread *th, value fn)
             pc += 2;
             continue;
 
+        case MISER_OP_SWITCH: {
+            unsigned n = U16(2);
+            unsigned index = switch_index(acc, k[U16(0)], n);
+            int narrow = pc[4] == MISER_OP_JUMP;
+
+            pc += 4 + index * (narrow ? 2 : 5);
+            if (index == n) {
+                continue;
+            }
+            pc++;
+            if (narrow) {
+                goto jump8;
+            }
+            goto jump32;
+        }
         case MISER_OP_STORE_JUMP:
         store_jump:
             fp[*pc++] = acc;

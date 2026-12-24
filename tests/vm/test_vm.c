@@ -85,7 +85,7 @@ static void asm_op(struct assembler *a, int opcode, ...)
     a->code[a->length++] = (unsigned char)opcode;
     for (; *format; format++) {
         int operand = va_arg(ap, int);
-        int bytes = *format == 'J' ? 4 : strchr("RKp", *format) ? 2 : 1;
+        int bytes = *format == 'J' ? 4 : strchr("RKpN", *format) ? 2 : 1;
         int i;
 
         if (*format == 'j' || *format == 'J') {
@@ -2040,6 +2040,56 @@ int test_branch_widths(void)
     CHECK_RESULT(call(f, 4, vm.nil, vm.t, vm.t, vm.nil), vm.t);
     CHECK_RESULT(call(f, 4, vm.nil, vm.nil, vm.nil, vm.nil), vm.t);
     CHECK_RESULT(call(f, 3, vm.nil, vm.nil, vm.t), vm.t);
+    end();
+    return 0;
+}
+
+/* Jump to a shared arm, fall through, or take an exit past the end of
+ * the hot loop. A non-fixnum with the same payload must miss. */
+int test_switch(void)
+{
+    struct assembler a;
+    int loop, step, done, wide, i;
+    value f;
+
+    boot(1 << 20);
+    for (wide = 0; wide <= 1; wide++) {
+        asm_begin(&a);
+        loop = asm_label(&a);
+        step = asm_label(&a);
+        done = asm_label(&a);
+        for (i = 0; i < 256; i++) {
+            K(FIX(10));
+        }
+        I(ENTRY_EXACT, 2);
+        LABEL(loop);
+        I(LDA, 0); I(SWITCH, K(FIX(-2)), 4);
+        I(wide ? JUMP_W : JUMP, step);
+        I(wide ? JUMP_W : JUMP, step);
+        I(wide ? JUMP_W : JUMP, done);
+        I(wide ? JUMP_W : JUMP, step);
+        I(LDA_NIL); I(RETURN);
+        LABEL(step);
+        I(LD_ADDI, 1, -1); I(STA_1);
+        I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 1, loop);
+        LABEL(done);
+        I(LD_RETURN, 1);
+        f = asm_end(&a, 2);
+        CHECK_RESULT(call(f, 2, FIX(-2), FIX(1024)), FIX(0));
+        CHECK_RESULT(call(f, 2, FIX(1), FIX(1024)), FIX(0));
+#ifdef MISER_JIT
+        for (i = 0; i < JIT_THRESHOLD; i++) {
+            CHECK_RESULT(call(f, 2, FIX(0), FIX(42)), FIX(42));
+        }
+#endif
+        CHECK_RESULT(call(f, 2, FIX(0), FIX(42)), FIX(42));
+        CHECK_RESULT(call(f, 2, FIX(-3), FIX(42)), vm.nil);
+        CHECK_RESULT(call(f, 2, FIX(2), FIX(42)), vm.nil);
+        CHECK_RESULT(call(f, 2, make_character(0), FIX(42)), vm.nil);
+    }
+#ifdef MISER_JIT
+    CHECK(th->jit_entries > 0);
+#endif
     end();
     return 0;
 }

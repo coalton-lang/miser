@@ -248,6 +248,22 @@ and the templates in it."
     (check (= 1 (assemble:template-frame-size template))
            "An immutable alias needs no register: ~S" (%instructions template))))
 
+(deftest case-dispatch
+  (dolist (form '("(lambda (x) (case x ((a b c d e f g h) (hit)) (otherwise (miss))))"
+                  "(lambda (x) (ecase x ((#\\a #\\b #\\c) 0) ((#\\d #\\e #\\f) 1)))"
+                  "(lambda (x) (case x (-2 1) (-1 2) (0 3) (1 4) (2 5) (4 6)))"))
+    (check (member ':switch (%opcodes (%compile form))) "No table for ~A" form))
+  (%tail "(lambda (x) (case x ((0 1) 0) (2 3) (3 4) (4 5) (5 (f x)) (6 7)))")
+  ;; A single distant destination widens the entire table, not just
+  ;; its own jump. The other arms must remain reachable at a fixed stride.
+  (let* ((fn (%compile (format nil "(lambda (x)
+                                     (case x (1 ~{~A ~}) (2 2) (3 3) (4 4) (5 5) (6 6)))"
+                               (make-list 40 :initial-element "(f)"))))
+         (table (member ':switch (%instructions fn) :key 'second)))
+    (check (and table (every (lambda (op) (eq (second op) ':jump-w))
+                             (subseq (rest table) 0 6)))
+           "Nonuniform or missing switch jumps: ~S" table)))
+
 (deftest discarded-lists
   (let ((code (%opcodes (%compile "(lambda ()
                                     (list (cons (f) (g)) (list* (h) (multiple-value-list (k))))
@@ -752,7 +768,7 @@ creates stands for itself as (:create template)."
       (with-open-file (out path :direction ':output :element-type '(unsigned-byte 8)
                                 :if-exists ':supersede)
         (write-sequence empty out :end end)
-        (write-byte (position (first op) load:*tape-operations*) out)
+        (write-byte (load:tape-opcode (first op)) out)
         (write-sequence (tape::%call-with-output
                          (lambda () (mapc 'tape::%uint (rest op))) 16)
                         out)
