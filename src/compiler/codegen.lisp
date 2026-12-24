@@ -1320,6 +1320,12 @@ already known to be of the type."
   (%emit ':not)
   (%single-value-done context))
 
+(defun %gen-lognot (arguments context)
+  (let ((integer (%register-of (first arguments))))
+    (%emit ':lda-fixnum -1)
+    (%emit ':logxor integer)
+    (%single-value-done context)))
+
 (defun %gen-aref (arguments context)
   (setf (fstate-type-flow-p *fs*) t)
   (%emit ':aref1 (%binary-operands arguments))
@@ -1681,7 +1687,8 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'char-code 1 (%gen-unary ':char-code)) (list 'char-int 1 (%gen-unary ':char-code))
         (list 'code-char 1 (%gen-unary ':code-char))
         (list 'logand '(2) (%gen-arithmetic ':logand)) (list 'logior '(2) (%gen-arithmetic ':logior))
-        (list 'logxor '(2) (%gen-arithmetic ':logxor)) (list 'ash 2 (%gen-binary ':ash))
+        (list 'logxor '(2) (%gen-arithmetic ':logxor)) (list 'lognot 1 '%gen-lognot)
+        (list 'ash 2 (%gen-binary ':ash))
         (list 'rem 2 (%gen-binary ':remainder)) (list 'prim:%quotient 2 (%gen-binary ':quotient))
         (list 'prim:%byte-ref 2 (%gen-binary ':byte-ref))
         (list 'prim:%byte-set 3 (%gen-ternary ':byte-set))

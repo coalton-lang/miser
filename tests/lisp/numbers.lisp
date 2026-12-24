@@ -541,6 +541,13 @@
   (check (= (logand) -1))
   (check (= (logeqv) -1))
   (check (= (logxor 1 2 3) 0))
+  (let ((order '()))
+    (check (handler-case
+               (progn (logandc1 (progn (push 'first order) 'bad)
+                                (progn (push 'second order) 1))
+                      nil)
+             (type-error (e) (eq (type-error-datum e) 'bad))))
+    (check (equal order '(second first))))
   (check (= (logcount -8) 3))
   (check (= (integer-length -8) 3))
   (check (logbitp 1000 -1))

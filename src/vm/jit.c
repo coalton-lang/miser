@@ -359,6 +359,8 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_FNV1A_BYTES:
     case MISER_PRIM_REPLACE_BYTES:
     case MISER_PRIM_INTEGER_COMPARE:
+    case MISER_PRIM_INTEGER_LENGTH:
+    case MISER_PRIM_INTEGER_LOGCOUNT:
     case MISER_PRIM_INTEGER_ASH:
     case MISER_PRIM_INTEGER_LOGAND:
         return 1;
@@ -1057,6 +1059,35 @@ static void float_arithmetic(struct builder *b, int op)
     sljit_set_label(single_done, sljit_emit_label(c));
 }
 
+/* A left shift fits if shifting back restores the tagged operand. A
+ * right shift must clear the bits shifted into the tag. Never let the
+ * hardware reduce an out-of-range shift count modulo the word size. */
+static void shift_fixnum(struct builder *b, unsigned slot)
+{
+    struct sljit_compiler *c = b->c;
+    struct sljit_jump *right, *done;
+
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(slot));
+    sljit_emit_op2(c, SLJIT_OR, TMP, 0, A, 0, ACC, 0);
+    check_fixnum(b, TMP);
+    sljit_emit_op2(c, SLJIT_ASHR, B, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    right = sljit_emit_cmp(c, SLJIT_SIG_LESS, B, 0, SLJIT_IMM, 0);
+    guard(b, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, 64));
+    sljit_emit_op2(c, SLJIT_SHL, TMP, 0, A, 0, B, 0);
+    sljit_emit_op2(c, SLJIT_ASHR, HEADER, 0, TMP, 0, B, 0);
+    guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, A, 0));
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, TMP, 0);
+    done = sljit_emit_jump(c, SLJIT_JUMP);
+
+    sljit_set_label(right, sljit_emit_label(c));
+    sljit_emit_op2(c, SLJIT_SUB, B, 0, SLJIT_IMM, 0, B, 0);
+    sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET(SLJIT_GREATER), B, 0, SLJIT_IMM, 63);
+    sljit_emit_select(c, SLJIT_GREATER, B, SLJIT_IMM, 63, B);
+    sljit_emit_op2(c, SLJIT_ASHR, A, 0, A, 0, B, 0);
+    sljit_emit_op2(c, SLJIT_AND, ACC, 0, A, 0, SLJIT_IMM, ~MISER_FIXNUM_TAG_MASK);
+    sljit_set_label(done, sljit_emit_label(c));
+}
+
 static void binary(struct builder *b, unsigned op)
 {
     struct sljit_compiler *c = b->c;
@@ -1613,7 +1644,6 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
     case MISER_OP_SET_CDR:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
-    case MISER_OP_ASH:
     case MISER_OP_QUOTIENT:
     case MISER_OP_REMAINDER:
     case MISER_OP_BYTE_REF:
@@ -1737,6 +1767,9 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
         check_fixnum(b, ACC);
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
         checked_arithmetic(b, SLJIT_SUB, ACC, 0);
+        break;
+    case MISER_OP_ASH:
+        shift_fixnum(b, p[0]);
         break;
     case MISER_OP_LD_ADDI:
     case MISER_OP_ADD_FIXNUM:
