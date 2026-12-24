@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/ext/ffi
   (:use #:cl)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives))
-  (:import-from #:miser-internal/kernel/widetags #:+widetag-foreign-pointer+)
+  (:import-from #:miser-internal/kernel/widetags
+                #:+widetag-foreign-pointer+ #:+widetag-bit-vector+ #:+widetag-double-float-vector+)
   (:import-from #:miser-internal/kernel/traps #:set-trap-handler)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
   (:import-from #:miser-internal/kernel/system #:*platform-features* #:*system-init-functions*)
@@ -31,6 +32,7 @@
                 #:foreign-alloc
                 #:foreign-free
                 #:foreign-ref
+                #:vector-data-pointer
                 #:with-vector-data-pointer
                 #:foreign-library
                 #:foreign-library-p
@@ -50,9 +52,8 @@
                 #:foreign-callbacks-supported-p)
   (:documentation
    "Implementation of MISER-FFI: foreign conditions and trap handlers, fixed-width
-and runtime C type resolution, foreign pointers and memory access, vector
-pinning, shared library management, foreign calls, per-thread OS error capture,
-and C callbacks."))
+and runtime C type resolution, foreign pointers and memory access, shared
+library management, foreign calls, per-thread OS error capture, and C callbacks."))
 
 (in-package #:miser-internal/ext/ffi)
 
@@ -304,7 +305,7 @@ descriptors for (:STRUCT ...)."
                    (ldb (byte (* 8 (foreign-type-size ':pointer)) 0)
                         (+ (prim:%primitive 'foreign-pointer-address pointer) offset))))
 
-;;;; Foreign memory and pinning
+;;;; Foreign memory and vector data
 
 (defun foreign-alloc (bytes)
   "Allocate BYTES bytes of foreign memory and return a foreign pointer to it.
@@ -334,14 +335,27 @@ Signal SIMPLE-STORAGE-CONDITION if allocation fails."
   "Write VALUE as foreign TYPE at OFFSET bytes from POINTER, and return VALUE."
   (prim:%primitive 'foreign-set pointer offset (%resolve-type type nil) value))
 
+(defun vector-data-pointer (vector)
+  "Return a foreign pointer to the data of VECTOR, a simple one-dimensional
+array specialized for bits, integers, or floats. The address stays valid
+across garbage collections as long as VECTOR remains reachable. The pointer
+does not keep VECTOR alive. Do not pass it to FOREIGN-FREE."
+  (unless (<= +widetag-bit-vector+ (prim:%type-code vector) +widetag-double-float-vector+)
+    (error 'type-error :datum vector
+                       :expected-type '(and (simple-array * (*))
+                                            (not (or simple-vector string (vector nil))))))
+  (prim:%primitive 'vector-data-pointer vector))
+
 (defun %keep-live (object)
   (declare (ignore object))
   nil)
 
 (defmacro with-vector-data-pointer ((var vector) &body body)
-  "Pin VECTOR, a specialized vector or string, bind VAR to a foreign pointer to
-its elements or NUL-terminated UTF-8 bytes, and evaluate BODY. VECTOR stays
-reachable across BODY."
+  "Bind VAR to a foreign pointer to VECTOR's data and keep VECTOR alive
+while evaluating BODY. Use the pointer only within the dynamic extent of BODY.
+In addition to the vectors accepted by VECTOR-DATA-POINTER, VECTOR may be a
+simple string. In that case VAR points to its NUL-terminated UTF-8 bytes.
+Do not modify the string or its bytes during BODY."
   (let ((holder (gensym "VECTOR")))
     `(let ((,holder ,vector))
        (unwind-protect

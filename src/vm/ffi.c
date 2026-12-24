@@ -811,37 +811,21 @@ static int foreign_last_error(struct thread *th, value arg, value *result)
     return PRIM_OK;
 }
 
-/* Pin the heap object v. Nothing moves objects yet, but a collector that
- * did would not move one that foreign code may know the address of. A
- * string's bytes still move when a store changes the length of their
- * encoding. An object of the image never moves, and its page is left
- * shared. */
-static void pin(value v)
-{
-    if (!in_image(obj(v))) {
-        word_fetch_or(obj(v), HEADER_FLAG(MISER_FLAG_PINNED));
-    }
-}
-
 /* VECTOR-DATA-POINTER: (vector). */
 static int data_pointer(struct thread *th, value v, value *result)
 {
     unsigned w = is_headered(v) ? widetag_of(v) : 0;
     const void *data;
-    size_t n;
 
     if (w == MISER_WIDETAG_STRING) {
+        size_t n;
+
         data = string_bytes(v, &n);
-        if (obj(v)[0] & HEADER_FLAG(MISER_FLAG_INDIRECT)) {
-            /* The bytes are in another object, which is pinned too. */
-            pin(obj(v)[1]);
-        }
     } else if (w >= MISER_WIDETAG_BIT_VECTOR && w <= MISER_WIDETAG_DOUBLE_FLOAT_VECTOR) {
         data = obj(v) + 1;
     } else {
         return prim_type_error(th, v, MISER_CLASS_VECTOR);
     }
-    pin(v);
     return foreign_pointer(th, (uintptr_t)data, result);
 }
 

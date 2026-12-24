@@ -1049,7 +1049,6 @@ int test_foreign(void)
         CHECK(FUNCTION("miser_no_such_symbol") == vm.nil);
         s = S("h\xc3\xa9llo");
         p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, s));
-        CHECK(obj(s)[0] & HEADER_FLAG(MISER_FLAG_PINNED));
         CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("strlen"), TYPES(2, F_SIZE, F(POINTER)),
                 VALUES(1, p)) == FIX(6));
         p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, S("-42")));

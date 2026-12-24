@@ -8,7 +8,7 @@
   (:documentation
    "Tests of the on-demand MISER-FFI module: REQUIRE loading, package lock and
 public documentation, runtime features, scalar/C/struct/array types, foreign
-pointers and printing, raw memory access, vector pinning, shared libraries,
+pointers and printing, raw memory access, vector data pointers, shared libraries,
 foreign/variadic/struct-by-value calls, per-thread last error capture,
 callbacks, and world-save invalidation."))
 
@@ -140,7 +140,7 @@ callbacks, and world-save invalidation."))
                   (eq (miser-ffi:foreign-value-error-type c) ':pointer))))))
 "))
 
-(deftest ffi-memory-and-pinning
+(deftest ffi-foreign-memory
   (require "miser-ffi")
   (%eval-in-package "
 (let ((mem (miser-ffi:foreign-alloc 32)))
@@ -175,6 +175,30 @@ callbacks, and world-save invalidation."))
                   (storage-condition () t))))
     (miser-ffi:foreign-free mem)))
 (check (null (miser-ffi:foreign-free (miser-ffi:null-pointer))))
+"))
+
+(deftest ffi-vector-data-pointers
+  (require "miser-ffi")
+  (%eval-in-package "
+(let* ((words (make-array 2 :element-type '(unsigned-byte 16)))
+       (ptr (miser-ffi:vector-data-pointer words)))
+  (setf (miser-ffi:foreign-ref ptr ':uint16 2) #xABCD)
+  (ext:gc :full t)
+  (check (miser-ffi:pointer-eq ptr (miser-ffi:vector-data-pointer words)))
+  (check (= (aref words 1) #xABCD)))
+(let* ((bits (make-array 8 :element-type 'bit))
+       (weak (ext:make-weak-pointer bits)))
+  (miser-ffi:with-vector-data-pointer (ptr bits)
+    (setq bits nil)
+    (ext:gc :full t)
+    (let ((live (ext:weak-pointer-value weak)))
+      (check (and live (miser-ffi:pointer-eq ptr (miser-ffi:vector-data-pointer live)))))))
+(dolist (bad (list \"hello\" #(1 2) (make-array 0 :element-type nil)
+                   (make-array 2 :element-type '(unsigned-byte 8) :adjustable t)))
+  (check (handler-case (progn (miser-ffi:vector-data-pointer bad) nil)
+           (type-error (c)
+             (and (eq bad (type-error-datum c))
+                  (not (typep bad (type-error-expected-type c))))))))
 (let ((bytes (make-array 4 :element-type '(unsigned-byte 8) :initial-contents '(10 20 30 40))))
   (miser-ffi:with-vector-data-pointer (ptr bytes)
     (check (= (miser-ffi:foreign-ref ptr ':uint8 0) 10))

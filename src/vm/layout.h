@@ -63,8 +63,6 @@
 #define MISER_HEADER_INFO_BITS 48
 /* Header flag: the object is a large object with its own allocation. */
 #define MISER_FLAG_LARGE 0
-/* Header flag: the object must not move. */
-#define MISER_FLAG_PINNED 1
 /* Header flag of a string: every character is below 128. */
 #define MISER_FLAG_ASCII 2
 /* Header flag of a string: its first data word points to a string buffer. */
@@ -1062,7 +1060,7 @@
 #define MISER_PRIM_FOREIGN_ALLOC 131
 /* Free the foreign memory that FOREIGN-ALLOC gave, and return NIL. */
 #define MISER_PRIM_FOREIGN_FREE 132
-/* Pin VECTOR, a specialized vector or a string, and return a foreign pointer to its first element, or to the string's UTF-8 bytes, which end with a zero byte. */
+/* Return a foreign pointer to the data of a simple specialized vector or the NUL-terminated UTF-8 bytes of a simple string. The pointer does not keep VECTOR alive. */
 #define MISER_PRIM_VECTOR_DATA_POINTER 133
 /* Call the foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a u8-vector of the FOREIGN-TYPE- result type and argument types, says, and return its result, NIL for VOID. */
 #define MISER_PRIM_FOREIGN_CALL 134
