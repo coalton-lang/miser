@@ -91,9 +91,10 @@ branches, each (end-offset . instruction)."
                    (when short-jump-p
                      (push (cons end instruction) jumps)))))))))
 
-(defun %relax (instructions labels)
+(defun %relax (instructions labels tables)
   "Widen branches in place and return the final byte count. Widening a
-branch can put another out of range, never back in range."
+branch can put another out of range, never back in range. The jumps of
+each SWITCH must all have the same width."
   (loop
     (multiple-value-bind (size jumps) (%layout instructions labels)
       (let ((changed nil))
@@ -103,7 +104,11 @@ branch can put another out of range, never back in range."
                 :do (setf (first instruction) (target:wide-form (first instruction)))
                     (setq changed t))
         (unless changed
-          (return size))))))
+          (return size))
+        (dolist (table tables)
+          (when (find ':jump-w table :key 'first)
+            (dolist (jump table)
+              (setf (first jump) ':jump-w))))))))
 
 (defun %encode (instructions labels size)
   "Return the SIZE bytes of bytecode for INSTRUCTIONS."
@@ -137,7 +142,7 @@ ENTRY has no wide form. Give the next indices to frequently used names."
     ((:lda-special :sta-special :lda-global :sta-global :lda-function :bind :struct-ref :struct-typep)
      (values (second instruction) 1))
     ((:struct-set :struct-set-w) (values (third instruction) 1))
-    ((:lda-const :call-global :tail-call-global :make-closure
+    ((:switch :lda-const :call-global :tail-call-global :make-closure
       :lda-const-w :call-global-w :tail-call-global-w :make-closure-w
       :lda-special-w :sta-special-w :lda-global-w :sta-global-w
       :lda-function-w :bind-w :struct-ref-w :struct-typep-w)
@@ -296,25 +301,27 @@ Schedule the code after each label just once, even on a backward edge."
   (let* ((starts (%label-starts instructions))
          (uses (make-array (length starts) :initial-element nil))
          (work (and (plusp (length starts)) (list instructions))))
-    (do () ((null work))
-      (do ((tail (pop work) (rest tail)))
-          ((null tail))
-        (let* ((instruction (first tail))
-               (op (first instruction))
-               (target (cond ((%jump-p op) (%thread-jump tail starts))
-                             ((member op '(:catch :exit-point :protect :protect-w :store-jump :store-jump-w))
-                              (car (last instruction))))))
-          (cond (target
-                 (unless (svref uses target)
-                   (push (svref starts target) work)
-                   (setf (svref uses target) 0))
-                 (incf (svref uses target)))
-                ((eq op ':label)
-                 (when (svref uses (second instruction))
-                   (return))
-                 (setf (svref uses (second instruction)) 0)))
-          (when (%terminator-p op)
-            (return)))))
+    (flet ((visit (label)
+             (unless (svref uses label)
+               (push (svref starts label) work)
+               (setf (svref uses label) 0))
+             (incf (svref uses label))))
+      (declare (inline visit))
+      (do () ((null work))
+        (do ((tail (pop work) (rest tail)))
+            ((null tail))
+          (let* ((instruction (first tail))
+                 (op (first instruction)))
+            (cond ((%jump-p op) (visit (%thread-jump tail starts)))
+                  ((eq op ':switch) (dolist (label (third instruction)) (visit label)))
+                  ((member op '(:catch :exit-point :protect :protect-w :store-jump :store-jump-w))
+                   (visit (car (last instruction))))
+                  ((eq op ':label)
+                   (when (svref uses (second instruction))
+                     (return))
+                   (setf (svref uses (second instruction)) 0)))
+            (when (%terminator-p op)
+              (return))))))
     (values (%prune-blocks instructions uses) uses)))
 
 (defun %acc-replaced-p (instruction)
@@ -390,17 +397,30 @@ for the reachable instructions."
         (regalloc:allocate-registers code virtual-register-count frame-size)))
     (setq code (%remove-useless code uses))
     (multiple-value-bind (order count) (%constant-order code (length constants))
-      (let ((final (make-array count)))
-        (loop :for tail :on code
-              :unless (eq (first (first tail)) ':label)
-                :do (setf (first tail) (%prepare (first tail) order)))
+      (let ((final (make-array count))
+            (tables '()))
+        ;; Until now SWITCH has a list of labels in place of its count.
+        ;; Expand it only after the passes that thread and remove jumps.
+        (do ((tail code next)
+             (next (rest code) (rest next)))
+            ((null tail))
+          (let* ((instruction (first tail))
+                 (op (first instruction)))
+            (cond ((eq op ':switch)
+                   (let ((jumps (mapcar (lambda (label) (list ':jump label))
+                                        (third instruction))))
+                     (push jumps tables)
+                     (setf (first tail) (list op (svref order (second instruction)) (length jumps))
+                           (rest tail) (append jumps next))))
+                  ((not (eq op ':label))
+                   (setf (first tail) (%prepare instruction order))))))
         (dotimes (index (length constants))
           (when (svref order index)
             (setf (aref final (svref order index)) (aref constants index))))
         ;; The use counts are dead. Reuse their vector for the label offsets.
         (let* ((labels uses)
                (fused (%fuse code))
-               (size (%relax fused labels)))
+               (size (%relax fused labels tables)))
           (setf (template-frame-size template) frame-size
                 (template-constants template) final
                 (template-bytecode template) (%encode fused labels size)))

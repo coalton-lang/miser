@@ -30,6 +30,7 @@ TEST(test_jit_loads)
 TEST(test_jit_vectors)
 #endif
 TEST(test_branch_widths)
+TEST(test_switch)
 TEST(test_global_call_frames)
 TEST(test_wide_forms)
 TEST(test_structures)

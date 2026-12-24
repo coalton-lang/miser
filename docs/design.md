@@ -60,6 +60,16 @@ use short encodings for low register numbers. An implicit accumulator
 saves operand bytes and holds the primary return value. Additional
 values go in a per-thread buffer.
 
+For a long `case`, the compiler can emit a `switch` followed by a row
+of ordinary jumps. All jumps in a row have the same width, so the VM
+can index them without giving the bytecode a variable-length instruction.
+For dense fixnum or character keys the VM subtracts the lowest key.
+For symbols the compiler indexes by name hash, but the VM checks identity.
+For `typecase` on structures, it looks up the names in the object's
+layout and its ancestors and takes the first matching clause in source
+order, not necessarily the most specific one. A miss continues with
+the remaining tests or the default.
+
 For an ordinary call, the allocator reserves a frame header above the
 values that must survive the call. The caller puts the arguments just
 above the header. The [interpreter](../src/vm/interp.c) changes the

@@ -6,7 +6,7 @@
                     (#:prim #:miser-internal/kernel/primitives))
   (:import-from #:miser-internal/compiler/load
                 #:*tape-magic* #:+tape-version+ #:+tape-abi-fingerprint+ #:*tape-miser-version*
-                #:*tape-operations* #:+debug-info-version+)
+                #:tape-opcode #:+debug-info-version+)
   (:export
    #:write-tape
    #:compiler-object
@@ -16,6 +16,7 @@
    #:encode-cold-string
    #:single-float-bits
    #:double-float-bits
+   #:fnv-1a
    #:utf-8-encode)
   (:documentation
    "Writing tape files and debug info records, which MISER-INTERNAL/COMPILER/LOAD reads.
@@ -135,6 +136,13 @@ encodes finite floats."
   (cond ((simple-string-p string) string)
         (t (subseq string 0))))
 
+(defun fnv-1a (string)
+  "The 32-bit hash of a symbol name, shared by genesis and compiled switches."
+  (let ((hash 2166136261))
+    (loop :for byte :across (utf-8-encode string)
+          :do (setf hash (ldb (byte 32 0) (* (logxor hash byte) 16777619))))
+    hash))
+
 ;;;; Writing
 
 (defvar *output* nil
@@ -240,11 +248,9 @@ rest is the sign of the last byte's bit 6."
 
 (defmacro %op (name)
   "Emit the code for the quoted operation NAME, looked up at compile time."
-  (let ((code (and (consp name) (eq (first name) 'quote)
-                   (position (second name) *tape-operations*))))
-    (unless code
-      (error "Unknown tape operation: ~S" name))
-    `(%byte ,code)))
+  (unless (and (consp name) (eq (first name) 'quote))
+    (error "Expected a quoted tape operation: ~S" name))
+  `(%byte ,(tape-opcode (second name))))
 
 (defun %octets (octets)
   (let ((count (length octets)))

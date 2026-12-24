@@ -14,7 +14,7 @@
    #:+tape-version+
    #:+tape-abi-fingerprint+
    #:*tape-miser-version*
-   #:*tape-operations*
+   #:tape-opcode
    #:+debug-info-version+
    #:read-tape
    #:miser-object
@@ -80,6 +80,18 @@ running executable, if there is one, found when the world starts."))
     :unbound-marker :cell :patch :thunk :call :function-cell :create :init :array :pathname
     :cold-string :structure :slots :hash-table :entries)
   "Tape operations; an operation's code is its position.")
+
+(defun tape-opcode (name)
+  (or (position name *tape-operations*)
+      (error "Unknown tape operation: ~S" name)))
+
+(defmacro %operation-case (code &rest clauses)
+  "Use the same codes as the writer, without looking up a name for each byte."
+  `(case ,code
+     ,@(mapcar (lambda (clause)
+                 (cond ((eq (first clause) 'otherwise) clause)
+                       (t (cons (mapcar 'tape-opcode (first clause)) (rest clause)))))
+               clauses)))
 
 (defconstant +debug-info-version+ 1
   "The version of debug info records.")
@@ -343,8 +355,6 @@ writes them. Each starts with *PACKAGE*, *READTABLE*, and the proclaimed
 optimize qualities as the first did, so that reading them is reading each
 tape's file in turn."
   (let* ((bytes (%file-octets path))
-         (operations (coerce *tape-operations* 'simple-vector))
-         (operation-count (length operations))
          (position 0)
          (stack '())
          (table (make-array 64))
@@ -410,10 +420,9 @@ tape's file in turn."
       (loop
         (setf position (%tape-header-end bytes position path))
         (loop
-          (let* ((code (%octet bytes position))
-                 (operation (and (< code operation-count) (svref operations code))))
+          (let ((code (%octet bytes position)))
             (incf position)
-            (case operation
+            (%operation-case code
               ((:ref) (push (svref table (uint)) stack))
               ((:nil) (push nil stack))
               ((:save) (save (first stack)))
