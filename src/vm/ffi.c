@@ -7,8 +7,9 @@
  * defining MISER_NO_FFI, it calls through a fixed table of signatures,
  * whose arguments are up to six integers or pointers, or up to four that
  * mix them with doubles, and whose result is nothing, an integer or a
- * pointer, or a double. Pointers and integers no wider than a pointer
- * share the table's entries. Wider integers require libffi.
+ * pointer, or a double. The table passes integers in pointer-sized
+ * words. Wider integers require libffi, and on wasm64 narrower integers
+ * need a separate signature.
  */
 
 #include <limits.h>
@@ -190,6 +191,13 @@ typedef double f64;
 
 static int table_type(unsigned type)
 {
+#ifdef __wasm64__
+    /* The general table has i64 slots, not the i32 that C integers
+     * of up to 32 bits require for both arguments and results. */
+    if (type <= MISER_FOREIGN_TYPE_S32) {
+        return 0;
+    }
+#endif
     return type != MISER_FOREIGN_TYPE_FLOAT &&
            (sizeof(gpr) == 8 || (type != MISER_FOREIGN_TYPE_U64 && type != MISER_FOREIGN_TYPE_S64));
 }

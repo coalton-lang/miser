@@ -644,8 +644,11 @@ directly or building higher-level interfaces such as CFFI.
   and cannot unwind across C frames. Builds without `:miser-ffi-full` use
   a fixed signature table without `float`, varargs, structs by value, or
   callbacks. On 32-bit VMs this table cannot pass or return 64-bit
-  integers. Static musl builds cannot load shared libraries (no
-  `:miser-ffi-libraries`).
+  integers. On wasm64, integer arguments and results must be 64 bits,
+  except for the `int` argument in the `void *memset(void *, int, size_t)`
+  signature. Calls with unsupported signatures signal
+  `miser-ffi:unsupported-foreign-type`. Static musl builds cannot load
+  shared libraries (no `:miser-ffi-libraries`).
 - **Saved worlds.** Saving a world zeroes every `miser-ffi:foreign-pointer`
   address in the image and marks saved `miser-ffi:foreign-library` handles
   closed when the world restarts. Reopen libraries from
