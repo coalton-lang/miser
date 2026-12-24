@@ -1824,9 +1824,9 @@ int test_jit_rest(void)
 int test_jit_entries(void)
 {
     struct assembler a;
-    value key, name, add, caller;
+    value key, name, add, caller, keyed;
     uint64_t entries;
-    int i;
+    int i, loop;
 
     boot(1 << 20);
     exit_on_traps();
@@ -1854,6 +1854,28 @@ int test_jit_entries(void)
     CHECK(th->jit_entries == entries + 1);
     CHECK_RESULT(call(caller, 4, FIX(10), FIX(20), key, FIX(30)), FIX(124));
     CHECK(call(caller, 3, FIX(1), FIX(2), key) == 100 + MISER_TRAP_ODD_KEYWORD_ARGUMENTS);
+    thread_reset(th);
+
+    /* Pass the same key twice. Change it after the first iteration so
+     * an unknown key reaches a hot call site, not just the interpreter. */
+    name = symbol();
+    defun(name, caller);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2); I(LDA_CONST, K(key)); I(STA_2);
+    LABEL(loop);
+    I(LDA_FIXNUM, 1); I(STA_7); I(LDA_FIXNUM, 2); I(STA_8);
+    I(MOVE, 2, 9); I(LDA_FIXNUM, 5); I(STA_10);
+    I(LDA_CONST, K(key)); I(STA_11); I(LDA_FIXNUM, 23); I(STA_12);
+    I(CALL_GLOBAL, K(name), 7, 6); I(STA_3);
+    I(MOVE, 1, 2); I(LD_ADDI, 0, -1); I(STA_0);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop); I(LD_RETURN, 3);
+    keyed = asm_end(&a, 13);
+    CHECK_RESULT(call(keyed, 2, FIX(1024), key), FIX(72));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(keyed, 2, FIX(100), key), FIX(72));
+    CHECK(th->jit_entries == entries + 2);
+    CHECK(call(keyed, 2, FIX(2), symbol()) == 100 + MISER_TRAP_UNKNOWN_KEYWORD_ARGUMENT);
     end();
     return 0;
 }
