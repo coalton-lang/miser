@@ -1028,6 +1028,15 @@ int test_foreign(void)
         CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, self) == vm.t);
     }
 #endif
+    /* Resolve the VM's own memset even when a loader could supply it. */
+    buffer = kept(alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 8));
+    p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, buffer));
+    q = kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, vm.nil, S("memset")));
+    q = P(MISER_PRIM_FOREIGN_CALL, 3, q, TYPES(4, F(POINTER), F(POINTER), F(S32), F_SIZE),
+          VALUES(3, p, FIX('A'), FIX(4)));
+    CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
+                   P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, p));
+    CHECK(memcmp(obj(buffer) + 1, "AAAA\0\0\0\0", 8) == 0);
     lib = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, C_LIBRARY));
     CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("miser-no-such-library")),
                   MISER_WIDETAG_STRING));
@@ -1052,14 +1061,6 @@ int test_foreign(void)
         CHECK(number(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("ldexp"),
                        TYPES(3, F(DOUBLE), F(DOUBLE), F(S32)),
                        VALUES(2, make_double(&th, 3.0), FIX(-1)))) == 1.5);
-        buffer = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 8);
-        handle_push(&th, buffer);
-        p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, buffer));
-        q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("memset"),
-              TYPES(4, F(POINTER), F(POINTER), F(S32), F_SIZE), VALUES(3, p, FIX('A'), FIX(4)));
-        CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
-                       P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, p));
-        CHECK(memcmp(obj(buffer) + 1, "AAAA\0\0\0\0", 8) == 0);
         q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("sqrtf"), TYPES(2, F(FLOAT), F(FLOAT)),
               VALUES(1, make_single_float(4.0f)));
 #ifdef MISER_NO_FFI

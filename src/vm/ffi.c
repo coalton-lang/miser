@@ -205,6 +205,18 @@ static int call(void (*f)(void), unsigned result_type, unsigned n, int fixed,
     if (fixed >= 0 || !table_type(result_type) || n > 6) {
         return 0;
     }
+#ifdef __wasm64__
+    /* WebAssembly checks the exact widths at an indirect call. The int
+     * in memset is i32, not the i64 used for pointers and size_t. */
+    if (n == 3 && result_type == MISER_FOREIGN_TYPE_POINTER &&
+        args->types[0] == MISER_FOREIGN_TYPE_POINTER && args->types[1] == MISER_FOREIGN_TYPE_S32 &&
+        args->types[2] == MISER_FOREIGN_TYPE_U64) {
+        typedef void *(*function)(void *, int, size_t);
+
+        r->i = (gpr)((function)f)((void *)a[0].i, (int)a[1].i, (size_t)a[2].i);
+        return 1;
+    }
+#endif
     for (i = 0; i < n; i++) {
         if (!table_type(args->types[i])) {
             return 0;
@@ -863,17 +875,44 @@ static int open_library(struct thread *th, value path, value *result)
     return *result ? PRIM_OK : prim_heap_error(th, sizeof message);
 }
 
+/* Statically linked VMs can have these functions but no dynamic loader. */
+static int builtin_symbol(struct thread *th, value name, value *result)
+{
+    static const struct {
+        const char *name;
+        void (*function)(void);
+    } symbols[] = {
+        {"memcpy", (void (*)(void))memcpy},
+        {"memmove", (void (*)(void))memmove},
+        {"memset", (void (*)(void))memset},
+    };
+    size_t i, n;
+    const unsigned char *bytes = string_bytes(name, &n);
+
+    for (i = 0; i < sizeof symbols / sizeof symbols[0]; i++) {
+        if (n == strlen(symbols[i].name) && memcmp(bytes, symbols[i].name, n) == 0) {
+            return load(th, MISER_FOREIGN_TYPE_POINTER, &symbols[i].function, result);
+        }
+    }
+    *result = vm.nil;
+    return PRIM_OK;
+}
+
 /* FOREIGN-LIBRARY-SYMBOL: (library name). */
 static int library_symbol(struct thread *th, value library, value name, value *result)
 {
-    void *handle = address_of(library), *address;
+    void *handle, *address;
     char *s;
 
-    if (!handle) {
-        return value_error(th, library, MISER_FOREIGN_TYPE_POINTER);
-    }
     if (!is_type(name, MISER_WIDETAG_STRING)) {
         return prim_type_error(th, name, MISER_CLASS_SIMPLE_STRING);
+    }
+    if (library == vm.nil) {
+        return builtin_symbol(th, name, result);
+    }
+    handle = address_of(library);
+    if (!handle) {
+        return value_error(th, library, MISER_FOREIGN_TYPE_POINTER);
     }
     s = c_string(name);
     address = 0;

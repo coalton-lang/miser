@@ -188,6 +188,24 @@ callbacks, and world-save invalidation."))
     (check (= (miser-ffi:foreign-ref ptr ':uint8 5) 0))))
 "))
 
+(deftest ffi-memory-functions
+  (require "miser-ffi")
+  (%eval-in-package "
+(let ((bytes (make-array 8 :element-type '(unsigned-byte 8)
+                           :initial-contents '(0 1 2 3 4 5 6 7)))
+      (sig-copy (miser-ffi:make-foreign-signature ':pointer '(:pointer :pointer :size-t)))
+      (sig-set (miser-ffi:make-foreign-signature ':pointer '(:pointer :int :size-t))))
+  (miser-ffi:with-vector-data-pointer (p bytes)
+    (let ((q (miser-ffi:inc-pointer p 1)))
+      (miser-ffi:foreign-call (miser-ffi:foreign-symbol-pointer \"memmove\") sig-copy q p 3)
+      (miser-ffi:foreign-call (miser-ffi:foreign-symbol-pointer \"memcpy\") sig-copy
+                              (miser-ffi:inc-pointer p 4) q 3)
+      (miser-ffi:foreign-call (miser-ffi:foreign-symbol-pointer \"memset\") sig-set q 255 3)))
+  (check (equalp bytes #(0 255 255 255 0 1 2 7))))
+(let ((name (concatenate 'string \"memcpy\" (string (code-char 0)))))
+  (check (null (miser-ffi:foreign-symbol-pointer name))))
+"))
+
 (deftest ffi-libraries-and-calls
   (require "miser-ffi")
   (%eval-in-package "
@@ -250,6 +268,7 @@ callbacks, and world-save invalidation."))
                              (unwind-protect
                                   (let ((fn-set (miser-ffi:foreign-symbol-pointer \"SetLastError\" :library k32))
                                         (sig-set (miser-ffi:make-foreign-signature ':void '(:uint32))))
+                                    (check (null (miser-ffi:foreign-symbol-pointer \"memcpy\" :library k32)))
                                     (setf (miser-ffi:foreign-last-error) 0)
                                     (miser-ffi:foreign-call fn-set sig-set 12345)
                                     (check (= (miser-ffi:foreign-last-error) 12345)))

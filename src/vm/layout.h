@@ -1046,7 +1046,7 @@
 #define MISER_PRIM_REPLACE_BYTES 123
 /* Open the shared library named by the string PATH, or the program itself if PATH is NIL, and return a foreign pointer to it, or a string that says why it cannot be opened. */
 #define MISER_PRIM_FOREIGN_LIBRARY_OPEN 124
-/* Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL. */
+/* Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL. If LIBRARY is NIL, search only the VM's built-in symbols. */
 #define MISER_PRIM_FOREIGN_LIBRARY_SYMBOL 125
 /* Close LIBRARY, and return T, or NIL if it cannot be closed. */
 #define MISER_PRIM_FOREIGN_LIBRARY_CLOSE 126

@@ -996,7 +996,8 @@ u8-vector, to the u8-vector TARGET from TARGET-START, as memmove does, and retur
      "Open the shared library named by the string PATH, or the program itself if PATH is NIL,
 and return a foreign pointer to it, or a string that says why it cannot be opened.")
     (foreign-library-symbol (library name)
-     "Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL.")
+     "Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL.
+If LIBRARY is NIL, search only the VM's built-in symbols.")
     (foreign-library-close (library) "Close LIBRARY, and return T, or NIL if it cannot be closed.")
     (make-foreign-pointer (address) "Return a new foreign pointer to the integer ADDRESS.")
     (foreign-pointer-address (pointer) "Return the address of the foreign POINTER, an integer.")

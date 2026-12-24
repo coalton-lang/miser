@@ -4,7 +4,7 @@
   (:import-from #:miser-internal/kernel/widetags #:+widetag-foreign-pointer+)
   (:import-from #:miser-internal/kernel/traps #:set-trap-handler)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
-  (:import-from #:miser-internal/kernel/system #:*system-init-functions*)
+  (:import-from #:miser-internal/kernel/system #:*platform-features* #:*system-init-functions*)
   (:import-from #:miser-sys #:native-namestring)
   (:import-from #:miser-ext #:simple-storage-condition)
   (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
@@ -85,6 +85,8 @@ and C callbacks."))
 (defvar *type-alignments* nil "Alignment in bytes by VM foreign type code.")
 
 (defvar *ffi-caps* 0 "Cached VM FFI capability bitmask from FFI-INFO.")
+(defvar *symbol-search-order* nil
+  "Where to look for symbols first, or NIL without a dynamic loader.")
 (defvar *long-bytes* 8 "Cached sizeof(long) on the running VM.")
 (defvar *wchar-bytes* 4 "Cached sizeof(wchar_t) on the running VM.")
 (defvar *char-signed-p* t "True if C char is signed on the running VM.")
@@ -97,6 +99,10 @@ and C callbacks."))
          (int64 (if (logtest caps +cap-align-int64-4+) 4 8))
          (double (if (logtest caps +cap-align-double-4+) 4 8)))
     (setq *ffi-caps* caps
+          *symbol-search-order* (when (member ':miser-ffi-libraries *platform-features*)
+                                  (if (member ':win32 *platform-features*)
+                                      ':libraries-first
+                                      ':process-first))
           *type-sizes* (vector 1 1 2 2 4 4 8 8 4 8 pointer 0)
           *type-alignments* (vector 1 1 2 2 4 4 int64 int64 4 double pointer 0)
           *long-bytes* (svref info 1)
@@ -458,7 +464,8 @@ current process) and return a FOREIGN-LIBRARY handle."
 not found. With LIBRARY, search only that FOREIGN-LIBRARY. Otherwise search
 named libraries most recently opened first, and the process before them on
 POSIX or after them on Windows. The Windows process handle also searches
-Kernel32 and the system Universal CRT."
+Kernel32 and the system Universal CRT. Without LIBRARY, the VM supplies
+memcpy, memmove, and memset if the search fails or there is no dynamic loader."
   (unless (stringp name)
     (error 'type-error :datum name :expected-type 'string))
   (let ((simple (ensure-simple-string name)))
@@ -470,10 +477,11 @@ Kernel32 and the system Universal CRT."
                (error 'foreign-library-error :path (%foreign-library-path library)
                                              :message "library is closed"))
              (prim:%primitive 'foreign-library-symbol (%foreign-library-handle library) simple)))
-          ((member ':win32 *features*)
-           (or (%named-library-symbol simple) (%process-symbol simple)))
           (t
-           (or (%process-symbol simple) (%named-library-symbol simple))))))
+           (or (case *symbol-search-order*
+                 (:process-first (or (%process-symbol simple) (%named-library-symbol simple)))
+                 (:libraries-first (or (%named-library-symbol simple) (%process-symbol simple))))
+               (prim:%primitive 'foreign-library-symbol nil simple))))))
 
 ;;;; Signatures, calls, errors, and callbacks
 
