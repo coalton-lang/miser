@@ -658,6 +658,8 @@ layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")
     (jump-if-unbound-w (reg jump32) "Wide JUMP-IF-UNBOUND.")
     (store-jump-w (reg jump32) "Wide STORE-JUMP.")
 
+    ;; A row of equal-width jumps lets the VM index the table directly
+    ;; without making SWITCH a variable-length instruction.
     (switch (const16 count16)
      "Select one of the following count jumps, all JUMP or all JUMP-W, by acc.
 On a miss continue past them. The constant is the lowest fixnum or character,
