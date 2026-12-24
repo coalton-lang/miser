@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/bootstrap/genesis
   (:use #:cl)
-  (:import-from #:miser-internal/compiler/tape #:fnv-1a)
+  #-miser (:import-from #:miser-internal/compiler/tape #:fnv-1a)
   (:local-nicknames (#:layout #:miser-internal/layout)
                     (#:target #:miser-internal/compiler/target)
                     (#:assemble #:miser-internal/compiler/assemble)
@@ -118,6 +118,10 @@ tagged pointers, or :undefined-function."
 
 (defun %immediate (payload subtag)
   (logior (ash payload (layout-constant ':immediate-payload-shift)) subtag))
+
+#+miser
+(defun fnv-1a (string)
+  (miser-internal/kernel/symbols:name-hash string))
 
 (defun flonum-word (double)
   "Return the flonum word for DOUBLE, or NIL if it must be boxed."

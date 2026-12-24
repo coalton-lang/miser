@@ -85,13 +85,14 @@ running executable, if there is one, found when the world starts."))
   (or (position name *tape-operations*)
       (error "Unknown tape operation: ~S" name)))
 
-(defmacro %operation-case (code &rest clauses)
-  "Use the same codes as the writer, without looking up a name for each byte."
-  `(case ,code
-     ,@(mapcar (lambda (clause)
-                 (cond ((eq (first clause) 'otherwise) clause)
-                       (t (cons (mapcar 'tape-opcode (first clause)) (rest clause)))))
-               clauses)))
+(eval-when (:compile-toplevel :execute)
+  (defmacro %operation-case (code &rest clauses)
+    "Use the same codes as the writer, without looking up a name for each byte."
+    `(case ,code
+       ,@(mapcar (lambda (clause)
+                   (cond ((eq (first clause) 'otherwise) clause)
+                         (t (cons (mapcar 'tape-opcode (first clause)) (rest clause)))))
+                 clauses))))
 
 (defconstant +debug-info-version+ 1
   "The version of debug info records.")

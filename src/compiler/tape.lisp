@@ -16,7 +16,7 @@
    #:encode-cold-string
    #:single-float-bits
    #:double-float-bits
-   #:fnv-1a
+   #+miser-xc-host #:fnv-1a
    #:utf-8-encode)
   (:documentation
    "Writing tape files and debug info records, which MISER-INTERNAL/COMPILER/LOAD reads.
@@ -136,6 +136,7 @@ encodes finite floats."
   (cond ((simple-string-p string) string)
         (t (subseq string 0))))
 
+#+miser-xc-host
 (defun fnv-1a (string)
   "The 32-bit hash of a symbol name, shared by genesis and compiled switches."
   (let ((hash 2166136261))
@@ -246,11 +247,12 @@ rest is the sign of the last byte's bit 6."
              (return))
             (t (%byte (logior #x80 low)))))))
 
-(defmacro %op (name)
-  "Emit the code for the quoted operation NAME, looked up at compile time."
-  (unless (and (consp name) (eq (first name) 'quote))
-    (error "Expected a quoted tape operation: ~S" name))
-  `(%byte ,(tape-opcode (second name))))
+(eval-when (:compile-toplevel :execute)
+  (defmacro %op (name)
+    "Emit the code for the quoted operation NAME, looked up at compile time."
+    (unless (and (consp name) (eq (first name) 'quote))
+      (error "Expected a quoted tape operation: ~S" name))
+    `(%byte ,(tape-opcode (second name)))))
 
 (defun %octets (octets)
   (let ((count (length octets)))
