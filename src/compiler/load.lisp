@@ -28,6 +28,7 @@
    #:function-debug-info
    #:map-source-forms
    #:perform-operation
+   #:*diagnostic-file*
    #:record-source-file)
   (:documentation
    "Reading tape files and debug info records, and LOAD, PROVIDE, and REQUIRE.
@@ -811,6 +812,10 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
     :variable :constant :symbol-macro :class :structure :condition
     :type :setf-expander :method-combination :package))
 
+(defvar *diagnostic-file* nil
+  "The recorded filename for diagnostics, or NIL. Unlike PRIM:*SOURCE-FILE*,
+this never holds an editor's literal source identifier.")
+
 (defvar *source-tracking-translations* '()
   "An alist of (FROM . TO) directory pathname designators applied when
 COMPILE-FILE and LOAD record source locations.
@@ -1223,6 +1228,7 @@ TRACK-POSITIONS and the source tracking policy permit."
 (defun %load-source (stream print &optional source-file)
   "Evaluate the forms read from STREAM in turn, printing their values if PRINT."
   (let ((prim:*source-file* source-file)
+        (*diagnostic-file* source-file)
         (prim:*source-position* nil)
         (reader:*source-stream* nil))
     (map-source-forms (lambda (form)

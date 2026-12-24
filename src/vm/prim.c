@@ -1253,12 +1253,23 @@ static int frame_catches(struct thread *th, value *result)
 
 int prim_call(struct thread *th, unsigned prim, value *args, value *result)
 {
+    int integer = (prim >= MISER_PRIM_INTEGER_ADD && prim <= MISER_PRIM_FLOAT_DECODE) ||
+                  prim == MISER_PRIM_INTEGER_GCD;
+
+    if (prim >= MISER_PRIM_JIT_AVAILABLE_P && prim <= MISER_PRIM_JIT_DEBUG_INFO) {
+#ifdef MISER_JIT
+        return jit_prim(th, prim, args, result);
+#else
+        *result = vm.nil;
+        return PRIM_OK;
+#endif
+    }
     if ((prim >= MISER_PRIM_FOREIGN_LIBRARY_OPEN && prim <= MISER_PRIM_FOREIGN_CALLBACK) ||
         prim == MISER_PRIM_FFI_INFO || prim == MISER_PRIM_FOREIGN_CALL_VAR ||
         prim == MISER_PRIM_FOREIGN_LAST_ERROR || prim == MISER_PRIM_FOREIGN_CALL_STRUCT) {
         return ffi_prim(th, prim, args, result);
     }
-    if ((prim >= MISER_PRIM_INTEGER_ADD && prim <= MISER_PRIM_FLOAT_CLASSIFY) ||
+    if (integer || (prim >= MISER_PRIM_FLOAT_ADD && prim <= MISER_PRIM_FLOAT_CLASSIFY) ||
         prim == MISER_PRIM_FLOAT_COMPLEX || prim == MISER_PRIM_COMPLEX_PART) {
         unsigned i, n = prim_arg_counts[prim];
         int status;
@@ -1269,8 +1280,7 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         for (i = 0; i < n; i++) {
             handle_push(th, args[i]);
         }
-        status = prim <= MISER_PRIM_FLOAT_DECODE ? integer_prim(th, prim, args, result)
-                                               : float_prim(th, prim, args, result);
+        status = integer ? integer_prim(th, prim, args, result) : float_prim(th, prim, args, result);
         handle_pop(th, n);
         return status;
     }

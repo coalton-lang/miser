@@ -58,10 +58,35 @@
     (check (= (ash a -170) 1))
     (check (= (logand a -1) a))
     (check (= (logior a b) (+ (logxor a b) (logand a b)))))
+  ;; An odd number of all-ones 32-bit digits leaves both a row and a
+  ;; column to carry into the product of the paired digits.
+  (dolist (bits '(96 4128))
+    (let* ((power (ash 1 bits)) (x (1- power)))
+      (check (= (* x x) (1+ (- (ash power bits) (ash power 1)))))))
   (check (> (+ most-positive-fixnum 1) most-positive-fixnum))
   (check (< (- most-negative-fixnum 1) most-negative-fixnum))
   (check (= (prim:%quotient most-negative-fixnum -1) (- most-negative-fixnum)))
   (check (= (* (- most-negative-fixnum) -1) most-negative-fixnum)))
+
+(deftest fixnum-division
+  (ext:gc)
+  (let ((before (ext:get-bytes-consed))
+        (sum 0))
+    (dotimes (i 2048)
+      (multiple-value-bind (q r) (rep:i-divide (- i) 3)
+        (incf sum (+ (* q 3) r))))
+    (check (= sum (- (truncate (* 2048 2047) 2))))
+    (check (< (- (ext:get-bytes-consed) before) 16384))))
+
+(deftest large-integer-products
+  ;; Exercise the transform on all-ones digits and on a negative operand
+  ;; whose low word is zero, without a second multiplication as the oracle.
+  (let* ((bits 3400003)
+         (power (ash 1 bits))
+         (x (1- power))
+         (y (ash (- x) 73)))
+    (check (= (* x x) (- (ash x bits) x)))
+    (check (= (* y (1+ power)) (+ (ash y bits) y)))))
 
 (deftest rational-arithmetic-and-comparisons
   (check (= (+ (/ 1 3) (/ 1 6)) (/ 1 2)))
@@ -129,6 +154,41 @@
     (check (eql (realpart (* a (complex 4097f0 4098f0))) 0f0))
     (check (eql (realpart (* a (complex 4097d0 4098d0))) 1d0))))
 
+(deftest complex-double-products
+  ;; Each product rounds before subtraction. Contracting the final
+  ;; multiply and subtract would leave 1 instead of 0 in the real part.
+  (let ((v (make-array 2048 :initial-element #c(134217729d0 134217728d0)))
+        (factor #c(134217729d0 134217730d0)))
+    (setf (aref v 2046) #c(-0d0 -0d0)
+          (aref v 2047) #c(1d200 0d0))
+    (dotimes (i (length v))
+      (setf (aref v i) (* (aref v i) factor)))
+    (check (eql (realpart (aref v 2045)) 0d0))
+    (check (eql (aref v 2046) #c(0d0 -0d0)))
+    (check (eql (aref v 2047) (complex (* 1d200 134217729d0) (* 1d200 134217730d0))))))
+
+(defun %repeated-product (a b)
+  (let ((result nil))
+    (dotimes (i 1024 result)
+      (setq result (* a b)))))
+
+(deftest complex-dispatch-bindings
+  (let ((a #c(1d0 2d0)) (b #c(3d0 5d0)))
+    (check (eql (%repeated-product a b) #c(-7d0 11d0)))
+    (ext:without-package-locks
+      (dolist (name '(miser-internal/numbers/arithmetic:multiply2
+                      miser-internal/numbers/arithmetic::%binary
+                      miser-internal/numbers/arithmetic::%complex-op))
+        (let ((original (symbol-function name)))
+          (unwind-protect
+               (progn
+                 (setf (symbol-function name) (lambda (&rest args)
+                                                (declare (ignore args))
+                                                'replacement))
+                 (check (eq (%repeated-product a b) 'replacement)))
+            (setf (symbol-function name) original)))
+        (check (eql (%repeated-product a b) #c(-7d0 11d0)))))))
+
 (deftest floating-magnitudes
   (check (eql (abs (complex -0d0 -0d0)) 0d0))
   (check (eql (abs (complex -3f0 4f0)) 5f0))
@@ -169,6 +229,25 @@
     (check (equal (multiple-value-list (ceiling big (- big))) (list -1 0)))
     (check (equal (multiple-value-list (floor most-negative-fixnum -1))
                   (list (- most-negative-fixnum) 0)))))
+
+(deftest large-integer-division
+  ;; A small leading half and an all-ones low half make the first
+  ;; quotient block overshoot by several units.
+  (let ((a (1- (ash 1 32770)))
+        (b (+ (ash 1 16384) (1- (ash 1 8192)))))
+    (dolist (x (list a (- a)))
+      (dolist (y (list b (- b)))
+        (multiple-value-bind (q r) (truncate x y)
+          (check (= x (+ (* q y) r)))
+          (check (< (abs r) b))
+          (check (or (zerop r) (eq (minusp r) (minusp x))))))))
+  ;; An odd-width divisor and a longer quotient require padding.
+  (let* ((b (+ (ash 1 20000) 13))
+         (q (- (ash 1 40000) 7))
+         (product (* b q)))
+    (check (equal (multiple-value-list (truncate product b)) (list q 0)))
+    (check (equal (multiple-value-list (truncate (- 1 product) b))
+                  (list (- 1 q) (- 1 b))))))
 
 (deftest float-rounding-by-one
   (dolist (row '((floor 2.5d0 2 .5d0) (ceiling 2.5d0 3 -.5d0) (truncate -2.5d0 -2 -.5d0)
@@ -252,13 +331,21 @@
   (check (= (gcd) 0))
   (check (= (lcm) 1))
   (check (= (gcd -84 126 210) 42))
+  (check (= (gcd 0 most-negative-fixnum) (- most-negative-fixnum)))
+  ;; Consecutive Fibonacci numbers take many Euclidean steps and are coprime.
+  (let ((a 0) (b 1) (factor (ash 37 193)))
+    (dotimes (i 500)
+      (shiftf a b (+ a b)))
+    (check (= (gcd (* a factor) (- (* b factor))) factor))
+    (check (= (gcd (* factor (1+ b)) (* factor b)) factor)))
   (check (= (lcm -6 15 10) 30))
   (check (= (lcm 0 15) 0))
-  (let* ((root (+ (ash 1 130) 17)) (square (* root root)))
-    (check (= (isqrt square) root))
-    (check (= (isqrt (1- square)) (1- root)))
-    (check (= (isqrt (1+ square)) root))
-    (check (= (sqrt square) root)))
+  (dolist (root (list 1 (ash 1 31) (1- (ash 1 64)) (+ (ash 1 130) 17) (ash 1 2048)))
+    (let ((square (* root root)))
+      (check (= (isqrt square) root))
+      (check (= (isqrt (1- square)) (1- root)))
+      (check (= (isqrt (1+ square)) root))
+      (check (= (sqrt square) root))))
   (check (= (sqrt (/ 9 4)) (/ 3 2)))
   (check (= (sqrt -16) (complex 0 4))))
 

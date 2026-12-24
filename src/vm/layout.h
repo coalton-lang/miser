@@ -1138,7 +1138,23 @@
 #define MISER_PRIM_OS_INSTALL_FILE 169
 /* Return a new temporary file descriptor open for reading and writing, or a negative error code. The system removes the file when its last handle and mapping are gone. */
 #define MISER_PRIM_OS_OPEN_TEMPORARY_FILE 170
-#define MISER_PRIM_COUNT 171
+/* Return true if the running VM includes the JIT. */
+#define MISER_PRIM_JIT_AVAILABLE_P 171
+/* Return true if this thread may enter native code. */
+#define MISER_PRIM_JIT_ENABLED_P 172
+/* Enable or disable native execution in this VM. Return NIL. */
+#define MISER_PRIM_SET_JIT_ENABLED 173
+/* Set the thread's local JIT inhibition and return the old setting. */
+#define MISER_PRIM_SET_JIT_INHIBITED 174
+/* Discard the shared native code and all threads' cached entries. Return NIL. */
+#define MISER_PRIM_JIT_CLEAR_CACHE 175
+/* Return true if a body or loop of FUNCTION has native code. */
+#define MISER_PRIM_JIT_COMPILED_P 176
+/* For NIL return #(blocks bytes compilations evictions thread-entries); for a function, return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp. */
+#define MISER_PRIM_JIT_DEBUG_INFO 177
+/* Return the nonnegative greatest common divisor of two integers, zero if both are zero. */
+#define MISER_PRIM_INTEGER_GCD 178
+#define MISER_PRIM_COUNT 179
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1310,6 +1326,14 @@
 #define MISER_PRIM_CLOS_LOOKUP_2_ARGS 4
 #define MISER_PRIM_OS_INSTALL_FILE_ARGS 2
 #define MISER_PRIM_OS_OPEN_TEMPORARY_FILE_ARGS 0
+#define MISER_PRIM_JIT_AVAILABLE_P_ARGS 0
+#define MISER_PRIM_JIT_ENABLED_P_ARGS 0
+#define MISER_PRIM_SET_JIT_ENABLED_ARGS 1
+#define MISER_PRIM_SET_JIT_INHIBITED_ARGS 1
+#define MISER_PRIM_JIT_CLEAR_CACHE_ARGS 0
+#define MISER_PRIM_JIT_COMPILED_P_ARGS 1
+#define MISER_PRIM_JIT_DEBUG_INFO_ARGS 1
+#define MISER_PRIM_INTEGER_GCD_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1483,7 +1507,15 @@
     X(CLOS_LOOKUP_1, "clos-lookup-1", 3) \
     X(CLOS_LOOKUP_2, "clos-lookup-2", 4) \
     X(OS_INSTALL_FILE, "os-install-file", 2) \
-    X(OS_OPEN_TEMPORARY_FILE, "os-open-temporary-file", 0)
+    X(OS_OPEN_TEMPORARY_FILE, "os-open-temporary-file", 0) \
+    X(JIT_AVAILABLE_P, "jit-available-p", 0) \
+    X(JIT_ENABLED_P, "jit-enabled-p", 0) \
+    X(SET_JIT_ENABLED, "set-jit-enabled", 1) \
+    X(SET_JIT_INHIBITED, "set-jit-inhibited", 1) \
+    X(JIT_CLEAR_CACHE, "jit-clear-cache", 0) \
+    X(JIT_COMPILED_P, "jit-compiled-p", 1) \
+    X(JIT_DEBUG_INFO, "jit-debug-info", 1) \
+    X(INTEGER_GCD, "integer-gcd", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

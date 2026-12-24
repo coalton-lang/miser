@@ -134,14 +134,16 @@ compile-time effects.
 
 SOURCE-NAME is a literal string for source locations, with zero-based
 character positions in STRING. It defaults to the recorded name of PATHNAME,
-or NIL. PATHNAME, if given, names the file for *COMPILE-FILE-PATHNAME* and
-*LOAD-PATHNAME* in their respective phases. The corresponding truenames
-are NIL if the file does not exist."
+or NIL. Only PATHNAME supplies a filename for diagnostics. PATHNAME, if given,
+names the file for *COMPILE-FILE-PATHNAME* and *LOAD-PATHNAME* in their
+respective phases. The corresponding truenames are NIL if the file does
+not exist."
   (check-type string string)
   (check-type source-name (or null string))
   (let* ((path (and pathname (pathname pathname)))
          (truename (and path (probe-file path)))
-         (source (or source-name (and path (load:record-source-file pathname truename)))))
+         (load:*diagnostic-file* (and path (load:record-source-file pathname truename)))
+         (source (or source-name load:*diagnostic-file*)))
     (multiple-value-bind (operations warnings-p failure-p)
         ;; An anonymous buffer must not inherit the file loading its caller
         ;; as the source of a deferred warning.
