@@ -1,6 +1,12 @@
 (defpackage #:miser-internal/compiler/ir
   (:use #:cl)
-  (:import-from #:miser-ext #:defglobal)
+  (:import-from #:miser-ext
+                #:defglobal
+                #:type-conflict-warning
+                #:type-conflict-warning-declared-type #:type-conflict-warning-derived-type
+                #:type-conflict-warning-context #:type-conflict-warning-variable
+                #:type-conflict-warning-file #:type-conflict-warning-position)
+  (:import-from #:miser-internal/kernel/primitives #:%set-documentation #:%cold-string)
   (:export
    #:var #:make-var #:var-p #:var-name #:var-special-p #:var-lambda #:var-captured-p
    #:var-assigned-p #:var-constant #:var-cell-p #:var-type #:var-type-verified-p
@@ -47,7 +53,7 @@
    #:progv-node #:make-progv-node #:progv-node-p #:progv-node-symbols #:progv-node-values
    #:progv-node-body
    #:the-node #:make-the-node #:the-node-p #:the-node-form #:the-node-type #:the-node-check
-   #:the-node-binding-p #:the-node-var
+   #:the-node-binding-p #:the-node-var #:the-node-name
    #:ltv-node #:make-ltv-node #:ltv-node-p #:ltv-node-cell
    #:block-info #:make-block-info #:block-info-lambda
    #:block-info-escapes-p #:block-info-token
@@ -83,6 +89,44 @@ undefined at the end of a compilation unit."))
 (define-condition simple-style-warning (style-warning simple-condition)
   ()
   (:documentation "A style warning described by a format control and its arguments."))
+
+(define-condition type-conflict-warning (warning)
+  ((declared-type :initarg :declared-type :reader type-conflict-warning-declared-type)
+   (derived-type :initarg :derived-type :reader type-conflict-warning-derived-type)
+   (context :initarg :context :reader type-conflict-warning-context)
+   (variable :initarg :variable :reader type-conflict-warning-variable)
+   (file :initarg :file :reader type-conflict-warning-file)
+   (position :initarg :position :reader type-conflict-warning-position))
+  (:report (lambda (condition stream)
+             (format stream "The derived type ~S conflicts with the declared type ~S"
+                     (type-conflict-warning-derived-type condition)
+                     (type-conflict-warning-declared-type condition))
+             (let ((name (type-conflict-warning-variable condition))
+                   (file (type-conflict-warning-file condition)))
+               (ecase (type-conflict-warning-context condition)
+                 ((:binding) (format stream " in the binding of ~S" name))
+                 ((:assignment) (format stream " in the assignment to ~S" name))
+                 ((:the) (write-string " in THE" stream)))
+               (when file (format stream " in ~A" file)))
+             (write-char #\. stream)))
+  (:documentation
+   "A type declaration or assertion is disjoint from the derived type."))
+
+#+miser
+(progn
+  (%set-documentation 'type-conflict-warning-declared-type 'function
+                      (%cold-string "Return the type required by the declaration or assertion."))
+  (%set-documentation 'type-conflict-warning-derived-type 'function
+                      (%cold-string "Return the type inferred before applying the assertion."))
+  (%set-documentation 'type-conflict-warning-context 'function
+                      (%cold-string "Return :BINDING, :ASSIGNMENT or :THE."))
+  (%set-documentation 'type-conflict-warning-variable 'function
+                      (%cold-string "Return the variable being bound or assigned, or NIL."))
+  (%set-documentation 'type-conflict-warning-file 'function
+                      (%cold-string "Return the source name of the form being compiled, or NIL."))
+  (%set-documentation 'type-conflict-warning-position 'function
+                      (%cold-string "Return the form's zero-based offset in bytes for a file or
+characters for a string, or NIL if unknown.")))
 
 (define-condition recursive-inlining-warning (style-warning)
   ((names :initarg :names :reader recursive-inlining-warning-names))
@@ -303,12 +347,13 @@ VALUES around BODY."
   symbols values body)
 
 (defstruct (the-node (:include node)
-                     (:constructor make-the-node (form type check binding-p &optional var)))
+                     (:constructor make-the-node (form type check binding-p &optional var name)))
   "The value of FORM, checked to be of TYPE except in tail position. CHECK is a
 type class, as a keyword, for a CHECK-CLASS instruction, or a node that checks
 the value of the variable VAR and returns it. BINDING-P says that the check
-verifies the binding of a variable, so that it is never omitted."
-  form type check binding-p var)
+verifies the binding of a variable, so that it is never omitted. NAME is
+the source variable of a binding or assignment, distinct from the temporary VAR."
+  form type check binding-p var name)
 
 (defstruct (ltv-node (:include node) (:constructor make-ltv-node (cell)))
   "The value of a load-time value, held in CELL."
@@ -452,7 +497,7 @@ and load-time values alone. CALLER owns the outermost bindings."
                                  (check (the-node-check node)))
                              (make-the-node (walk (the-node-form node)) (the-node-type node)
                                             (if (node-p check) (walk check) check)
-                                            (the-node-binding-p node) var))))))
+                                            (the-node-binding-p node) var (the-node-name node)))))))
       (copy-lambda lambda))))
 
 (defun map-children (function node)

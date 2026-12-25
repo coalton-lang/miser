@@ -61,6 +61,11 @@ assignments and branches. Where paths meet, it keeps only facts true
 on every incoming path. These facts select instructions, not storage
 representations.
 
+Before [warning about a type conflict](../src/compiler/type-conflicts.lisp),
+the compiler checks whether the preceding tests rule out that path.
+It never uses this narrower view to select instructions. Even a branch
+that looks unreachable must contain valid bytecode.
+
 The [allocator](../src/compiler/regalloc.lisp) assigns the registers
 stack slots, letting the [assembler](../src/compiler/assemble.lisp)
 use short encodings for low register numbers. An implicit accumulator

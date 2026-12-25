@@ -667,6 +667,11 @@ Miser compiles to bytecode, including code passed to `eval`.
 - **Safety.** Primitives always check their operands. At safety 1 and above,
   Miser also checks declared types on binding and assignment, and `the`
   outside tail position.
+- **Type conflicts.** The compiler signals `miser-ext:type-conflict-warning`
+  when it can prove that the declared and inferred types are disjoint.
+  Earlier checks and type tests can rule out a path to the assertion.
+  If the compiler cannot tell whether a value test admits that path,
+  it may withhold the warning. This does not change run-time checks.
 - **Type information.** Checked declarations and successful type tests can
   help the compiler optimize arithmetic and sequence access. For example,
   in `(when (simple-string-p s) (char s i))` the compiler can use `schar`.

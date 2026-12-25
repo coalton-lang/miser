@@ -385,14 +385,14 @@ only tests that the value is a function."
 and when the debugger assigns a lexical variable."
   (%checkable-type (%primary-type type)))
 
-(defun %check (node type environment &optional binding-p)
+(defun %check (node type environment &optional binding-p variable)
   "Return a node for the value of NODE checked to be of TYPE, or NODE if no
 check is needed. BINDING-P says that the check verifies a variable's binding,
 so that it is never omitted."
   (let* ((type (runtime-check-type type))
          (class (target:type-specifier-class type)))
     (cond ((eq type t) node)
-          (class (make-the-node node type class binding-p))
+          (class (make-the-node node type class binding-p nil variable))
           (t (let* ((name (gensym "VALUE"))
                     (var (make-var name nil *lambda*))
                     (check (convert `(if (typep ,name ',type)
@@ -400,7 +400,7 @@ so that it is never omitted."
                                          (error 'type-error :datum ,name :expected-type ',type))
                                     (augment-environment environment
                                                          :variables (list (cons name var))))))
-               (make-the-node node type check binding-p var))))))
+               (make-the-node node type check binding-p var variable))))))
 
 (defun %body (vars forms environment &optional (forms-environment environment))
   "Convert FORMS, the body of a form that binds VARS, in FORMS-ENVIRONMENT,
@@ -413,7 +413,7 @@ verified."
         (cond ((>= (policy environment 'safety) 1)
                (push (%check (cond ((var-special-p var) (make-global-ref-node (var-name var)))
                                    (t (make-ref-node var)))
-                             (var-type var) environment t)
+                             (var-type var) environment t (var-name var))
                      checks))
               (t (setf (var-type-verified-p var) nil)))))
     (let ((body (%progn forms forms-environment)))
@@ -425,16 +425,16 @@ verified."
 VAR's declared type."
   (let ((type (var-type var)))
     (cond ((null type) node)
-          ((>= (policy environment 'safety) 1) (%check node type environment))
+          ((>= (policy environment 'safety) 1) (%check node type environment nil (var-name var)))
           (t (setf (var-type-verified-p var) nil)
              node))))
 
-(defun %assigned-special-value (binding node environment)
+(defun %assigned-special-value (name binding node environment)
   "Return NODE, the value assigned to a special variable whose binding in
 ENVIRONMENT is BINDING, checked against the type that the binding declares, if
 the policy is safe, as %ASSIGNED-VALUE checks a lexical variable's value."
   (let ((type (special-binding-type binding)))
-    (cond ((and type (>= (policy environment 'safety) 1)) (%check node type environment))
+    (cond ((and type (>= (policy environment 'safety) 1)) (%check node type environment nil name))
           (t node))))
 
 ;;;; Conversion
@@ -1301,7 +1301,7 @@ binding, and the other declarations to the body only."
                  (unless (or globalp (special-binding-p binding) (prim:%global-special-p name))
                    (%warn-undefined-variable name))
                  (make-global-set-node name (%assigned-special-value
-                                             binding (convert value environment) environment)
+                                             name binding (convert value environment) environment)
                                        globalp)))))))
 
 (defun %local-binding (definition)

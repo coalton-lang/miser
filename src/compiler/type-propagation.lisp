@@ -2,36 +2,44 @@
   (:use #:cl #:miser-internal/compiler/type-facts)
   (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:insn #:miser-internal/compiler/instructions)
+                    (#:conflict #:miser-internal/compiler/type-conflicts)
                     (#:target #:miser-internal/compiler/target))
   (:export #:specialize)
   (:documentation
    "Forward propagation on virtual registers, before frame allocation.
-Follow every control-flow edge and select instructions only after
-the facts at each label have stopped changing."))
+The ordinary pass follows every edge and records operand kinds and
+possible conflicts. Only a possible conflict warrants checking which
+edges are feasible. That second pass can veto warnings but has no say
+in instruction selection: even a dead arm needs its virtual operations
+lowered and its checks intact. Neither pass changes the instructions."))
 
 (in-package #:miser-internal/compiler/type-propagation)
 
 ;;;; Label entries and convergence
 
-(defstruct (entry (:constructor make-entry (acc facts)) (:copier nil) (:predicate nil))
-  "The accumulator and sparse register facts on entry to a label."
-  acc facts)
+(defstruct (entry (:constructor make-entry (acc facts guard)) (:copier nil) (:predicate nil))
+  "The accumulator, sparse register facts and, during confirmation only,
+the earliest point at which an incoming path is no longer conditional."
+  acc facts guard)
 
-(defstruct (flow (:constructor make-flow (entries visited vreg-count))
+(defstruct (flow (:constructor make-flow (instructions entries visited vreg-count candidates))
                  (:copier nil) (:predicate nil))
   "One entry per label, NIL until reached. A back edge that changes an
 already visited entry requires another pass over the instructions."
+  (instructions nil :read-only t)
   (entries nil :read-only t)
   (visited nil :read-only t)
   (vreg-count 0 :read-only t)
-  scratch changed)
+  (candidates nil :read-only t)
+  scratch changed rejoins)
 
 (defun %merge-facts (flow old incoming)
   "Merge in linear time, returning OLD itself when unchanged. Use one
 scratch vector for all labels, clearing only the registers touched."
   (when (or (null old) (null incoming)) (return-from %merge-facts nil))
   (when (eq old incoming) (return-from %merge-facts old))
-  (let ((scratch (or (flow-scratch flow)
+  (let ((confirm (flow-candidates flow))
+        (scratch (or (flow-scratch flow)
                      (setf (flow-scratch flow)
                            (make-array (flow-vreg-count flow) :initial-element nil))))
         (changed nil))
@@ -40,7 +48,7 @@ scratch vector for all labels, clearing only the registers touched."
     (dolist (pair old)
       (let* ((r (car pair)) (a (cdr pair)) (b (svref scratch r)))
         (unless (eq a b)
-          (let ((common (common-kind a b)))
+          (let ((common (if confirm (conflict:merge-result a b) (common-kind a b))))
             (setf (svref scratch r) common)
             (unless (eq common a) (setq changed t))))))
     (let ((result (if changed
@@ -52,17 +60,25 @@ scratch vector for all labels, clearing only the registers touched."
       (dolist (pair incoming result)
         (setf (svref scratch (car pair)) nil)))))
 
-(defun %join (flow label acc facts)
-  "Keep the facts shared by all incoming edges to LABEL."
+(defun %join (flow label acc facts guard)
+  "Merge this edge into LABEL. A value chosen under a guard still
+depends on it at the join, even when control no longer does."
+  (when guard (setq acc (conflict:dependent acc)))
   (let* ((entries (flow-entries flow))
          (entry (svref entries label)))
     (cond ((null entry)
-           (setf (svref entries label) (make-entry acc facts)))
-          (t (setq acc (common-kind (entry-acc entry) acc))
+           (setf (svref entries label) (make-entry acc facts guard)))
+          (t (unless (eq acc (entry-acc entry))
+               (setq acc (if (flow-candidates flow)
+                             (conflict:merge-result (entry-acc entry) acc)
+                             (common-kind (entry-acc entry) acc))))
              (setq facts (%merge-facts flow (entry-facts entry) facts))
-             (when (and (eq acc (entry-acc entry)) (eq facts (entry-facts entry)))
+             (when guard
+               (setq guard (conflict:merge-guards (entry-guard entry) guard)))
+             (when (and (eq acc (entry-acc entry)) (eq facts (entry-facts entry))
+                        (eq (entry-guard entry) guard))
                (return-from %join))
-             (setf (entry-acc entry) acc (entry-facts entry) facts)))
+             (setf (entry-acc entry) acc (entry-facts entry) facts (entry-guard entry) guard)))
     (when (svref (flow-visited flow) label)
       (setf (flow-changed flow) t))))
 
@@ -83,16 +99,16 @@ byte load yields a fixnum without needing a different instruction."
       ((:schar :code-char) ':character)
       ((:vector-call)
        (ecase (aref constants arg)
-         ((length) (and (direct-vector-p acc) ':fixnum))
+         ((length) (and (direct-vector-p (conflict:kind acc)) ':fixnum))
          ((char)
           (let ((vector (first (insn:area-slots (third instruction)))))
-            (and (eq (register-fact vector facts) ':simple-string) ':character)))))
+            (and (eq (conflict:kind (register-fact vector facts)) ':simple-string) ':character)))))
       ((:aref1)
-       (let ((vector (register-fact arg facts)))
+       (let ((vector (conflict:kind (register-fact arg facts))))
          (values (element-kind vector) vector)))
       ((:add :sub :mul :logand :logior :logxor)
-       (let ((kind acc))
-         (when (and kind (eq kind (register-fact arg facts)))
+       (let ((kind (conflict:kind acc)))
+         (when (and kind (eq kind (conflict:kind (register-fact arg facts))))
            (values (case op
                      ((:add :sub :mul) (when (member kind '(:single-float :double-float)) kind))
                      (otherwise (when (member kind '(:fixnum :s64 :u64)) kind)))
@@ -139,31 +155,49 @@ they must expand to their generic implementations."
              (acons tail (if word (list new arg (target:type-class operand)) (list new arg)) sites)
              sites))))))
 
-(defun %store (instruction acc facts)
-  (let ((arg (second instruction)))
-    (ecase (first instruction)
-      ((:sta) (setq facts (assign arg acc facts)))
-      ((:move) (setq facts (assign (third instruction) (register-fact arg facts) facts)))
-      ((:mv-bind)
-       (setq acc nil)
-       (dolist (r (insn:area-slots arg))
-         (setq facts (assign r nil facts)))))
+(defun %store (instruction producer acc facts confirm guard)
+  (flet ((store (register value source)
+           (cond (confirm
+                  (multiple-value-setq (acc facts)
+                    (conflict:store register value acc facts guard source)))
+                 (t (setq facts (assign register value facts))))))
+    (declare (inline store))
+    (let ((arg (second instruction)))
+      (ecase (first instruction)
+        ((:sta) (store arg acc (and confirm (insn:loaded-register producer))))
+        ((:move) (store (third instruction) (register-fact arg facts) arg))
+        ((:mv-bind)
+         ;; Forward each explicit value, including ownership of a saved
+         ;; test. An unknown producer tells us nothing about secondaries.
+         (let* ((explicit (and confirm (eq (first producer) ':values)))
+                (sources (and explicit (insn:area-slots (second producer))))
+                (primary (and confirm acc)))
+           (setq acc nil)
+           (loop :for r :in (insn:area-slots arg)
+                 :for source := (pop sources)
+                 :for value := primary :then (cond (source (register-fact source facts))
+                                                   (explicit ':null))
+                 :do (store r value source))))))
     (values acc facts)))
 
 (defun %note (instruction acc facts)
-  "Record the fact established by a successful type check."
-  (let ((kind (third instruction)) (target (fourth instruction)))
+  "Observe the input before learning what normal completion establishes."
+  (let ((kind (third instruction)) (target (fourth instruction))
+        (conflict (unless (eq (first instruction) ':check-end)
+                    (conflict:observe instruction acc))))
     (when kind
       (cond ((eq target ':acc) (setq acc kind))
             (target (setq facts (assign target kind facts)))))
-    (values acc facts)))
+    (values acc facts conflict)))
 
-(defun %test (tail constants producer acc)
-  "Return a branch and the (register . kind) its success establishes."
+(defun %test (tail constants producer acc confirm)
+  "Return a branch and the (register . kind) its success establishes.
+For a widetag test, confirmation can follow (comparison . outcome)
+through a temporary even if no branch immediately follows it."
   (let ((r (insn:loaded-register producer)))
     (case (caar tail)
       ((:typep-class)
-       (when (and r (member (caadr tail) '(:jump-if-nil :jump-if-not-nil)))
+       (when (and (not confirm) r (member (caadr tail) '(:jump-if-nil :jump-if-not-nil)))
          (let* ((class (target:type-class-name (second (first tail))))
                 (kind (refinement acc class)))
            (when kind
@@ -176,84 +210,137 @@ they must expand to their generic implementations."
          (when (and (integerp tag) (eq (first store) ':sta) (not (eql (second store) r))
                     (eql (second store) (second test))
                     (member (first test) '(:eq :num-eq :jump-if-eq :jump-if-not-eq)))
-           (let* ((kind (and r (vector-kind tag)))
+           (let* ((kind (and (not confirm) r (vector-kind tag)))
                   (branch (cond ((member (first test) '(:jump-if-eq :jump-if-not-eq)) test)
                                 ((member (first (fifth tail)) '(:jump-if-nil :jump-if-not-nil))
                                  (fifth tail)))))
-             (values branch (and kind (cons r kind))))))))))
+             (values branch (and kind (cons r kind))
+                     (when confirm (cons test (conflict:widetag-result acc tag r)))))))))))
 
-(defun %branch (flow instruction transfer refinement acc facts)
+(defun %branch (flow instruction transfer result refinement acc facts guard)
   "Visit the taken edges and return the state of the fall-through edge."
   (let ((target (insn:branch-targets instruction transfer)))
     (cond ((insn:terminator-p transfer)
-           (when target (%join flow target acc facts))
-           (return-from %branch (values nil nil nil)))
+           (when target (%join flow target acc facts guard))
+           (return-from %branch (values nil nil nil nil)))
           ((eq transfer ':landing)
-           ;; A nonlocal exit can replace every value at the landing.
-           (%join flow target nil nil)
+           ;; An exit can replace all the values, but it cannot land
+           ;; here without first reaching the setup.
+           (%join flow target nil nil guard)
            (let ((index (insn:defining-index (first instruction))))
              (when index (setq facts (assign (nth index (rest instruction)) nil facts)))))
           ((eq transfer ':switch)
-           (dolist (label target) (%join flow label acc facts)))
+           (unless (eq result ':null)
+             (dolist (label target) (%join flow label acc facts guard))))
+          ((eq result ':opaque) (%join flow target acc facts guard))
+          (result
+           (multiple-value-bind (taken next) (conflict:test-paths result (first instruction) acc facts)
+             (when taken (%join flow target (car taken) (cdr taken) guard))
+             (return-from %branch (values next (car next) (cdr next) guard))))
           (refinement
            (let ((success (assign (car refinement) (cdr refinement) facts)))
              (cond ((member (first instruction) '(:jump-if-nil :jump-if-not-eq))
-                    (%join flow target acc facts)
+                    (%join flow target acc facts guard)
                     (setq facts success))
-                   (t (%join flow target acc success)))))
-          (t (%join flow target acc facts))))
-  (values t acc facts))
+                   (t (%join flow target acc success guard)))))
+          (t (%join flow target acc facts guard))))
+  (values t acc facts guard))
 
-(defun %enter (flow label reachable acc facts)
-  (when reachable (%join flow label acc facts))
+(defun %rejoins (flow constants)
+  (or (flow-rejoins flow)
+      (setf (flow-rejoins flow)
+            (conflict:rejoins (flow-instructions flow) constants (length (flow-entries flow))))))
+
+(defun %enter (flow label reachable acc facts guard)
+  (when reachable (%join flow label acc facts guard))
   (let ((entry (svref (flow-entries flow) label)))
     (setf (svref (flow-visited flow) label) t)
     (when entry
-      (values t (entry-acc entry) (entry-facts entry)))))
+      (let ((guard (entry-guard entry)))
+        (values t (entry-acc entry) (entry-facts entry)
+                (and guard (not (conflict:rejoined-p guard label)) guard))))))
 
 (defun %scan (instructions constants &optional flow)
   "Walk the instructions once. Straight-line code needs no label state."
-  (let ((reachable t) (acc nil) (facts nil)
-        (branch nil) (refinement nil) (sites '()))
+  (let* ((candidates (and flow (flow-candidates flow)))
+         (facts (and candidates (conflict:inputs (first instructions) constants)))
+         (reachable t) (acc nil) (guard nil) (checks '())
+         (branch nil) (refinement nil) (comparison nil)
+         (sites '()) (conflicts '()))
     (do ((tail instructions (rest tail))
-         (producer nil (first tail)))
-        ((null tail) sites)
+         ;; Only confirmation follows the producer through intervening
+         ;; instructions. Specialization requires an adjacent load.
+         (producer nil (if (and candidates (eq (insn:accumulator-effect (caar tail)) ':preserve))
+                           producer
+                           (first tail))))
+        ((null tail) (values conflicts sites))
       (let* ((instruction (first tail)) (op (first instruction)) (arg (second instruction))
-             (transfer (and flow (insn:control-transfer op))))
+             (transfer (cond (candidates (conflict:control-transfer instruction constants))
+                             (flow (insn:control-transfer op)))))
         (cond ((eq op ':label)
-               (multiple-value-setq (reachable acc facts)
-                 (%enter flow arg reachable acc facts)))
+               (multiple-value-setq (reachable acc facts guard)
+                 (%enter flow arg reachable acc facts guard)))
               ((not reachable))
               (transfer
-               (multiple-value-setq (reachable acc facts)
-                 (%branch flow instruction transfer (and (eq instruction branch) refinement) acc facts)))
+               (multiple-value-bind (result consumed)
+                   (when candidates
+                     (conflict:branch-result instruction constants producer acc facts comparison))
+                 (when consumed
+                   (setq facts (conflict:consume consumed facts)
+                         acc (conflict:dependent acc)))
+                 (when (eq result ':opaque)
+                   (setq guard (conflict:guard guard instruction (%rejoins flow constants))))
+                 (multiple-value-setq (reachable acc facts guard)
+                   (%branch flow instruction transfer result
+                            (and (eq instruction branch) refinement) acc facts guard))))
               ((eq op ':lda) (setq acc (register-fact arg facts)))
               ((eq op ':lda-nil) (setq acc ':null))
-              ((eq op ':lda-fixnum) (setq acc ':fixnum))
-              ((or (eq op ':area-start) (eq op ':check-class)))
+              ((eq op ':lda-fixnum)
+               (setq acc (if candidates (conflict:literal-fact arg ':fixnum) ':fixnum)))
+              ((eq op ':area-start))
+              ((eq op ':check-class)
+               (when candidates
+                 (multiple-value-setq (acc facts)
+                   (conflict:check-class (target:type-class-name arg) acc facts producer))
+                 (when (eq acc ':impossible) (setq reachable nil))))
               ((or (eq op ':sta) (eq op ':move) (eq op ':mv-bind))
-               (multiple-value-setq (acc facts) (%store instruction acc facts)))
+               (multiple-value-setq (acc facts)
+                 (%store instruction producer acc facts candidates guard)))
               ((insn:type-note-p op)
-               (multiple-value-setq (acc facts) (%note instruction acc facts)))
+               (multiple-value-bind (value updated conflict active open)
+                   (if candidates
+                       (conflict:confirm-note instruction acc facts candidates guard checks)
+                       (%note instruction acc facts))
+                 (when conflict (push conflict conflicts))
+                 (setq acc value facts updated guard active checks open)
+                 (when (eq acc ':impossible) (setq reachable nil))))
               (t
                (when (or (eq op ':typep-class) (eq op ':type-code))
-                 (multiple-value-setq (branch refinement) (%test tail constants producer acc)))
+                 (multiple-value-setq (branch refinement comparison)
+                   (%test tail constants producer acc candidates)))
                (multiple-value-bind (result operand) (%value-kinds instruction constants acc facts)
-                 (when (or operand (eq op ':vector-call)
-                           (eq op ':compare-characters) (eq op ':eql))
-                   (setq sites (%record-site sites tail result operand acc facts)))
-                 (setq acc result))))))))
+                 (cond (candidates
+                        (multiple-value-bind (value consumed)
+                            (conflict:value-result instruction constants producer
+                                                   acc facts result comparison)
+                          (when consumed (setq facts (conflict:consume consumed facts)))
+                          (setq acc value)))
+                       (t
+                        (when (or operand (eq op ':vector-call)
+                                  (eq op ':compare-characters) (eq op ':eql))
+                          (setq sites (%record-site sites tail result operand acc facts)))
+                        (setq acc result))))))))))
 
-(defun %infer (instructions constants label-count vreg-count)
+(defun %infer (instructions constants label-count vreg-count &optional candidates)
   "Keep only the conclusions of a scan with stable label entries. In
 particular the first trip around a loop cannot justify a rewrite."
-  (when (zerop label-count)
+  (when (and (zerop label-count) (not candidates))
     (return-from %infer (%scan instructions constants)))
-  (let ((flow (make-flow (make-array label-count :initial-element nil)
-                         (make-array label-count :initial-element nil) vreg-count)))
+  (let ((flow (make-flow instructions (make-array label-count :initial-element nil)
+                         (make-array label-count :initial-element nil) vreg-count candidates)))
     (loop
-      (let ((sites (%scan instructions constants flow)))
-        (unless (flow-changed flow) (return sites))
+      (multiple-value-bind (conflicts sites) (%scan instructions constants flow)
+        (unless (flow-changed flow) (return (values conflicts sites)))
         (fill (flow-visited flow) nil)
         (setf (flow-changed flow) nil)))))
 
@@ -276,6 +363,7 @@ complete its original argument area, preserving tail calls."
              (setf (second start) nil
                    (first tail) replacement)
              (case context
+               ;; An assertion on the result can precede the return.
                ((:tail) (setf (first (find ':return-mv (rest tail) :key 'first)) ':return))
                ((:mv)
                 (let ((result (insn:make-area (list last) 0)))
@@ -366,4 +454,7 @@ eliminating a float temporary changes only its own count."
 (defun specialize (instructions constants label-count vreg-count)
   "Select operations in the virtual INSTRUCTIONS and remove compiler notes
 before allocation."
-  (%lower instructions (%infer instructions constants label-count vreg-count) vreg-count))
+  (multiple-value-bind (conflicts sites) (%infer instructions constants label-count vreg-count)
+    (when conflicts
+      (conflict:warn-conflicts (%infer instructions constants label-count vreg-count conflicts)))
+    (%lower instructions sites vreg-count)))
