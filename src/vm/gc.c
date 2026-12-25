@@ -919,7 +919,7 @@ static void collect(struct thread *th, int trim)
     process_ephemerons();
     died = clear_weak();
 #ifdef MISER_JIT
-    jit_sweep(0);
+    jit_sweep(0, gc.live);
 #endif
     if (gc.image_marks) {
         scan_cards();

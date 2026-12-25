@@ -24,10 +24,12 @@ typedef const unsigned char *(SLJIT_FUNC *native_fn)(struct thread *, uintptr_t)
 _Static_assert(sizeof(native_fn) == sizeof(void *), "function and data pointer sizes differ");
 _Static_assert(sizeof(sljit_sw) == WORD_BYTES, "a register holds a Lisp word");
 _Static_assert(sizeof(atomic_int) == 4 && _Alignof(atomic_int) >= 4, "native poll width and alignment");
+_Static_assert((JIT_DEPTH & (JIT_DEPTH - 1)) == 0, "return ring size must be a power of two");
 
 #define LOOP_BYTES 1024
 #define FUNCTION_BYTES 2048
-#define JIT_HIGH_WATER (3 * JIT_BLOCKS / 4)
+#define JIT_RESERVE_BYTES ((size_t)16 * 1024)
+#define JIT_RESERVE_BLOCKS 16
 
 static const struct {
     const char *format;
@@ -48,8 +50,14 @@ static inline struct native_code *callee_code(struct thread *th, value *tp, cons
     struct jit_site *site = jit_site(th, pc, 1);
 
     if (site->pc == pc) {
-        if (site->compiled || !site->countdown) {
+        if (site->compiled) {
+            if (!atomic_load_explicit(&site->compiled->used, memory_order_relaxed)) {
+                atomic_store_explicit(&site->compiled->used, 1, memory_order_relaxed);
+            }
             return site->compiled;
+        }
+        if (!site->countdown) {
+            return NULL;
         }
         if (site->countdown > 1) {
             site->countdown--;
@@ -161,11 +169,13 @@ static size_t supply_arguments(struct thread *th, value *dest, size_t count, str
 }
 
 /* A tail call reuses the caller's header. Otherwise the return offset
- * is sufficient to unwind even if we discard every native address. */
+ * is sufficient to unwind even if we discard or overwrite native addresses. */
 static inline value *call_frame(struct thread *th, value caller, size_t first, size_t count,
                                 uintptr_t resume, size_t offset)
 {
     value *fp = th->fp, *dest = fp + first;
+    ptrdiff_t caller_fp;
+    unsigned slot;
 
     if (!resume) {
         if (first) {
@@ -173,11 +183,18 @@ static inline value *call_frame(struct thread *th, value caller, size_t first, s
         }
         return fp;
     }
-    th->jit_returns[th->jit_depth].address = resume;
-    th->jit_returns[th->jit_depth++].top = th->sp;
+    caller_fp = fp - th->regs.base;
+    slot = th->jit_head;
+    th->jit_returns[slot].address = resume;
+    th->jit_returns[slot].top = th->sp;
+    th->jit_returns[slot].caller_fp = caller_fp;
+    th->jit_head = (slot + 1) & (JIT_DEPTH - 1);
+    if (th->jit_count < JIT_DEPTH) {
+        th->jit_count++;
+    }
     dest[MISER_FRAME_CALLER_FUNCTION] = caller;
     dest[MISER_FRAME_RETURN_PC] = make_fixnum((int64_t)offset);
-    dest[MISER_FRAME_CALLER_FP] = make_fixnum(fp - th->regs.base);
+    dest[MISER_FRAME_CALLER_FP] = make_fixnum(caller_fp);
     return dest;
 }
 
@@ -190,6 +207,28 @@ static inline void enter_frame(struct thread *th, value *dest, size_t count, siz
     th->sp = dest + size;
 }
 
+static inline uintptr_t jit_pop_return(struct thread *th, ptrdiff_t caller_fp, value **top)
+{
+    unsigned slot;
+    value *saved_top;
+
+    if (!th->jit_count) {
+        return 0;
+    }
+    slot = (th->jit_head - 1) & (JIT_DEPTH - 1);
+    saved_top = th->jit_returns[slot].top;
+    if (th->jit_returns[slot].caller_fp != caller_fp || (top && saved_top > th->regs.fast)) {
+        th->jit_count = 0;
+        return 0;
+    }
+    th->jit_head = slot;
+    th->jit_count--;
+    if (top) {
+        *top = saved_top;
+    }
+    return th->jit_returns[slot].address;
+}
+
 /* The caller has guarded the function identity and the compiler has
  * checked the arity. Jump back to the same body, with no cache lookup. */
 static int SLJIT_FUNC recursive_call(struct thread *th, const unsigned char *pc,
@@ -198,7 +237,7 @@ static int SLJIT_FUNC recursive_call(struct thread *th, const unsigned char *pc,
     size_t size = (size_t)(th->sp - th->fp);
     value *dest;
 
-    if ((resume && (th->jit_depth == JIT_DEPTH || th->regs.fast - th->sp < pc[2])) ||
+    if ((resume && th->regs.fast - th->sp < pc[2]) ||
         th->nread_deadlines || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
         return 0;
     }
@@ -224,7 +263,7 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
     value f, callee, a = 0, b = 0;
     struct native_code *target;
 
-    if ((resume && th->jit_depth == JIT_DEPTH) || th->nread_deadlines) {
+    if (th->nread_deadlines) {
         return 0;
     }
     if (trap) {
@@ -311,15 +350,22 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
 
 static uintptr_t SLJIT_FUNC native_return(struct thread *th)
 {
-    value *fp = th->fp;
+    value *fp = th->fp, *top;
+    ptrdiff_t caller_fp;
+    uintptr_t address;
 
-    if (!th->jit_depth) {
+    if (!th->jit_count) {
+        return 0;
+    }
+    caller_fp = fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+    address = jit_pop_return(th, caller_fp, &top);
+    if (!address) {
         return 0;
     }
     atomic_store_explicit(&th->fn, fp[MISER_FRAME_CALLER_FUNCTION], memory_order_relaxed);
-    th->fp = th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
-    raise_sp(th, th->jit_returns[--th->jit_depth].top, vm.nil);
-    return th->jit_returns[th->jit_depth].address;
+    th->fp = th->regs.base + caller_fp;
+    raise_sp(th, top, vm.nil);
+    return address;
 }
 
 /* These primitives allocate at most one boxed double or complex. With
@@ -882,7 +928,7 @@ static void emit_lisp_call(struct builder *b, const unsigned char *p, const valu
     guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, FIELD(pending), SLJIT_IMM, 0));
     guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, FIELD(nread_deadlines), SLJIT_IMM, 0));
     if (tail) {
-        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, FIELD(jit_depth), SLJIT_IMM, 0));
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, FIELD(jit_count), SLJIT_IMM, 0));
     }
     sljit_emit_op2(c, SLJIT_ADD, TMP, 0, FP, 0, SLJIT_IMM,
                    (template_frame_size(obj(f)) + (tail ? 0 : first)) * WORD_BYTES);
@@ -2395,6 +2441,17 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     return body;
 }
 
+static size_t executable_bytes(size_t size)
+{
+#if defined(SLJIT_WX_EXECUTABLE_ALLOCATOR) && SLJIT_WX_EXECUTABLE_ALLOCATOR
+    size_t page = os_page_size();
+
+    return (size + sizeof(sljit_uw) + page - 1) & ~(page - 1);
+#else
+    return size;
+#endif
+}
+
 static int compile(value *tp, const unsigned char *pc, size_t bytes, const value *sample,
                    struct native_code *block)
 {
@@ -2425,7 +2482,7 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         block->template = tag_pointer(tp, MISER_FUNCTION_LOWTAG);
         block->pc = pc;
         block->loop_bytes = bytes;
-        block->code_bytes = sljit_get_generated_code_size(c);
+        block->code_bytes = executable_bytes(sljit_get_generated_code_size(c));
         block->code = code;
         block->body = sljit_get_label_addr(body);
     } else if (sljit_get_compiler_error(c)) {
@@ -2436,33 +2493,250 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
     return code != NULL;
 }
 
-/* Invalidate every cached entry point before moving or freeing code. */
-static void invalidate_sites(void)
+static size_t jit_byte_limit_for(size_t heap)
+{
+    size_t min = JIT_MIN_BYTES, max = JIT_MAX_BYTES;
+    size_t share = heap / 16;
+
+#if defined(SLJIT_WX_EXECUTABLE_ALLOCATOR) && SLJIT_WX_EXECUTABLE_ALLOCATOR
+    size_t scale = os_page_size() / 4096;
+
+    if (scale > 1) {
+        min *= scale;
+        max *= scale;
+    }
+#endif
+    return share > max - min ? max : min + share;
+}
+
+static size_t jit_byte_limit(void)
+{
+    size_t heap = vm.heap.live > SIZE_MAX - vm.heap.allocated
+                      ? SIZE_MAX : vm.heap.live + vm.heap.allocated;
+
+    return jit_byte_limit_for(heap);
+}
+
+static int jit_crowded(size_t limit)
+{
+    return vm.jit_code_bytes >= limit - limit / 4 ||
+           vm.njit >= JIT_MAX_BLOCKS - JIT_MAX_BLOCKS / 4;
+}
+
+static size_t jit_hash(const unsigned char *pc)
+{
+    uint64_t h = (uint64_t)(uintptr_t)pc * UINT64_C(0x9E3779B97F4A7C15);
+
+    return (size_t)(h ^ (h >> 32));
+}
+
+static void jit_table_put(uint32_t *table, size_t mask, const unsigned char *pc, uint32_t entry)
+{
+    size_t slot = jit_hash(pc) & mask;
+
+    while (table[slot]) {
+        slot = (slot + 1) & mask;
+    }
+    table[slot] = entry;
+}
+
+static void jit_rebuild_table(void)
+{
+    size_t i;
+
+    if (!vm.jit_table) {
+        return;
+    }
+    memset(vm.jit_table, 0, (vm.jit_table_mask + 1) * sizeof *vm.jit_table);
+    for (i = 0; i < vm.njit; i++) {
+        jit_table_put(vm.jit_table, vm.jit_table_mask, vm.jit[i]->pc, (uint32_t)(i + 1));
+    }
+}
+
+static struct native_code *jit_lookup(const unsigned char *pc)
+{
+    size_t slot, entry;
+
+    if (!vm.njit) {
+        return NULL;
+    }
+    for (slot = jit_hash(pc) & vm.jit_table_mask; (entry = vm.jit_table[slot]) != 0;
+         slot = (slot + 1) & vm.jit_table_mask) {
+        struct native_code *block = vm.jit[entry - 1];
+
+        if (block->pc == pc) {
+            return block;
+        }
+    }
+    return NULL;
+}
+
+static struct native_code *jit_insert(const struct native_code *fresh)
+{
+    struct native_code *block;
+
+    if (vm.njit == vm.jit_capacity) {
+        size_t cap = vm.jit_capacity ? 2 * vm.jit_capacity : 128;
+        struct native_code **blocks;
+
+        if (cap > JIT_MAX_BLOCKS) {
+            cap = JIT_MAX_BLOCKS;
+        }
+        blocks = realloc(vm.jit, cap * sizeof *blocks);
+        if (!blocks) {
+            return NULL;
+        }
+        vm.jit = blocks;
+        vm.jit_capacity = cap;
+    }
+    if (!vm.jit_table || (vm.njit + 1) * 2 > vm.jit_table_mask + 1) {
+        size_t size = vm.jit_table ? 2 * (vm.jit_table_mask + 1) : 256;
+        uint32_t *table = calloc(size, sizeof *table);
+        size_t i;
+
+        if (!table) {
+            return NULL;
+        }
+        for (i = 0; i < vm.njit; i++) {
+            jit_table_put(table, size - 1, vm.jit[i]->pc, (uint32_t)(i + 1));
+        }
+        free(vm.jit_table);
+        vm.jit_table = table;
+        vm.jit_table_mask = size - 1;
+    }
+    block = malloc(sizeof *block);
+    if (!block) {
+        return NULL;
+    }
+    *block = *fresh;
+    atomic_init(&block->used, 1);
+    block->evicted = 0;
+    vm.jit[vm.njit++] = block;
+    vm.jit_code_bytes += block->code_bytes;
+    jit_table_put(vm.jit_table, vm.jit_table_mask, block->pc, (uint32_t)vm.njit);
+    vm.jit_compilations++;
+    return block;
+}
+
+/* Clear continuations and any site entries that point to retiring code.
+ * Every thread is stopped at a safepoint or safe in the system. */
+static void retire_blocks(int all, int any_evicted)
 {
     struct thread *t;
+    size_t i, kept = 0, next_hand = 0;
 
-    for (t = vm.threads; t; t = t->next) {
-        memset(t->sites, 0, sizeof t->sites);
-        t->jit_resume = (struct jit_continuation){0};
-        t->jit_depth = 0;
+    if (!all && !any_evicted) {
+        for (t = vm.threads; t; t = t->next) {
+            if ((size_t)(t->regs.committed - t->sp) > (size_t)128 * 1024 / WORD_BYTES) {
+                t->jit_count = 0;
+            }
+        }
+        return;
     }
+    for (t = vm.threads; t; t = t->next) {
+        t->jit_resume = (struct jit_continuation){0};
+        t->jit_count = 0;
+        if (all) {
+            memset(t->sites, 0, sizeof t->sites);
+        } else {
+            size_t s;
+
+            for (s = 0; s < JIT_SETS; s++) {
+                if (t->sites[s][0].compiled && t->sites[s][0].compiled->evicted) {
+                    t->sites[s][0] = (struct jit_site){0};
+                }
+                if (t->sites[s][1].compiled && t->sites[s][1].compiled->evicted) {
+                    t->sites[s][1] = (struct jit_site){0};
+                }
+            }
+        }
+    }
+    for (i = 0; i < vm.njit; i++) {
+        struct native_code *block = vm.jit[i];
+
+        if (all || block->evicted) {
+            vm.jit_code_bytes -= block->code_bytes;
+            sljit_free_code(block->code, NULL);
+            free(block);
+        } else {
+            if (i < vm.jit_hand) {
+                next_hand++;
+            }
+            vm.jit[kept++] = block;
+        }
+    }
+    vm.njit = kept;
+    vm.jit_hand = kept && next_hand < kept ? next_hand : 0;
+    if (all) {
+        free(vm.jit);
+        free(vm.jit_table);
+        vm.jit = NULL;
+        vm.jit_table = NULL;
+        vm.jit_capacity = 0;
+        vm.jit_table_mask = 0;
+        vm.jit_code_bytes = 0;
+    } else {
+        jit_rebuild_table();
+    }
+    /* On Apple silicon even an empty allocator toggles JIT write
+     * protection, which can trap on startup without the entitlement. */
+    if (vm.jit_compilations) {
+        sljit_free_unused_memory_exec();
+    }
+}
+
+/* Advance the clock hand until both byte and block targets are met,
+ * visiting each cached block at most passes times. */
+static int clock_select(size_t target_bytes, size_t target_blocks, unsigned passes)
+{
+    size_t bytes = vm.jit_code_bytes, blocks = vm.njit;
+    size_t limit, steps, hand;
+    int any = 0;
+
+    if (!vm.njit || (bytes <= target_bytes && blocks <= target_blocks)) {
+        return 0;
+    }
+    hand = vm.jit_hand < vm.njit ? vm.jit_hand : 0;
+    limit = passes * vm.njit;
+    for (steps = 0; steps < limit && (bytes > target_bytes || blocks > target_blocks); steps++) {
+        struct native_code *block = vm.jit[hand];
+
+        hand = hand + 1 < vm.njit ? hand + 1 : 0;
+        if (block->evicted) {
+            continue;
+        }
+        if (atomic_load_explicit(&block->used, memory_order_relaxed)) {
+            atomic_store_explicit(&block->used, 0, memory_order_relaxed);
+        } else {
+            block->evicted = 1;
+            bytes -= block->code_bytes;
+            blocks--;
+            vm.jit_evictions++;
+            any = 1;
+        }
+    }
+    vm.jit_hand = hand;
+    return any;
 }
 
 /* A loop that doesn't allocate may never see a collection. Only an
  * interpreter poll can stop the world, never a call from native code.
- * Retire the oldest quarter together to amortize the stop. */
-static void make_room(struct thread *th)
+ * Evict cold blocks together with second-chance clock to amortize the stop. */
+static void make_room(struct thread *th, size_t needed)
 {
-    size_t i, drop = JIT_BLOCKS - JIT_HIGH_WATER;
+    size_t limit, keep_bytes, keep_blocks;
+    int any;
 
     stop_world(th);
-    invalidate_sites();
-    for (i = 0; i < drop; i++) {
-        sljit_free_code(vm.jit[i].code, NULL);
+    limit = jit_byte_limit();
+    keep_bytes = limit - limit / 4;
+    keep_bytes = keep_bytes > needed ? keep_bytes - needed : 0;
+    keep_blocks = JIT_MAX_BLOCKS - JIT_MAX_BLOCKS / 4;
+    if (vm.njit > 0 && vm.njit <= keep_blocks) {
+        keep_blocks = vm.njit - (vm.njit / 4 ? vm.njit / 4 : 1);
     }
-    vm.njit -= drop;
-    vm.jit_evictions += drop;
-    memmove(vm.jit, vm.jit + drop, vm.njit * sizeof *vm.jit);
+    any = clock_select(keep_bytes, keep_blocks, 2);
+    retire_blocks(0, any);
     start_world();
 }
 
@@ -2471,36 +2745,36 @@ static void make_room(struct thread *th)
 static struct native_code *find_or_compile(struct thread *at_poll, struct jit_site *site, value *tp,
                                            const unsigned char *pc, size_t bytes, const value *sample)
 {
-    struct native_code *block = NULL;
+    struct native_code *block;
     unsigned countdown = 0;
-    size_t i;
 
     world_lock();
-    for (i = 0; i < vm.njit; i++) {
-        if (vm.jit[i].pc == pc) {
-            block = &vm.jit[i];
-            break;
+    block = jit_lookup(pc);
+    if (block) {
+        if (!atomic_load_explicit(&block->used, memory_order_relaxed)) {
+            atomic_store_explicit(&block->used, 1, memory_order_relaxed);
         }
-    }
-    if (!block) {
+    } else {
+        size_t limit = jit_byte_limit();
+        int full = vm.njit >= JIT_MAX_BLOCKS || vm.jit_code_bytes >= limit;
         struct native_code fresh = {0};
 
         /* Near capacity, count calls instead of compiling every callee.
          * Don't evict anything for a body the emitter cannot handle. */
-        if ((!at_poll && vm.njit >= JIT_HIGH_WATER && site->pc != pc) ||
-            (vm.njit == JIT_BLOCKS && (!at_poll || vm.stopping))) {
+        if ((!at_poll && jit_crowded(limit) && site->pc != pc) ||
+            (full && (!at_poll || vm.stopping))) {
             countdown = JIT_THRESHOLD;
         } else if (compile(tp, pc, bytes, sample, &fresh)) {
-            if (vm.njit == JIT_BLOCKS) {
-                make_room(at_poll);
+            if (at_poll && !vm.stopping && vm.njit > 0 &&
+                (vm.njit >= JIT_MAX_BLOCKS || vm.jit_code_bytes + fresh.code_bytes > limit)) {
+                make_room(at_poll, fresh.code_bytes);
             }
-            block = &vm.jit[vm.njit++];
-            *block = fresh;
-            vm.jit_compilations++;
+            block = jit_insert(&fresh);
+            if (!block) {
+                sljit_free_code(fresh.code, NULL);
+                countdown = JIT_THRESHOLD;
+            }
         }
-    }
-    if (block) {
-        block->last_use = vm.heap.collections;
     }
     world_unlock();
     *site = (struct jit_site){pc, block, countdown};
@@ -2539,13 +2813,19 @@ static int execute(struct thread *th, void *code, uintptr_t address)
         next.fp = th->fp;
         next.address = th->jit_next;
         th->jit_next = 0;
-    } else if (th->jit_depth) {
+    } else if (th->jit_count) {
         value *fp = th->fp;
-        value *caller = template_of(fp[MISER_FRAME_CALLER_FUNCTION]);
+        ptrdiff_t caller_fp = fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+        uintptr_t ret = jit_pop_return(th, caller_fp, NULL);
+        value *caller;
 
+        if (!ret) {
+            return 0;
+        }
+        caller = template_of(fp[MISER_FRAME_CALLER_FUNCTION]);
         next.pc = template_code(caller) + fixnum_value(fp[MISER_FRAME_RETURN_PC]);
-        next.fp = th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
-        next.address = th->jit_returns[--th->jit_depth].address;
+        next.fp = th->regs.base + caller_fp;
+        next.address = ret;
     } else {
         return 0;
     }
@@ -2569,7 +2849,11 @@ void jit_run(struct thread *th, value *tp, size_t bytes)
     struct jit_site *site = jit_site(th, key, 0);
     struct native_code *block = site->pc == key ? site->compiled : NULL;
 
-    if (!block) {
+    if (block) {
+        if (!atomic_load_explicit(&block->used, memory_order_relaxed)) {
+            atomic_store_explicit(&block->used, 1, memory_order_relaxed);
+        }
+    } else {
         block = find_or_compile(th, site, tp, key, bytes, th->fp);
         if (!block) {
             return;
@@ -2577,37 +2861,48 @@ void jit_run(struct thread *th, value *tp, size_t bytes)
     }
     /* A fresh entry can overwrite the pending return stack. Its
      * innermost continuation still has a self-contained address. */
-    th->jit_depth = 0;
+    th->jit_head = 0;
+    th->jit_count = 0;
     if (!execute(th, block->code, block->body) && retry_later(th, key, block->loop_bytes) &&
         site->pc == key) {
         site->countdown = JIT_THRESHOLD;
     }
 }
 
-void jit_sweep(int all)
+void jit_sweep(int all, size_t live_bytes)
 {
-    size_t i, kept = 0;
-    int crowded = vm.njit >= JIT_HIGH_WATER;
+    size_t i, dead_bytes = 0, dead_blocks = 0, limit, reserve;
+    int any = 0;
 
-    invalidate_sites();
-    /* Per-thread hits need no shared write. The first lookup after
-     * each collection records use under the world lock. */
+    if (all) {
+        retire_blocks(1, 0);
+        return;
+    }
     for (i = 0; i < vm.njit; i++) {
-        if (all || !gc_is_live(vm.jit[i].template)) {
-            sljit_free_code(vm.jit[i].code, NULL);
-        } else if (crowded && vm.jit[i].last_use != vm.heap.collections) {
-            sljit_free_code(vm.jit[i].code, NULL);
-            vm.jit_evictions++;
-        } else {
-            vm.jit[kept++] = vm.jit[i];
+        struct native_code *block = vm.jit[i];
+
+        if (!gc_is_live(block->template)) {
+            block->evicted = 1;
+            dead_bytes += block->code_bytes;
+            dead_blocks++;
+            any = 1;
         }
     }
-    vm.njit = kept;
-    /* On Apple silicon even an empty allocator toggles JIT write
-     * protection, which can trap on startup without the entitlement. */
-    if (all && vm.jit_compilations) {
-        sljit_free_unused_memory_exec();
+    limit = jit_byte_limit_for(live_bytes);
+    reserve = JIT_RESERVE_BYTES;
+#if defined(SLJIT_WX_EXECUTABLE_ALLOCATOR) && SLJIT_WX_EXECUTABLE_ALLOCATOR
+    if (4 * os_page_size() > reserve) {
+        reserve = 4 * os_page_size();
     }
+#endif
+    if (vm.jit_code_bytes - dead_bytes + reserve >= limit ||
+        vm.njit - dead_blocks + JIT_RESERVE_BLOCKS >= JIT_MAX_BLOCKS) {
+        size_t target_bytes = (limit - limit / 4) + dead_bytes;
+        size_t target_blocks = (JIT_MAX_BLOCKS - JIT_MAX_BLOCKS / 4) + dead_blocks;
+
+        any |= clock_select(target_bytes, target_blocks, 1);
+    }
+    retire_blocks(0, any);
 }
 
 /* Take a snapshot under the installation lock. Only copy immediates and
@@ -2628,13 +2923,18 @@ static int cache_info(struct thread *th, value function, int details, value *res
         tp = template_of(callee);
     }
     world_lock();
-    for (i = 0; i < vm.njit; i++) {
-        const struct native_code *block = &vm.jit[i];
+    if (!tp) {
+        blocks = vm.njit;
+        bytes = vm.jit_code_bytes;
+    } else {
+        for (i = 0; i < vm.njit; i++) {
+            const struct native_code *block = vm.jit[i];
 
-        if (!tp || obj(block->template) == tp) {
-            blocks++;
-            bytes += block->code_bytes;
-            body |= !block->loop_bytes;
+            if (obj(block->template) == tp) {
+                blocks++;
+                bytes += block->code_bytes;
+                body |= !block->loop_bytes;
+            }
         }
     }
     if (!details) {
@@ -2700,9 +3000,15 @@ int jit_prim(struct thread *th, unsigned prim, const value *args, value *result)
         world_lock();
         stop_world(th);
         if (prim == MISER_PRIM_JIT_CLEAR_CACHE) {
-            jit_sweep(1);
+            jit_sweep(1, 0);
         } else {
+            struct thread *t;
+
             vm.jit_enabled = args[0] != vm.nil;
+            for (t = vm.threads; t; t = t->next) {
+                t->jit_resume = (struct jit_continuation){0};
+                t->jit_count = 0;
+            }
         }
         start_world();
         world_unlock();

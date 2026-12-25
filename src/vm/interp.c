@@ -394,6 +394,7 @@ void thread_reset(struct thread *th)
     unbind_to(th, th->binds.base);
 #ifdef MISER_JIT
     th->jit_resume.pc = NULL;
+    th->jit_count = 0;
     th->jit_inhibited = 0;
 #endif
     th->sp = th->regs.base;
@@ -3072,6 +3073,7 @@ static int run(struct thread *th, value fn)
 #ifdef MISER_JIT
         /* A later activation can reuse the abandoned frame and PC. */
         th->jit_resume.pc = NULL;
+        th->jit_count = 0;
 #endif
         /* Exit to control stack entry number target with the current
          * values, running the cleanups of unwind-protects on the way.

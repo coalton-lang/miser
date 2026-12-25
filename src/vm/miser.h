@@ -84,14 +84,17 @@ struct native_code {
     value template;             /* weak */
     const unsigned char *pc;
     size_t loop_bytes;          /* different back edges can share pc */
-    size_t code_bytes;          /* executable space reported by SLJIT */
+    size_t code_bytes;          /* executable space held for the block */
     void *code;                 /* C entry point */
     uintptr_t body;             /* entry from another native frame */
-    unsigned long last_use;     /* most recent GC interval */
+    atomic_uchar used;          /* clock reference bit */
+    unsigned char evicted;      /* marked while sweeping dead or cold blocks */
 };
 
 #define JIT_SETS 128
-#define JIT_BLOCKS 128
+#define JIT_MIN_BYTES ((size_t)768 * 1024)
+#define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
+#define JIT_MAX_BLOCKS 1024
 #define JIT_THRESHOLD 256
 #define JIT_REUSE_BYTES 128
 #define JIT_DEPTH 64
@@ -102,7 +105,7 @@ struct jit_site {
     unsigned countdown;
 };
 
-/* A single optional continuation, invalidated with the site cache.
+/* A single optional continuation, invalidated when code is retired.
  * Losing it (including to a nested exit) just means interpreting. */
 struct jit_continuation {
     const unsigned char *pc;
@@ -164,13 +167,14 @@ struct thread {
     struct jit_site sites[JIT_SETS][2];
     struct jit_continuation jit_resume;
     uintptr_t jit_next;         /* a side exit's successor, or zero */
-    /* Native returns belong to the running code or its continuation.
-     * The Lisp frames always contain ordinary bytecode return offsets. */
+    /* Recent native returns, newest at jit_head - 1. Older frames fall
+     * back to the ordinary bytecode return offsets in their headers. */
     struct {
         uintptr_t address;
         value *top;
+        ptrdiff_t caller_fp;
     } jit_returns[JIT_DEPTH];
-    unsigned jit_depth;
+    unsigned jit_head, jit_count;
     uint64_t jit_entries;
 #endif
     /* The thread's values of special variables, by thread-local index,
@@ -295,8 +299,10 @@ struct vm {
     void *callback_list;          /* the callbacks, which ffi.c frees */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
-    struct native_code jit[JIT_BLOCKS];
-    size_t njit;
+    struct native_code **jit;
+    size_t njit, jit_capacity, jit_hand, jit_code_bytes;
+    uint32_t *jit_table;        /* open-addressed pc -> index + 1 */
+    size_t jit_table_mask;
     uint64_t jit_compilations, jit_evictions;
 #endif
 };
@@ -639,7 +645,7 @@ static inline int jit_enabled(const struct thread *th)
 /* A zero span selects a function body after argument setup, not a loop. */
 void jit_run(struct thread *th, value *tp, size_t bytes);
 void jit_resume(struct thread *th);
-void jit_sweep(int all);
+void jit_sweep(int all, size_t live_bytes);
 int jit_prim(struct thread *th, unsigned prim, const value *args, value *result);
 #endif
 

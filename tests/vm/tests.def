@@ -35,6 +35,7 @@ TEST(test_jit_dispatch)
 TEST(test_jit_loads)
 TEST(test_jit_wide_elements)
 TEST(test_jit_vectors)
+TEST(test_jit_deep_recursion)
 #endif
 TEST(test_branch_widths)
 TEST(test_switch)

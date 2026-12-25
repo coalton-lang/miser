@@ -841,7 +841,7 @@ void image_unload(void)
     unsigned long relocations = im->relocations;
 
 #ifdef MISER_JIT
-    jit_sweep(1);
+    jit_sweep(1, 0);
 #endif
     if (im->base) {
         unmap_objects(im->base, im->span, im->copied);

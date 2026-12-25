@@ -1537,15 +1537,16 @@ int test_jit_reduction(void)
     return 0;
 }
 
-/* A phase that stops one block short of filling the cache must not
- * prevent the next phase from compiling two loops. ASM_END keeps every
- * template live, so only the cold-code policy can make room. */
+/* A phase that stops just short of filling the cache must not prevent
+ * the next phase from compiling new loops, and active code must keep
+ * its site entries across collections and clock evictions. */
 int test_jit_cache(void)
 {
     struct assembler a;
-    int loop, again, i;
+    int loop, again, i, span;
+    size_t unit, before;
     value seen[JIT_SETS][2] = {{0}}, f, g, h, name, caller;
-    uint64_t entries;
+    uint64_t entries, evictions;
 
     boot(1 << 20);
     asm_begin(&a);
@@ -1582,12 +1583,30 @@ int test_jit_cache(void)
         CHECK_RESULT(call(g, 1, FIX(2)), FIX(0));
         CHECK_RESULT(call(h, 1, FIX(2)), FIX(0));
     }
-    CHECK(th->jit_entries == 3);
-    for (i = 3; i < JIT_BLOCKS - 2; i++) {
-        CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+    CHECK(th->jit_entries == 3 && vm.njit == 3);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0);
+    LABEL(loop);
+    for (i = 0; i < 24; i++) {
+        I(ADD_FIXNUM, 0);
+    }
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+    unit = vm.jit_code_bytes;
+    CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+    unit = vm.jit_code_bytes - unit;
+    {
+        size_t min_bytes = JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1);
+
+        while (vm.jit_code_bytes + 3 * unit < min_bytes) {
+            CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+        }
     }
     /* The hot loop merits a block. A few calls on the way out should
-     * not consume the last free block. */
+     * not consume the remaining space when the cache is crowded. */
+    before = vm.njit;
     name = symbol();
     asm_begin(&a);
     I(ENTRY_EXACT, 0); I(LDA_T); I(RETURN);
@@ -1605,21 +1624,47 @@ int test_jit_cache(void)
     for (i = 0; i < 8; i++) {
         CHECK_RESULT(call(caller, 1, FIX(2 * JIT_THRESHOLD)), vm.t);
     }
-    CHECK(vm.njit == JIT_BLOCKS - 1);
+    CHECK(vm.njit == before + 1);
+    CHECK_RESULT(call(h, 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
     collect();
+    /* Site cache survives a collection, and using h marks it hot so
+     * the second collection evicts cold blocks while sparing h. */
+    entries = th->jit_entries;
+    CHECK_RESULT(call(h, 1, FIX(2)), FIX(0));
+    CHECK(th->jit_entries == entries + 1);
+    evictions = vm.jit_evictions;
     collect();
+    CHECK(vm.jit_evictions > evictions);
+    entries = th->jit_entries;
+    CHECK_RESULT(call(h, 1, FIX(2)), FIX(0));
+    CHECK(th->jit_entries == entries + 1);
     entries = th->jit_entries;
     for (i = 0; i < 2; i++) {
         CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), vm.t);
     }
     CHECK(th->jit_entries == entries + 2);
     /* New loops must still go native when a phase fills the cache
-     * without allocating enough Lisp data for another collection. */
-    entries = th->jit_entries;
-    for (i = 0; i < JIT_BLOCKS; i++) {
-        CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), vm.t);
+     * without allocating enough Lisp data for another collection,
+     * while an actively used loop survives clock eviction. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0);
+    LABEL(loop);
+    for (i = 0; i < 24; i++) {
+        I(ADD_FIXNUM, 0);
     }
-    CHECK(th->jit_entries == entries + JIT_BLOCKS);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    span = (int)((JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1)) / unit) + 32;
+    evictions = vm.jit_evictions;
+    entries = vm.jit_compilations;
+    for (i = 0; i < span; i++) {
+        CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+        CHECK_RESULT(call(h, 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+    }
+    CHECK(vm.jit_evictions > evictions);
+    CHECK(vm.jit_compilations == entries + (uint64_t)span);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, h, 0, 0, 0) == vm.t);
     end();
     return 0;
 }
@@ -1767,7 +1812,7 @@ int test_jit_calls(void)
     collections = vm.heap.collections;
     CHECK_RESULT(call(sum, 2, FIX(1024), inc), FIX(524800));
     CHECK(vm.heap.collections == collections + 1 && th->sp == th->regs.base);
-    CHECK(th->jit_entries == 2 && vm.njit == 4);
+    CHECK(th->jit_entries == 3 && vm.njit == 4);
 
     defun(name, inc);
     CHECK(call(sum, 2, FIX(1024), inc) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
@@ -1986,8 +2031,9 @@ int test_jit_resume(void)
     CHECK(th->jit_entries == entries + 3 && th->bsp == th->binds.base);
     CHECK(*special_cell(th, x) == MISER_UNBOUND_MARKER);
     CHECK(*special_cell(th, y) == MISER_UNBOUND_MARKER);
-    /* Neither a throw past the native caller nor a collection may
-     * leave a return address available for a later activation. */
+    /* A throw past the native caller must not leave a return address
+     * for a later activation; a collection with no retired code keeps
+     * the continuation, while retiring dead code drops it. */
     asm_begin(&a);
     skip = asm_label(&a);
     I(ENTRY_EXACT, 1); I(CATCH, 0, skip);
@@ -1997,12 +2043,31 @@ int test_jit_resume(void)
     I(UNCATCH); I(RETURN);
     entries = th->jit_entries;
     CHECK_RESULT(call(asm_end(&a, 7), 1, x), x);
-    CHECK(th->jit_entries == entries + 1 && !th->jit_resume.pc && th->bsp == th->binds.base);
+    CHECK(th->jit_entries == entries + 1 && !th->jit_resume.pc && !th->jit_count &&
+          th->bsp == th->binds.base);
     entries = th->jit_entries;
     collections = vm.heap.collections;
     CHECK_RESULT(call(f, 2, x, FIX(MISER_ROOT_T)), FIX(25));
-    CHECK(vm.heap.collections == collections + 1 && th->jit_entries == entries + 2);
+    CHECK(vm.heap.collections == collections + 1 && th->jit_entries == entries + 3);
     CHECK(th->bsp == th->binds.base && !th->jit_resume.pc);
+    {
+        value saved = *kept_list;
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 1);
+        LABEL(loop);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LD_RETURN, 0);
+        CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+        *kept_list = saved;
+        thread_reset(th);
+        entries = th->jit_entries;
+        collections = vm.heap.collections;
+        CHECK_RESULT(call(f, 2, x, FIX(MISER_ROOT_T)), FIX(25));
+        CHECK(vm.heap.collections == collections + 1 && th->jit_entries == entries + 2);
+        CHECK(th->bsp == th->binds.base && !th->jit_resume.pc);
+    }
 
     /* Disable from inside a native loop. The primitive must not jump
      * straight back into the code it just disabled. */
@@ -2804,6 +2869,122 @@ int test_jit_loads(void)
         CHECK(call(f, 3, pair, FIX(7), FIX(2)) == 100 + MISER_TRAP_TYPE_ERROR);
         CHECK(th->jit_entries == entries + 3);
     }
+    end();
+    return 0;
+}
+
+/* Direct and mutual recursion well past JIT_DEPTH must stay native all
+ * the way to the base case, then unwind recent frames natively and
+ * older frames through their Lisp return headers. */
+int test_jit_deep_recursion(void)
+{
+    struct assembler a;
+    value sum_name, even_name, odd_name, leaf_name, leaf, driver, tag, catcher;
+    int done, base, loop, skip;
+    uint64_t entries;
+
+    boot(1 << 20);
+    exit_on_traps();
+
+    /* Direct recursion to depth 300: one native entry descends all 300
+     * frames, unwinds JIT_DEPTH frames natively, and finishes cleanly. */
+    sum_name = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LD_ADDI, 0, -1); I(STA_4);
+    I(CALL_GLOBAL, K(sum_name), 4, 1);
+    I(ADD, 0);
+    LABEL(done);
+    I(RETURN);
+    defun(sum_name, asm_end(&a, 5));
+    CHECK_RESULT(call(sum_name, 1, FIX(300)), FIX(45150));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(sum_name, 1, FIX(300)), FIX(45150));
+    CHECK(th->jit_entries == entries + 1 && th->sp == th->regs.base && th->mv_count == 1);
+
+    /* Mutual recursion to depth 320 reaches and compiles LEAF natively
+     * at the bottom, where a hard JIT_DEPTH cap would have bailed out. */
+    even_name = symbol();
+    odd_name = symbol();
+    leaf_name = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_FIXNUM, 7); I(RETURN);
+    leaf = asm_end(&a, 0);
+    defun(leaf_name, leaf);
+
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LD_ADDI, 0, -1); I(STA_4);
+    I(CALL_GLOBAL, K(even_name), 4, 1);
+    I(ADD_FIXNUM, 2);
+    LABEL(done);
+    I(RETURN);
+    defun(odd_name, asm_end(&a, 5));
+
+    asm_begin(&a);
+    base = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, base);
+    I(LD_ADDI, 0, -1); I(STA_4);
+    I(CALL_GLOBAL, K(odd_name), 4, 1);
+    I(ADD_FIXNUM, 1); I(RETURN);
+    LABEL(base);
+    I(TAIL_CALL_GLOBAL, K(leaf_name), 0, 0);
+    defun(even_name, asm_end(&a, 5));
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(MOVE, 1, 5); I(CALL_GLOBAL, K(even_name), 5, 1); I(STA_2);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 2);
+    driver = asm_end(&a, 6);
+    CHECK_RESULT(call(driver, 2, FIX(JIT_THRESHOLD + 4), FIX(320)), FIX(487));
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, leaf, 0, 0, 0) == vm.t);
+    CHECK(th->sp == th->regs.base);
+
+    /* Side exit + resume at the bottom of a 200-deep native call chain,
+     * and nonlocal THROW from native depth 200 past overwritten entries. */
+    tag = symbol();
+    obj(tag)[MISER_SYMBOL_VALUE] = FIX(0);
+    asm_begin(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_SPECIAL, K(tag)); I(ADD_FIXNUM, -1); I(STA_SPECIAL, K(tag)); I(STA_0);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, skip);
+    I(LDA_CONST, K(tag)); I(STA_0);
+    I(LDA_FIXNUM, 99); I(STA_1); I(VALUES, 1, 1); I(THROW, 0);
+    LABEL(skip);
+    I(LDA_FIXNUM, MISER_ROOT_NIL); I(STA_0);
+    I(CALL_PRIM, MISER_PRIM_ROOT, 0, 1); I(NOT);
+    I(JUMP_IF_NIL, skip);
+    I(LDA_FIXNUM, 11); I(RETURN);
+    defun(leaf_name, asm_end(&a, 2));
+    CHECK_RESULT(call(driver, 2, FIX(4), FIX(200)), FIX(311));
+    CHECK(th->sp == th->regs.base && !th->jit_resume.pc);
+
+    /* Throw on the second iteration, once DRIVER's back edge is native. */
+    obj(tag)[MISER_SYMBOL_VALUE] = FIX(2);
+    asm_begin(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(tag)); I(STA_0); I(CATCH, 0, skip);
+    I(LDA_FIXNUM, 4); I(STA_4); I(LDA_CONST, K(FIX(200))); I(STA_5);
+    I(LDA_CONST, K(driver)); I(STA_1); I(CALL, 1, 4, 2);
+    LABEL(skip);
+    I(UNCATCH); I(RETURN);
+    catcher = asm_end(&a, 6);
+    CHECK_RESULT(call(catcher, 0), FIX(99));
+    CHECK(th->sp == th->regs.base && th->csp == th->ctl.base && !th->jit_resume.pc);
+
+    obj(tag)[MISER_SYMBOL_VALUE] = FIX(0);
+    CHECK_RESULT(call(driver, 2, FIX(4), FIX(320)), FIX(491));
+    CHECK(th->sp == th->regs.base);
     end();
     return 0;
 }
