@@ -2,6 +2,7 @@
   (:use #:cl)
   (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
+                    (#:insn #:miser-internal/compiler/instructions)
                     (#:regalloc #:miser-internal/compiler/regalloc))
   (:export
    #:template
@@ -40,8 +41,8 @@ is the octets of its debug info record, or NIL."
   "Conditional jumps and their inverses.")
 
 (defun %expand-operand (operand)
-  (cond ((regalloc:area-p operand)
-         (list (regalloc:area-base operand) (length (regalloc:area-slots operand))))
+  (cond ((insn:area-p operand)
+         (list (insn:area-base operand) (length (insn:area-slots operand))))
         (t (list operand))))
 
 (defun %operands (instruction)
@@ -57,7 +58,7 @@ its operands fit, or else its wide form."
         (prepared '())
         (narrow t))
     (dolist (operand operands)
-      (when (regalloc:area-p operand)
+      (when (insn:area-p operand)
         (setq operands (%operands instruction))
         (return)))
     (dolist (spec (nth-value 2 (target:opcode-encoding op)))
@@ -166,20 +167,6 @@ their number. Unused constants have no index."
           (incf next))))
     (values order next)))
 
-(defun %jump-p (op)
-  "True if OP transfers control to its last operand without other effects."
-  (case op
-    ((:jump :jump-if-nil :jump-if-not-nil :jump-if-eq :jump-if-not-eq :jump-if-unbound
-      :jump-w :jump-if-nil-w :jump-if-not-nil-w :jump-if-eq-w :jump-if-not-eq-w :jump-if-unbound-w) t)
-    (otherwise nil)))
-
-(defun %terminator-p (op)
-  "True if control never continues after an instruction with the opcode OP with
-the next instruction."
-  (case op
-    ((:jump :jump-w :store-jump :store-jump-w :return :return-mv :throw :exit-to) t)
-    (otherwise nil)))
-
 (defun %label-starts (instructions)
   "Index the tails of INSTRUCTIONS immediately after each label."
   (let ((highest -1))
@@ -210,12 +197,11 @@ edge of a test of acc for NIL, the same test must still succeed."
     (cond ((not (eq (first instruction) ':label)) (return nil))
           ((eql (second instruction) label) (return t)))))
 
-(defun %thread-jump (tail starts)
+(defun %thread-jump (tail label starts)
   "Thread the jump at TAIL, inverting a conditional around a jump first.
 Neither change moves a label, so STARTS stays valid."
   (let* ((instruction (first tail))
          (op (first instruction))
-         (label (car (last instruction)))
          (inverse (and (eq (first (second tail)) ':jump) (cdr (assoc op *inverse-jumps*))))
          (after (and inverse (member ':label (cddr tail) :key 'first))))
     (when (and after (%falls-to-p after label))
@@ -225,12 +211,6 @@ Neither change moves a label, so STARTS stays valid."
     (setf label (%final-label op label starts)
           (first tail) (%jump-to instruction op label))
     label))
-
-(defun %load-p (op)
-  "True if instructions with the opcode OP only load acc."
-  (case op
-    ((:lda :lda-nil :lda-t :lda-fixnum :lda-const :lda-closed) t)
-    (otherwise nil)))
 
 (defun %next-instruction (instructions)
   "Return the first of INSTRUCTIONS that is not a label, or NIL."
@@ -253,11 +233,10 @@ next instruction replaces."
     (cond ((eq op ':sta)
            (or (%register-instruction-p previous ':lda (second instruction))
                (%register-instruction-p previous ':sta (second instruction))))
-          ((%load-p op)
+          ((eq (insn:accumulator-effect op) ':load)
            (or (and (eq op ':lda) (%register-instruction-p previous ':sta (second instruction)))
-               (let ((next (first (%next-instruction following))))
-                 (or (%load-p next)
-                     (member next '(:call :call-global :tail-call :tail-call-global)))))))))
+               (member (insn:accumulator-effect (first (%next-instruction following)))
+                       '(:load :call)))))))
 
 (defun %remove-useless (instructions uses)
   "Remove useless instructions, including branches to the next instruction.
@@ -271,7 +250,8 @@ A deleted branch can leave its target free to fuse with its predecessor."
         (let* ((instruction (second previous))
                (op (first instruction))
                (following (cddr previous))
-               (target (and (%jump-p op) (car (last instruction)))))
+               (transfer (insn:control-transfer op))
+               (target (and (insn:plain-jump-p transfer) (insn:branch-targets instruction transfer))))
           (cond ((and (eq op ':label) (zerop (svref uses (second instruction))))
                  (setf (cdr previous) following))
                 ((or (and target (%falls-to-p following target))
@@ -290,7 +270,7 @@ A deleted branch can leave its target free to fuse with its predecessor."
       (let* ((instruction (second previous))
              (dead (if (eq (first instruction) ':label)
                        (zerop (or (svref uses (second instruction)) 0))
-                       (%terminator-p (first (first previous))))))
+                       (insn:terminator-p (insn:control-transfer (caar previous))))))
         (cond (dead (setf (cdr previous) (cddr previous)))
               (t (setq previous (cdr previous))))))))
 
@@ -310,30 +290,18 @@ Schedule the code after each label just once, even on a backward edge."
       (do () ((null work))
         (do ((tail (pop work) (rest tail)))
             ((null tail))
-          (let* ((instruction (first tail))
-                 (op (first instruction)))
-            (cond ((%jump-p op) (visit (%thread-jump tail starts)))
-                  ((eq op ':switch) (dolist (label (third instruction)) (visit label)))
-                  ((member op '(:catch :exit-point :protect :protect-w :store-jump :store-jump-w))
-                   (visit (car (last instruction))))
-                  ((eq op ':label)
-                   (when (svref uses (second instruction))
-                     (return))
-                   (setf (svref uses (second instruction)) 0)))
-            (when (%terminator-p op)
+          (let* ((transfer (insn:control-transfer (caar tail)))
+                 (target (insn:branch-targets (first tail) transfer)))
+            (cond ((insn:plain-jump-p transfer) (visit (%thread-jump tail target starts)))
+                  ((eq transfer ':switch) (dolist (label target) (visit label)))
+                  (target (visit target))
+                  ((eq (caar tail) ':label)
+                   (let ((label (second (first tail))))
+                     (when (svref uses label) (return))
+                     (setf (svref uses label) 0))))
+            (when (insn:terminator-p transfer)
               (return))))))
     (values (%prune-blocks instructions uses) uses)))
-
-(defun %acc-replaced-p (instruction)
-  "True if INSTRUCTION sets acc without reading it, so that the value acc had
-before it is dead."
-  (and instruction
-       (member (first instruction)
-               '(:lda :lda-nil :lda-t :lda-fixnum :lda-const :lda-closed :lda-special
-                 :lda-global :lda-function :call :call-global :tail-call :tail-call-global :apply
-                 :tail-apply :lda-w :lda-const-w :lda-closed-w :lda-special-w
-                 :lda-global-w :lda-function-w :call-w :call-global-w :tail-call-w :tail-call-global-w
-                 :apply-w :tail-apply-w))))
 
 (defun %fused-op (first second following)
   "The opcode for two adjacent narrow instructions, in operand order.
@@ -341,7 +309,10 @@ MOVE, unlike LDA followed by STA, leaves the old accumulator intact."
   (case first
     ((:lda)
      (case second
-       ((:sta) (and (%acc-replaced-p (%next-instruction following)) ':move))
+       ((:sta)
+        (when (member (insn:accumulator-effect (first (%next-instruction following)))
+                      '(:load :lookup :call :apply))
+          ':move))
        ((:car) ':ld-car)
        ((:cdr) ':ld-cdr)
        ((:return) ':ld-return)
