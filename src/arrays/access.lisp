@@ -160,13 +160,15 @@ subscripts separately: an invalid column could otherwise index another row."
 
 (defun (setf schar) (new-character string index)
   "Store NEW-CHARACTER in the simple string STRING at INDEX."
-  (%check-type string 'simple-string 'simple-string-p)
+  (unless (simple-string-p string)
+    (error 'type-error :datum string :expected-type 'simple-string))
   (%set-aref1 string index new-character))
 
 (defun char (string index)
   "Return the character of STRING at INDEX, ignoring any fill pointer."
-  (%check-type string 'string 'stringp)
-  (%aref1 string index))
+  (cond ((simple-string-p string) (schar string index))
+        (t (%check-type string 'string 'stringp)
+           (%aref1 string index))))
 
 (defun (setf char) (new-character string index)
   "Store NEW-CHARACTER in STRING at INDEX."

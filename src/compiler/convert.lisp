@@ -18,6 +18,8 @@
    #:parse-body
    #:add-declarations
    #:runtime-check-type
+   #:defun-name
+   #:proclaimed-function-type
    #:macrolet-environment
    #:symbol-macrolet-environment
    #:*compilation-unit*
@@ -145,6 +147,14 @@ global function NAME."
 (defun %quoted (form)
   "Return the object that FORM, (quote object), quotes, or NIL."
   (and (consp form) (eq (first form) 'quote) (consp (rest form)) (second form)))
+
+(defun defun-name (form)
+  "Return the global function named by a %DEFUN of a NAMED-LAMBDA.
+The name on a NAMED-LAMBDA alone is only for debugging."
+  (and (consp form) (eq (first form) 'prim:%defun)
+       (consp (third form)) (eq (first (third form)) 'prim:named-lambda)
+       (null (cdddr form))
+       (%quoted (second form))))
 
 (defun %list-arguments (form)
   "Return the argument forms of FORM, a call of LIST, or NIL."
@@ -385,14 +395,14 @@ only tests that the value is a function."
 and when the debugger assigns a lexical variable."
   (%checkable-type (%primary-type type)))
 
-(defun %check (node type environment &optional binding-p)
+(defun %check (node type environment &optional binding-p variable contract)
   "Return a node for the value of NODE checked to be of TYPE, or NODE if no
 check is needed. BINDING-P says that the check verifies a variable's binding,
 so that it is never omitted."
   (let* ((type (runtime-check-type type))
          (class (target:type-specifier-class type)))
     (cond ((eq type t) node)
-          (class (make-the-node node type class binding-p))
+          (class (make-the-node node type class binding-p nil variable contract))
           (t (let* ((name (gensym "VALUE"))
                     (var (make-var name nil *lambda*))
                     (check (convert `(if (typep ,name ',type)
@@ -400,7 +410,12 @@ so that it is never omitted."
                                          (error 'type-error :datum ,name :expected-type ',type))
                                     (augment-environment environment
                                                          :variables (list (cons name var))))))
-               (make-the-node node type check binding-p var))))))
+               (make-the-node node type check binding-p var variable contract))))))
+
+(defun %binding-check (var type environment &optional function index)
+  (%check (cond ((var-special-p var) (make-global-ref-node (var-name var)))
+                (t (make-ref-node var)))
+          type environment t (or function (var-name var)) (and function index)))
 
 (defun %body (vars forms environment &optional (forms-environment environment))
   "Convert FORMS, the body of a form that binds VARS, in FORMS-ENVIRONMENT,
@@ -411,10 +426,7 @@ verified."
     (dolist (var vars)
       (when (var-type var)
         (cond ((>= (policy environment 'safety) 1)
-               (push (%check (cond ((var-special-p var) (make-global-ref-node (var-name var)))
-                                   (t (make-ref-node var)))
-                             (var-type var) environment t)
-                     checks))
+               (push (%binding-check var (var-type var) environment) checks))
               (t (setf (var-type-verified-p var) nil)))))
     (let ((body (%progn forms forms-environment)))
       (cond (checks (make-progn-node (append (nreverse checks) (list body))))
@@ -425,16 +437,16 @@ verified."
 VAR's declared type."
   (let ((type (var-type var)))
     (cond ((null type) node)
-          ((>= (policy environment 'safety) 1) (%check node type environment))
+          ((>= (policy environment 'safety) 1) (%check node type environment nil (var-name var)))
           (t (setf (var-type-verified-p var) nil)
              node))))
 
-(defun %assigned-special-value (binding node environment)
+(defun %assigned-special-value (name binding node environment)
   "Return NODE, the value assigned to a special variable whose binding in
 ENVIRONMENT is BINDING, checked against the type that the binding declares, if
 the policy is safe, as %ASSIGNED-VALUE checks a lexical variable's value."
   (let ((type (special-binding-type binding)))
-    (cond ((and type (>= (policy environment 'safety) 1)) (%check node type environment))
+    (cond ((and type (>= (policy environment 'safety) 1)) (%check node type environment nil name))
           (t node))))
 
 ;;;; Conversion
@@ -887,27 +899,59 @@ declared NOTINLINE. STATUS is the INLINE-STATUS of NAME."
           (t (let ((expansion (funcall *macroexpand-hook* expander form environment)))
                (values expansion (not (eq expansion form))))))))
 
-(defun %global-call (name arguments status &optional (referencep t))
-  "Return a call of the global function NAME with the nodes ARGUMENTS, through
-its function object if NAME is declared NOTINLINE, so that it is not
-open-coded. Unless the call is open-coded, record the reference to NAME in the
-compilation unit if REFERENCEP: FUNCALL of a quoted symbol may call a
-function defined later, and is not recorded."
-  (cond ((eq status 'notinline)
-         (when referencep
-           (note-function-reference name nil))
-         (make-call-node (make-function-node name) arguments))
-        ((and (eq status 'inline)
-              (let ((expansion (prim:%global-inline-expansion name)))
-                (and expansion (%inline-call name expansion arguments nil)))))
-        ((%structure-call name arguments))
-        (t (when referencep
-             (note-function-reference name (length arguments)))
-           (make-call-node name arguments))))
+(defun proclaimed-function-type (name)
+  "The explicit FUNCTION signature of NAME, if proclaimed. A bare
+FUNCTION declares existence but gives no argument or result facts."
+  (let ((type (prim:%global-ftype name)))
+    (and (consp type) (eq (car type) 'function)
+         (consp (cdr type))
+         (or (null (cddr type)) (and (consp (cddr type)) (null (cdddr type))))
+         type)))
 
-(defun %simple-argument-p (node)
-  "True if evaluating NODE has no effect, so that it may be evaluated out of order."
-  (or (constant-node-p node) (ref-node-p node)))
+(defun %fixed-arguments-p (types)
+  (and (listp types) (null (cdr (last types)))
+       (notany (lambda (type) (member type lambda-list-keywords)) types)))
+
+(defun %warn-arity (name context expected actual)
+  (%after-inlining
+   (lambda ()
+     (warn 'ftype-arity-warning :function name :context context :expected expected :actual actual))))
+
+(defun %ftype-arguments (name types arguments)
+  "Observe positional arguments at the call, without checking an argument
+before later arguments have been evaluated. The definition checks its inputs."
+  (loop :for argument :in arguments
+        :for type :in types
+        :for index :from 1
+        :collect (cond ((member type '(t *)) argument)
+                       (t (make-argument-assertion argument type name index)))))
+
+(defun %global-call (name arguments status environment &optional (referencep t))
+  "Leave a NOTINLINE call indirect. An inline expansion checks its own
+parameters and result. Otherwise guard a proclaimed result before using
+it: the current definition may predate the proclamation."
+  (let* ((type (proclaimed-function-type name))
+         (fixed (and type (%fixed-arguments-p (second type)))))
+    (when (and fixed (/= (length (second type)) (length arguments)))
+      (%warn-arity name ':call (length (second type)) (length arguments))
+      (setq fixed nil))
+    (when (eq status 'inline)
+      (let* ((expansion (prim:%global-inline-expansion name))
+             (inline (and expansion (%inline-call name expansion arguments
+                                                  (policy-environment environment) type))))
+        (when inline
+          (return-from %global-call inline))))
+    (when fixed
+      (setq arguments (%ftype-arguments name (second type) arguments)))
+    (let ((call (cond ((eq status 'notinline)
+                       (when referencep (note-function-reference name nil))
+                       (make-call-node (make-function-node name) arguments))
+                      ((%structure-call name arguments))
+                      (t (when referencep (note-function-reference name (length arguments)))
+                         (make-call-node name arguments)))))
+      (cond ((and (cddr type) (plusp (policy environment 'safety)))
+             (%check call (third type) environment))
+            (t call)))))
 
 (defun %structure-call (name arguments)
   "Return a call that open-codes the call of the global function NAME with the
@@ -931,8 +975,8 @@ order of STRUCT-SET's operands, so they must be simple."
                                       (make-constant-node (second record))))))
           ((and (third record)
                 (= (length arguments) 2)
-                (%simple-argument-p (first arguments))
-                (%simple-argument-p (second arguments)))
+                (simple-operand-p (first arguments))
+                (simple-operand-p (second arguments)))
            (make-call-node 'prim:%struct-set
                            (list (second arguments) (make-constant-node (first record))
                                  (make-constant-node (second record)) (first arguments))))
@@ -954,7 +998,7 @@ recorded about it, so that later calls of it are not open-coded."
         (%expand-compiler-macro form name environment status)
       (cond (expandedp (convert expansion environment))
             ((eq status 'notinline)
-             (%global-call name (%convert-arguments (rest form) environment) status))
+             (%global-call name (%convert-arguments (rest form) environment) status environment))
             (t (case name
                  ((funcall) (%convert-funcall (rest form) environment))
                  ((apply) (%convert-apply (rest form) environment))
@@ -962,9 +1006,14 @@ recorded about it, so that later calls of it are not open-coded."
                  ((prim:%source-file) (%convert-source-file form environment))
                  ((prim:%defun)
                   (%forget-structure-function (second form))
-                  (make-call-node name (%convert-arguments (rest form) environment)))
+                  (let ((function (defun-name form)))
+                    (make-call-node
+                     name (cond (function
+                                 (list (convert (second form) environment)
+                                       (%convert-named-lambda (third form) environment function)))
+                                (t (%convert-arguments (rest form) environment))))))
                  (otherwise
-                  (%global-call name (%convert-arguments (rest form) environment) status))))))))
+                  (%global-call name (%convert-arguments (rest form) environment) status environment))))))))
 
 (defun cold-string-form-p (form)
   "True if FORM is (%cold-string string), with a literal string."
@@ -1044,13 +1093,19 @@ reference may itself find a cycle."
                        (< (lambda-node-debug *lambda*) 2)))
         (copy-inline-lambda definition *lambda*)))))
 
-(defun %inline-call (function expansion arguments environment)
+(defun %inline-call (function expansion arguments environment &optional ftype)
   "Try to inline FUNCTION's EXPANSION in its defining ENVIRONMENT. FUNCTION
 is NIL for an immediate lambda. ARGUMENTS were converted in the caller
 before entering the expansion, so (f (f x)) is not recursion."
   (destructuring-bind (lambda-list &rest body) (rest expansion)
     (%check-parameter-count lambda-list)
     (let ((simple (%simple-lambda-list-p lambda-list)))
+      ;; &AUX introduces local bindings, not arguments. With optional
+      ;; or keyword parameters, leave the contract to ordinary entry.
+      (when (and ftype (not simple)
+                 (not (eq (find-if (lambda (item) (member item lambda-list-keywords)) lambda-list)
+                          '&aux)))
+        (return-from %inline-call nil))
       (multiple-value-bind (validp inputs bindings)
           (cond (simple (= (length lambda-list) (length arguments)))
                 (t (%match-inline-arguments lambda-list arguments)))
@@ -1069,10 +1124,10 @@ before entering the expansion, so (f (f x)) is not recursion."
                (node (let ((*inlining* (if function (cons function *inlining*) *inlining*))
                            (*inline-actions* (or pending *inline-actions*)))
                        (cond (simple (%binding-node lambda-list arguments (%lambda-body body)
-                                                    environment))
+                                                    environment ftype function))
                              (t (%inline-parameter-body inputs bindings
                                                         (section-parameters lambda-list '&aux)
-                                                        body environment))))))
+                                                        body environment ftype function))))))
           ;; Discard every expansion in a cycle, not just its last call.
           (unless (and function (%recursive-group function))
             (mapc '%after-inlining (nreverse (car pending)))
@@ -1105,12 +1160,12 @@ before entering the expansion, so (f (f x)) is not recursion."
                  (%expand-compiler-macro (cons 'funcall arguments) name environment status)
                (cond (expandedp (convert expansion environment))
                      (t (%global-call name (%convert-arguments (rest arguments) environment)
-                                      status))))))
+                                      status environment))))))
           ((and literal (eq (first function) 'quote) (symbolp (second function)))
            ;; A quoted symbol always designates the global function.
            (let ((name (second function)))
              (%global-call name (%convert-arguments (rest arguments) environment)
-                           (inline-status environment name nil) nil)))
+                           (inline-status environment name nil) environment nil)))
           (t (make-call-node (convert function environment)
                              (%convert-arguments (rest arguments) environment))))))
 
@@ -1119,7 +1174,7 @@ before entering the expansion, so (f (f x)) is not recursion."
 call of APPLY, which signals the wrong number of arguments."
   (cond ((null (rest arguments))
          (%global-call 'apply (%convert-arguments arguments environment)
-                       (inline-status environment 'apply)))
+                       (inline-status environment 'apply) environment))
         (t (make-apply-node (convert (first arguments) environment)
                             (%convert-arguments (rest arguments) environment)))))
 
@@ -1189,8 +1244,8 @@ it works without the compiler."
 (defun %convert-lambda-form (form environment)
   (%convert-lambda nil (second form) (cddr form) environment))
 
-(defun %convert-named-lambda (form environment)
-  (%convert-lambda (second form) (third form) (cdddr form) environment))
+(defun %convert-named-lambda (form environment &optional function)
+  (%convert-lambda (second form) (third form) (cdddr form) environment function))
 
 (defun %convert-if (form environment)
   (destructuring-bind (test then &optional else) (rest form)
@@ -1208,7 +1263,7 @@ it works without the compiler."
   (cond ((consp binding) (second binding))
         (t nil)))
 
-(defun %binding-node (names values body environment)
+(defun %binding-node (names values body environment &optional ftype function)
   "Bind NAMES in parallel around BODY, converted in ENVIRONMENT. VALUES is
 a list of initializer nodes for LET or one node for MULTIPLE-VALUE-BIND.
 Binding just one variable needs only the primary value, as in LET."
@@ -1220,9 +1275,9 @@ Binding just one variable needs only the primary value, as in LET."
           (push var vars)
           (push entry entries)))
       (setf vars (nreverse vars))
-      (let ((body (%body vars forms (add-declarations
-                                     (augment-environment environment :variables entries)
-                                     declarations names))))
+      (let* ((inner (augment-environment environment :variables entries))
+             (body (cond (ftype (%parameter-body vars nil declarations forms inner nil ftype function))
+                         (t (%body vars forms (add-declarations inner declarations names))))))
         (cond ((listp values) (make-let-node vars values body))
               ((rest vars) (make-mv-bind-node vars values body))
               (t (make-let-node vars (list values) body)))))))
@@ -1305,7 +1360,7 @@ binding, and the other declarations to the body only."
                  (unless (or globalp (special-binding-p binding) (prim:%global-special-p name))
                    (%warn-undefined-variable name))
                  (make-global-set-node name (%assigned-special-value
-                                             binding (convert value environment) environment)
+                                             name binding (convert value environment) environment)
                                        globalp)))))))
 
 (defun %local-binding (definition)
@@ -1605,16 +1660,77 @@ Signal a PROGRAM-ERROR if there are LAMBDA-PARAMETERS-LIMIT or more."
              :format-control "A lambda list has ~D parameters, but fewer than ~D are allowed."
              :format-arguments (list count +lambda-parameters-limit+)))))
 
-(defun %parameter-body (vars aux declarations forms environment &optional node)
+(defun %rest-inputs (node types start)
+  "Make inputs up to the last constrained position in the rest list.
+ENTRY can collect the raw keyword pairs even without a source &REST.
+Checking parsed values instead would miss duplicates."
+  (let ((last (position-if-not (lambda (type) (eq (%primary-type type) t))
+                               types :start start :from-end t)))
+    (when last
+      (unless (lambda-node-rest node)
+        (setf (lambda-node-rest node) (make-var (make-symbol "KEYWORDS") nil node)))
+      (setf (lambda-node-rest-inputs node)
+            (loop :for i :from start :to last :collect (make-var (make-symbol "ARG") nil node))))))
+
+(defun %ftype-parameters (node vars types checked body-environment inline-name)
+  "Match a fixed signature to incoming arguments, not to the variables
+of the lambda list. Supplied-p variables and defaults are not inputs,
+and keyword arguments occupy their original positions in the rest list."
+  (unless (%fixed-arguments-p types) (return-from %ftype-parameters))
+  (let* ((required (if node (lambda-node-required node) vars))
+         (optional (and node (lambda-node-optional node)))
+         (rest (and node (lambda-node-rest node)))
+         (keys (and node (lambda-node-key-p node)))
+         (fixed (not (or optional rest keys)))
+         (count (length types))
+         (minimum (length required))
+         (limit (+ minimum (length optional)))
+         (extra (- count limit)))
+    (when (or (< count minimum)
+              (and (plusp extra) (if keys (oddp extra) (not rest))))
+      ;; An inline call has already reported any arity mismatch.
+      (when node
+        (%warn-arity (lambda-node-name node) ':definition count
+                     (if (plusp extra) limit minimum)))
+      (return-from %ftype-parameters))
+    (when (or checked inline-name)
+      (let ((parameters (if fixed required
+                            (append required (mapcar 'first optional)
+                                    (when (plusp extra) (%rest-inputs node types limit)))))
+            (name (or inline-name (lambda-node-name node))))
+        ;; Only for fixed entry can a local declaration check the input
+        ;; before a default has a chance to change it.
+        (loop :for var :in parameters
+              :for type :in types
+              :for index :from 1
+              :unless (or (eq (%primary-type type) t)
+                          (and checked fixed type (equal type (var-type var))
+                               (plusp (policy body-environment 'safety))))
+                :do (setf (var-entry-check var)
+                          (if checked
+                              (%binding-check var type nil name index)
+                              (make-argument-assertion (make-ref-node var) type name index))))))))
+
+(defun %parameter-body (vars aux declarations forms environment &optional node ftype inline-name)
   "Convert the body of an ordinary or inlined function after binding VARS.
 The free declarations apply to the body but not to the &AUX init forms."
-  (let ((body-environment (add-declarations environment declarations (mapcar 'var-name vars))))
+  (let* ((body-environment (add-declarations environment declarations (mapcar 'var-name vars)))
+         ;; A global inline call checks its contract in the caller's policy.
+         ;; Declarations inside the expansion govern its body instead.
+         (contract-environment (if inline-name environment body-environment))
+         (checked (and ftype (plusp (policy contract-environment 'safety)))))
+    (when ftype
+      (%ftype-parameters node vars (second ftype) checked body-environment inline-name))
     (when node
       (setf (lambda-node-debug node) (policy body-environment 'debug)))
-    (cond (aux
-           (%body vars `((let* ,aux (declare ,@declarations) ,@forms))
-                  body-environment environment))
-          (t (%body vars forms body-environment)))))
+    (let ((body (cond (aux
+                       (%body vars `((let* ,aux (declare ,@declarations) ,@forms))
+                              body-environment environment))
+                      (t (%body vars forms body-environment)))))
+      (cond ((and checked (cddr ftype))
+             (%check body (third ftype) contract-environment nil
+                     (or inline-name (lambda-node-name node)) ':result))
+            (t body)))))
 
 (defun %inline-keywords (arguments keys allow-other-keys)
   "Match the keyword argument nodes ARGUMENTS to KEYS. Return an alist in
@@ -1713,7 +1829,7 @@ their already converted defaults. Argument temporaries belong to the caller."
             (push (cons var init) lets)))
         (%inline-lets vars inputs lets (lambda-node-body lambda))))))
 
-(defun %inline-parameter-body (inputs bindings aux body environment)
+(defun %inline-parameter-body (inputs bindings aux body environment ftype function)
   "Evaluate the inputs once in order, then bind the remaining parameters
 in lambda-list order, converting a default before binding its parameter."
   (multiple-value-bind (declarations forms) (parse-body body :documentation t)
@@ -1733,20 +1849,22 @@ in lambda-list order, converting a default before binding its parameter."
               (let ((init (or value (convert default environment))))
                 (push (cons (bind name) init) lets))))
           (%inline-lets input-vars inputs lets
-                        (%parameter-body (nreverse vars) aux declarations forms environment)))))))
+                        (%parameter-body (nreverse vars) aux declarations forms environment
+                                         nil ftype function)))))))
 
-(defun convert-lambda (name lambda-list body environment)
+(defun convert-lambda (name lambda-list body environment &optional function)
   "Convert a function with NAME, LAMBDA-LIST, and BODY, in ENVIRONMENT, to a
-lambda-node, with a fresh inlining context for this template."
+lambda-node, with a fresh inlining context for this template. FUNCTION
+names the global function being defined, if any."
   (let ((*lambda* nil)
         (*inlining* '())
         (*recursive-inlines* '())
         (*inline-actions* nil))
-    (multiple-value-prog1 (%convert-lambda name lambda-list body environment)
+    (multiple-value-prog1 (%convert-lambda name lambda-list body environment function)
       (dolist (group (reverse *recursive-inlines*))
         (warn 'recursive-inlining-warning :names (mapcar '%inline-name group))))))
 
-(defun %convert-lambda (name lambda-list body environment &optional (function name))
+(defun %convert-lambda (name lambda-list body environment &optional function)
   "Convert a function within the current template. FUNCTION identifies the
 definition for recursion through inline calls. The node records LAMBDA-LIST
 for debug info unless BODY has a DEBUG-LAMBDA-LIST declaration."
@@ -1804,7 +1922,9 @@ for debug info unless BODY has a DEBUG-LAMBDA-LIST declaration."
                 (lambda-node-keys node) (nreverse (lambda-node-keys node))
                 vars (nreverse vars))
           (setf (lambda-node-body node)
-                (%parameter-body vars (nreverse aux) declarations forms environment node)))))
+                (%parameter-body vars (nreverse aux) declarations forms environment node
+                                 (and (%function-name-p function)
+                                      (proclaimed-function-type function)))))))
     node))
 
 ;;;; Recursive macro expansion

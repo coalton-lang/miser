@@ -138,12 +138,12 @@ the result is in lowest terms without the GCD of its large terms."
   "Multiply two numbers."
   (%binary ':multiply a b))
 
-;; Describe the path from a generic trap to the double-complex kernel.
+;; Describe the paths from generic traps to the complex and integer kernels.
 ;; The VM follows the live bindings and declines if any link has changed.
 (mark-specialization #'add2 '#(:add %binary))
 (mark-specialization #'subtract2 '#(:subtract %binary))
 (mark-specialization #'multiply2 '#(:multiply %binary))
-(mark-specialization #'%binary '#(rep::*kinds* %complex-op))
+(mark-specialization #'%binary '#(rep::*kinds* %complex-op rep:i+ rep:i- rep:i*))
 (mark-specialization #'%complex-op '#(#.miser-internal/kernel/widetags:+widetag-complex-double-float+
                                      6 :add :subtract :multiply))
 
@@ -511,6 +511,11 @@ Convert a float remainder only after computing the exact rational result."
      (prim:%primitive 'integer-logxor a b))
     ((#.(miser-internal/layout:opcode 'miser-internal/layout::ash)) (rep:i-ash a b))
     (otherwise (error "Unknown arithmetic opcode ~S." operation))))
+
+(mark-specialization #'generic-arithmetic
+                     '#(#.(miser-internal/layout:opcode 'miser-internal/layout::logand)
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::logior)
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::logxor)))
 
 (traps:set-trap-handler 'generic-add 'add2)
 (traps:set-trap-handler 'generic-sub 'subtract2)

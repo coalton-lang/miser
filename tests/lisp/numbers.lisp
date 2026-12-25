@@ -280,6 +280,49 @@
   (check (> (+ (ash 1 1024) 1) most-positive-double-float))
   (check (< -1.5 -1.25 -0.0 least-positive-single-float 1.25)))
 
+(deftest typed-arithmetic
+  (dolist (x '(4097f0 134217729d0))
+    (let* ((type (type-of x))
+           (f (compile nil `(lambda (x offset)
+                              (declare (type ,type x offset))
+                              (- (* x x) offset))))
+           (offset (* (1- x) (1+ x))))
+      ;; Fusing the multiply/subtract into one rounding would give 1.
+      (dotimes (i 1024)
+        (check (eql (float 0 x) (funcall f x offset))))
+      (check (eql (float -2 x) (funcall f (float 2 x) (float 6 x))))
+      (check (handler-case (progn (funcall f 1 offset) nil)
+               (type-error (e) (and (eql 1 (type-error-datum e))
+                                    (eq type (type-error-expected-type e))))))))
+  (flet ((product (x y)
+           (declare (fixnum x y))
+           (+ (* x y) y))
+         (checked-sum (x y)
+           (declare (fixnum x y))
+           (setq x (+ x y))))
+    (check (= (product most-positive-fixnum 2) (ash 1 62)))
+    (check (handler-case (progn (checked-sum most-positive-fixnum 1) nil)
+             (type-error (e) (and (eql (ash 1 61) (type-error-datum e))
+                                  (eq 'fixnum (type-error-expected-type e))))))))
+
+(deftest machine-integer-arithmetic
+  (flet ((sum (a b) (declare (type (unsigned-byte 64) a b)) (+ a b))
+         (product (a b) (declare (type (signed-byte 64) a b)) (* a b))
+         (mask (a b) (declare (type (signed-byte 64) a b)) (logand (logxor a b) b)))
+    (check (= (sum #xffffffffffffffff 1) #x10000000000000000))
+    (check (= (product #x-8000000000000000 -1) #x8000000000000000))
+    (check (= (mask #x7fffffffffffffff -1) #x-8000000000000000))
+    (check (handler-case (progn (sum -1 1) nil)
+             (type-error (e) (and (eql -1 (type-error-datum e))
+                                  (equal '(unsigned-byte 64) (type-error-expected-type e))))))
+    (ext:without-package-locks
+      (let ((original (symbol-function 'rep:i*)))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'rep:i*) (lambda (a b) (list a b)))
+               (check (equal (product #x-8000000000000000 1) '(#x-8000000000000000 1))))
+          (setf (symbol-function 'rep:i*) original))))))
+
 (deftest single-float-arithmetic
   (check (eql -0f0 (* -1f0 0f0)))
   (check (eql 0f0 (- -0f0 -0f0)))
@@ -498,6 +541,13 @@
   (check (= (logand) -1))
   (check (= (logeqv) -1))
   (check (= (logxor 1 2 3) 0))
+  (let ((order '()))
+    (check (handler-case
+               (progn (logandc1 (progn (push 'first order) 'bad)
+                                (progn (push 'second order) 1))
+                      nil)
+             (type-error (e) (eq (type-error-datum e) 'bad))))
+    (check (equal order '(second first))))
   (check (= (logcount -8) 3))
   (check (= (integer-length -8) 3))
   (check (logbitp 1000 -1))
@@ -605,6 +655,15 @@
   (check (eql (log 0 0.0) 0.0)))
 
 (deftest numeric-signed-zeros
+  (check (eql -0f0 (imagpart -1f0)))
+  (check (eql -0d0 (imagpart -0d0)))
+  (check (eql -0d0 (imagpart -1d300)))
+  (let ((infinity ext:double-float-positive-infinity))
+    (check (handler-case (progn (imagpart infinity) nil)
+             (floating-point-invalid-operation (e)
+               (equal (arithmetic-error-operands e) (list infinity 0d0)))))
+    (ext:with-float-traps-masked (:invalid)
+      (check (ext:float-nan-p (imagpart infinity)))))
   (check (= (float-sign (- 0d0)) -1d0))
   (check (= (float-sign (+ -0d0)) -1d0))
   (check (= (float-sign (* -0d0)) -1d0))

@@ -1516,7 +1516,7 @@ static size_t write_object(value *p)
         return s.words;
     }
     q = memcpy(sv.copy, p, s.words * WORD_BYTES);
-    q[0] &= ~(HEADER_FLAG(MISER_FLAG_LARGE) | HEADER_FLAG(MISER_FLAG_PINNED));
+    q[0] &= ~HEADER_FLAG(MISER_FLAG_LARGE);
     if (w == MISER_WIDETAG_SYMBOL) {
         /* Bindings are in threads, and indices are given out afresh. */
         q[0] &= ~((value)0xFFFF << TLS_INDEX_SHIFT);

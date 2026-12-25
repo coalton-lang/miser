@@ -401,6 +401,57 @@ static inline size_t template_frame_size(value *template)
     return (size_t)fixnum_value(template[MISER_TEMPLATE_FRAME_SIZE]);
 }
 
+static inline const value *specialization(const value *tp, size_t length)
+{
+    value flags = word_load(&tp[MISER_TEMPLATE_FLAGS]);
+
+    if (is_type(flags, MISER_WIDETAG_SIMPLE_VECTOR) && header_length(word_load(obj(flags))) == length) {
+        return obj(flags) + 1;
+    }
+    return NULL;
+}
+
+/* Arithmetic shortcuts must follow the live definition and respect
+ * the handler's stack limit and debugger entry checks, even for tail calls. */
+static inline const value *arithmetic_target(value name, unsigned arity, size_t available)
+{
+    value f;
+    const unsigned char *entry;
+
+    if (!is_type(name, MISER_WIDETAG_SYMBOL)) {
+        return NULL;
+    }
+    f = word_load(&obj(name)[MISER_SYMBOL_FUNCTION]);
+    if (!is_type(f, MISER_WIDETAG_TEMPLATE) || template_frame_size(obj(f)) > available ||
+        fixnum_value(obj(f)[MISER_TEMPLATE_BYTECODE_LENGTH]) <= 2) {
+        return NULL;
+    }
+    entry = template_code(obj(f));
+    return entry[0] == MISER_OP_ENTRY_EXACT && entry[1] == arity ? obj(f) : NULL;
+}
+
+/* Follow #(operation %binary) to #(*kinds* %complex-op i+ i- i*).
+ * Neither the definition nor the kind table is a compile-time constant. */
+static inline const value *arithmetic_path(const value *handler, size_t available,
+                                           value *operation, value *kinds)
+{
+    const value *wrapper = specialization(handler, 2);
+    const value *binary = wrapper ? arithmetic_target(word_load(&wrapper[1]), 3, available) : NULL;
+    const value *path = binary ? specialization(binary, 5) : NULL;
+    value name;
+
+    if (!path) {
+        return NULL;
+    }
+    name = word_load(path);
+    if (!is_type(name, MISER_WIDETAG_SYMBOL)) {
+        return NULL;
+    }
+    *operation = word_load(wrapper);
+    *kinds = word_load(&obj(name)[MISER_SYMBOL_VALUE]);
+    return is_type(*kinds, MISER_WIDETAG_S8_VECTOR) ? path : NULL;
+}
+
 /* A return can expose slots above a smaller callee's sp. Nothing live
  * across a call is above its header, and a collection may have freed the
  * objects in these unscanned slots. */
@@ -447,6 +498,25 @@ static inline value *alloc_raw(struct thread *th, size_t words, value header)
     }
     return object;
 }
+
+static inline value *try_alloc_cons(struct thread *th)
+{
+    uintptr_t p = th->conses.ptr;
+
+    if (th->conses.limit - p < 2 * WORD_BYTES) {
+        return NULL;
+    }
+    th->conses.ptr = p + 2 * WORD_BYTES;
+    return (value *)p;
+}
+
+static inline value init_cons(value *cell, value a, value d)
+{
+    cell[0] = a;
+    cell[1] = d;
+    return tag_pointer(cell, MISER_CONS_LOWTAG);
+}
+
 value make_cons(struct thread *th, value car, value cdr);
 /* Allocate an object of the widetag with the header info, sized by its
  * layout, with tagged words NIL and other words zero; 0 on failure. A
@@ -454,6 +524,11 @@ value make_cons(struct thread *th, value car, value cdr);
 value alloc_object(struct thread *th, unsigned widetag, uint64_t info);
 /* Return the double as a flonum or a new boxed double; 0 on failure. */
 value make_double(struct thread *th, double d);
+static inline int room_to_box(struct thread *th)
+{
+    return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
+}
+
 void heap_reset_regions(struct thread *th);
 
 /* gc.c */
@@ -528,22 +603,28 @@ static inline size_t jit_set_index(const unsigned char *pc)
     return ((key >> 3) ^ (key >> 10) ^ (key << 4)) % JIT_SETS;
 }
 
-/* On a miss the caller can replace the first slot. Preserve its
- * warmup count or native body for alternating calls to the same set. */
+/* Use a different hash for displaced sites. A change in bytecode size
+ * can otherwise make three hot PCs compete for the same two slots. */
+static inline size_t jit_secondary_index(const unsigned char *pc)
+{
+    return ((uintptr_t)pc * UINT64_C(0x9E3779B97F4A7C15) >> 32) % JIT_SETS;
+}
+
 static inline struct jit_site *jit_site(struct thread *th, const unsigned char *pc, int insert)
 {
-    struct jit_site *pair = th->sites[jit_set_index(pc)];
+    struct jit_site *first = &th->sites[jit_set_index(pc)][0], *second;
 
-    if (pair[0].pc == pc) {
-        return pair;
+    if (first->pc == pc) {
+        return first;
     }
-    if (pair[1].pc == pc) {
-        return pair + 1;
+    second = &th->sites[jit_secondary_index(pc)][1];
+    if (second->pc == pc) {
+        return second;
     }
-    if (insert) {
-        pair[1] = pair[0];
+    if (insert && first->pc) {
+        th->sites[jit_secondary_index(first->pc)][1] = *first;
     }
-    return pair;
+    return first;
 }
 
 /* jit.c */
@@ -560,7 +641,18 @@ int jit_prim(struct thread *th, unsigned prim, const value *args, value *result)
 #endif
 
 /* interp.c */
+/* Index of the selected jump, or count for the fall-through path. */
+unsigned switch_index(value key, value selector, unsigned count);
+/* The widetag for a class represented by one object kind, else zero. */
+unsigned class_widetag(unsigned class);
 int fixnum_arithmetic(unsigned op, value a, value b, value *result);
+/* Slots of an instance of NAME (including inherited layouts) with at
+ * least NEED accessible slots, or NULL. Pass zero for a type test. */
+value *structure_slots(value v, value name, size_t need);
+/* Collect an even COUNT of keyword arguments, returning the index of
+ * the first unrecognized key, or COUNT if the arguments are valid. */
+size_t collect_keywords(const value *args, size_t count, const value *keys, size_t nkeys,
+                        int allow, value *values);
 /* Set up a thread and list it in the given state; thread_init lists it
  * as running, for the thread that calls it. */
 int thread_setup(struct thread *th, size_t stack_bytes, int state);
@@ -594,6 +686,118 @@ void stack_trim(struct stack *s, value *top);
 int float_trap(double result, double x, double y, int division, unsigned mask);
 void print_value(int fd, value v);
 
+/* Only these bits may be set in a tagged unsigned byte. Testing the
+ * complement checks both the fixnum tag and the range, including sign. */
+static inline value unsigned_byte_mask(unsigned class)
+{
+    switch (class) {
+    case MISER_CLASS_U8:  return make_fixnum(UINT8_MAX);
+    case MISER_CLASS_U16: return make_fixnum(UINT16_MAX);
+    case MISER_CLASS_U32: return make_fixnum(UINT32_MAX);
+    default:              return 0;
+    }
+}
+
+/* A bignum is in signed base 2^64. The upper half of U64 has a second,
+ * zero digit to distinguish it from a negative one-digit integer. */
+static inline int integer_word(value x, int sign, uint64_t *bits)
+{
+    if (is_fixnum(x)) {
+        *bits = (uint64_t)fixnum_value(x);
+        return sign || !(*bits & SIGN_BIT);
+    }
+    if (is_type(x, MISER_WIDETAG_BIGNUM)) {
+        const value *p = obj(x);
+        size_t n = header_length(p[0]);
+
+        if (n == 1 || (n == 2 && !sign && !p[2])) {
+            *bits = p[1];
+            return n == 2 || sign || !(*bits & SIGN_BIT);
+        }
+    }
+    return 0;
+}
+
+/* SET-AREF1 leaves its result in ACC. Only omit that result if the
+ * following instruction unconditionally replaces it. */
+static inline int discards_acc(unsigned op)
+{
+    return op == MISER_OP_LDA || op == MISER_OP_LDA_CONST || op == MISER_OP_LDA_FIXNUM ||
+           op == MISER_OP_LDA_NIL || op == MISER_OP_LDA_T || op == MISER_OP_LD_ADDI ||
+           op == MISER_OP_LD_RETURN;
+}
+
+static inline unsigned word_operation(unsigned op)
+{
+    switch (op) {
+    case MISER_OP_ADD_WORD: return MISER_OP_ADD;
+    case MISER_OP_SUB_WORD: return MISER_OP_SUB;
+    case MISER_OP_MUL_WORD: return MISER_OP_MUL;
+    case MISER_OP_LOGAND_WORD: return MISER_OP_LOGAND;
+    case MISER_OP_LOGIOR_WORD: return MISER_OP_LOGIOR;
+    case MISER_OP_LOGXOR_WORD: return MISER_OP_LOGXOR;
+    default: return 0;
+    }
+}
+
+struct word_map {
+    unsigned op, tag, right, index, dest, dest_index;
+};
+
+/* After the first AREF1: STLD-ARG tmp j; AREF1 b; OP-WORD tmp class;
+ * SET-AREF1 dest k. STLD-ARG, unlike STLD, certifies the last use of tmp. */
+#define WORD_MAP_BYTES 11
+static inline int decode_word_map(const unsigned char *p, struct word_map *map)
+{
+    if (p[0] != MISER_OP_STLD_ARG || p[3] != MISER_OP_AREF1) {
+        return 0;
+    }
+    map->op = word_operation(p[5]);
+    if (!map->op || p[6] != p[1] || (p[7] != MISER_CLASS_S64 && p[7] != MISER_CLASS_U64) ||
+        p[8] != MISER_OP_SET_AREF1 || !discards_acc(p[WORD_MAP_BYTES])) {
+        return 0;
+    }
+    map->tag = p[7] == MISER_CLASS_S64 ? MISER_WIDETAG_S64_VECTOR : MISER_WIDETAG_U64_VECTOR;
+    map->right = p[4];
+    map->index = p[2];
+    map->dest = p[9];
+    map->dest_index = p[10];
+    return p[1] != map->index && p[1] != map->right && p[1] != map->dest && p[1] != map->dest_index;
+}
+
+int word_handler(struct thread *th, unsigned op);
+
+/* A step consumes the previous result, unlike a fused load. */
+static inline int float_step(unsigned op, int single)
+{
+    return single ? op >= MISER_OP_ADD_F32 && op <= MISER_OP_MUL_RIGHT_F32
+                  : op >= MISER_OP_ADD_F64 && op <= MISER_OP_MUL_RIGHT_F64;
+}
+
+static inline int register_on_right(unsigned op)
+{
+    return (op >= MISER_OP_ADD_RIGHT_F32 && op <= MISER_OP_MUL_RIGHT_F32) ||
+           (op >= MISER_OP_ADD_RIGHT_F64 && op <= MISER_OP_MUL_RIGHT_F64);
+}
+
+/* Use the ordinary instruction's identity for traps as well as arithmetic. */
+static inline unsigned float_operation(unsigned op)
+{
+    switch (op) {
+    case MISER_OP_SUB_F32: case MISER_OP_SUB_RIGHT_F32:
+    case MISER_OP_SUB_F64: case MISER_OP_SUB_RIGHT_F64:
+        return MISER_OP_SUB;
+    case MISER_OP_MUL_F32: case MISER_OP_MUL_RIGHT_F32:
+    case MISER_OP_MUL_F64: case MISER_OP_MUL_RIGHT_F64:
+        return MISER_OP_MUL;
+    case MISER_OP_ADD_F32: case MISER_OP_ADD_RIGHT_F32: case MISER_OP_LD_ADD_F32:
+    case MISER_OP_ADD_F64: case MISER_OP_ADD_RIGHT_F64: case MISER_OP_LD_ADD_F64:
+        return MISER_OP_ADD;
+    default:
+        return op;
+    }
+}
+
 /* prim.c */
 #define PRIM_OK (-1)
 #define PRIM_EXIT (-2)
@@ -615,6 +819,11 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
 /* A float or a fixnum in the exact integer range of a double. */
 int comparison_double(value v, double *d);
+/* Guarded shortcuts for the Lisp complex arithmetic handlers. Return
+ * zero to run the actual handler. Neither collects or calls Lisp. */
+const value *complex_ops(const value *tp);
+value complex_result(struct thread *th, const value *ops, value op, value a, value b);
+value complex_dispatch(struct thread *th, const value *handler, unsigned op, value a, value b);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
  * a trap. */
 int integer_from_s64(struct thread *th, int64_t x, value *result);

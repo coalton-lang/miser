@@ -85,7 +85,7 @@ static void asm_op(struct assembler *a, int opcode, ...)
     a->code[a->length++] = (unsigned char)opcode;
     for (; *format; format++) {
         int operand = va_arg(ap, int);
-        int bytes = *format == 'J' ? 4 : strchr("RKp", *format) ? 2 : 1;
+        int bytes = *format == 'J' ? 4 : strchr("RKpN", *format) ? 2 : 1;
         int i;
 
         if (*format == 'j' || *format == 'J') {
@@ -310,13 +310,23 @@ static size_t heap_bytes(void)
  * vectors, boxed doubles, strings, and conses. */
 int test_gc_stress(void)
 {
-    value *chain, v;
+    struct assembler a;
+    value *chain, v, pair;
     int i, j;
 
     boot(1 << 20);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA_NIL); I(CONS, 0); I(STA_0);
+    I(LDA_NIL); I(CONS, 1); I(CONS, 0); I(RETURN);
+    pair = asm_end(&a, 2);
     chain = root();
     vm.heap.stress = 1;
     heap_reset_regions(th);
+    /* At the last refill only the frame holds the car and only the
+     * accumulator holds the cdr. Both are freshly allocated lists. */
+    CHECK(call(pair, 2, FIX(1), FIX(2)) == VM_RETURNED && is_cons(th->acc));
+    CHECK(is_cons(car(th->acc)) && car(car(th->acc)) == FIX(1));
+    CHECK(is_cons(cdr(th->acc)) && car(cdr(th->acc)) == FIX(2));
     for (i = 0; i < 400; i++) {
         v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5);
         handle_push(th, v);
@@ -1364,7 +1374,169 @@ int test_compact_transfers(void)
     return 0;
 }
 
+/* The right-hand multiply must accept both an unboxed sum and a
+ * tagged value from the other predecessor. A boxed sum calls the live
+ * multiply handler exactly once, with that sum on the left. */
+int test_typed_arithmetic(void)
+{
+    struct assembler a;
+    value f, calls, big;
+    int multiply, i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    calls = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1));
+    obj(calls)[1] = FIX(0);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2);
+    I(LDA_CONST, K(calls)); I(STA_2); I(LDA_FIXNUM, 0); I(STA_3);
+    I(SVREF, 2); I(ADD_FIXNUM, 1); I(SET_SVREF, 2, 3);
+    I(CALL_PRIM, MISER_PRIM_GC, 0, 1); I(LDA, 1); I(CONS, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_MUL, asm_end(&a, 4));
+    asm_begin(&a);
+    multiply = asm_label(&a);
+    I(ENTRY, K(descriptor(3, 0, 0, 0, 0, 0)));
+    I(LDA, 2); I(JUMP_IF_NOT_NIL, multiply);
+    I(LD_ADD_F64, 1, 0);
+    LABEL(multiply);
+    I(MUL_RIGHT_F64, 1); I(RETURN);
+    f = asm_end(&a, 3);
+    for (i = 0; i < 512; i++) {
+        CHECK_RESULT(call(f, 3, flonum_encode(1.5), flonum_encode(2.0), vm.nil), flonum_encode(7.0));
+    }
+    CHECK_RESULT(call(f, 3, vm.nil, flonum_encode(2.0), flonum_encode(4.0)), flonum_encode(8.0));
 #ifdef MISER_JIT
+    CHECK(th->jit_entries > 1);
+#endif
+    big = flonum_encode(0x1p200);
+    CHECK(call(f, 3, big, big, vm.nil) == VM_RETURNED);
+    CHECK(is_type(th->acc, MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK(bits_double(obj(th->acc)[MISER_DOUBLE_FLOAT_BITS]) == 0x1p401);
+    big = flonum_encode(0x1p256);
+    CHECK(call(f, 3, big, big, vm.nil) == VM_RETURNED && is_cons(th->acc));
+    CHECK(is_type(car(th->acc), MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK(bits_double(obj(car(th->acc))[MISER_DOUBLE_FLOAT_BITS]) == 0x1p257);
+    CHECK(cdr(th->acc) == big && obj(calls)[1] == FIX(1));
+    CHECK_RESULT(call(f, 3, FIX(2), FIX(3), vm.nil), FIX(15));
+    end();
+    return 0;
+}
+
+/* Neither source nor result fits in a fixnum. A replacement handler
+ * must still receive the original left operand, rooted across a GC. */
+int test_word_map(void)
+{
+    struct assembler a;
+    value left, right, f, name, handler, ops;
+    uintptr_t before;
+    int i, loop, done;
+
+    boot(1 << 20);
+    name = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_INTEGER_LOGXOR, 1, 2); I(RETURN);
+    handler = asm_end(&a, 3);
+    ops = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3));
+    obj(ops)[3] = FIX(MISER_OP_LOGXOR);
+    obj(handler)[MISER_TEMPLATE_FLAGS] = ops;
+    defun(name, handler);
+    set_trap_handler(MISER_TRAP_GENERIC_ARITHMETIC, name);
+
+    left = keep(alloc_object(th, MISER_WIDETAG_U64_VECTOR, 1024));
+    right = keep(alloc_object(th, MISER_WIDETAG_U64_VECTOR, 1024));
+    for (i = 1; i <= 1024; i++) {
+        obj(left)[i] = UINT64_MAX - (unsigned)i;
+        obj(right)[i] = UINT64_C(1) << 62;
+    }
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 0); I(STA_3);
+    LABEL(loop);
+    I(LD_LESS, 2, 3); I(JUMP_IF_NIL, done);
+    I(LD_AREF1, 3, 0); I(STLD_ARG, 4, 3); I(AREF1, 1);
+    I(LOGXOR_WORD, 4, MISER_CLASS_U64); I(SET_AREF1, 0, 3);
+    I(LD_ADDI, 3, 1); I(STORE_JUMP, 3, loop);
+    LABEL(done);
+    I(LD_RETURN, 0);
+    f = asm_end(&a, 5);
+    before = th->small.ptr;
+    CHECK_RESULT(call(f, 3, left, right, FIX(1024)), left);
+    CHECK(th->small.ptr == before && obj(left)[1024] == UINT64_C(0xbffffffffffffbff));
+#ifdef MISER_JIT
+    CHECK(th->jit_entries == 1);
+#endif
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_GC, 0, 1); I(LD_RETURN, 1);
+    defun(name, asm_end(&a, 3));
+    CHECK_RESULT(call(f, 3, left, right, FIX(2)), left);
+    CHECK(obj(left)[2] == UINT64_C(0xbffffffffffffffd));
+    end();
+    return 0;
+}
+
+#ifdef MISER_JIT
+/* Enter in the middle of a reduction. On a failed element guard the
+ * previous sum is live; at the backedge poll the new sum is live, but
+ * the STORE-JUMP of the new index hasn't happened yet. */
+int test_jit_reduction(void)
+{
+    struct assembler a;
+    int loop, done, i;
+    size_t load, back, span;
+    value f, v, boxed;
+    const unsigned char *code;
+
+    boot(1 << 20);
+    exit_on_traps();
+    v = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 1024));
+    for (i = 0; i < 1024; i++) {
+        CHECK(vector_set(th, v, FIX(i), flonum_encode(1.0)) == PRIM_OK);
+    }
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 4);
+    LABEL(loop);
+    I(LD_LESS, 1, 3); I(JUMP_IF_NIL, done);
+    load = a.length;
+    I(LD_AREF1_F64, 3, 0); I(ADD_F64, 2); I(CHECK_CLASS, MISER_CLASS_DOUBLE_FLOAT);
+    I(STLD4, 0x32); I(ADD_FIXNUM, 1);
+    back = a.length;
+    I(STORE_JUMP, 3, loop);
+    LABEL(done);
+    span = a.length - (size_t)a.labels[loop];
+    I(LD_RETURN, 2);
+    f = asm_end(&a, 4);
+    CHECK_RESULT(call(f, 4, v, FIX(1024), flonum_encode(0.5), FIX(0)), flonum_encode(1024.5));
+    CHECK(th->jit_entries == 1);
+    boxed = keep(make_double(th, 1e300));
+    CHECK(vector_set(th, v, FIX(5), boxed) == PRIM_OK);
+    code = template_code(template_of(f));
+    th->fp = th->regs.base;
+    th->sp = th->fp + 4;
+    th->fp[0] = v;
+    th->fp[1] = FIX(10);
+    th->fp[2] = flonum_encode(1.5);
+    th->fp[3] = FIX(2);
+    th->pc = code + a.labels[loop];
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + load && th->acc == vm.t);
+    CHECK(th->fp[2] == flonum_encode(4.5) && th->fp[3] == FIX(5));
+    th->pc = code + a.labels[loop];
+    th->fp[2] = boxed;
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + a.labels[loop] && th->fp[2] == boxed);
+    th->fp[2] = flonum_encode(-1.0);
+    th->fp[3] = FIX(0);
+    atomic_store(&th->pending, PENDING_STOP);
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + back && th->acc == FIX(1));
+    CHECK(th->fp[2] == MISER_FLONUM_POSITIVE_ZERO && th->fp[3] == FIX(0));
+    end();
+    return 0;
+}
+
 /* A phase that stops one block short of filling the cache must not
  * prevent the next phase from compiling two loops. ASM_END keeps every
  * template live, so only the cold-code policy can make room. */
@@ -1372,7 +1544,7 @@ int test_jit_cache(void)
 {
     struct assembler a;
     int loop, again, i;
-    value seen[JIT_SETS] = {0}, f, g, name, caller;
+    value seen[JIT_SETS][2] = {{0}}, f, g, h, name, caller;
     uint64_t entries;
 
     boot(1 << 20);
@@ -1382,22 +1554,36 @@ int test_jit_cache(void)
     LABEL(loop);
     I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
     I(LD_RETURN, 0);
-    /* Alternate two loops that collide. Each call takes just one
-     * backward jump, so both counters must survive between calls. */
-    do {
+    /* Alternate three loops with the same primary slot but distinct
+     * secondary slots for the two displaced loops. Each call takes
+     * just one backward jump, so all three counters must survive. */
+    for (i = 0; i < 4 * JIT_SETS; i++) {
+        const unsigned char *pc;
         size_t index;
 
-        f = asm_end(&a, 1);
-        index = jit_set_index(template_code(template_of(f)) + a.labels[loop]);
-        g = seen[index];
-        seen[index] = f;
-    } while (!g);
+        h = asm_end(&a, 1);
+        pc = template_code(template_of(h)) + a.labels[loop];
+        index = jit_set_index(pc);
+        f = seen[index][0];
+        g = seen[index][1];
+        if (g) {
+            break;
+        }
+        if (!f) {
+            seen[index][0] = h;
+        } else if (jit_secondary_index(pc) !=
+                   jit_secondary_index(template_code(template_of(f)) + a.labels[loop])) {
+            seen[index][1] = h;
+        }
+    }
+    CHECK(i < 4 * JIT_SETS);
     for (i = 0; i < JIT_THRESHOLD; i++) {
         CHECK_RESULT(call(f, 1, FIX(2)), FIX(0));
         CHECK_RESULT(call(g, 1, FIX(2)), FIX(0));
+        CHECK_RESULT(call(h, 1, FIX(2)), FIX(0));
     }
-    CHECK(th->jit_entries == 2);
-    for (i = 2; i < JIT_BLOCKS - 2; i++) {
+    CHECK(th->jit_entries == 3);
+    for (i = 3; i < JIT_BLOCKS - 2; i++) {
         CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
     }
     /* The hot loop merits a block. A few calls on the way out should
@@ -1648,9 +1834,9 @@ int test_jit_rest(void)
 int test_jit_entries(void)
 {
     struct assembler a;
-    value key, name, add, caller;
+    value key, name, add, caller, keyed;
     uint64_t entries;
-    int i;
+    int i, loop;
 
     boot(1 << 20);
     exit_on_traps();
@@ -1678,6 +1864,28 @@ int test_jit_entries(void)
     CHECK(th->jit_entries == entries + 1);
     CHECK_RESULT(call(caller, 4, FIX(10), FIX(20), key, FIX(30)), FIX(124));
     CHECK(call(caller, 3, FIX(1), FIX(2), key) == 100 + MISER_TRAP_ODD_KEYWORD_ARGUMENTS);
+    thread_reset(th);
+
+    /* Pass the same key twice. Change it after the first iteration so
+     * an unknown key reaches a hot call site, not just the interpreter. */
+    name = symbol();
+    defun(name, caller);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2); I(LDA_CONST, K(key)); I(STA_2);
+    LABEL(loop);
+    I(LDA_FIXNUM, 1); I(STA_7); I(LDA_FIXNUM, 2); I(STA_8);
+    I(MOVE, 2, 9); I(LDA_FIXNUM, 5); I(STA_10);
+    I(LDA_CONST, K(key)); I(STA_11); I(LDA_FIXNUM, 23); I(STA_12);
+    I(CALL_GLOBAL, K(name), 7, 6); I(STA_3);
+    I(MOVE, 1, 2); I(LD_ADDI, 0, -1); I(STA_0);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop); I(LD_RETURN, 3);
+    keyed = asm_end(&a, 13);
+    CHECK_RESULT(call(keyed, 2, FIX(1024), key), FIX(72));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(keyed, 2, FIX(100), key), FIX(72));
+    CHECK(th->jit_entries == entries + 2);
+    CHECK(call(keyed, 2, FIX(2), symbol()) == 100 + MISER_TRAP_UNKNOWN_KEYWORD_ARGUMENT);
     end();
     return 0;
 }
@@ -1815,6 +2023,79 @@ int test_jit_resume(void)
     return 0;
 }
 
+/* Exercise both uses of the tagged unsigned masks in native code.
+ * Swap in the final check operand only after entering the hot loop. */
+int test_jit_unsigned_checks(void)
+{
+    static const struct {
+        int type;
+        int64_t max;
+    } cases[] = {{MISER_CLASS_U8, UINT8_MAX}, {MISER_CLASS_U16, UINT16_MAX},
+                 {MISER_CLASS_U32, UINT32_MAX}};
+    struct assembler a;
+    size_t i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        value f, max = FIX(cases[i].max), over = FIX(cases[i].max + 1);
+        uint64_t entries = th->jit_entries;
+        int loop, check;
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        check = asm_label(&a);
+        I(ENTRY_EXACT, 4);
+        LABEL(loop);
+        I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, check); I(MOVE, 3, 1);
+        LABEL(check);
+        I(LDA, 1); I(CHECK_CLASS, cases[i].type); I(LD_TYPE, 2, cases[i].type); I(STA_4);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LD_RETURN, 4);
+        f = asm_end(&a, 5);
+        CHECK_RESULT(call(f, 4, FIX(1024), max, max, max), vm.t);
+        CHECK_RESULT(call(f, 4, FIX(4), max, over, max), vm.nil);
+        CHECK_RESULT(call(f, 4, FIX(4), max, FIX(-1), max), vm.nil);
+        CHECK_RESULT(call(f, 4, FIX(4), max, make_character(0), max), vm.nil);
+        CHECK(call(f, 4, FIX(4), max, max, over) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK(th->jit_entries == entries + 5);
+        thread_reset(th);
+    }
+    end();
+    return 0;
+}
+
+/* Start with a zero shift. Only the native loop sees the second count.
+ * An overflowing left shift must deliver both operands to the handler. */
+int test_jit_shift(void)
+{
+    struct assembler a;
+    value f;
+    int loop;
+
+    boot(1 << 20);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(LDA, 2); I(CONS, 1); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_ARITHMETIC, asm_end(&a, 3));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 0); I(STA_3);
+    LABEL(loop);
+    I(LDA, 3); I(ASH, 0); I(STA_4); I(MOVE, 1, 3);
+    I(LD_ADDI, 2, -1); I(STA_2); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop);
+    I(LD_RETURN, 4);
+    f = asm_end(&a, 5);
+    CHECK_RESULT(call(f, 3, FIX(-3), FIX(-1), FIX(1024)), FIX(-2));
+    CHECK_RESULT(call(f, 3, FIX(-1), FIX(61), FIX(2)), FIX(MISER_MOST_NEGATIVE_FIXNUM));
+    CHECK_RESULT(call(f, 3, FIX(-7), FIX(MISER_MOST_NEGATIVE_FIXNUM), FIX(2)), FIX(-1));
+    CHECK_RESULT(call(f, 3, FIX(1), FIX(-64), FIX(2)), FIX(0));
+    CHECK(call(f, 3, FIX(1), FIX(61), FIX(2)) == VM_RETURNED);
+    CHECK(is_cons(th->acc) && car(th->acc) == FIX(1) && cdr(th->acc) == FIX(61));
+    CHECK(th->jit_entries == 5);
+    end();
+    return 0;
+}
+
 /* Convert octets through character codes. The last code fits a character
  * but not a byte when the divisor changes. Don't truncate it on a miss. */
 int test_jit_bytes(void)
@@ -1853,6 +2134,60 @@ int test_jit_bytes(void)
     return 0;
 }
 
+/* Switch from inline ASCII to an indirect UTF-8 buffer after warm-up.
+ * The alternate entry to CHAR-CODE still takes a tagged character. */
+int test_jit_characters(void)
+{
+    struct assembler a;
+    int loop, read_string, code;
+    size_t span;
+    const unsigned char *header;
+    value f, s, unicode;
+
+    boot(1 << 20);
+    exit_on_traps();
+    s = keep(make_string(th, "az", 2));
+    unicode = keep(make_string(th, "a\xce\xbb", 3));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    read_string = asm_label(&a);
+    code = asm_label(&a);
+    I(ENTRY_EXACT, 4);
+    LABEL(loop);
+    I(LDA, 1); I(SCHAR, 0); I(CHECK_CLASS, MISER_CLASS_CHARACTER);
+    I(LD_TYPE, 2, MISER_CLASS_CHARACTER); I(JUMP_IF_NIL, read_string);
+    I(LDA, 2); I(JUMP, code);
+    LABEL(read_string);
+    I(LDA, 1); I(SCHAR, 0);
+    LABEL(code);
+    I(CHAR_CODE); I(STA_4);
+    I(LD_ADDI, 3, -1); I(STA_3); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 3, loop);
+    span = a.length - (size_t)a.labels[loop];
+    I(LD_RETURN, 4);
+    f = asm_end(&a, 5);
+    CHECK_RESULT(call(f, 4, s, FIX(1), vm.nil, FIX(1024)), FIX('z'));
+    CHECK(th->jit_entries == 1);
+    CHECK_RESULT(call(f, 4, unicode, FIX(1), FIX(0), FIX(8)), FIX(0x3bb));
+    CHECK(vector_set(th, s, FIX(1), make_character(0x10000)) == PRIM_OK);
+    CHECK(obj(s)[0] & HEADER_FLAG(MISER_FLAG_INDIRECT));
+    CHECK_RESULT(call(f, 4, s, FIX(1), vm.nil, FIX(8)), FIX(0x10000));
+    CHECK_RESULT(call(f, 4, s, FIX(1), make_character('!'), FIX(8)), FIX('!'));
+    CHECK(th->jit_entries == 4);
+    header = template_code(template_of(f)) + a.labels[loop];
+    th->pc = header;
+    th->fp = th->regs.base;
+    th->sp = th->fp + 5;
+    th->fp[0] = s;
+    th->fp[1] = FIX(-1);
+    th->fp[2] = vm.nil;
+    th->fp[3] = FIX(8);
+    th->fp[4] = vm.nil;
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == header + 2 && *th->pc == MISER_OP_SCHAR && th->acc == FIX(-1));
+    end();
+    return 0;
+}
+
 /* Copy into a fresh string. The last allocation can require the large
  * object path, and a change of encoding can require a string buffer. */
 int test_jit_vector_copy(void)
@@ -1886,6 +2221,39 @@ int test_jit_vector_copy(void)
     CHECK(vector_set(th, source, FIX(7), make_character(0x3BB)) == PRIM_OK);
     CHECK(call(f, 3, FIX(2), source, FIX(8)) == VM_RETURNED);
     CHECK(string_char(th, th->acc, 7) == 0x3BB);
+    end();
+    return 0;
+}
+
+/* A sampled 64-bit vector can hold a fixnum at warm-up and a bignum on
+ * the next read. In particular, a high unsigned bit is never a sign. */
+int test_jit_wide_elements(void)
+{
+    struct assembler a;
+    int signedp, i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    for (signedp = 0; signedp <= 1; signedp++) {
+        unsigned tag = signedp ? MISER_WIDETAG_S64_VECTOR : MISER_WIDETAG_U64_VECTOR;
+        value v = keep(alloc_object(th, tag, 2)), f;
+        int64_t small = signedp ? MISER_MOST_NEGATIVE_FIXNUM : (int64_t)MISER_MOST_POSITIVE_FIXNUM;
+        uint64_t large = signedp ? (uint64_t)(small - 1) : UINT64_MAX;
+        uint64_t entries = th->jit_entries;
+
+        obj(v)[1] = (uint64_t)small;
+        obj(v)[2] = large;
+        asm_begin(&a);
+        I(ENTRY, K(descriptor(2, 0, 0, 0, 0, 0)));
+        I(LDA, 1); I(AREF1, 0); I(RETURN);
+        f = asm_end(&a, 2);
+        for (i = 0; i < JIT_THRESHOLD; i++) {
+            CHECK_RESULT(call(f, 2, v, FIX(0)), FIX(small));
+        }
+        CHECK(call(f, 2, v, FIX(1)) == VM_RETURNED && is_type(th->acc, MISER_WIDETAG_BIGNUM));
+        CHECK(th->jit_entries == entries + 2 && obj(th->acc)[1] == large);
+        CHECK(signedp || (header_info(obj(th->acc)[0]) == 2 && obj(th->acc)[2] == 0));
+    }
     end();
     return 0;
 }
@@ -2040,6 +2408,56 @@ int test_branch_widths(void)
     CHECK_RESULT(call(f, 4, vm.nil, vm.t, vm.t, vm.nil), vm.t);
     CHECK_RESULT(call(f, 4, vm.nil, vm.nil, vm.nil, vm.nil), vm.t);
     CHECK_RESULT(call(f, 3, vm.nil, vm.nil, vm.t), vm.t);
+    end();
+    return 0;
+}
+
+/* Jump to a shared arm, fall through, or take an exit past the end of
+ * the hot loop. A non-fixnum with the same payload must miss. */
+int test_switch(void)
+{
+    struct assembler a;
+    int loop, step, done, wide, i;
+    value f;
+
+    boot(1 << 20);
+    for (wide = 0; wide <= 1; wide++) {
+        asm_begin(&a);
+        loop = asm_label(&a);
+        step = asm_label(&a);
+        done = asm_label(&a);
+        for (i = 0; i < 256; i++) {
+            K(FIX(10));
+        }
+        I(ENTRY_EXACT, 2);
+        LABEL(loop);
+        I(LDA, 0); I(SWITCH, K(FIX(-2)), 4);
+        I(wide ? JUMP_W : JUMP, step);
+        I(wide ? JUMP_W : JUMP, step);
+        I(wide ? JUMP_W : JUMP, done);
+        I(wide ? JUMP_W : JUMP, step);
+        I(LDA_NIL); I(RETURN);
+        LABEL(step);
+        I(LD_ADDI, 1, -1); I(STA_1);
+        I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 1, loop);
+        LABEL(done);
+        I(LD_RETURN, 1);
+        f = asm_end(&a, 2);
+        CHECK_RESULT(call(f, 2, FIX(-2), FIX(1024)), FIX(0));
+        CHECK_RESULT(call(f, 2, FIX(1), FIX(1024)), FIX(0));
+#ifdef MISER_JIT
+        for (i = 0; i < JIT_THRESHOLD; i++) {
+            CHECK_RESULT(call(f, 2, FIX(0), FIX(42)), FIX(42));
+        }
+#endif
+        CHECK_RESULT(call(f, 2, FIX(0), FIX(42)), FIX(42));
+        CHECK_RESULT(call(f, 2, FIX(-3), FIX(42)), vm.nil);
+        CHECK_RESULT(call(f, 2, FIX(2), FIX(42)), vm.nil);
+        CHECK_RESULT(call(f, 2, make_character(0), FIX(42)), vm.nil);
+    }
+#ifdef MISER_JIT
+    CHECK(th->jit_entries > 0);
+#endif
     end();
     return 0;
 }
@@ -2366,6 +2784,26 @@ int test_jit_loads(void)
         list = cdr(list);
     }
     CHECK(list == vm.nil);
+
+    /* NIL is both a list and a symbol. A cons should fail the predicate
+     * without leaving native code; a fixnum must fail the list check. */
+    {
+        uint64_t entries = th->jit_entries;
+        value pair = keep(make_cons(th, vm.nil, vm.nil));
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 3);
+        LABEL(loop);
+        I(LDA, 0); I(CHECK_CLASS, MISER_CLASS_LIST); I(TYPEP_CLASS, MISER_CLASS_SYMBOL);
+        I(STA_3); I(MOVE, 1, 0); I(LD_ADDI, 2, -1); I(STA_2);
+        I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop); I(LD_RETURN, 3);
+        f = asm_end(&a, 4);
+        CHECK_RESULT(call(f, 3, pair, vm.nil, FIX(1024)), vm.t);
+        CHECK_RESULT(call(f, 3, vm.nil, pair, FIX(20)), vm.nil);
+        CHECK(call(f, 3, pair, FIX(7), FIX(2)) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK(th->jit_entries == entries + 3);
+    }
     end();
     return 0;
 }
@@ -2467,6 +2905,27 @@ int test_structures(void)
     obj(l2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_LENGTH_SLOT] = FIX(0);
     CHECK(structure_trap(call(struct_ref(point, 0), 1, p2), p2, point));
     CHECK_RESULT(call(struct_typep(point), 1, p2), vm.t);
+#ifdef MISER_JIT
+    /* Read an inherited slot, then change to an obsolete instance on
+     * the back edge. The trap must still see that instance and name. */
+    {
+        uint64_t entries = th->jit_entries;
+        value read_slot;
+        int loop;
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 3);
+        LABEL(loop);
+        I(LDA, 0); I(STRUCT_REF, K(point), 1); I(STA_3);
+        I(MOVE, 1, 0); I(LD_ADDI, 2, -1); I(STA_2);
+        I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop); I(LD_RETURN, 3);
+        read_slot = asm_end(&a, 4);
+        CHECK_RESULT(call(read_slot, 3, p3, p3, FIX(1024)), FIX(11));
+        CHECK(structure_trap(call(read_slot, 3, p3, p2, FIX(2)), p2, point));
+        CHECK(th->jit_entries == entries + 2);
+    }
+#endif
     end();
     return 0;
 }

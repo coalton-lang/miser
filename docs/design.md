@@ -53,8 +53,20 @@ assignable binding share a cell.
 
 ## Calls and returns
 
-The [code generator](../src/compiler/codegen.lisp) names virtual
-registers. The [allocator](../src/compiler/regalloc.lisp) assigns them
+The [code generator](../src/compiler/codegen.lisp) emits
+[symbolic instructions](../src/compiler/instructions.lisp) that name
+virtual registers. Before unrelated values can share a stack slot,
+[type propagation](../src/compiler/type-propagation.lisp) follows
+assignments and branches. Where paths meet, it keeps only facts true
+on every incoming path. These facts select instructions, not storage
+representations.
+
+Before [warning about a type conflict](../src/compiler/type-conflicts.lisp),
+the compiler checks whether the preceding tests rule out that path.
+It never uses this narrower view to select instructions. Even a branch
+that looks unreachable must contain valid bytecode.
+
+The [allocator](../src/compiler/regalloc.lisp) assigns the registers
 stack slots, letting the [assembler](../src/compiler/assemble.lisp)
 use short encodings for low register numbers. An implicit accumulator
 saves operand bytes and holds the primary return value. Additional
@@ -73,8 +85,11 @@ stack maps.
 
 On x86-64 and ARM64 the [JIT](../src/vm/jit.c) normally compiles hot
 loops and function bodies from the same bytecode. Native code uses the
-same tagged frames and bytecode return offsets. If a guard fails, the
-interpreter resumes at the original instruction with its inputs intact.
+same tagged frames and bytecode return offsets. Both engines can keep
+intermediate results unboxed. If a guard fails, the interpreter must
+have the tagged inputs to the instruction it resumes. It can restart
+a sequence only if doing so won't repeat an observable effect.
+
 The VM never saves native code in a tape or world, so a world can move
 between VMs [with and without a JIT](manual.md#just-in-time-compilation).
 
@@ -88,8 +103,10 @@ private `catch`, so each recursive call leaves a frame for the
 debugger throws a thunk to its `catch`. Ordinary unwinding runs the
 intervening cleanups before the thunk calls `scan` again.
 
-VM traps use the same calling convention. If adding two fixnums
-overflows, the VM calls a [Lisp handler](../src/numbers/arithmetic.lisp)
+VM traps use the same calling convention. Knowing that two operands
+are fixnums lets the compiler select a fixnum addition, but doesn't
+imply that the sum is a fixnum. On overflow, the VM calls a
+[Lisp handler](../src/numbers/arithmetic.lisp)
 and resumes at the next instruction with a bignum in the accumulator.
 
 ## Tapes and worlds
@@ -99,7 +116,10 @@ Lisp. A world starts one.
 
 For a global call to `lookup`, the caller's constant pool holds the
 symbol, not its current definition. The VM fetches the definition at
-each call. A tape identifies the symbol by package and name. The
+each call. That definition may predate an `ftype` proclamation, so the
+caller checks the primary value before relying on its proclaimed type.
+
+A tape identifies the symbol by package and name. The
 [loader](../src/compiler/load.lisp) builds objects as it executes
 top-level forms, so a `defpackage` can run before the loader interns
 symbols in that package. It needs no compiler.

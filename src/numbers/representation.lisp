@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/numbers/representation
   (:use #:cl)
   (:import-from #:miser-ext #:defglobal)
+  (:import-from #:miser-internal/kernel/objects #:mark-specialization)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:tags #:miser-internal/kernel/widetags))
   (:export
@@ -96,6 +97,10 @@ when both have rational components."
 (defun i* (a b)
   "Multiply integers without invoking generic arithmetic."
   (prim:%primitive 'integer-multiply a b))
+
+(mark-specialization #'i+ '#(:add #.(miser-internal/layout:opcode 'miser-internal/layout::add)))
+(mark-specialization #'i- '#(:subtract #.(miser-internal/layout:opcode 'miser-internal/layout::sub)))
+(mark-specialization #'i* '#(:multiply #.(miser-internal/layout:opcode 'miser-internal/layout::mul)))
 
 (defun i-negate (a)
   "Negate an integer without invoking generic arithmetic."
@@ -343,10 +348,12 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
 
 (defun imagpart (x)
   "Return the imaginary component, or a zero of a real X's type."
-  (check-number x)
-  (cond ((complexp x) (prim:%primitive 'complex-part x 1))
-        ((floatp x) (prim:%primitive 'float-multiply x (to-float 0 (kind x))))
-        (t 0)))
+  ;; Use a zero of the known format. The multiplication preserves the
+  ;; sign of zero and the usual treatment of infinities and NaNs.
+  (cond ((prim:%typep x ':double-float) (prim:%primitive 'float-multiply x 0d0))
+        ((prim:%typep x ':single-float) (prim:%primitive 'float-multiply x 0f0))
+        (t (check-number x)
+           (if (complexp x) (prim:%primitive 'complex-part x 1) 0))))
 
 (defun float-sign (x &optional (y (float 1 x)))
   "Return Y's magnitude with X's sign bit, preserving signed zeros."
