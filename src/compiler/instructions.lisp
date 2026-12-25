@@ -14,8 +14,13 @@ operand pair. LABEL names a jump target and AREA-START marks the beginning
 of the code filling an area.
 
 These operations disappear before allocation:
-  (TYPE-NOTE assertion kind target) records the kind established by a
-    check. TARGET is the register or :ACC to refine on success.
+  (TYPE-NOTE assertion kind target) observes an assertion and
+    records the kind established by the following CHECK-CLASS, if any.
+  (CHECK-START assertion) and (CHECK-END start kind target source)
+    enclose one compound check. START is the opening instruction, not
+    the source node, which can occur more than once.
+    TARGET is a register or :ACC to refine for specialization, or NIL.
+    SOURCE is the lexical register checked, or NIL for acc.
   (VECTOR-CALL name-index area start context) holds back the last argument
     in acc. START is the AREA-START to cancel if no call is needed.
   (COMPARE-CHARACTERS left scratch comparison) reserves SCRATCH for the
@@ -58,7 +63,7 @@ MV-BIND writes an entire area instead."
 
 (defun type-note-p (op)
   "Only type propagation reads these notes. They impose no liveness requirements."
-  (eq op ':type-note))
+  (or (eq op ':type-note) (eq op ':check-start) (eq op ':check-end)))
 
 (defun register-roles (instruction)
   "Return the registers read and written by a lowered instruction and
@@ -101,7 +106,7 @@ load, so only PRESERVE lets us look through to the previous producer."
     ((:call :call-global :tail-call :tail-call-global
       :call-w :call-global-w :tail-call-w :tail-call-global-w) ':call)
     ((:apply :tail-apply :apply-w :tail-apply-w) ':apply)
-    ((:sta :area-start :check-class :type-note) ':preserve)
+    ((:sta :area-start :check-class :type-note :check-start) ':preserve)
     (otherwise nil)))
 
 (defun loaded-register (instruction)

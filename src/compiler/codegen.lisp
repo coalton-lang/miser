@@ -1189,9 +1189,10 @@ out, counting the bindings, then run the body and undo them."
 
 ;;;; Type checks
 
-(defun %note-type (node context)
-  "Record the fact established by a successful check. A binding check
-can leave an arbitrary value in acc, so refine the register instead."
+(defun %note-type (node context &optional start)
+  "Record the fact established by a check, at CHECK-CLASS or at the end
+of a compound check. A binding check can leave an arbitrary value in
+acc. A check for effect still constrains a lexical input on success."
   (let* ((form (the-node-form node))
          (kind (checked-kind (the-node-type node) (the-node-check node)))
          (var (and (ref-node-p form) (ref-node-var form)))
@@ -1200,9 +1201,10 @@ can leave an arbitrary value in acc, so refine the register instead."
          (register (and (eq (car location) ':register) (cdr location)))
          (target (cond ((the-node-binding-p node) (and register (var-type-verified-p var) register))
                        ((not (eq context ':effect)) ':acc))))
-    (when (and kind target)
+    (when (or start kind)
       (setf (fstate-type-flow-p *fs*) t)
-      (%emit ':type-note node kind target))))
+      (cond (start (%emit ':check-end start kind target register))
+            (t (%emit ':type-note node kind target))))))
 
 (defun %known-type-p (node type)
   "True if the value of NODE is known to be of TYPE by the verified-type rule:
@@ -1226,23 +1228,32 @@ type is TYPE or its type class is included in the type class of TYPE."
            (%emit ':check-class (target:type-class check))
            (unless (eq context ':mv)
              (%single-value-done context)))
-          (t
-             (flet ((check-value (context)
-                      (%bind-lexical (the-node-var node))
-                      (%gen check context)))
-               (declare (inline check-value))
-               (cond ((eq context ':mv)
-                      (%call-preserving ':mv (lambda () (%emit ':car) (check-value ':effect))))
-                     (t (check-value context))))
-             (%note-type node context)))))
+          (t (let ((start (list ':check-start node)))
+               (push start (fstate-code *fs*))
+               (flet ((check-value (context)
+                        (%bind-lexical (the-node-var node))
+                        (%gen check context)))
+                 (declare (inline check-value))
+                 (cond ((eq context ':mv)
+                        (%call-preserving ':mv (lambda () (%emit ':car) (check-value ':effect))))
+                       (t (check-value context))))
+               (%note-type node context start))))))
 
 (defun %gen-the (node context)
   "Generate THE, which checks the primary value unless it is in tail position or
 already known to be of the type."
   (let ((form (the-node-form node)))
-    (cond ((or (eq context ':tail)
-               (and (not (the-node-binding-p node)) (%known-type-p form (the-node-type node))))
+    (cond ((and (not (the-node-binding-p node)) (%known-type-p form (the-node-type node)))
            (%gen form context))
+          ((eq context ':tail)
+           ;; Observe a direct result without turning a tail call into a
+           ;; call and return. A return in a control form can bypass THE.
+           (%gen form context)
+           (when (and (or (constant-node-p form) (ref-node-p form) (set-node-p form)
+                          (and (call-node-p form) (not (call-node-jump-p form))))
+                      (member (caar (fstate-code *fs*)) '(:return :return-mv)))
+             (setf (fstate-type-flow-p *fs*) t)
+             (push (list ':type-note node) (rest (fstate-code *fs*)))))
           (t (%gen form (if (eq context ':mv) ':mv ':value))
              (%check-primary node context)))))
 

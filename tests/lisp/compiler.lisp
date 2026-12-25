@@ -1500,8 +1500,9 @@ expand-to-var~%" #\Tab) out))
              (%inline-arguments 'x nil :other (incf i) :allow-other-keys nil :allow-other-keys t)))
     (check (= i 1)))
   (check (%signals program-error ((lambda (x &optional y) (list x y)) 1 2 3)))
-  (check (%signals type-error
-           (funcall (lambda (&key n) (declare (fixnum n)) n) :n 'bad))))
+  (check (%type-error-p (lambda (value)
+                          (funcall (lambda (&key n) (declare (fixnum n)) n) :n value))
+                        'bad)))
 
 (deftest malformed-forms
   (check (%signals program-error (eval '(quote))))
@@ -1823,7 +1824,7 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
   (handler-case (progn (funcall function) nil)
     (type-error (condition)
       (and (eql (type-error-datum condition) datum)
-           (eq (type-error-expected-type condition) expected-type)))))
+           (equal (type-error-expected-type condition) expected-type)))))
 
 (deftest structure-instructions
   ;; Accessors, writers, and predicates of structures compiled before are
@@ -2626,6 +2627,116 @@ TO."
       (check (eql (funcall caller '(0 4 5)) 5))
       (check (eql (funcall caller #(0 4 5)) 5))
       (check (= *a* 5)))))
+
+(deftest type-conflict-warnings
+  (let ((warnings '())
+        (*error-output* (make-broadcast-stream))
+        (form '(lambda (a b)
+                 (declare (double-float a b))
+                 (let ((x (+ a b))) (declare (fixnum x)) x))))
+    (multiple-value-bind (fn warnings-p failure-p)
+        (handler-bind ((miser-ext:type-conflict-warning (lambda (w) (push w warnings))))
+          (compile nil form))
+      (check (and warnings-p failure-p (= 1 (length warnings))))
+      (let ((w (first warnings)))
+        (check (eq (miser-ext:type-conflict-warning-derived-type w) 'double-float))
+        (check (eq (miser-ext:type-conflict-warning-declared-type w) 'fixnum))
+        (check (eq (miser-ext:type-conflict-warning-variable w) 'x))
+        (check (eq (miser-ext:type-conflict-warning-context w) ':binding)))
+      (check (handler-case (progn (funcall fn 1d0 2d0) nil)
+               (type-error (e) (and (eql 3d0 (type-error-datum e))
+                                    (eq 'fixnum (type-error-expected-type e)))))))
+    (multiple-value-bind (fn warnings-p failure-p)
+        (handler-bind ((miser-ext:type-conflict-warning #'muffle-warning)) (compile nil form))
+      (check (and (functionp fn) (not warnings-p) (not failure-p))))
+    (let ((source (%write-source "type-conflict.lisp"
+                                 "(defun assign (x) (declare (fixnum x)) (setq x 1d0))")))
+      (multiple-value-bind (output warnings-p failure-p)
+          (handler-bind ((miser-ext:type-conflict-warning (lambda (w) (push w warnings))))
+            (compile-file source :verbose nil :print nil))
+        (check (and output warnings-p failure-p (= 2 (length warnings))))
+        (let ((w (first warnings)))
+          (check (eq (miser-ext:type-conflict-warning-context w) ':assignment))
+          (check (equal (miser-ext:type-conflict-warning-file w) (namestring source)))
+          (check (eql 0 (miser-ext:type-conflict-warning-position w))))))))
+
+(deftest guarded-type-conflicts
+  ;; RETURN-FROM emits a second copy of the cleanup. The copy that
+  ;; sees a character is unreachable; the other one sees 42.
+  (multiple-value-bind (fn warnings-p failure-p)
+      (compile nil '(lambda ()
+                      (let ((x 42))
+                        (block out
+                          (unwind-protect
+                               (when (characterp x)
+                                 (setq x #\a)
+                                 (return-from out x))
+                            (the fixnum x)))
+                        x)))
+    (check (not (or warnings-p failure-p)))
+    (check (= 42 (funcall fn))))
+  ;; Checking a saved predicate can rule out one of its outcomes.
+  (multiple-value-bind (fn warnings-p failure-p)
+      (compile nil '(lambda (x)
+                      (declare (integer x))
+                      (let ((ok (typep x 'fixnum)))
+                        (when (the null ok) (the string x)))))
+    (check (not (or warnings-p failure-p)))
+    (check (null (funcall fn (1+ most-positive-fixnum))))
+    (check (%signals-type-error-p (lambda () (funcall fn 1)) t 'null)))
+  (multiple-value-bind (fn warnings-p failure-p)
+      (compile nil '(lambda (s)
+                      (declare (string s))
+                      (cond ((simple-string-p s) 1)
+                            ((miser-internal/arrays/storage:header-p s) 2)
+                            (t (the fixnum s)))))
+    (check (not (or warnings-p failure-p)))
+    (check (= 1 (funcall fn "abc")))
+    (check (= 2 (funcall fn (make-array 3 :element-type 'character :fill-pointer 1))))))
+
+(deftest value-guarded-assertions
+  ;; Inlining can expose both a constant selector and a conflicting
+  ;; assertion in an arm the selector never takes.
+  (let ((range (gensym "BY-RANGE"))
+        (mode (gensym "BY-MODE")))
+    (proclaim `(inline ,range ,mode))
+    (eval `(defun ,range (tag x)
+             (etypecase tag
+               ((unsigned-byte 8) (the string x))
+               (integer (the fixnum x)))))
+    (eval `(defun ,mode (x &key (kind ':fixnum))
+             (ecase kind (:string (the string x)) (:fixnum (the fixnum x)))))
+    (dolist (form `((lambda () (,range -1 42))
+                    (lambda () (,range 1000 42))
+                    (lambda () (,range ,(ash 1 64) 42))
+                    (lambda () (,mode 42))
+                    (lambda () (let ((x 42)) (if (oddp x) (the string x) x)))
+                    (lambda () (declare (notinline oddp))
+                      (let ((x 42)) (if (oddp x) (the string x) x)))))
+      (multiple-value-bind (fn warnings-p failure-p) (compile nil form)
+        (check (not (or warnings-p failure-p)))
+        (check (= 42 (funcall fn)))))))
+
+(deftest impossible-checks
+  ;; The first check signals. A later assertion cannot be reached
+  ;; through it, even if its inferred input would have the wrong type.
+  (let ((big (1+ most-positive-fixnum)))
+    (multiple-value-bind (fn warnings-p failure-p)
+        (compile nil '(lambda (x)
+                        (declare (integer x))
+                        (unless (typep x 'fixnum)
+                          (let ((y (the (unsigned-byte 8) x))) (the string y)))))
+      (check (not (or warnings-p failure-p)))
+      (check (null (funcall fn 1)))
+      (check (%signals-type-error-p (lambda () (funcall fn big)) big '(unsigned-byte 8))))
+    (multiple-value-bind (fn warnings-p failure-p)
+        (compile nil '(lambda (x)
+                        (declare (integer x))
+                        (let ((ok (typep x 'fixnum)))
+                          (when (the fixnum ok) (the string x)))))
+      (check (not (or warnings-p failure-p)))
+      (check (%signals-type-error-p (lambda () (funcall fn 1)) t 'fixnum))
+      (check (%signals-type-error-p (lambda () (funcall fn big)) nil 'fixnum)))))
 
 (deftest muffled-compiler-warnings
   ;; Muffled warnings must not set WARNINGS-P or FAILURE-P in COMPILE or COMPILE-FILE.

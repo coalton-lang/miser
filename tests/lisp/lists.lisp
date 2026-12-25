@@ -148,6 +148,7 @@
     (appendf list (list 2))
     (check (equal list '(1 end 2))))
   (let ((x 1))
-    (check (handler-case (progn (setf (the fixnum x) "no") nil) (type-error () t)))
+    (let ((store (lambda (value) (setf (the fixnum x) value))))
+      (check (handler-case (progn (funcall store "no") nil) (type-error () t))))
     (check (eql x 1))
     (check (eql (incf (the fixnum x)) 2))))

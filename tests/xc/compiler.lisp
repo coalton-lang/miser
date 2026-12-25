@@ -700,6 +700,176 @@ it call."
       (%compile string))
     warnings))
 
+(deftest type-conflict-warnings
+  (flet ((conflicts (source)
+           (let ((warnings '()))
+             (handler-bind ((miser-ext:type-conflict-warning
+                              (lambda (w) (push w warnings) (muffle-warning w))))
+               (%compile source))
+             warnings)))
+    (let ((warnings (conflicts "(lambda () (let ((x 1)) (declare (double-float x)) x))")))
+      (check (and (= 1 (length warnings))
+                  (eq (miser-ext:type-conflict-warning-variable (first warnings)) (%target-symbol "X"))
+                  (eq (miser-ext:type-conflict-warning-derived-type (first warnings)) (read-target "fixnum")))
+             "A substituted constant should still diagnose its binding"))
+    (let ((warnings (conflicts "(lambda (x) (declare (double-float x)) (the fixnum (+ x x)))")))
+      (check (and (= 1 (length warnings))
+                  (eq (miser-ext:type-conflict-warning-context (first warnings)) ':the))
+             "The unchecked tail THE should still diagnose a conflict"))
+    (check (= 1 (length (conflicts "(lambda (n)
+                                    (dotimes (i n) (print (the (integer 0 9) 1d0))))")))
+           "A compound assertion in a loop should warn once")
+    (dolist (form '("(lambda (x) (if (typep x 'fixnum) (the string x) nil))"
+                    "(lambda (x) (when (typep x 'double-float)
+                       (when (typep (+ x x) 'double-float) (the fixnum x))))"
+                    "(lambda (x) (declare (float x)) (when (numberp x) (the string x)))"
+                    "(lambda (x) (declare (string x)) (when (typep x 'string) (the fixnum x)))"
+                    "(lambda (x) (declare (integer x))
+                       (typecase x ((unsigned-byte 8) 1) (bignum 2) (t (the string x))))"
+                    "(lambda (x) (declare (type (signed-byte 64) x))
+                       (unless (typep x '(unsigned-byte 64)) (the string x)))"
+                    "(lambda (v) (declare (type (simple-array (unsigned-byte 8) (*)) v))
+                       (the fixnum v))"
+                    "(lambda (x) (declare (integer x))
+                       (when (eq (miser-internal/kernel/primitives:%type-code x)
+                                 miser-internal/kernel/widetags:+type-code-fixnum+)
+                         (the string x)))"
+                    "(lambda (x) (declare (list x))
+                       (let ((was-cons (consp x)))
+                         (setq x nil)
+                         (when was-cons (the fixnum x))))"
+                    "(lambda (x) (declare (list x))
+                       (multiple-value-bind (a was-cons) (values 1 (consp x))
+                         (declare (ignore a)) (setq x nil)
+                         (when was-cons (the fixnum x))))"
+                    "(lambda (x) (let ((was-nil (null (the list x))))
+                       (setq x 42)
+                       (when was-nil (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (integerp (if (guard x) 1 2)) (the string x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (let ((y ':a)) (when (guard x) (setq y (integerp x))) (when y (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (= (kind-id x) 1) (print x))
+                       (the string x))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (oddp x) (print x))
+                       (the string x))"
+                    "(lambda (x) (declare (type (cons fixnum t) x)) (print x) (the string 42))"
+                    "(lambda (x) (declare (fixnum x))
+                       (case (kind-id x) ((0 1 2 3 4 6) (print x)))
+                       (the string x))"))
+      (check (= 1 (length (conflicts form))) "Missed a reachable conflict in ~A" form))
+    (dolist (form '("(lambda (n x) (let ((s 1d0))
+                       (dotimes (i n) (print (the fixnum s)) (setq s x))))"
+                    "(lambda () (let ((x 42)) (if (vectorp x) (the simple-vector x) (+ x 1))))"
+                    "(lambda (x) (declare (fixnum x)) (if (integerp x) x (the string x)))"
+                    "(lambda (x) (declare (fixnum x)) (when (floatp x) (the double-float x)))"
+                    "(lambda (x) (declare (fixnum x)) (when (or (guard x) (null x)) (the string x)))"
+                    "(lambda (x) (declare (fixnum x)) (when (typep x '(member a b)) (the string x)))"
+                    "(lambda () (let ((x 42)) (when (< x 0) (the string x))))"
+                    "(lambda () (let ((x 42)) (when (= (length \"abc\") x) (the string x))))"
+                    "(lambda () (let ((x 42)) (case x ((0 1 2 3 4 5) (the string x)))))"
+                    "(lambda () (when (oddp 42)
+                       (unwind-protect (print 3) (the string 42))))"
+                    "(lambda (x) (unless (integerp (sxhash x)) (the string 42)))"
+                    "(lambda (x) (let ((y x))
+                       (unless (integerp y) (when (integerp x) (the string x)))
+                       (setq x nil)))"
+                    "(lambda (x) (when (< x 0) (when (>= x 0) (the string 42))))"
+                    "(lambda (p x) (let ((ok (integerp x)))
+                       (block out
+                         (if p (unless (eql x 42) (return-from out))
+                               (unless (integerp x) (return-from out)))
+                         (unless ok (the string 42)))))"
+                    "(lambda (x) (declare (notinline integer-length logcount))
+                       (let ((ok (integerp x)))
+                         (if (oddp 42) (integer-length x) (logcount x))
+                         (unless ok (the string 42))))"
+                    "(lambda (x) (declare (list x))
+                       (let ((ok (consp x))) (when ok (setq x nil) (unless ok (the string x)))))"
+                    "(lambda (x) (declare (list x))
+                       (let ((a (consp x)) (b nil))
+                         (setq b a x nil)
+                         (unless a (when b (the string 42)))))"
+                    "(lambda (p) (block out
+                       (tagbody (if p (unless (oddp 42) (go done))
+                                      (unless (oddp 42) (return-from out 7)))
+                                (the string 42) done) 0))"
+                    "(lambda (p) (let ((v (if p 0 'zero))) (when (stringp v) (the string 42))))"
+                    "(lambda (v i) (declare (type (simple-array (unsigned-byte 8) (*)) v))
+                       (unless (typep (aref v i) '(unsigned-byte 8)) (the string v)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (unless (typep (ldb (byte 8 0) x) '(unsigned-byte 8)) (the string x)))"
+                    "(lambda (x) (the (integer 0 9) x)
+                       (unless (typep x '(unsigned-byte 8)) (the string 42)))"
+                    "(lambda () (multiple-value-bind (a ok) (values 1 (oddp 42))
+                       (declare (ignore a)) (when ok (the string 42))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (unless (zerop (sxhash x)) (error \"stop\")) (the string x))"
+                    "(lambda (x) (declare (string x)) (unless (typep x 'string) (the fixnum x)))"
+                    "(lambda (x) (declare (float x)) (typecase x (float 1) (t (the string x))))"
+                    "(lambda (x) (declare (list x))
+                       (typecase x (null 0) (cons 1) (t (the fixnum x))))"
+                    "(lambda (x) (declare (list x))
+                       (cond ((endp x) 0) ((consp x) 1) (t (the fixnum x))))"
+                    "(lambda (x) (declare (integer x))
+                       (typecase x (fixnum 1) (bignum 2) (t (the string x))))"
+                    "(lambda (x) (declare (integer x))
+                       (let ((y (the (signed-byte 64) x)))
+                         (typecase y ((signed-byte 64) 1) (t (the string y)))))"
+                    "(lambda (v) (declare (type (simple-array (unsigned-byte 8) (*)) v))
+                       (unless (typep v '(simple-array (unsigned-byte 8) (*))) (the fixnum v)))"
+                    "(lambda (x) (declare (integer x))
+                       (let ((ok (typep x 'fixnum)))
+                         (the null ok)
+                         (when (typep x 'fixnum) (the string x))))"
+                    "(lambda (x) (declare (type (unsigned-byte 64) x))
+                       (let ((y (the (signed-byte 64) x)))
+                         (unless (and (typep y '(signed-byte 64)) (typep y '(unsigned-byte 64)))
+                           (the string y))))"
+                    "(lambda (x) (declare (type (unsigned-byte 8) x))
+                       (unless (typep x '(unsigned-byte 16)) (the string x)))"
+                    "(lambda (x) (declare (number x))
+                       (typecase x (real 1) (complex 2) (t (the string x))))"
+                    "(lambda (x) (declare (string x))
+                       (case x ((0 1 2 3 4 5) (the fixnum x)) (otherwise x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (case (kind-id x) ((0 1 2 3 4 6) 1) (otherwise (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (block done
+                         (case (kind-id x) (0 (return-from done 1)) ((1 2 3 4 5) nil))
+                         (the string x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (or (guard x) (typep x '(satisfies another-guard))) (the string x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (let ((ok (and (guard x) (plusp (kind-id x))))) (when ok (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (= (if (guard x) 1 2) 1) (the string x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (let ((s (if (guard x) \"a\" \"bb\")))
+                         (unless (integerp (length s)) (the string x))
+                         (when (char= (aref s 0) #\\a) (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (multiple-value-bind (v ok) (probe x)
+                         (when (and ok (car v)) (the string x))))"
+                    "(lambda () (let* ((x 42) (ok (< x 0)))
+                       (when (guard x) (setq ok t))
+                       (when ok (the string x))))"
+                    "(lambda () (let ((x 42))
+                       (block done
+                         (let ((ok (and (not (guard x)) (> x 0))))
+                           (when ok (return-from done 1)))
+                         (the string x))))"
+                    "(lambda () (let ((x 42)) (typecase x
+                                  (simple-string (the simple-string x))
+                                  (fixnum (setq x (1+ x))))))"
+                    "(lambda (p) (list (the fixnum (if p 1 2d0))))"
+                    "(lambda (x) (declare (type (signed-byte 64) x)) (list (the (unsigned-byte 64) x)))"
+                    "(lambda (x) (declare (integer x)) (the fixnum x))"
+                    "(lambda () (block done (the double-float (return-from done 1))))"))
+      (check (null (conflicts form)) "Unproved type conflict in ~A" form))))
+
 (deftest declarations
   (flet ((count-op (op string) (count op (%opcodes (%compile string)))))
     (check (= 1 (count-op ':check-class "(lambda (x) (declare (fixnum x)) (g (the fixnum x)))"))
