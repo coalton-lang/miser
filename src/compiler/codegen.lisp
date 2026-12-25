@@ -5,7 +5,7 @@
   (:import-from #:miser-internal/kernel/primitives #:*source-file* #:*source-position*)
   (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:target #:miser-internal/compiler/target)
-                    (#:regalloc #:miser-internal/compiler/regalloc)
+                    (#:insn #:miser-internal/compiler/instructions)
                     (#:assemble #:miser-internal/compiler/assemble)
                     (#:tape #:miser-internal/compiler/tape)
                     (#:prim #:miser-internal/kernel/primitives))
@@ -100,7 +100,7 @@ and characters are the same constant when EQL, other objects when EQ."
 
 (defun %area (count gap)
   "Make an area of COUNT fresh virtual registers and mark where it starts."
-  (let ((area (regalloc:make-area (%vregs count) gap)))
+  (let ((area (insn:make-area (%vregs count) gap)))
     (%emit ':area-start area)
     area))
 
@@ -111,7 +111,7 @@ and characters are the same constant when EQL, other objects when EQ."
   (case context
     ((:tail) (%emit ':return))
     ((:mv) (let ((area (%area 1 0)))
-             (%emit ':sta (first (regalloc:area-slots area)))
+             (%emit ':sta (first (insn:area-slots area)))
              (%emit ':values area)))
     (otherwise nil)))
 
@@ -193,7 +193,7 @@ only expression evaluated before the instruction reads the register."
   (let ((area (%area 1 3)))
     (cond (register (%emit ':lda register))
           (t (%emit ':lda-nil)))
-    (%emit ':sta (first (regalloc:area-slots area)))
+    (%emit ':sta (first (insn:area-slots area)))
     (%emit ':call-global (%constant 'prim:%debug-event) area)))
 
 (defun %debug-tag (constructor)
@@ -201,7 +201,7 @@ only expression evaluated before the instruction reads the register."
 result. The normal unwinder removes the tag on every nonlocal exit."
   (let ((area (%area 1 3))
         (landing (%label)))
-    (%emit ':sta (first (regalloc:area-slots area)))
+    (%emit ':sta (first (insn:area-slots area)))
     (%emit ':call-global (%constant constructor) area)
     (let ((tag (%acc-register)))
       (%emit ':catch tag landing)
@@ -710,7 +710,7 @@ it."
                  (mapc (lambda (var slot)
                          (%load-location var)
                          (%emit ':sta slot))
-                       free (regalloc:area-slots area))
+                       free (insn:area-slots area))
                  (%emit ':make-closure (%constant template) area)))))
     (%single-value-done context)))
 
@@ -726,7 +726,7 @@ instruction passes. Calls that pass more apply the function to a list.")
     (mapc (lambda (argument slot)
             (%gen argument ':value)
             (%emit ':sta slot))
-          arguments (regalloc:area-slots area))
+          arguments (insn:area-slots area))
     area))
 
 (defun %gen-spread-list (arguments tail)
@@ -838,7 +838,7 @@ evaluated first and a global function is found last."
     (let* ((register (or early (%global-function-register function)))
            (area (%area 1 (%call-gap context))))
       (%emit ':lda list)
-      (%emit ':sta (first (regalloc:area-slots area)))
+      (%emit ':sta (first (insn:area-slots area)))
       (%emit-call context ':apply ':tail-apply register area))))
 
 (defun %gen-apply (node context)
@@ -915,7 +915,7 @@ for more values than an instruction counts."
     (let ((slots (cond ((> (length vars) +count-limit+) (%spread-values (length vars)))
                        (t (let ((area (%area (length vars) 0)))
                             (%emit ':mv-bind area)
-                            (regalloc:area-slots area))))))
+                            (insn:area-slots area))))))
       (mapc (lambda (var slot)
               (cond ((var-special-p var) (push (cons var slot) specials))
                     ((var-cell-p var) (%emit ':lda slot) (%bind-lexical var))

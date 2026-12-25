@@ -4,7 +4,7 @@
   (:local-nicknames (#:layout #:miser-internal/layout)
                     (#:target #:miser-internal/compiler/target)
                     (#:assemble #:miser-internal/compiler/assemble)
-                    (#:regalloc #:miser-internal/compiler/regalloc)
+                    (#:insn #:miser-internal/compiler/instructions)
                     (#:tape #:miser-internal/compiler/tape)
                     (#:load #:miser-internal/compiler/load)
                     (#:ir #:miser-internal/compiler/ir)
@@ -539,8 +539,8 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
 (defun %call-thunk (name arguments)
   "Return a host template that calls the global function NAME with ARGUMENTS."
   (let ((template (assemble:make-template nil))
-        (area (regalloc:make-area (make-list (length arguments)) 3)))
-    (setf (regalloc:area-base area) 3)
+        (area (insn:make-area (make-list (length arguments)) 3)))
+    (setf (insn:area-base area) 3)
     (assemble:assemble template
                        (append '((:entry-exact 0))
                                (loop :for argument :in arguments
@@ -581,8 +581,8 @@ use LOAD-TIME-VALUE instead."))
 (defun %initial-function (thunks)
   "Return a host template that calls each of the heap functions THUNKS in order."
   (let ((template (assemble:make-template ':cold-init))
-        (area (regalloc:make-area '() 3)))
-    (setf (regalloc:area-base area) 6)
+        (area (insn:make-area '() 3)))
+    (setf (insn:area-base area) 6)
     (assemble:assemble template
                        `((:entry-exact 0)
                          (:lda-const 0) (:sta 1)
