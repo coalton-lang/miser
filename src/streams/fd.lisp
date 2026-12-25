@@ -37,6 +37,7 @@
    #:fd-transfers-integers-p
    #:fd-file-length
    #:fd-file-position
+   #:fd-char-start-position
    #:fd-string-length
    #:fd-close
    #:*stdin*
@@ -70,8 +71,9 @@ and by CLOSE."))
 ;;; number of bytes of the character read last, which UNREAD-CHAR puts back,
 ;;; or -1 if it was pending. SAVED holds the unread input and the pending
 ;;; characters, as a cons, while output to a descriptor that cannot move
-;;; back, such as a socket, uses the buffer. FD is NIL once the stream is
-;;; closed.
+;;; back, such as a socket, uses the buffer. RAW-POS is the descriptor's byte
+;;; offset, :UNSEEKABLE if it has none, or NIL when unknown. FD is NIL once
+;;; the stream is closed.
 (defstruct (file-stream (:include stream)
                         (:constructor %make-file-stream
                             (fd direction kind bytes signed element-type pathname buffering
@@ -80,7 +82,7 @@ and by CLOSE."))
                         (:copier nil) (:conc-name %file-) (:print-object %print-file-stream))
   fd direction kind bytes signed element-type pathname buffering buffer cleanup
   codec newline replacement error-handler out-buffer out-fill-box close-fd owner input-lock
-  close-action (start 0) (fill 0) (mode nil) (pending '()) (last 0) (saved nil))
+  close-action (start 0) (fill 0) (mode nil) (pending '()) (last 0) (saved nil) (raw-pos nil))
 
 (defun %call-with-input-lock (lock function wait-p)
   ;; Re-entrant, interrupt-safe acquisition: CAS + ownership recording run with
@@ -297,6 +299,15 @@ marks streams whose normal CLOSE performs a staged filesystem operation."
 
 ;;;; Buffering
 
+(defun %advance-raw-pos (stream count)
+  (let ((pos (%file-raw-pos stream)))
+    (when (integerp pos)
+      (setf (%file-raw-pos stream) (+ pos count)))))
+
+(defun %forget-raw-pos (stream)
+  (unless (eq (%file-raw-pos stream) ':unseekable)
+    (setf (%file-raw-pos stream) nil)))
+
 (defun %write-all (stream object start end)
   "Write bytes START to END of OBJECT, a string or u8-vector, to the descriptor
 of STREAM."
@@ -308,7 +319,8 @@ of STREAM."
       (cond ((null count))
             ((< count 0) (%os-error stream count))
             ((= count 0) (return))
-            (t (setq start (+ start count)))))))
+            (t (%forget-raw-pos stream)
+               (setq start (+ start count)))))))
 
 (defun %flush-buffer (stream buffer duplex)
   "Write the buffered output of BUFFER to STREAM, shifting out confirmed bytes
@@ -326,7 +338,8 @@ duplicate output."
         (cond ((null count))
               ((< count 0) (%os-error stream count))
               ((= count 0) (return))
-              (t (let ((remaining (- fill count)))
+              (t (%forget-raw-pos stream)
+                 (let ((remaining (- fill count)))
                    (when (> remaining 0)
                      (%primitive 'replace-vector buffer 0 buffer count fill))
                    (cond (duplex (setf (%out-fill stream) remaining))
@@ -353,10 +366,13 @@ duplicate output."
              ;; Output goes where the reader would have read next. A descriptor
              ;; that cannot move there reads and writes separately, and keeps
              ;; its unread input for the next read.
-             (when (< (%primitive 'os-seek (%file-fd stream) (- start fill) 1) 0)
-               (let ((unread (%allocate-vector ':u8-vector (- fill start))))
-                 (%primitive 'replace-vector unread 0 (%file-buffer stream) start fill)
-                 (setf (%file-saved stream) (cons unread (%file-pending stream)))))))
+             (let ((pos (%primitive 'os-seek (%file-fd stream) (- start fill) 1)))
+               (cond ((< pos 0)
+                      (%forget-raw-pos stream)
+                      (let ((unread (%allocate-vector ':u8-vector (- fill start))))
+                        (%primitive 'replace-vector unread 0 (%file-buffer stream) start fill)
+                        (setf (%file-saved stream) (cons unread (%file-pending stream)))))
+                     (t (setf (%file-raw-pos stream) pos))))))
          (setf (%file-mode stream) ':write
                (%file-start stream) 0
                (%file-fill stream) 0
@@ -426,7 +442,8 @@ and return true; or return false if the file ends first."
                 ((= count 0)
                  (%check-read-eof stream)
                  (return nil))
-                (t (setf (%file-fill stream) (+ fill count))
+                (t (%advance-raw-pos stream count)
+                   (setf (%file-fill stream) (+ fill count))
                    (when (and (eql (%file-fd stream) 0)
                               (= (%byte-ref buffer (+ fill count -1)) 10)
                               (fd-interactive-p stream))
@@ -633,7 +650,8 @@ elements of STREAM are not bytes."
                                 ((= count 0)
                                  (%check-read-eof stream)
                                  (return index))
-                                (t (setq index (+ index count))))))
+                                (t (%advance-raw-pos stream count)
+                                   (setq index (+ index count))))))
                        ((not (%fill-buffer stream 1)) (return index)))))))))
 
 (defun %input-waiting-p (stream)
@@ -803,7 +821,8 @@ complete character is available without blocking, else NIL."
                                 (cond ((>= code 0) (code-char code))
                                       (t (%malformed stream size)))))
                              (t (return-from %try-char-no-hang t))))))
-                  (t (setf (%file-fill stream) (+ fill count))
+                  (t (%advance-raw-pos stream count)
+                     (setf (%file-fill stream) (+ fill count))
                      (when (and (eql (%file-fd stream) 0)
                                 (= (%byte-ref buffer (+ fill count -1)) 10)
                                 (fd-interactive-p stream))
@@ -838,7 +857,8 @@ of file, or NIL if no complete character is available yet."
                          ((= count 0)
                           (%check-read-eof stream)
                           (return nil))
-                         (t (setf (%file-fill stream) (+ fill count)))))))))
+                         (t (%advance-raw-pos stream count)
+                            (setf (%file-fill stream) (+ fill count)))))))))
           (t (%try-char-no-hang stream nil)))))
 
 (defun fd-clear-input (stream)
@@ -1024,10 +1044,29 @@ transfers integers rather than characters."
           ((eq (%file-kind stream) ':binary) (values (floor size (%file-bytes stream))))
           (t size))))
 
+(declaim (inline %element-bytes))
 (defun %element-bytes (stream)
   "Return the number of bytes of a file position of the file STREAM."
   (cond ((eq (%file-kind stream) ':binary) (%file-bytes stream))
         (t 1)))
+
+(defun %stream-position (stream back)
+  "Return the position of STREAM in elements, BACK unread bytes before its
+current place when reading, or NIL if the descriptor has no position."
+  (let ((pos (%file-raw-pos stream)))
+    (unless (eq pos ':unseekable)
+      (unless (integerp pos)
+        (setq pos (%primitive 'os-seek (%file-fd stream) 0 1))
+        (setf (%file-raw-pos stream) (cond ((< pos 0) ':unseekable) (t pos))))
+      (when (>= pos 0)
+        (let ((byte-pos (+ pos
+                           (case (%file-mode stream)
+                             ((:read) (- (%file-start stream) back (%file-fill stream)))
+                             ((:write) (%file-fill stream))
+                             (otherwise 0))))
+              (bytes (%element-bytes stream)))
+          (cond ((eql bytes 1) byte-pos)
+                (t (values (floor byte-pos bytes)))))))))
 
 (defun fd-file-position (stream position-p position)
   "Return the position of the file STREAM in elements, or NIL if it has none;
@@ -1045,18 +1084,23 @@ and return true if that could be done."
                                                    :expected-type '(or (integer 0)
                                                                     (member :start :end)))))))
            (%end-buffering stream)
-           (>= (cond (offset (%primitive 'os-seek (%file-fd stream) offset 0))
-                     (t (%primitive 'os-seek (%file-fd stream) 0 2)))
-               0)))
+           (let ((new-pos (cond (offset (%primitive 'os-seek (%file-fd stream) offset 0))
+                                (t (%primitive 'os-seek (%file-fd stream) 0 2)))))
+             (cond ((< new-pos 0)
+                    (%forget-raw-pos stream)
+                    nil)
+                   (t (setf (%file-raw-pos stream) new-pos)
+                      t)))))
         (t (%check-open stream)
-           (let ((offset (%primitive 'os-seek (%file-fd stream) 0 1)))
-             (cond ((< offset 0) nil)
-                   (t (values (floor (+ offset
-                                        (case (%file-mode stream)
-                                          ((:read) (- (%file-start stream) (%file-fill stream)))
-                                          ((:write) (%file-fill stream))
-                                          (otherwise 0)))
-                                     (%element-bytes stream)))))))))
+           (%stream-position stream 0))))
+
+(defun fd-char-start-position (stream)
+  "Return the position in STREAM of the character just read from it, or NIL."
+  (when (and (null (%file-out-buffer stream))
+             (cond ((%file-owner stream) (fd-open-p stream))
+                   (t (%file-fd stream))))
+    (let ((last (%file-last stream)))
+      (%stream-position stream (cond ((> last 0) last) (t 0))))))
 
 (defun fd-close (stream abort)
   "Close the file STREAM, discarding its buffered output if ABORT is true."
@@ -1073,7 +1117,8 @@ and return true if that could be done."
               (funcall cleanup stream t))))
         (unless (fd-open-p stream)
           (setf (%file-fd stream) nil
-                (%file-mode stream) nil))
+                (%file-mode stream) nil
+                (%file-raw-pos stream) nil))
         (return-from fd-close nil)))
     (let ((fd (%file-fd stream))
           (flushed nil)
@@ -1087,7 +1132,8 @@ and return true if that could be done."
                    (t (%flush stream)))
              (setq flushed t))
         (setf (%file-fd stream) nil
-              (%file-mode stream) nil)
+              (%file-mode stream) nil
+              (%file-raw-pos stream) nil)
         (when (%file-out-fill-box stream)
           (setf (%out-fill stream) 0))
         (when (and (%file-close-fd stream) fd (> fd 2))
@@ -1136,6 +1182,7 @@ start of a line."
             (%file-start stream) 0
             (%file-fill stream) 0
             (%file-last stream) 0
+            (%file-raw-pos stream) nil
             (%stream-column stream) 0
             (%stream-open-p stream) t)))
   ;; Windows ends the lines typed at a console, and those of most text piped
