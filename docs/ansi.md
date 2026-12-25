@@ -176,10 +176,9 @@ parentheses identify the tests. Some tests require more than the standard does.
 
 ### Evaluation and macros
 
-- When assigning to symbol macros, `psetq` and `multiple-value-setq` evaluate
-  the subforms of the places after the value forms instead of evaluating
-  everything from left to right (`psetq.7`, `multiple-value-setq.5`,
-  `multiple-value-setq.8`).
+- When assigning to symbol macros, `psetq` evaluates the subforms of the
+  places after the value forms instead of evaluating everything from left to
+  right (`psetq.7`).
 - `(values-list '(a b c . d))` signals a `type-error` with `list` as the
   expected type. The reported datum is the entire dotted list, which
   satisfies that type (`values-list.error.4`).
