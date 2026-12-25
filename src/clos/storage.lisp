@@ -1,8 +1,9 @@
 (defpackage #:miser-internal/clos/storage
   (:use #:cl #:miser-internal/kernel/widetags)
+  (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives) (#:st #:miser-internal/kernel/defstruct)
                     (#:mop #:miser-mop))
-  (:export #:instance-kind #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:fixnum-wrapper
+  (:export #:instance-kind #:instance-slots #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:fixnum-wrapper
            #:*built-in-wrappers* #:note-built-in-wrapper #:forget-built-in-wrappers #:allocate-slots
            #:copy-slot-template #:constant-initfunction-value
            #:storage-class-name #:replace-wrapper #:replace-slots #:callable-function #:copy-callable-function
@@ -25,7 +26,7 @@
     ((:funcallable) t)
     (otherwise (error 'type-error :datum instance :expected-type 'standard-object))))
 
-(defvar *built-in-wrappers* (make-array 256 :initial-element nil)
+(defglobal *built-in-wrappers* (make-array 256 :initial-element nil)
   "The wrappers of the classes of objects without one of their own, by type code,
 with NIL under 0, since its type code is that of symbols.")
 
@@ -68,6 +69,15 @@ records again as it needs them."
   "Replace the native wrapper pointer of INSTANCE."
   (cond ((%callable-storage-p instance) (prim:%object-set instance ':funcallable-instance ':wrapper value))
         (t (prim:%object-set instance ':standard-instance ':wrapper value))))
+
+;;; Inline only where a caller declares it so: hot slot and metaobject reads.
+(declaim (inline instance-slots))
+(defun instance-slots (instance)
+  "Read the slot vector of INSTANCE, a known standard or funcallable instance."
+  (if (functionp instance)
+      (prim:%object-ref instance ':funcallable-instance ':slots)
+      (prim:%object-ref instance ':standard-instance ':slots)))
+(declaim (notinline instance-slots))
 
 ;;; Inline only where a caller declares it so: cached slot accesses.
 (declaim (inline raw-slots))
@@ -163,9 +173,9 @@ without side effects, return that value and T; otherwise return NIL and NIL."
     (error 'type-error :datum instance :expected-type 'mop:funcallable-standard-object))
   instance)
 
-(defvar *constructor-generics* nil
+(defglobal *constructor-generics* nil
   "The calls a constructor can bypass, as (generic-function discriminator name . kernel-methods).")
-(defvar *constructor-epoch* 0
+(defglobal *constructor-epoch* 0
   "Changes when a class name, a class precedence list, or a constructor's
 dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
 (defun next-constructor-epoch ()

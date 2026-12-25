@@ -88,26 +88,58 @@ MAKE-METHOD-LAMBDA methods.")
   ;; handed to the protocol: a method may have replaced its body in place.
   (and (second *entry-candidate*) (third *entry-candidate*)
        (equal options '(:contextual-function t))
-       (let ((inner (apply #'%standard-form (list* 'lambda ll body) (second *entry-candidate*))))
+       (let ((inner (apply #'%standard-form (list* 'lambda (%permissive-ll ll) body)
+                           (second *entry-candidate*))))
          (equal form (apply #'%contextual-form inner (third *entry-candidate*))))))
 
 (defun direct-method-arity-p (arity)
   "True if the fixed discriminator and the MOP adapter support ARITY."
   (<= 1 arity 3))
 
-(defun %direct-lambda (parameters body)
-  "Bind the user parameters separately so SETQ cannot change the original
-arguments. Make the argument list only on CALL-NEXT-METHOD."
-  (let ((raw (loop :repeat (length parameters) :collect (gensym "ARG")))
-        (next (gensym "NEXT")) (self (gensym "METHOD"))
-        (context (gensym "CONTEXT")) (new (gensym "NEW")))
-    `(lambda (,@raw ,next ,self ,context)
-       (declare (ignorable ,next ,self ,context))
-       (flet ((call-next-method (&rest ,new)
-                (next-method-call ,self ,context ,next (list ,@raw) ,new))
-              (next-method-p () (not (null ,next))))
-         (declare (ignorable #'call-next-method #'next-method-p))
-         (let ,(mapcar #'list parameters raw) ,@body)))))
+(defun %mentions-p (symbol form)
+  (cond ((eq form symbol) t)
+        ((consp form) (or (%mentions-p symbol (car form)) (%mentions-p symbol (cdr form))))
+        (t nil)))
+
+(defun %direct-tail-p (ll)
+  (and (listp ll) (null (cdr (last ll)))
+       (let* ((req (required-args ll))
+              (tail (nthcdr (length req) ll)))
+         (and (direct-method-arity-p (length req))
+              (cond ((null tail) t)
+                    ((or (eq (car tail) '&key)
+                         (and (eq (car tail) '&rest) (consp (cdr tail)) (eq (caddr tail) '&key)))
+                     (every (lambda (x)
+                              (or (not (member x lambda-list-keywords))
+                                  (member x '(&rest &key &allow-other-keys &aux))))
+                            tail)))))))
+
+(defun %direct-lambda (ll body)
+  "Bind required-only parameters separately so SETQ cannot change the original
+arguments on CALL-NEXT-METHOD. Methods with &KEY that do not mention
+CALL-NEXT-METHOD use a native ENTRY parameter list directly."
+  (let* ((req (required-args ll))
+         (tail (nthcdr (length req) ll))
+         (next (gensym "NEXT")) (self (gensym "METHOD")) (context (gensym "CONTEXT")))
+    (cond ((null tail)
+           (let ((raw (loop :repeat (length req) :collect (gensym "ARG")))
+                 (new (gensym "NEW")))
+             `(lambda (,@raw ,next ,self ,context)
+                (declare (ignorable ,next ,self ,context))
+                (flet ((call-next-method (&rest ,new)
+                         (next-method-call ,self ,context ,next (list ,@raw) ,new))
+                       (next-method-p () (not (null ,next))))
+                  (declare (ignorable #'call-next-method #'next-method-p))
+                  (let ,(mapcar #'list req raw) ,@body)))))
+          (t
+           (let ((decls (loop :while (and (consp (car body)) (eq (caar body) 'declare))
+                              :collect (pop body))))
+             `(lambda (,@req ,next ,self ,context ,@(%permissive-ll tail))
+                (declare (ignorable ,next ,self ,context))
+                ,@decls
+                (flet ((next-method-p () (not (null ,next))))
+                  (declare (ignorable #'next-method-p))
+                  ,@body)))))))
 
 #+miser-xc-host
 (define-condition host-program-error (program-error simple-condition) ())
@@ -314,8 +346,10 @@ name SPEC names: a class name, (EQL form), or a class itself."
         ;; MAKE-METHOD-LAMBDA may splice its input. Keep the original lists
         ;; for the direct-entry check and installation, sharing literal objects.
         (let* ((expr (list* 'lambda (copy-list (%permissive-ll ll)) (copy-list body)))
-               (*entry-candidate* (and (null qualifiers) (direct-method-arity-p (length ll))
-                                       (notany (lambda (p) (member p lambda-list-keywords)) ll)
+               (*entry-candidate* (and (null qualifiers)
+                                       (%direct-tail-p ll)
+                                       (or (null (nthcdr (length specs) ll))
+                                           (not (%mentions-p 'call-next-method body)))
                                        (list expr nil nil))))
           (multiple-value-bind (lambda-form options)
               (%definition-lambda name expr env)

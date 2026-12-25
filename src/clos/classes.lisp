@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/clos/classes
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
+  (:import-from #:miser-ext #:defglobal)
   (:import-from #:miser-internal/clos/syntax #:clos-program-error #:note-class #:set-class-source)
   (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
   (:local-nicknames (#:mop #:miser-mop))
@@ -12,9 +13,9 @@
 
 (in-package #:miser-internal/clos/classes)
 
-(defvar *slot-overrides* nil
+(defglobal *slot-overrides* nil
   "First-argument class specializers (or EQL specializers) overriding slot access.")
-(defvar *accessor-installer* nil "Installs or removes the methods requested by DEFCLASS.")
+(defglobal *accessor-installer* nil "Installs or removes the methods requested by DEFCLASS.")
 
 (defun %ancestry (class)
   (let ((pending (list class)) (seen nil))
@@ -180,10 +181,9 @@
              (declare (ignore name))
              (setf (c-fast-slots meta) (%fast-slots-p meta)))
            *classes*)
-  (next-slot-epoch)
-  (flush-constructor-caches))
+  (flush-dispatch-caches))
 
-(defvar *kernel-graph*
+(defglobal *kernel-graph*
   '((t built-in-class)
     (standard-object standard-class t)
     (mop:metaobject standard-class standard-object)

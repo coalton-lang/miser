@@ -77,26 +77,26 @@
 
 (defun cached-slot-value (object name cache)
   "Read NAME through CACHE, a cons holding up to two slot locations by wrapper."
-  (declare (inline raw-slots))
+  (declare (inline instance-slots))
   (let ((location (%cached-location object name cache)))
     (if location
-        (let ((value (svref (raw-slots object) location)))
+        (let ((value (svref (instance-slots object) location)))
           (if (eq value *unbound*) (slot-value object name) value))
         (slot-value object name))))
 
 (defun (setf cached-slot-value) (value object name cache)
-  (declare (inline raw-slots))
+  (declare (inline instance-slots))
   (let ((location (%cached-location object name cache)))
     (if location
-        (setf (svref (raw-slots object) location) value)
+        (setf (svref (instance-slots object) location) value)
         (setf (slot-value object name) value))))
 
 (defun cached-slot-boundp (object name cache)
   "Test whether NAME is bound, caching its location as CACHED-SLOT-VALUE does."
-  (declare (inline raw-slots))
+  (declare (inline instance-slots))
   (let ((location (%cached-location object name cache)))
     (if location
-        (not (eq (svref (raw-slots object) location) *unbound*))
+        (not (eq (svref (instance-slots object) location) *unbound*))
         (slot-boundp object name))))
 
 (defun slot-value (object name)
@@ -368,6 +368,8 @@ plan, or NIL to call MAKE-INSTANCE."
         (when (and (eq (s-allocation s) ':instance) from (member (s-allocation from) '(:instance :class)))
           (write-slot (%value previous from) class new s))))
     (setf (raw-wrapper object) wrapper (raw-slots object) (raw-slots new))
+    (when (or (instance-of-p object 'class) (instance-of-p object 'generic-function))
+      (flush-dispatch-caches))
     (apply #'update-instance-for-different-class previous object args)
     object))
 

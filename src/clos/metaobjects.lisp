@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/clos/metaobjects
   (:use #:cl #:miser-internal/clos/storage)
-  (:import-from #:miser-ext #:make-weak-pointer #:weak-pointer-value #:with-locked-hash-table)
+  (:import-from #:miser-ext #:defglobal #:make-weak-pointer #:weak-pointer-value #:with-locked-hash-table)
   (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
   (:import-from #:miser-internal/kernel/primitives #:%primitive #:%object-ref)
   (:import-from #:miser-internal/kernel/symbols #:*cold-string-decoder*)
@@ -30,7 +30,7 @@
 
 (in-package #:miser-internal/clos/metaobjects)
 
-(defvar *wrapper-hash* 0 "The hash of the wrapper made last.")
+(defglobal *wrapper-hash* 0 "The hash of the wrapper made last.")
 
 (defstruct (wrapper (:constructor make-wrapper (class slots size)))
   "An immutable instance layout, except for the link to its replacement and the
@@ -40,22 +40,22 @@ spreads wrappers over the buckets of dispatch caches."
   (hash (setf *wrapper-hash* (logand (+ *wrapper-hash* 40503) #xFFFFFF)))
   (initargs nil))
 
-(defvar *unbound* (list 'unbound) "Private identity for an unbound instance slot.")
-(defvar *booting* t "True until the metaobject protocol can dispatch on itself.")
-(defvar *classes* (make-hash-table :test 'eq) "The FIND-CLASS namespace.")
-(defvar *standard-class* nil "The kernel STANDARD-CLASS metaclass, set by BOOTSTRAP-CLASSES.")
+(defglobal *unbound* (list 'unbound) "Private identity for an unbound instance slot.")
+(defglobal *booting* t "True until the metaobject protocol can dispatch on itself.")
+(defglobal *classes* (make-hash-table :test 'eq) "The FIND-CLASS namespace.")
+(defglobal *standard-class* nil "The kernel STANDARD-CLASS metaclass, set by BOOTSTRAP-CLASSES.")
 (defvar *compile-time-classes* '()
   "The classes that the DEFCLASS forms of the file being compiled define at compile
 time, as (name . class) entries. COMPILE-FILE binds it for each file.")
-(defvar *fixed-layouts* nil "Kernel direct slot names and their reserved instance locations.")
-(defvar *structure-lookup* nil "Find or realize a structure class, by name or by instance.")
-(defvar *slot-epoch* 0
+(defglobal *fixed-layouts* nil "Kernel direct slot names and their reserved instance locations.")
+(defglobal *structure-lookup* nil "Find or realize a structure class, by name or by instance.")
+(defglobal *slot-epoch* 0
   "A number that changes whenever a slot location cached for a wrapper may have become wrong.")
-(defvar *initarg-epoch* 0
+(defglobal *initarg-epoch* 0
   "A number that changes whenever a method of ALLOCATE-INSTANCE, INITIALIZE-INSTANCE, or
 SHARED-INITIALIZE is added or removed, and so the initialization arguments that a
 wrapper remembers may have become wrong.")
-(defvar *dispatch-epoch* 0
+(defglobal *dispatch-epoch* 0
   "A number incremented atomically whenever dispatch caches are invalidated.")
 (defvar *updating* nil)
 
@@ -86,7 +86,9 @@ wrapper remembers may have become wrong.")
       (push `(,field . ,index) locations)
       (push `(defun ,field (object)
                ,(format nil "Read the fixed ~A field of a ~A metaobject." field class)
-               (svref (raw-slots object) ,index))
+               ,@(when (member field '(c-cpl c-fast-slots e-object g-cache m-code))
+                   '((declare (inline instance-slots))))
+               (svref (instance-slots object) ,index))
             definitions)
       (push `(defun (setf ,field) (value object)
                (setf (svref (raw-slots object) ,index) value))
@@ -95,6 +97,8 @@ wrapper remembers may have become wrong.")
     `(progn
        (push '(,class ,@(reverse locations)) *fixed-layouts*)
        ,@(reverse definitions))))
+
+(declaim (inline direct-entry))
 
 (define-fields mop:specializer 0 direct-methods)
 (define-fields class 1 c-name c-supers c-subs c-direct-slots c-wrapper c-cpl c-direct-defaults
@@ -134,8 +138,8 @@ wrapper remembers may have become wrong.")
                (cons function (lambda (args next) (call-method-function function method args next))))
               (t function))))
 
-(defvar *generics* nil)
-(defvar *until-prune* 64)
+(defglobal *generics* nil)
+(defglobal *until-prune* 64)
 
 (defun map-generics (fn)
   "Visit live generic functions without rooting anonymous or unbound generic functions."
@@ -305,7 +309,7 @@ Miser's own may keep it as the offset of a string record in the image's cold sec
            (and *cold-string-decoder* (funcall *cold-string-decoder* documentation)))
           (t documentation))))
 
-(defvar *documented-metaobjects* (make-hash-table :test 'eq :weakness ':key :synchronized t)
+(defglobal *documented-metaobjects* (make-hash-table :test 'eq :weakness ':key :synchronized t)
   "Weak table of CLOS metaobjects that have received documentation, so detached
 methods, slots, or classes are still found when clearing or materializing docs.")
 

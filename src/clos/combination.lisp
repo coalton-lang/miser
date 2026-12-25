@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/clos/combination
   (:use #:cl #:miser-internal/clos/metaobjects)
+  (:import-from #:miser-ext #:defglobal)
   (:import-from #:miser-internal/kernel/primitives #:%set-definition-source)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/clos/syntax #:next-method-call #:define-short
@@ -12,10 +13,10 @@
 
 (in-package #:miser-internal/clos/combination)
 
-(defvar *combinations* nil
+(defglobal *combinations* nil
   "The method combinations other than the standard one, as (name builder
 documentation) lists, which a short-form one ends with its operator.")
-(defvar *standard* nil)
+(defglobal *standard* nil)
 
 (defun invoke-method (method args next context)
   "Tail-call METHOD with ARGS, its NEXT methods and the original applicability CONTEXT."
