@@ -533,8 +533,10 @@ and the templates in it."
         (structure (read-target "point")))
     (unwind-protect
          (progn
-           (setf (get accessor 'miser-internal/kernel/defstruct:structure-function) (list structure 1 t)
-                 (get predicate 'miser-internal/kernel/defstruct:structure-function) (list structure))
+           (setf (get accessor 'miser-internal/kernel/defstruct:structure-function)
+                 (cons structure 3)
+                 (get predicate 'miser-internal/kernel/defstruct:structure-function)
+                 structure)
            (check (equal (%opcodes (%compile "(lambda (p v)
                                                 (list (point-x p) (setf (point-x p) v)
                                                       (point-p p)))"))
@@ -548,6 +550,20 @@ and the templates in it."
                   "A NOTINLINE structure accessor is open-coded"))
       (remprop accessor 'miser-internal/kernel/defstruct:structure-function)
       (remprop predicate 'miser-internal/kernel/defstruct:structure-function)))
+  (let ((redefined (read-target "xc-redefined-slot")))
+    (unwind-protect
+         (progn
+           (setf (get redefined 'miser-internal/kernel/defstruct:structure-function)
+                 (cons (read-target "point") 1))
+           (miser-internal/kernel/primitives:%defun redefined #'identity)
+           (check (not (member ':struct-ref (%opcodes (%compile "(lambda (p) (xc-redefined-slot p))"))))
+                  "%DEFUN did not forget a structure accessor"))
+      (remprop redefined 'miser-internal/kernel/defstruct:structure-function)
+      (fmakunbound redefined)))
+  (check (equal (%opcodes (%compile "(lambda (x) (list (packagep x) (hash-table-p x) (pathnamep x)))"))
+                '(:entry-exact :lda :struct-typep :stld :struct-typep :stld
+                  :struct-typep :sta :lda-nil :cons :cons :cons :return))
+         "Standard structure predicates are not open-coded")
   (check (equal (%opcodes (%compile "(lambda (a b) (char< a b))"))
                 '(:entry-exact :lda :char-code :stld :char-code :greater :return))
          "CHAR< of two characters is not open-coded")

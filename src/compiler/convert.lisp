@@ -1179,31 +1179,35 @@ it: the current definition may predate the proclamation."
 
 (defun %structure-call (name arguments)
   "Return a call that open-codes the call of the global function NAME with the
-nodes ARGUMENTS as STRUCT-REF, STRUCT-SET, or STRUCT-TYPEP, if compiling a
-DEFSTRUCT form recorded NAME as an accessor, writer, or predicate whose slot
-fits the instruction, or else NIL. A writer's arguments come in the opposite
-order of STRUCT-SET's operands, so they must be simple."
+nodes ARGUMENTS as STRUCT-REF, STRUCT-SET, or STRUCT-TYPEP, if DEFSTRUCT
+recorded NAME as an accessor, writer, or predicate whose slot fits the
+instruction, or else NIL. A writer's arguments come in the opposite order of
+STRUCT-SET's operands, so they must be simple."
   (let ((record (get (cond ((symbolp name) name) (t (second name)))
                      'defstruct:structure-function)))
     (cond ((null record) nil)
-          ((null (rest record))
+          ((symbolp record)
            (and (symbolp name)
                 (= (length arguments) 1)
                 (make-call-node 'prim:%struct-typep
-                                (list (first arguments) (make-constant-node (first record))))))
-          ((>= (second record) 256) nil)
-          ((symbolp name)
-           (and (= (length arguments) 1)
-                (make-call-node 'prim:%struct-ref
-                                (list (first arguments) (make-constant-node (first record))
-                                      (make-constant-node (second record))))))
-          ((and (third record)
-                (= (length arguments) 2)
-                (simple-operand-p (first arguments))
-                (simple-operand-p (second arguments)))
-           (make-call-node 'prim:%struct-set
-                           (list (second arguments) (make-constant-node (first record))
-                                 (make-constant-node (second record)) (first arguments))))
+                                (list (first arguments) (make-constant-node record)))))
+          ((consp record)
+           (let ((structure (car record))
+                 (index (ash (cdr record) -1)))
+             (cond ((>= index 256) nil)
+                   ((symbolp name)
+                    (and (= (length arguments) 1)
+                         (make-call-node 'prim:%struct-ref
+                                         (list (first arguments) (make-constant-node structure)
+                                               (make-constant-node index)))))
+                   ((and (logbitp 0 (cdr record))
+                         (= (length arguments) 2)
+                         (simple-operand-p (first arguments))
+                         (simple-operand-p (second arguments)))
+                    (make-call-node 'prim:%struct-set
+                                    (list (second arguments) (make-constant-node structure)
+                                          (make-constant-node index) (first arguments))))
+                   (t nil))))
           (t nil))))
 
 (defun %forget-structure-function (form)
