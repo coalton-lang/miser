@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/kernel/macros
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/early-macros
-                #:parse-body #:macro-expander #:source-location-arguments)
+                #:parse-body #:macro-expander #:source-location-arguments
+                #:*destructuring-error-type*)
   (:documentation
    "More macros of COMMON-LISP for the kernel: iteration, case dispatch on types
 and keys, multiple values, and the definers of symbol and compiler macros.
@@ -100,17 +101,19 @@ arguments of a call of NAME, or of (funcall #'name ...)."
 
 (defmacro multiple-value-setq (variables form)
   "Assign the values of FORM to VARIABLES, and return the first value."
-  (let ((temporaries '())
-        (assignments '()))
-    (dolist (variable (reverse variables))
-      (let ((temporary (gensym "VALUE")))
-        (push temporary temporaries)
-        (push `(setq ,variable ,temporary) assignments)))
-    (if (null variables)
-        `(values ,form)
-        `(multiple-value-bind ,temporaries ,form
-           ,@assignments
-           ,(car temporaries)))))
+  (let ((tail variables))
+    (loop
+      (when (null tail)
+        (return))
+      (unless (and (consp tail) (symbolp (car tail)))
+        (error (cond ((boundp '*destructuring-error-type*)
+                      (symbol-value '*destructuring-error-type*))
+                     (t 'simple-error))
+               :format-control "~S is not a proper list of symbols."
+               :format-arguments (list variables)))
+      (setq tail (cdr tail))))
+  (cond ((null variables) `(values ,form))
+        (t `(values (setf (values ,@variables) ,form)))))
 
 ;;;; Dispatch
 
