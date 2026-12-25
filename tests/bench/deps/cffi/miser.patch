@@ -1,5 +1,5 @@
 diff --git a/cffi.asd b/cffi.asd
-index 61781ef..a11904a 100644
+index 61781ef..2f15959 100644
 --- a/cffi.asd
 +++ b/cffi.asd
 @@ -28,7 +28,7 @@
@@ -27,16 +27,13 @@ index 61781ef..a11904a 100644
       (:file "utils")
       (:file "darwin-frameworks" :if-feature :darwin)
       (:file "libraries")
-@@ -69,10 +71,12 @@
-      (:file "types")
-      (:file "enum")
-      (:file "strings")
-+     (:file "cffi-miser-strings" :if-feature :miser)
+@@ -72,7 +74,9 @@
       (:file "structures")
       (:file "functions")
       (:file "foreign-vars")
 -     (:file "features")))))
 +     (:file "features")
++     (:file "cffi-miser-strings" :if-feature :miser)
 +     (:file "cffi-miser-fsbv" :if-feature :miser)))))
 
  ;; when you get CFFI from git, its defsystem doesn't have a version,
