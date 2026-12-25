@@ -11,6 +11,11 @@
 
 #include "miser.h"
 
+#ifdef MISER_WEB
+#include <emscripten.h>
+EM_JS(void, miser_web_yield, (void), { miserYield(); })
+#endif
+
 struct vm vm;
 
 #ifdef MISER_PROFILE_DISPATCH
@@ -1016,9 +1021,24 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
 #define SAVE() (th->acc = acc, atomic_store_explicit(&th->fn, fn, memory_order_relaxed), \
                 th->fp = fp, th->pc = pc)
 
+#ifdef MISER_WEB
+/* Sample the browser's time budget in batches, not on every Lisp call. */
+#define WEB_POLL_INTERVAL 16384
+#define WEB_POLL()                                                        \
+    do {                                                                  \
+        if (--web_ticks == 0) {                                           \
+            web_ticks = WEB_POLL_INTERVAL;                                \
+            miser_web_yield();                                            \
+        }                                                                 \
+    } while (0)
+#else
+#define WEB_POLL() ((void)0)
+#endif
+
 /* A safepoint: backward jumps and function entries. */
 #define POLL()                                                            \
     do {                                                                  \
+        WEB_POLL();                                                       \
         if (atomic_load_explicit(&th->pending, memory_order_relaxed)) {   \
             goto poll;                                                    \
         }                                                                 \
@@ -1610,6 +1630,9 @@ static int run(struct thread *th, value fn)
     const unsigned char *pc = code;
     unsigned nargs = th->nargs;
     unsigned rest_tail = 0;
+#ifdef MISER_WEB
+    unsigned web_ticks = WEB_POLL_INTERVAL;
+#endif
     /* What an instruction passes to the shared paths after the switch. */
     value f = nil, callee = nil, name = nil, a = nil, b = nil;
     /* Passing &acc to an arithmetic helper can make the compiler spill
