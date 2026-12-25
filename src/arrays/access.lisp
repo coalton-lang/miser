@@ -158,6 +158,7 @@ subscripts separately: an invalid column could otherwise index another row."
   (%check-type string 'simple-string 'simple-string-p)
   (%aref1 string index))
 
+(declaim (inline (setf schar)))
 (defun (setf schar) (new-character string index)
   "Store NEW-CHARACTER in the simple string STRING at INDEX."
   (unless (simple-string-p string)

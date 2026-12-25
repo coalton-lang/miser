@@ -646,6 +646,12 @@ only an out-of-line use needs VAR."
   (mapcar (lambda (form) (convert form environment)) forms))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %unshadowed-p (environment operators)
+    (or (null environment)
+        (dolist (operator operators t)
+          (when (lookup-function environment operator)
+            (return nil)))))
+
   (defun %constant-width-bytespec-p (arguments environment)
     (let ((bytespec (first arguments)))
       (and (= (length arguments) 2)
@@ -660,8 +666,7 @@ only an out-of-line use needs VAR."
   "Extract a field with a constant fixnum mask without constructing a byte
 specifier. Check the position before evaluating INTEGER, as BYTE would."
   (unless (and (%constant-width-bytespec-p arguments environment)
-               (notany (lambda (operator) (lookup-function environment operator))
-                       '(logand ash let unless and integerp >= -)))
+               (%unshadowed-p environment '(logand ash let unless and integerp >= -)))
     (return-from ldb form))
   (let* ((bytespec (first arguments))
          (integer (second arguments))
@@ -681,8 +686,7 @@ specifier. Check the position before evaluating INTEGER, as BYTE would."
 (define-compiler-macro ldb-test (&whole form &rest arguments &environment environment)
   "Test a field with a constant fixnum mask without constructing a byte specifier."
   (unless (and (%constant-width-bytespec-p arguments environment)
-               (notany (lambda (operator) (lookup-function environment operator))
-                       '(not eql logand ash let unless and integerp >= -)))
+               (%unshadowed-p environment '(not eql logand ash let unless and integerp >= -)))
     (return-from ldb-test form))
   (let* ((bytespec (first arguments))
          (integer (second arguments))
@@ -706,8 +710,7 @@ specifier. Check the position before evaluating INTEGER, as BYTE would."
         (integer (second arguments)))
     (cond ((not (and (= (length arguments) 2)
                      (integerp index) (>= index 0)
-                     (notany (lambda (operator) (lookup-function environment operator))
-                             '(not eql logand ash))))
+                     (%unshadowed-p environment '(not eql logand ash))))
            form)
           ((< index (integer-length most-positive-fixnum))
            `(not (eql 0 (logand ,(ash 1 index) ,integer))))
@@ -717,16 +720,14 @@ specifier. Check the position before evaluating INTEGER, as BYTE would."
 (define-compiler-macro evenp (&whole form &rest arguments &environment environment)
   "Open-code EVENP as a single low-bit mask."
   (cond ((and (= (length arguments) 1)
-              (notany (lambda (operator) (lookup-function environment operator))
-                      '(eql logand)))
+              (%unshadowed-p environment '(eql logand)))
          `(eql 0 (logand ,(first arguments) 1)))
         (t form)))
 
 (define-compiler-macro oddp (&whole form &rest arguments &environment environment)
   "Open-code ODDP as a single low-bit mask."
   (cond ((and (= (length arguments) 1)
-              (notany (lambda (operator) (lookup-function environment operator))
-                      '(eql logand)))
+              (%unshadowed-p environment '(eql logand)))
          `(eql 1 (logand ,(first arguments) 1)))
         (t form)))
 
@@ -755,8 +756,8 @@ return NIL."
            (consp (second expression))
            (null (rest (second expression)))
            (%simple-lambda-list-p (second expression))
-           (notany (lambda (operator) (lookup-function environment operator))
-                   '(function lambda let tagbody go when if progn setq car cdr cons nreconc))
+           (%unshadowed-p environment
+                          '(function lambda let tagbody go when if progn setq car cdr cons nreconc))
            expression)))
 
   (defun %list-loop (tail step)
@@ -796,9 +797,9 @@ of one list, without making a closure, binding its parameter afresh for each."
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %sequence-scan-safe-p (environment)
-    (notany (lambda (operator) (lookup-function environment operator))
-            '(function lambda flet locally let block return-from tagbody go when unless if progn setq
-              car cdr listp funcall))))
+    (%unshadowed-p environment
+                   '(function lambda flet locally let block return-from tagbody go when unless if
+                     progn setq car cdr listp funcall))))
 
 (define-compiler-macro find-if (&whole form &rest arguments &environment environment)
   "Open-code 2-argument FIND-IF on lists, avoiding closure and keyword overhead."
@@ -1021,8 +1022,7 @@ only an entry that matches must be tested for it."
 (define-compiler-macro equalp (&whole form &rest arguments &environment environment)
   "Open-code EQUALP for identical objects and unequal fixnums."
   (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
-               (notany (lambda (operator) (lookup-function environment operator))
-                       '(let cond eq typep and locally equalp)))
+               (%unshadowed-p environment '(let cond eq typep and locally equalp)))
     (return-from equalp form))
   (let ((a (make-symbol "A"))
         (b (make-symbol "B")))
@@ -1036,8 +1036,7 @@ only an entry that matches must be tested for it."
 (define-compiler-macro equal (&whole form &rest arguments &environment environment)
   "Open-code EQUAL for identical objects and unequal fixnums."
   (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
-               (notany (lambda (operator) (lookup-function environment operator))
-                       '(let cond eq typep and locally equal)))
+               (%unshadowed-p environment '(let cond eq typep and locally equal)))
     (return-from equal form))
   (let ((a (make-symbol "A"))
         (b (make-symbol "B")))
@@ -1047,6 +1046,69 @@ only an entry that matches must be tested for it."
              ((and (typep ,a 'fixnum) (typep ,b 'fixnum)) nil)
              (t (locally (declare (notinline equal))
                   (equal ,a ,b)))))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %proper-count-between-p (list min max)
+    (do ((tail list (cdr tail))
+         (count 0 (1+ count)))
+        ((atom tail) (and (null tail) (<= min count max)))
+      (when (> count max)
+        (return nil))))
+
+  (defun %extremum-expansion (form arguments op environment)
+    (unless (and (%proper-count-between-p arguments 2 8)
+                 (not (lookup-function environment op))
+                 (%unshadowed-p environment '(let cond)))
+      (return-from %extremum-expansion form))
+    (let ((vars '())
+          (bindings '()))
+      (dolist (argument arguments)
+        (let ((var (make-symbol "ARG")))
+          (push var vars)
+          (push (list var argument) bindings)))
+      (setq vars (nreverse vars)
+            bindings (nreverse bindings))
+      (labels ((choose (current rest)
+                 (cond ((null (cdr rest))
+                        `(cond ((,op ,current ,(car rest)) ,(car rest))
+                               (t ,current)))
+                       (t (let ((next (make-symbol "EXTREMUM")))
+                            `(let ((,next (cond ((,op ,current ,(car rest)) ,(car rest))
+                                                (t ,current))))
+                               ,(choose next (cdr rest))))))))
+        `(let ,bindings
+           ,(choose (car vars) (cdr vars)))))))
+
+(define-compiler-macro max (&whole form &rest arguments &environment environment)
+  "Open-code fixed-arity MAX with <, keeping the first argument on ties and NaNs."
+  (%extremum-expansion form arguments '< environment))
+
+(define-compiler-macro min (&whole form &rest arguments &environment environment)
+  "Open-code fixed-arity MIN with >, keeping the first argument on ties and NaNs."
+  (%extremum-expansion form arguments '> environment))
+
+(define-compiler-macro abs (&whole form &rest arguments &environment environment)
+  "Open-code ABS on fixnums."
+  (unless (and (consp arguments) (null (rest arguments))
+               (%unshadowed-p environment '(let cond typep < - locally abs)))
+    (return-from abs form))
+  (let ((n (make-symbol "N")))
+    `(let ((,n ,(first arguments)))
+       (cond ((typep ,n 'fixnum)
+              (cond ((< ,n 0) (- ,n))
+                    (t ,n)))
+             (t (locally (declare (notinline abs))
+                  (abs ,n)))))))
+
+(define-compiler-macro expt (&whole form &rest arguments &environment environment)
+  "Open-code (EXPT BASE 2) as (* BASE BASE)."
+  (cond ((and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
+              (eql (second arguments) 2)
+              (%unshadowed-p environment '(let *)))
+         (let ((base (make-symbol "BASE")))
+           `(let ((,base ,(first arguments)))
+              (* ,base ,base))))
+        (t form)))
 
 (defun %expand-compiler-macro (form name environment status)
   "Return the expansion of FORM by the compiler macro of the global function

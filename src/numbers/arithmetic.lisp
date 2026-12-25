@@ -329,19 +329,21 @@ integers A and B, returning -1, 0, or 1."
   "Return true if the real arguments are nonincreasing."
   (%chain ':greater-equal number next supplied-p more))
 
-(defun %extreme (direction number more)
-  (let ((result (rep:check-real number)))
-    (dolist (x more result)
-      (when (eql (compare2 x result) direction)
-        (setq result x)))))
-
-(defun min (number &rest more)
+(defun min (number &optional (next nil supplied-p) &rest more)
   "Return the least argument unchanged, choosing the first on ties."
-  (%extreme -1 number more))
+  (cond ((not supplied-p) (rep:check-real number))
+        (t (let ((result (cond ((> number next) next) (t number))))
+             (dolist (x more result)
+               (when (> result x)
+                 (setq result x)))))))
 
-(defun max (number &rest more)
+(defun max (number &optional (next nil supplied-p) &rest more)
   "Return the greatest argument unchanged, choosing the first on ties."
-  (%extreme 1 number more))
+  (cond ((not supplied-p) (rep:check-real number))
+        (t (let ((result (cond ((< number next) next) (t number))))
+             (dolist (x more result)
+               (when (< result x)
+                 (setq result x)))))))
 
 (defun zerop (number)
   "Return true if NUMBER is zero."
@@ -363,38 +365,40 @@ integers A and B, returning -1, 0, or 1."
   "Return true if INTEGER is odd."
   (not (evenp integer)))
 
-(defun %float-abs (x)
-  ;; Multiplying by -1 also turns negative zero into positive zero, but
-  ;; could quiet a signaling NaN. Change only the sign bit of a NaN.
-  (cond ((not (rep:float-negative-p x)) x)
-        ((eql (rep:float-category x) 4) (float-sign 1f0 x))
-        ((prim:%typep x ':double-float) (* x -1d0))
-        (t (* x -1f0))))
-
 (defun abs (number)
   "Return the nonnegative magnitude of NUMBER without squaring large floats."
-  (let ((kind (rep:kind number)))
-    (when (< kind 0)
-      (error 'type-error :datum number :expected-type 'number))
-    (cond
-      ((rep:complex-float-kind-p kind)
-       (let* ((a (%float-abs (prim:%primitive 'complex-part number 0)))
-              (b (%float-abs (prim:%primitive 'complex-part number 1)))
-              (double (rep:double-kind-p kind))
-              (zero (if double 0d0 0f0)))
-         (cond ((= a zero) b)
-               ((= b zero) a)
-               ;; As for MAX and MIN, keep A on an unordered comparison.
-               (t (let* ((large (if (> b a) b a))
-                         (small (if (< b a) b a))
-                         (ratio (/ small large))
-                         (one (if double 1d0 1f0)))
-                    (* large (prim:%primitive 'float-sqrt (+ one (* ratio ratio)))))))))
-      ((rep:complex-kind-p kind)
-       (let ((a (realpart number)) (b (imagpart number)))
-         (sqrt (+ (* a a) (* b b)))))
-      ((rep:float-kind-p kind) (%float-abs number))
-      (t (if (minusp number) (%negate number) number)))))
+  (when (prim:%typep number ':fixnum)
+    (return-from abs (cond ((< number 0) (- number)) (t number))))
+  (flet ((float-abs (x)
+           ;; Multiplying by -1 or negating turns negative zero into positive
+           ;; zero, but could quiet a signaling NaN. Change only a NaN's sign.
+           (let ((class (prim:%primitive 'float-classify x)))
+             (cond ((< class 8) x)
+                   ((eql class 12) (float-sign 1f0 x))
+                   (t (- x))))))
+    (declare (inline float-abs))
+    (let ((kind (rep:kind number)))
+      (when (< kind 0)
+        (error 'type-error :datum number :expected-type 'number))
+      (cond
+        ((rep:float-kind-p kind) (float-abs number))
+        ((rep:complex-float-kind-p kind)
+         (let* ((a (float-abs (prim:%primitive 'complex-part number 0)))
+                (b (float-abs (prim:%primitive 'complex-part number 1)))
+                (double (rep:double-kind-p kind))
+                (zero (if double 0d0 0f0)))
+           (cond ((= a zero) b)
+                 ((= b zero) a)
+                 ;; As for MAX and MIN, keep A on an unordered comparison.
+                 (t (let* ((large (if (> b a) b a))
+                           (small (if (< b a) b a))
+                           (ratio (prim:%primitive 'float-divide small large))
+                           (one (if double 1d0 1f0)))
+                      (* large (prim:%primitive 'float-sqrt (+ one (* ratio ratio)))))))))
+        ((rep:complex-kind-p kind)
+         (let ((a (realpart number)) (b (imagpart number)))
+           (sqrt (+ (* a a) (* b b)))))
+        (t (if (minusp number) (%negate number) number))))))
 
 (defun signum (number)
   "Return NUMBER if zero, otherwise the number with the same phase and unit size."
