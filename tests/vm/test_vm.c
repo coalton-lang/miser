@@ -1476,6 +1476,19 @@ int test_word_map(void)
 }
 
 #ifdef MISER_JIT
+/* Reenter an exact-arity body on the top-level frame committed by CALL.
+ * Inspect the exit PC and operands before the interpreter can run. */
+static void run_body(value f)
+{
+    value *tp = template_of(f);
+
+    th->fn = f;
+    th->fp = th->regs.base + MISER_FRAME_HEADER_WORDS;
+    th->sp = th->fp + template_frame_size(tp);
+    th->pc = template_code(tp) + 2;
+    jit_run(th, tp, 0);
+}
+
 /* Enter in the middle of a reduction. On a failed element guard the
  * previous sum is live; at the backedge poll the new sum is live, but
  * the STORE-JUMP of the new index hasn't happened yet. */
@@ -1620,6 +1633,67 @@ int test_jit_cache(void)
         CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), vm.t);
     }
     CHECK(th->jit_entries == entries + JIT_BLOCKS);
+    end();
+    return 0;
+}
+
+/* Keep the caller hot without calling its old target. Reenter the same
+ * caller after the target is evicted, then again after a cold-code sweep. */
+int test_jit_eviction(void)
+{
+    struct assembler a;
+    value name, callee, caller;
+    int done, i;
+
+    boot(1 << 20);
+    name = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_FIXNUM, 42); I(RETURN);
+    callee = asm_end(&a, 0);
+    defun(name, callee);
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(JUMP_IF_NIL, done);
+    I(CALL_GLOBAL, K(name), 4, 0);
+    LABEL(done);
+    I(RETURN);
+    caller = asm_end(&a, 4);
+    CHECK_RESULT(call(caller, 1, vm.t), FIX(42));
+    run_body(callee);
+    run_body(caller);
+    CHECK(th->acc == FIX(42) && *th->pc == RETURN);
+    collect();
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_NIL); I(RETURN);
+    for (i = 2; i < JIT_BLOCKS; i++) {
+        run_body(asm_end(&a, 0));
+    }
+    th->fp[0] = vm.nil;
+    run_body(caller);
+    run_body(asm_end(&a, 0));
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, caller, 0, 0, 0) == vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, callee, 0, 0, 0) == vm.nil);
+    th->fp[0] = vm.t;
+    run_body(caller);
+    if (*th->pc == CALL_GLOBAL) {
+        /* Under pressure the callee may need to warm up again. */
+        run_body(callee);
+        run_body(caller);
+    }
+    CHECK(th->fn == caller && th->acc == FIX(42) && *th->pc == RETURN);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, callee, 0, 0, 0) == vm.t);
+
+    collect();
+    th->fp[0] = vm.nil;
+    run_body(caller);
+    collect();
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, caller, 0, 0, 0) == vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, callee, 0, 0, 0) == vm.nil);
+    th->fp[0] = vm.t;
+    run_body(caller);
+    CHECK(th->fn == caller && th->acc == FIX(42) && *th->pc == RETURN);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, callee, 0, 0, 0) == vm.t);
     end();
     return 0;
 }
@@ -1773,8 +1847,8 @@ int test_jit_calls(void)
     CHECK(call(sum, 2, FIX(1024), inc) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
     thread_reset(th);
 
-    /* Rebind a recursive call after the body is hot. The replacement
-     * returns two values and the original caller must still resume. */
+    /* Cross the native return stack limit, then rebind a recursive call.
+     * The replacement returns two values and the caller must still resume. */
     asm_begin(&a);
     done = asm_label(&a);
     loop = asm_label(&a);
@@ -1787,8 +1861,75 @@ int test_jit_calls(void)
     LABEL(done);
     I(RETURN);
     defun(name, asm_end(&a, 5));
-    CHECK_RESULT(call(name, 1, FIX(300)), FIX(9 + 291 * 2));
+    CHECK_RESULT(call(name, 1, FIX(600)), FIX(9 + 591 * 2));
     CHECK(th->mv_count == 1 && th->sp == th->regs.base);
+    end();
+    return 0;
+}
+
+/* Non-tail call into a larger frame, overlapping tail call into a
+ * smaller one. Returning must clear the words exposed above its top. */
+int test_jit_frames(void)
+{
+    struct assembler a;
+    value middle, last, caller, *fp, *fast;
+    const unsigned char *site;
+    int done, i, j;
+
+    boot(1 << 20);
+    middle = symbol();
+    last = symbol();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 5); I(LD_RETURN, 0);
+    defun(last, asm_end(&a, 6));
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 6); I(LDA, 6); I(JUMP_IF_NOT_NIL, done);
+    I(LDA_T); I(STA, 9); I(TAIL_CALL_GLOBAL, K(last), 1, 5);
+    LABEL(done);
+    I(RETURN);
+    defun(middle, asm_end(&a, 24));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 10); I(CALL_GLOBAL, K(middle), 4, 6); I(RETURN);
+    caller = asm_end(&a, 14);
+    site = template_code(template_of(caller)) + 2;
+    CHECK_RESULT(call(caller, 10, FIX(1), FIX(2), FIX(3), FIX(4), FIX(5), FIX(6),
+                      FIX(7), FIX(8), FIX(9), FIX(10)), FIX(6));
+    fp = th->fp;
+    fast = th->regs.fast;
+    th->regs.fast = fp + 28;
+    for (i = 0; i < 2; i++) {
+        for (j = 0; j < 14; j++) {
+            fp[j] = FIX(j + 1);
+        }
+        th->mv_count = 0;
+        run_body(caller);
+        CHECK(th->pc == site + 4 && th->acc == FIX(6) && th->mv_count == 1);
+        CHECK(th->fn == caller && th->fp == fp && th->sp == fp + 14 && !th->jit_depth);
+        CHECK(fp[9] == vm.nil && fp[13] == vm.nil);
+    }
+    /* A poll, a pending deadline, and a one-word shortfall must all
+     * leave the call and its prospective frame header untouched. */
+    fp[2] = FIX(77);
+    atomic_store(&th->pending, PENDING_STOP);
+    run_body(caller);
+    CHECK(th->pc == site && fp[2] == FIX(77) && atomic_load(&th->pending) == PENDING_STOP);
+    atomic_store(&th->pending, 0);
+    th->nread_deadlines = 1;
+    run_body(caller);
+    CHECK(th->pc == site && fp[2] == FIX(77) && th->nread_deadlines == 1);
+    th->nread_deadlines = 0;
+    th->regs.fast--;
+    run_body(caller);
+    CHECK(th->pc == site && fp[2] == FIX(77) && th->fp == fp && th->sp == fp + 14);
+    th->regs.fast = fast;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 5); I(LD_ADDI, 4, 3); I(RETURN);
+    defun(last, asm_end(&a, 12));
+    fp[9] = FIX(10);
+    run_body(caller);
+    CHECK(th->pc == site + 4 && th->acc == FIX(13) && th->fn == caller);
     end();
     return 0;
 }
@@ -2023,6 +2164,41 @@ int test_jit_resume(void)
     return 0;
 }
 
+/* Two bindings of the same symbol restore its global cell, not the
+ * first binding. Both cons stores happen on the heap. */
+int test_jit_bindings(void)
+{
+    struct assembler a;
+    value x, pair, f;
+
+    boot(1 << 20);
+    x = symbol();
+    pair = keep(make_cons(th, vm.nil, vm.nil));
+    obj(x)[MISER_SYMBOL_VALUE] = FIX(1);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA_FIXNUM, 7); I(BIND, K(x));
+    I(LDA_FIXNUM, 8); I(BIND_X, 0); I(LDA_FIXNUM, 9); I(STA_SPECIAL, K(x));
+    I(LDA_SPECIAL, K(x)); I(SET_CAR, 1); I(UNBIND, 2);
+    I(LDA_SPECIAL, K(x)); I(SET_CDR, 1); I(LDA_FIXNUM, 11); I(STA_SPECIAL, K(x)); I(RETURN);
+    f = asm_end(&a, 2);
+    CHECK_RESULT(call(f, 2, x, pair), FIX(11));
+    obj(pair)[0] = vm.nil;
+    obj(x)[MISER_SYMBOL_VALUE] = FIX(2);
+    run_body(f);
+    CHECK(*th->pc == RETURN && car(pair) == FIX(9) && cdr(pair) == FIX(2));
+    CHECK(th->bsp == th->binds.base && th->tls[tls_index(x)] == MISER_NO_BINDING_MARKER);
+    CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(11));
+    obj(x)[MISER_SYMBOL_VALUE] = MISER_UNBOUND_MARKER;
+    run_body(f);
+    CHECK(*th->pc == LDA_SPECIAL && th->acc == FIX(9) && th->bsp == th->binds.base);
+    th->binds.fast = th->binds.base + 3;
+    run_body(f);
+    CHECK(*th->pc == BIND_X && th->acc == FIX(8) && th->bsp == th->binds.base + 2);
+    CHECK(*special_cell(th, x) == FIX(7));
+    end();
+    return 0;
+}
+
 /* Exercise both uses of the tagged unsigned masks in native code.
  * Swap in the final check operand only after entering the hot loop. */
 int test_jit_unsigned_checks(void)
@@ -2101,7 +2277,7 @@ int test_jit_shift(void)
 int test_jit_bytes(void)
 {
     struct assembler a;
-    value f, input, output;
+    value f, input, output, *args;
     unsigned char *src, *dst;
     int loop, i;
 
@@ -2130,6 +2306,31 @@ int test_jit_bytes(void)
         CHECK(dst[i] == 2);
     }
     CHECK(dst[1023] == 199);
+
+    /* Reuse one native read for other byte sources. A bad index must
+     * leave the original tagged operand for the interpreter's trap. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(BYTE_REF, 0); I(RETURN);
+    f = asm_end(&a, 2);
+    args = th->regs.base + MISER_FRAME_HEADER_WORDS;
+    args[0] = input;
+    args[1] = FIX(1023);
+    run_body(f);
+    CHECK(*th->pc == RETURN && th->acc == FIX(199));
+    args[1] = FIX(1024);
+    run_body(f);
+    CHECK(*th->pc == BYTE_REF && th->acc == FIX(1024));
+    args[1] = FIX(-1);
+    run_body(f);
+    CHECK(*th->pc == BYTE_REF && th->acc == FIX(-1));
+    args[0] = f;
+    args[1] = FIX(0);
+    run_body(f);
+    CHECK(*th->pc == RETURN && th->acc == FIX(MISER_OP_ENTRY_EXACT));
+    args[0] = keep(make_string(th, "a\xc3\xa9", 3));
+    args[1] = FIX(2);
+    run_body(f);
+    CHECK(*th->pc == RETURN && th->acc == FIX(0xa9));
     end();
     return 0;
 }
@@ -3608,26 +3809,33 @@ static int check_cards(void)
     value *e = obj(weak_vector(MISER_WEAKNESS_KEY, 2)) + MISER_WEAK_VECTOR_FIXED_WORDS;
 
 #ifdef MISER_JIT
-    /* The only write to the card happens in the last (native) iteration. */
+    /* Only the last (native) iteration writes to the image. */
     {
         struct assembler a;
+        const value *k = template_constants(template_of(vm.roots[MISER_ROOT_INITIAL_FUNCTION]));
+        value pair = k[0], *cell = &obj(k[2])[MISER_SYMBOL_VALUE];
+        value head = car(pair), tail = cdr(pair), scale = *cell;
         int loop, skip;
         value f;
 
         asm_begin(&a);
         loop = asm_label(&a);
         skip = asm_label(&a);
-        I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 69); I(STA_3);
+        I(ENTRY_EXACT, 4); I(LDA_FIXNUM, 69); I(STA_4);
         LABEL(loop);
         I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, skip);
-        I(LDA, 2); I(SET_SVREF, 1, 3);
+        I(LDA, 2); I(SET_CAR, 3); I(SET_CDR, 3); I(STA_SPECIAL, K(k[2])); I(SET_SVREF, 1, 4);
         LABEL(skip);
         I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
         I(LDA_NIL); I(RETURN);
-        f = asm_end(&a, 4);
-        CHECK(!card_dirty(slot));
-        CHECK_RESULT(call(f, 3, FIX(1024), r[1], fresh(1)), vm.nil);
-        CHECK(th->jit_entries && card_dirty(slot));
+        f = asm_end(&a, 5);
+        CHECK(!card_dirty(slot) && !card_dirty(obj(pair)) && !card_dirty(cell));
+        CHECK_RESULT(call(f, 4, FIX(1024), r[1], fresh(1), pair), vm.nil);
+        CHECK(th->jit_entries && card_dirty(slot) && card_dirty(obj(pair)) && card_dirty(cell));
+        CHECK(car(pair) == *slot && cdr(pair) == *slot && *cell == *slot);
+        store(&obj(pair)[0], head);
+        store(&obj(pair)[1], tail);
+        store(cell, scale);
     }
 #else
     store(slot, fresh(1));
