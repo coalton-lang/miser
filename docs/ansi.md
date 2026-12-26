@@ -188,8 +188,9 @@ parentheses identify the tests. Some tests require more than the standard does.
 
 ### `loop`
 
-- In `when x collect it and collect it`, the second `it` refers to the
-  value of the test rather than to a user variable named `it` (`loop.14.29`).
+- In the run above, the second `it` in `when x collect it and collect it`
+  referred to the value of the test rather than to a user variable named `it`
+  (`loop.14.29`). It now refers to the variable.
 - In `for x from 1 to 5`, Miser increments `x` once more before the loop
   ends. The `finally` clause sees `6` rather than `5`. With
   `of-type (integer 1 5)`, that last step takes `x` outside its declared
