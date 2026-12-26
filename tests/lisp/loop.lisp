@@ -70,7 +70,10 @@
                   '(1 variable)))
     (check (equal (loop :for x :in '(nil 1) :when x :collect it :and :collect it
                                             :else :collect it :and :collect it)
-                  '(nil variable 1 variable)))
+                  '(variable variable 1 variable)))
+    (check (equal (loop :for x :in '(nil 1) :unless x :collect it :and :collect it
+                                            :else :collect it)
+                  '(nil variable variable)))
     (check (equal (loop :for x :in '(1) :when x :when (list x) :collect it :end :and :collect it)
                   '((1) variable)))))
 

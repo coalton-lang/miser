@@ -482,8 +482,8 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
     (nreverse forms)))
 
 (defun %selectable-chain (it)
-  "Parse clauses joined by AND. The word IT stands for the variable IT in the
-first of them alone (CLHS 6.1.6)."
+  "Parse clauses joined by AND. The word IT refers to the value of the test in
+the first of them alone (CLHS 6.1.6)."
   (let ((forms (list (let ((*it* it)) (%selectable))))
         (*it* nil))
     (loop
@@ -496,7 +496,7 @@ first of them alone (CLHS 6.1.6)."
   (let* ((test (%take))
          (it (gensym "IT"))
          (yes (%selectable-chain it))
-         (no (cond ((%accept "ELSE") (%selectable-chain it)) (t '()))))
+         (no (cond ((%accept "ELSE") (%selectable-chain nil)) (t '()))))
     (%accept "END")
     `(let ((,it ,test))
        (cond (,(if unless-p `(not ,it) it) ,@yes)
