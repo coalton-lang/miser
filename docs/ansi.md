@@ -194,18 +194,13 @@ standard does.
 
 - `upgraded-array-element-type` does not preserve the subtype relationship
   for some pairs of types in the suite (`upgraded-array-element-type.8`).
-- In the run above, `subtypep` gave an incorrect answer for complex types
-  with bounded component types (`subtypep-complex.8`), and `type-of` returned
-  `bignum` for a positive bignum, which is not a subtype of `unsigned-byte`,
-  although the number is one. Both are fixed. `type-of.1` still fails, but
-  only for an empty `(vector nil)`, whose case is described below.
-- In the run above, the built-in stream classes were instances of
-  `structure-class`, although `stream` is not a subtype of `structure-object`.
-  They are now instances of `built-in-class`
-  (`all-structure-classes-are-subtypes-of-structure-object`,
-  `all-structure-classes-are-subtypes-of-structure-object.2`).
+- `subtypep` compares `(complex t1)` and `(complex t2)` set-theoretically via
+  their upgraded part types, as SBCL does, rather than testing the un-upgraded
+  part types (`subtypep-complex.8`).
 - When `x` is an empty `(vector nil)`, `(stringp x)` and `(typep x 'string)`
-  disagree. Under Miser's policy, both should return `nil` (`stringp.1`).
+  disagree, and `(type-of x)` is not a subtype of `string` or `base-string`.
+  Under Miser's policy, both predicates should return `nil` (`stringp.1`,
+  `type-of.1`).
 
 ### Union result types
 

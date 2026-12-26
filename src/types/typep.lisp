@@ -314,6 +314,9 @@ in ENVIRONMENT."
 
 ;;;; TYPE-OF
 
+(defparameter *positive-bignum-type* (list 'integer (1+ most-positive-fixnum))
+  "Cached TYPE-OF specifier for positive bignums.")
+
 (defun target-type-of (object)
   "Return a type specifier for a type of which OBJECT is an element."
   (cond ((%typep object ':fixnum)
@@ -321,7 +324,7 @@ in ENVIRONMENT."
                ((> object 1) (list 'integer 2 most-positive-fixnum))
                (t 'fixnum)))
         ((integerp object)
-         (cond ((> object 0) (list 'integer (1+ most-positive-fixnum)))
+         (cond ((> object 0) *positive-bignum-type*)
                (t 'bignum)))
         ((typep object 'ratio) 'ratio)
         ((typep object 'single-float) 'single-float)

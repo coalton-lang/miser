@@ -53,24 +53,6 @@
 the file being compiled defines, whose superclasses are not known yet."
   (and env (symbolp exp) (not (class-specifier-p exp nil))))
 
-(defun %complex-part (type)
-  "Return the part type of TYPE, if it is a COMPLEX type specifier with one."
-  (and (consp type) (eq (car type) 'complex) (consp (cdr type)) (null (cddr type))
-       (not (eq (cadr type) '*))
-       (cadr type)))
-
-(defun %complex-subtypep (part-1 part-2 environment)
-  "Return the values of SUBTYPEP for the complex types of PART-1 and PART-2. The
-standard's description of SUBTYPEP decides by the part types alone: true if
-PART-1 is a subtype of PART-2 or both are upgraded to one type, or else false,
-even if a specialized representation of PART-2 includes that of PART-1."
-  (multiple-value-bind (subtype-p certain-p) (target-subtypep part-1 part-2 environment)
-    (cond (subtype-p (values t t))
-          ((equal (upgraded-complex-part-type part-1 environment)
-                  (upgraded-complex-part-type part-2 environment))
-           (values t t))
-          (t (values nil certain-p)))))
-
 (defun target-subtypep (type-1 type-2 &optional environment)
   "Determine whether TYPE-1 is a recognizable subtype of TYPE-2.
 Return (values subtype-p valid-p)."
@@ -100,8 +82,6 @@ Return (values subtype-p valid-p)."
           ((and (eq exp1 'nil)
                 (%pure-class-specifier-p exp2 environment))
            (values t t))
-          ((and (%complex-part exp1) (%complex-part exp2))
-           (%complex-subtypep (%complex-part exp1) (%complex-part exp2) environment))
           (t
            (let ((*class-clause-overflow-p* nil)
                  (*unknown-types-uncertain-p* t))
