@@ -11,7 +11,8 @@
    #:try-grab-lock
    #:release-lock
    #:call-with-lock
-   #:with-lock)
+   #:with-lock
+   #:call-with-system-lock)
   (:documentation
    "Low-level atomic compare-and-swap helpers and futex-backed internal locks
 built directly on the VM's COMPARE-AND-SWAP, ATOMIC-ADD, PARK, and UNPARK
@@ -110,3 +111,29 @@ without calling FUNCTION."
   "Evaluate BODY while holding LOCK, returning its values (or NIL if WAIT-P is
 false and LOCK is held by another thread)."
   `(call-with-lock ,lock (lambda () ,@body) :wait-p ,wait-p))
+
+(defun call-with-system-lock (lock function)
+  "Call FUNCTION while holding LOCK (re-entrant for the owning thread), with
+interrupts and finalizers deferred while LOCK is taken, held, and released,
+while still parking interruptibly if another thread holds LOCK."
+  (let ((self (%primitive 'current-thread)))
+    (cond ((eql (%object-ref-x lock +lock-owner+) self)
+           (funcall function))
+          (t (let ((depth (%primitive 'cleanup-depth))
+                   (taken nil))
+               (unwind-protect
+                    (progn
+                      (loop
+                        (%primitive 'set-cleanup-depth (+ depth 1))
+                        (let ((owner (%primitive 'compare-and-swap lock +lock-owner+ nil self)))
+                          (when (null owner)
+                            (setq taken t)
+                            (return))
+                          (%primitive 'set-cleanup-depth depth)
+                          (%primitive 'atomic-add lock +lock-waiters+ 1)
+                          (unwind-protect
+                               (%primitive 'park lock +lock-owner+ owner nil)
+                            (%primitive 'atomic-add lock +lock-waiters+ -1))))
+                      (funcall function))
+                 (when taken
+                   (release-lock lock self))))))))

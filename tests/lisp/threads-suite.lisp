@@ -185,6 +185,258 @@
           (check (mt:join-thread other))
           (check (null (mt:join-thread late))))))))
 
+(defun %in-parallel (count function)
+  (let* ((ready (mt:make-semaphore))
+         (go (list nil))
+         (threads (loop :for k :below count
+                        :collect (mt:make-thread
+                                  (lambda (index)
+                                    (mt:signal-semaphore ready)
+                                    (loop :until (mt:compare-and-swap (car go) t t))
+                                    (funcall function index))
+                                  :arguments (list k)))))
+    (dotimes (i count)
+      (mt:wait-on-semaphore ready))
+    (mt:compare-and-swap (car go) nil t)
+    (mapcar 'mt:join-thread threads)))
+
+(defun %check-package-concurrency ()
+  ;; Concurrent INTERN of new symbols and keywords across table growths.
+  (let ((package (make-package "MISER-TEST-CONCURRENT-INTERN" :use '()))
+        (keywords '()))
+    (unwind-protect
+         (progn
+           (dotimes (round 8)
+             (let* ((names (loop :for i :below 250 :collect (format nil "SYM-~D-~D" round i)))
+                    (lists (%in-parallel
+                            4 (lambda (index)
+                                (declare (ignore index))
+                                (mapcar (lambda (name) (intern name package)) names)))))
+               (loop :for name :in names
+                     :for a :in (first lists)
+                     :for b :in (second lists)
+                     :for c :in (third lists)
+                     :for d :in (fourth lists)
+                     :do (check (and (eq a b) (eq a c) (eq a d)))
+                         (check (eq (symbol-package a) package))
+                         (multiple-value-bind (found status) (find-symbol name package)
+                           (check (and (eq found a) (eq status ':internal)))))))
+           (let* ((names (loop :for i :below 100
+                               :collect (format nil "MISER-TEST-CONCURRENT-KW-~D" i)))
+                  (lists (%in-parallel
+                          4 (lambda (index)
+                              (declare (ignore index))
+                              (mapcar (lambda (name) (intern name "KEYWORD")) names)))))
+             (setq keywords (first lists))
+             (loop :for a :in (first lists)
+                   :for b :in (second lists)
+                   :for c :in (third lists)
+                   :for d :in (fourth lists)
+                   :do (check (and (eq a b) (eq a c) (eq a d)))
+                       (check (and (keywordp a) (boundp a) (eq (symbol-value a) a))))))
+      (dolist (kw keywords)
+        (unintern kw "KEYWORD"))
+      (delete-package package)))
+
+  ;; Concurrent READ-FROM-STRING interning shared new symbols and keywords.
+  (let ((package (make-package "MISER-TEST-CONCURRENT-READ" :use '("COMMON-LISP")))
+        (keywords '()))
+    (unwind-protect
+         (dotimes (round 40)
+           (let* ((kw-name (format nil "MISER-TEST-READ-KW-~D" round))
+                  (text (format nil "(:~A ~{word-~D-~D~^ ~})"
+                                kw-name
+                                (loop :for i :below 16 :collect round :collect i)))
+                  (forms (%in-parallel
+                          4 (lambda (index)
+                              (declare (ignore index))
+                              (let ((*package* package))
+                                (read-from-string text))))))
+             (let ((kw (find-symbol kw-name "KEYWORD")))
+               (when kw (push kw keywords)))
+             (check (and (equal (first forms) (second forms))
+                         (equal (first forms) (third forms))
+                         (equal (first forms) (fourth forms))))))
+      (dolist (kw keywords)
+        (unintern kw "KEYWORD"))
+      (delete-package package)))
+
+  ;; Concurrent readers during tombstoning, hash collisions ("costarring"/"liquid"),
+  ;; NIL lookups, EXPORT/UNEXPORT, and SHADOWING-IMPORT over an inherited name.
+  (let ((base (make-package "MISER-TEST-CONCURRENT-BASE" :use '()))
+        (package nil))
+    (unwind-protect
+         (let ((inherited-steady (intern "STEADY" base))
+               (inherited-swap (intern "SWAP" base))
+               (alt-a (make-symbol "SWAP"))
+               (alt-b (make-symbol "SWAP")))
+           (export (list inherited-steady inherited-swap) base)
+           (setq package (make-package "MISER-TEST-CONCURRENT-MUTATE" :use (list base)))
+           (import '(nil t) package)
+           (shadow '("STEADY") package)
+           (shadowing-import alt-a package)
+           (let ((liquid (intern "liquid" package))
+                 (steady (find-symbol "STEADY" package))
+                 (stop (list nil)))
+             (export steady package)
+             (let ((mutator (mt:make-thread
+                             (lambda ()
+                               (dotimes (i 600)
+                                 (let ((colliding (intern "costarring" package))
+                                       (extra (intern (format nil "EXTRA-~D" (mod i 32)) package)))
+                                   (unexport steady package)
+                                   (export steady package)
+                                   (shadowing-import (if (evenp i) alt-b alt-a) package)
+                                   (unintern colliding package)
+                                   (unintern extra package)))
+                               (mt:compare-and-swap (car stop) nil t))))
+                   (readers (loop :repeat 3
+                                  :collect (mt:make-thread
+                                            (lambda ()
+                                              (let ((ok t))
+                                                (loop :until (mt:compare-and-swap (car stop) t t)
+                                                      :do (multiple-value-bind (s1 st1)
+                                                              (find-symbol "STEADY" package)
+                                                            (let ((s2 (intern "SWAP" package))
+                                                                  (s3 (let ((*package* package))
+                                                                        (read-from-string "STEADY")))
+                                                                  (seen-steady nil))
+                                                              (do-symbols (sym package)
+                                                                (when (eq sym steady)
+                                                                  (setq seen-steady t)))
+                                                              (unless (and (eq (find-symbol "liquid" package)
+                                                                               liquid)
+                                                                           (eq s1 steady)
+                                                                           (member st1 '(:internal :external))
+                                                                           (eq s3 steady)
+                                                                           seen-steady
+                                                                           (or (eq s2 alt-a) (eq s2 alt-b))
+                                                                           (equal (multiple-value-list
+                                                                                   (find-symbol "NIL" package))
+                                                                                  '(nil :internal)))
+                                                                (setq ok nil)))))
+                                                ok))))))
+               (mt:join-thread mutator)
+               (check (every 'mt:join-thread readers)))))
+      (when package (delete-package package))
+      (delete-package base)))
+
+  ;; Concurrent RENAME-PACKAGE and MAKE-PACKAGE visibility.
+  (let ((renamed (make-package "MISER-TEST-RENAME-A" :nicknames '("MISER-TEST-RENAME-B") :use '()))
+        (stop (list nil)))
+    (unwind-protect
+         (let ((renamer (mt:make-thread
+                         (lambda ()
+                           (dotimes (i 400)
+                             (if (evenp i)
+                                 (rename-package renamed "MISER-TEST-RENAME-B"
+                                                 '("MISER-TEST-RENAME-A"))
+                                 (rename-package renamed "MISER-TEST-RENAME-A"
+                                                 '("MISER-TEST-RENAME-B"))))
+                           (mt:compare-and-swap (car stop) nil t))))
+               (lookup (mt:make-thread
+                        (lambda ()
+                          (let ((ok t))
+                            (loop :until (mt:compare-and-swap (car stop) t t)
+                                  :do (unless (and (eq (find-package "MISER-TEST-RENAME-A") renamed)
+                                                   (eq (find-package "MISER-TEST-RENAME-B") renamed))
+                                        (setq ok nil)))
+                            ok)))))
+           (mt:join-thread renamer)
+           (check (mt:join-thread lookup)))
+      (delete-package renamed)))
+
+  ;; Concurrent MAKE-PACKAGE (:use CL) and DELETE-PACKAGE, plus interrupts and
+  ;; finalizers that intern while a thread grows a package table.
+  (let ((stop (list nil)))
+    (let ((observer (mt:make-thread
+                     (lambda ()
+                       (let ((ok t))
+                         (loop :until (mt:compare-and-swap (car stop) t t)
+                               :do (dolist (pkg (list-all-packages))
+                                     (let ((name (package-name pkg)))
+                                       (when (and name (>= (length name) 15)
+                                                  (string= name "MISER-TEST-PKG-" :end1 15))
+                                         (let ((car-sym (find-symbol "CAR" pkg)))
+                                           (when (and (package-name pkg) (not (eq car-sym 'car)))
+                                             (setq ok nil))))))
+                                   (do-all-symbols (s)
+                                     (declare (ignore s))))
+                         ok))))
+          (kept-batches
+            (%in-parallel
+             4 (lambda (worker)
+                 (let ((kept '()))
+                   (dotimes (i 25 kept)
+                     (let* ((name (format nil "MISER-TEST-PKG-~D-~D" worker i))
+                            (nick (format nil "MISER-TEST-NICK-~D-~D" worker i))
+                            (pkg (make-package name :nicknames (list nick) :use '("COMMON-LISP")))
+                            (sym (intern "PRINT-ME" pkg)))
+                       (cond ((evenp i)
+                              (delete-package pkg)
+                              (assert (stringp (prin1-to-string sym)))
+                              (assert (null (package-name pkg)))
+                              (assert (null (find-package name)))
+                              (assert (null (find-package nick))))
+                             (t (push (list pkg name nick) kept))))))))))
+      (mt:compare-and-swap (car stop) nil t)
+      (unwind-protect
+           (progn
+             (check (mt:join-thread observer))
+             (let ((all (list-all-packages)))
+               (dolist (batch kept-batches)
+                 (dolist (entry batch)
+                   (destructuring-bind (pkg name nick) entry
+                     (check (member pkg all))
+                     (check (eq (find-package name) pkg))
+                     (check (eq (find-package nick) pkg))
+                     (check (eq (find-symbol "CAR" pkg) 'car)))))))
+        (dolist (batch kept-batches)
+          (dolist (entry batch)
+            (when (package-name (first entry))
+              (delete-package (first entry))))))))
+
+  (let ((package (make-package "MISER-TEST-INTERRUPT-INTERN" :use '()))
+        (interrupt-names '())
+        (finalizer-names '()))
+    (unwind-protect
+         (let* ((done (list nil))
+                (worker (mt:make-thread
+                         (lambda ()
+                           (let ((syms '()))
+                             (dotimes (i 2000 syms)
+                               (when (zerop (mod i 25))
+                                 (let ((fname (format nil "FIN-~D" i)))
+                                   (push fname finalizer-names)
+                                   (miser-ext:finalize (list i)
+                                                       (lambda () (intern fname package)))))
+                               (when (zerop (mod i 200))
+                                 (miser-ext:gc))
+                               (miser-ext:package-locked-p package)
+                               (push (cons (format nil "WORK-~D" i)
+                                           (intern (format nil "WORK-~D" i) package))
+                                     syms)))))))
+           (loop :for k :from 0
+                 :until (mt:compare-and-swap (car done) t t)
+                 :while (mt:thread-alive-p worker)
+                 :do (let ((iname (format nil "INT-~D" k)))
+                       (ignore-errors
+                         (mt:interrupt-thread worker
+                                              (lambda ()
+                                                (intern iname package)
+                                                (push iname interrupt-names)))))
+                     (mt:thread-yield))
+           (let ((worker-syms (mt:join-thread worker)))
+             (mt:compare-and-swap (car done) nil t)
+             (miser-ext:gc :full t)
+             (dolist (pair worker-syms)
+               (check (eq (find-symbol (car pair) package) (cdr pair))))
+             (dolist (iname interrupt-names)
+               (check (find-symbol iname package)))
+             (dolist (fname finalizer-names)
+               (check (find-symbol fname package)))))
+      (delete-package package))))
+
 (defun run-thread-suite ()
   ;; Suppression is local to this thread and survives a nested unwind.
   (let ((enabled (miser-jit:jit-enabled-p)))
@@ -245,6 +497,8 @@
     (mapc 'mt:join-thread threads)
     (check (not (miser-ext:hash-table-synchronized-p table)))
     (check (= (gethash 'count table) 4000)))
+
+  (%check-package-concurrency)
 
   ;; interrupt-causes
   (let ((log '())
