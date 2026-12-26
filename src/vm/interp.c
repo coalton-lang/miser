@@ -1449,17 +1449,19 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     }
     case MISER_OP_OBJECT_REF:
     case MISER_OP_OBJECT_SET:
-    case MISER_OP_OBJECT_REF_X: {
-        int64_t index = *pc == MISER_OP_OBJECT_REF_X ? fixnum_value(acc) : pc[2];
+    case MISER_OP_OBJECT_REF_X:
+    case MISER_OP_OBJECT_SET_X: {
+        value raw = *pc == MISER_OP_OBJECT_REF_X ? acc
+                    : *pc == MISER_OP_OBJECT_SET_X ? th->fp[pc[2]] : make_fixnum(pc[2]);
 
         object = th->fp[pc[1]];
-        if ((*pc == MISER_OP_OBJECT_REF_X && !is_fixnum(acc)) || !object_word(object, index)) {
+        if (!is_fixnum(raw) || !object_word(object, fixnum_value(raw))) {
             return 0;
         }
-        if (*pc == MISER_OP_OBJECT_SET) {
-            store(&obj(object)[index], acc);
+        if (*pc == MISER_OP_OBJECT_SET || *pc == MISER_OP_OBJECT_SET_X) {
+            store(&obj(object)[fixnum_value(raw)], acc);
         } else {
-            v = word_load_acquire(&obj(object)[index]);
+            v = word_load_acquire(&obj(object)[fixnum_value(raw)]);
         }
         break;
     }
@@ -1467,14 +1469,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         if (!store_structure_slot(th->fp[pc[1]], k[pc[2]], pc[3], acc)) {
             return 0;
         }
-        break;
-    case MISER_OP_SET_CAR:
-    case MISER_OP_SET_CDR:
-        object = th->fp[pc[1]];
-        if (!is_cons(object)) {
-            return 0;
-        }
-        store(&obj(object)[*pc == MISER_OP_SET_CDR], acc);
         break;
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
@@ -1508,19 +1502,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         } while (*pc == MISER_OP_BYTE_REF && inline_string_moved(target, holder));
         break;
     }
-    case MISER_OP_BYTE_SET:
-        object = th->fp[pc[1]];
-        if (!is_type(object, MISER_WIDETAG_U8_VECTOR) ||
-            !store_element(object, th->fp[pc[2]], acc, 0)) {
-            return 0;
-        }
-        break;
-    case MISER_OP_VECTOR_LENGTH:
-        if (!is_data_vector(acc)) {
-            return 0;
-        }
-        v = make_fixnum((int64_t)header_info(obj(acc)[0]));
-        break;
     default:
         return 0;
     }

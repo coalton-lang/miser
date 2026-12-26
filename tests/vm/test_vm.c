@@ -2988,6 +2988,544 @@ int test_jit_deep_recursion(void)
     end();
     return 0;
 }
+
+/* Reset stacks after a trap exit while keeping kept_list rooted. */
+static void reset_preserving_kept(void)
+{
+    value saved = *kept_list;
+
+    thread_reset(th);
+    kept_list = root();
+    *kept_list = saved;
+}
+
+/* Inline MAKE-CELL, CELL-SET, and MAKE-CLOSURE (both <= 8 unrolled and
+ * > 8 looped captures), across region refills and closure tail calls. */
+int test_jit_closures(void)
+{
+    struct assembler a;
+    value adder10, adder2, loop_fn, out, step_tpl, other_tpl, step_cell, step_fn, other_fn;
+    int loop, skip, done, c;
+    uint64_t entries;
+
+    boot(1 << 20);
+    exit_on_traps();
+
+    /* 10-capture closure: arg0 + sum(closed[0..9]). */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0);
+    for (c = 0; c < 10; c++) {
+        I(STA_1); I(LDA_CLOSED, c); I(ADD, 1);
+    }
+    I(RETURN);
+    adder10 = asm_end(&a, 2);
+
+    /* 2-capture closure: arg0 + closed[0] + closed[1]. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA, 0); I(STA_1); I(LDA_CLOSED, 0); I(ADD, 1);
+    I(STA_1); I(LDA_CLOSED, 1); I(ADD, 1); I(RETURN);
+    adder2 = asm_end(&a, 2);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    I(LDA_FIXNUM, 0); I(MAKE_CELL); I(STA_2);
+    for (c = 0; c < 10; c++) {
+        I(LDA_FIXNUM, c + 1); I(STA, 4 + c);
+    }
+    LABEL(loop);
+    I(MAKE_CLOSURE, K(adder10), 4, 10); I(STA_3);
+    I(MOVE, 0, 17); I(CALL, 3, 17, 1); I(STA, 17);
+    I(MAKE_CLOSURE, K(adder2), 4, 2); I(STA_3);
+    I(CALL, 3, 17, 1); I(STA, 14);
+    I(LDA, 2); I(CELL_REF); I(ADD, 14); I(CELL_SET, 2);
+    I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, skip);
+    I(LDA, 2); I(CELL_REF); I(CELL_SET, 1);
+    LABEL(skip);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LDA, 2); I(CELL_REF); I(RETURN);
+    loop_fn = asm_end(&a, 18);
+
+    out = keep(alloc_object(th, MISER_WIDETAG_VALUE_CELL, 0));
+    /* 2000 iterations: sum(1..2000) + 2000 * (55 + 3) = 2001000 + 116000 = 2117000. */
+    CHECK_RESULT(call(loop_fn, 2, FIX(2000), out), FIX(2117000));
+    CHECK(obj(out)[MISER_VALUE_CELL_VALUE] == FIX(2117000) && th->jit_entries > 0);
+
+    /* Refill fallback under GC stress. */
+    vm.heap.stress = 1;
+    heap_reset_regions(th);
+    CHECK_RESULT(call(loop_fn, 2, FIX(5), out), FIX(15 + 5 * 58));
+    CHECK(obj(out)[MISER_VALUE_CELL_VALUE] == FIX(305));
+    vm.heap.stress = 0;
+
+    /* CELL-SET guard on non-cell must trap TYPE-ERROR without corrupting out. */
+    CHECK(call(loop_fn, 2, FIX(4), FIX(9)) == 100 + MISER_TRAP_TYPE_ERROR);
+    CHECK(obj(out)[MISER_VALUE_CELL_VALUE] == FIX(305));
+    reset_preserving_kept();
+
+    /* Self-tail-recursive closure via CELL-REF, plus base tail call to a
+     * distinct 1-arg closure in another cell. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA_CLOSED, 0); I(ADD, 0); I(RETURN);
+    other_tpl = asm_end(&a, 1);
+
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA_CLOSED, 0); I(CELL_REF); I(STA_1);
+    I(LD_ADDI, 0, -1); I(STA_2);
+    I(TAIL_CALL, 1, 2, 1);
+    LABEL(done);
+    I(LDA_CLOSED, 1); I(CELL_REF); I(STA_1);
+    I(LDA_FIXNUM, 42); I(STA_2);
+    I(TAIL_CALL, 1, 2, 1);
+    step_tpl = asm_end(&a, 3);
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_FIXNUM, 8); I(STA_0); I(MAKE_CLOSURE, K(other_tpl), 0, 1);
+    I(MAKE_CELL); I(STA_1);
+    I(LDA_NIL); I(MAKE_CELL); I(STA_0);
+    I(MAKE_CLOSURE, K(step_tpl), 0, 2); I(CELL_SET, 0);
+    I(CONS, 0); I(RETURN);
+    CHECK(call(asm_end(&a, 2), 0) == VM_RETURNED);
+    step_cell = keep(car(th->acc));
+    step_fn = keep(cdr(th->acc));
+    other_fn = obj(step_cell)[MISER_VALUE_CELL_VALUE];
+    CHECK(step_fn == other_fn);
+    CHECK_RESULT(call(step_fn, 1, FIX(600)), FIX(50));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(step_fn, 1, FIX(600)), FIX(50));
+    CHECK(th->jit_entries == entries + 1);
+    end();
+    return 0;
+}
+
+/* Inline LDA-SPECIAL (both with tls_index == 0 at compile time and
+ * after dynamic BIND assigns an index), plus inline BIND and UNBIND. */
+int test_jit_specials(void)
+{
+    struct assembler a;
+    value s_zero, s_tls, reader, binder, deep;
+    int loop, done;
+    uint64_t entries;
+
+    boot(1 << 20);
+    exit_on_traps();
+
+    s_zero = symbol();
+    obj(s_zero)[MISER_SYMBOL_VALUE] = FIX(10);
+    s_tls = symbol();
+    obj(s_tls)[MISER_SYMBOL_VALUE] = FIX(20);
+
+    /* Pre-assign a TLS index to s_tls, leaving s_zero with tls_index == 0. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_FIXNUM, 1); I(BIND, K(s_tls)); I(UNBIND, 1); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 0), 0), FIX(1));
+    CHECK(tls_index(s_zero) == 0 && tls_index(s_tls) != 0);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA_FIXNUM, 0); I(STA_1);
+    LABEL(loop);
+    I(LDA_SPECIAL, K(s_zero)); I(ADD, 1); I(STA_1);
+    I(LDA_SPECIAL, K(s_tls)); I(ADD, 1); I(STA_1);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 1);
+    reader = asm_end(&a, 2);
+
+    CHECK_RESULT(call(reader, 1, FIX(512)), FIX(512 * 30));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(reader, 1, FIX(10)), FIX(300));
+    CHECK(th->jit_entries == entries + 1 && tls_index(s_zero) == 0);
+
+    /* Dynamically bind s_zero (assigning tls_index) and call already-compiled reader. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2);
+    I(LDA, 1); I(BIND, K(s_zero));
+    I(LDA_CONST, K(reader)); I(STA_2);
+    I(MOVE, 0, 6); I(CALL, 2, 6, 1);
+    I(UNBIND, 1); I(RETURN);
+    binder = asm_end(&a, 7);
+    CHECK_RESULT(call(binder, 2, FIX(10), FIX(100)), FIX(1200));
+    CHECK(tls_index(s_zero) != 0 && th->bsp == th->binds.base);
+    entries = th->jit_entries;
+    CHECK_RESULT(call(reader, 1, FIX(10)), FIX(300));
+    CHECK(th->jit_entries == entries + 1);
+
+    /* Unbound special must trap UNBOUND-VARIABLE. */
+    obj(s_zero)[MISER_SYMBOL_VALUE] = MISER_UNBOUND_MARKER;
+    CHECK(call(reader, 1, FIX(4)) == 100 + MISER_TRAP_UNBOUND_VARIABLE);
+    reset_preserving_kept();
+    obj(s_zero)[MISER_SYMBOL_VALUE] = FIX(5);
+
+    /* Deep recursive BIND / UNBIND across binds.fast commitment boundary. */
+    deep = symbol();
+    asm_begin(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA, 0); I(BIND, K(s_tls));
+    I(LD_ADDI, 0, -1); I(STA_4);
+    I(CALL_GLOBAL, K(deep), 4, 1);
+    I(STA_1); I(LDA_SPECIAL, K(s_tls)); I(ADD, 1);
+    I(UNBIND, 1); I(RETURN);
+    LABEL(done);
+    I(LDA_SPECIAL, K(s_tls)); I(RETURN);
+    defun(deep, asm_end(&a, 5));
+    CHECK_RESULT(call(deep, 1, FIX(4500)), FIX(4500 * 4501 / 2 + 1));
+    CHECK(th->bsp == th->binds.base && *special_cell(th, s_tls) == FIX(20));
+
+    /* Inline STA-SPECIAL (both global and TLS-bound) and BIND-X. */
+    {
+        value s_fresh = symbol(), s_glob = symbol(), dyn_fn;
+
+        obj(s_fresh)[MISER_SYMBOL_VALUE] = FIX(3);
+        obj(s_glob)[MISER_SYMBOL_VALUE] = FIX(4);
+        CHECK(tls_index(s_fresh) == 0 && tls_index(s_glob) == 0);
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 2);
+        LABEL(loop);
+        I(LDA_FIXNUM, 10); I(BIND_X, 1);
+        I(LDA_SPECIAL, K(s_fresh)); I(ADD_FIXNUM, 5); I(STA_SPECIAL, K(s_fresh));
+        I(UNBIND, 1);
+        I(LDA_SPECIAL, K(s_glob)); I(ADD_FIXNUM, 1); I(STA_SPECIAL, K(s_glob));
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LDA_SPECIAL, K(s_fresh)); I(ADD_FIXNUM, 0); I(STA_2);
+        I(LDA_SPECIAL, K(s_glob)); I(ADD, 2); I(RETURN);
+        dyn_fn = asm_end(&a, 3);
+
+        CHECK_RESULT(call(dyn_fn, 2, FIX(512), s_fresh), FIX(3 + (4 + 512)));
+        CHECK(tls_index(s_fresh) != 0 && tls_index(s_glob) == 0);
+        entries = th->jit_entries;
+        CHECK_RESULT(call(dyn_fn, 2, FIX(10), s_fresh), FIX(3 + (516 + 10)));
+        CHECK(th->jit_entries == entries + 1 && th->bsp == th->binds.base);
+        CHECK(obj(s_fresh)[MISER_SYMBOL_VALUE] == FIX(3) && obj(s_glob)[MISER_SYMBOL_VALUE] == FIX(526));
+        CHECK(call(dyn_fn, 2, FIX(2), FIX(7)) == 100 + MISER_TRAP_TYPE_ERROR);
+        reset_preserving_kept();
+    }
+    end();
+    return 0;
+}
+
+/* Inline VECTOR-LENGTH, BYTE-REF, BYTE-SET, BYTE-LENGTH, MV-BIND padding,
+ * and TYPE-CODE / NUMBER / INTEGER predicates. */
+int test_jit_byte_ops(void)
+{
+    struct assembler a;
+    value vlen, bref, bset, blen, mv_fn, pred_fn;
+    value sv, str_ascii, str_utf8, u8, u8_large, bitv, f64v, sbuf, arr, sym;
+    int loop, zero_arm, one_arm, join;
+    uint64_t entries;
+
+    boot(1 << 20);
+    exit_on_traps();
+
+    sv = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5));
+    str_ascii = keep(make_string(th, "abcd", 4));
+    str_utf8 = keep(make_string(th, "a\xc3\xa9", 3));
+    u8 = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 8));
+    u8_large = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 9000));
+    bitv = keep(alloc_object(th, MISER_WIDETAG_BIT_VECTOR, 19));
+    f64v = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 3));
+    sbuf = keep(alloc_object(th, MISER_WIDETAG_STRING_BUFFER, 16));
+    arr = keep(alloc_object(th, MISER_WIDETAG_ARRAY_HEADER, 1));
+    sym = symbol();
+    ((unsigned char *)(obj(u8) + 1))[3] = 200;
+    ((unsigned char *)(obj(u8_large) + 1))[8999] = 173;
+
+    /* VECTOR-LENGTH */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(LDA, 1); I(VECTOR_LENGTH); I(STA_2);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 2);
+    vlen = asm_end(&a, 3);
+    CHECK_RESULT(call(vlen, 2, FIX(512), sv), FIX(5));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(vlen, 2, FIX(8), str_ascii), FIX(4));
+    CHECK_RESULT(call(vlen, 2, FIX(8), bitv), FIX(19));
+    CHECK_RESULT(call(vlen, 2, FIX(8), u8), FIX(8));
+    CHECK_RESULT(call(vlen, 2, FIX(8), f64v), FIX(3));
+    CHECK(th->jit_entries == entries + 4);
+    CHECK(call(vlen, 2, FIX(2), sbuf) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+    CHECK(call(vlen, 2, FIX(2), arr) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+    CHECK(call(vlen, 2, FIX(2), sym) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+    CHECK(call(vlen, 2, FIX(2), FIX(7)) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+
+    /* BYTE-LENGTH and BYTE-REF across U8_VECTOR, large U8, ASCII/UTF8/indirect STRING, TEMPLATE. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(LDA, 1); I(BYTE_LENGTH); I(STA_2);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 2);
+    blen = asm_end(&a, 3);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    LABEL(loop);
+    I(LDA, 2); I(BYTE_REF, 1); I(STA_3);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 3);
+    bref = asm_end(&a, 4);
+
+    CHECK_RESULT(call(blen, 2, FIX(512), u8), FIX(8));
+    CHECK_RESULT(call(bref, 3, FIX(512), u8, FIX(3)), FIX(200));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(blen, 2, FIX(8), u8_large), FIX(9000));
+    CHECK_RESULT(call(bref, 3, FIX(8), u8_large, FIX(8999)), FIX(173));
+    CHECK_RESULT(call(blen, 2, FIX(8), str_ascii), FIX(4));
+    CHECK_RESULT(call(bref, 3, FIX(8), str_ascii, FIX(2)), FIX('c'));
+    CHECK_RESULT(call(blen, 2, FIX(8), str_utf8), FIX(3));
+    CHECK_RESULT(call(bref, 3, FIX(8), str_utf8, FIX(2)), FIX(0xA9));
+    CHECK_RESULT(call(blen, 2, FIX(8), bref), obj(bref)[MISER_TEMPLATE_BYTECODE_LENGTH]);
+    CHECK_RESULT(call(bref, 3, FIX(8), bref, FIX(0)), FIX(MISER_OP_ENTRY_EXACT));
+    /* Mutate str_ascii to indirect UTF-8 after compilation and re-read natively. */
+    CHECK(vector_set(th, str_ascii, FIX(1), make_character(0x3BB)) == PRIM_OK);
+    CHECK_RESULT(call(blen, 2, FIX(8), str_ascii), FIX(5));
+    CHECK_RESULT(call(bref, 3, FIX(8), str_ascii, FIX(2)), FIX(0xBB));
+    CHECK(th->jit_entries == entries + 10);
+    CHECK(call(bref, 3, FIX(2), u8, FIX(-1)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    reset_preserving_kept();
+    CHECK(call(bref, 3, FIX(2), u8, FIX(8)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    reset_preserving_kept();
+    CHECK(call(bref, 3, FIX(2), sv, vm.nil) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+    CHECK(call(blen, 2, FIX(2), FIX(0)) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+
+    /* BYTE-SET */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 4);
+    LABEL(loop);
+    I(LDA, 3); I(BYTE_SET, 1, 2); I(STA_4);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 4);
+    bset = asm_end(&a, 5);
+    CHECK_RESULT(call(bset, 4, FIX(512), u8, FIX(5), FIX(255)), FIX(255));
+    CHECK(((unsigned char *)(obj(u8) + 1))[5] == 255);
+    CHECK(call(bset, 4, FIX(2), u8, FIX(5), FIX(256)) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+    CHECK(call(bset, 4, FIX(2), u8, FIX(5), FIX(-1)) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+    CHECK(call(bset, 4, FIX(2), u8, FIX(8), FIX(1)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    reset_preserving_kept();
+    CHECK(call(bset, 4, FIX(2), str_utf8, FIX(0), FIX(1)) == 100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+    CHECK(((unsigned char *)(obj(u8) + 1))[5] == 255);
+
+    /* MV-BIND padding with NIL when mv_count == 0 or 1 < 3, staying native. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    zero_arm = asm_label(&a);
+    one_arm = asm_label(&a);
+    join = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 1, zero_arm);
+    I(LDA_FIXNUM, 1); I(JUMP_IF_EQ, 1, one_arm);
+    I(LDA_FIXNUM, 7); I(STA_2); I(LDA_FIXNUM, 8); I(STA_3); I(VALUES, 2, 2); I(JUMP, join);
+    LABEL(zero_arm);
+    I(VALUES, 0, 0); I(JUMP, join);
+    LABEL(one_arm);
+    I(LDA_FIXNUM, 9); I(STA_2); I(VALUES, 2, 1);
+    LABEL(join);
+    I(MV_BIND, 4, 3);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LDA_NIL); I(CONS, 6); I(CONS, 5); I(CONS, 4); I(RETURN);
+    mv_fn = asm_end(&a, 7);
+    CHECK_LIST(call(mv_fn, 2, FIX(512), FIX(2)), FIX(7), FIX(8), vm.nil);
+    entries = th->jit_entries;
+    CHECK_LIST(call(mv_fn, 2, FIX(10), FIX(1)), FIX(9), vm.nil, vm.nil);
+    CHECK_LIST(call(mv_fn, 2, FIX(10), FIX(0)), vm.nil, vm.nil, vm.nil);
+    CHECK(th->jit_entries == entries + 2);
+
+    /* TYPE-CODE, NUMBER, and INTEGER predicates in native code. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(LDA, 1); I(TYPE_CODE); I(STA_2);
+    I(LD_TYPE, 1, MISER_CLASS_NUMBER); I(STA_3);
+    I(LD_TYPE, 1, MISER_CLASS_INTEGER); I(STA_4);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LDA_NIL); I(CONS, 4); I(CONS, 3); I(CONS, 2); I(RETURN);
+    pred_fn = asm_end(&a, 5);
+    CHECK_LIST(call(pred_fn, 2, FIX(512), FIX(-3)), FIX(MISER_TYPE_CODE_FIXNUM), vm.t, vm.t);
+    entries = th->jit_entries;
+    CHECK_LIST(call(pred_fn, 2, FIX(8), flonum_encode(2.5)), FIX(MISER_TYPE_CODE_FLONUM), vm.t, vm.nil);
+    CHECK_LIST(call(pred_fn, 2, FIX(8), make_single_float(1.0f)), FIX(MISER_TYPE_CODE_SINGLE_FLOAT), vm.t, vm.nil);
+    CHECK_LIST(call(pred_fn, 2, FIX(8), make_double(th, 1e300)), FIX(MISER_WIDETAG_DOUBLE_FLOAT), vm.t, vm.nil);
+    CHECK_LIST(call(pred_fn, 2, FIX(8), sv), FIX(MISER_WIDETAG_SIMPLE_VECTOR), vm.nil, vm.nil);
+    CHECK_LIST(call(pred_fn, 2, FIX(8), make_character('x')), FIX(MISER_TYPE_CODE_CHARACTER), vm.nil, vm.nil);
+    CHECK(th->jit_entries == entries + 5);
+    end();
+    return 0;
+}
+
+/* Native APPLY and TAIL-APPLY: exact arity, optional + keyword spreading
+ * past caller sp, shared vs copied &rest lists, resume after long lists,
+ * and intact frames on argument/list errors. */
+int test_jit_apply(void)
+{
+    struct assembler a;
+    value key, exact3, keyed, shared_rest, copied_rest, sum_rest;
+    value apply_loop, tail_caller, small_caller, long_caller, d_shared, suffix, list;
+    int loop, i;
+    uint64_t entries;
+
+    boot(1 << 20);
+    exit_on_traps();
+    key = symbol();
+
+    /* (lambda (a b c) (+ (* 100 a) (* 10 b) c)) */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3);
+    I(LDA_FIXNUM, 100); I(MUL, 0); I(STA_3);
+    I(LDA_FIXNUM, 10); I(MUL, 1); I(ADD, 3); I(ADD, 2); I(RETURN);
+    exact3 = asm_end(&a, 4);
+
+    /* (lambda (a &optional (b 2) &key (k 3)) (+ a (* 10 b) (* 100 k))) */
+    asm_begin(&a);
+    I(ENTRY, K(descriptor(1, 1, 0, 1, 0, 3, FIX(2), key, FIX(3))));
+    I(LDA_FIXNUM, 100); I(MUL, 2); I(STA_3);
+    I(LDA_FIXNUM, 10); I(MUL, 1); I(ADD, 3); I(ADD, 0); I(RETURN);
+    keyed = asm_end(&a, 4);
+
+    /* Shared &rest: (lambda (a &rest r) (cons a r)), d[3] = FIX(1). */
+    d_shared = descriptor(1, 0, 1, 0, 0, 0);
+    obj(d_shared)[3] = FIX(1);
+    asm_begin(&a);
+    I(ENTRY, K(d_shared)); I(LDA, 1); I(CONS, 0); I(RETURN);
+    shared_rest = asm_end(&a, 2);
+
+    /* Non-shared &rest (like LIST): d[3] = T. */
+    asm_begin(&a);
+    I(ENTRY, K(descriptor(1, 0, 1, 0, 0, 0))); I(LDA, 1); I(CONS, 0); I(RETURN);
+    copied_rest = asm_end(&a, 2);
+
+    /* Sum &rest list, used to test >64-arg fallback + native resume. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    i = asm_label(&a);
+    I(ENTRY, K(d_shared)); I(LDA, 0); I(STA_2);
+    LABEL(loop);
+    I(LDA, 1); I(JUMP_IF_NIL, i);
+    I(CAR); I(ADD, 2); I(STA_2);
+    I(LDA, 1); I(CDR); I(STA_1); I(JUMP, loop);
+    LABEL(i);
+    I(LD_RETURN, 2);
+    sum_rest = asm_end(&a, 3);
+
+    /* Hot loop calling APPLY then TAIL-APPLY. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3);
+    I(MOVE, 1, 4); I(MOVE, 2, 5);
+    I(TAIL_APPLY, 0, 4, 2);
+    tail_caller = asm_end(&a, 6);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 4);
+    LABEL(loop);
+    I(LDA_CONST, K(tail_caller)); I(STA_4);
+    I(MOVE, 1, 9); I(MOVE, 2, 10); I(MOVE, 3, 11);
+    I(CALL, 4, 9, 3); I(STA_5);
+    I(MOVE, 2, 9); I(MOVE, 3, 10);
+    I(APPLY, 1, 9, 2); I(ADD, 5); I(STA_5);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 5);
+    apply_loop = asm_end(&a, 12);
+
+    list = keep(make_cons(th, FIX(2), make_cons(th, FIX(3), vm.nil)));
+    for (i = 0; i < JIT_THRESHOLD + 4; i++) {
+        CHECK_RESULT(call(exact3, 3, FIX(1), FIX(2), FIX(3)), FIX(123));
+    }
+    CHECK_RESULT(call(apply_loop, 4, FIX(512), exact3, FIX(1), list), FIX(246));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(apply_loop, 4, FIX(20), exact3, FIX(4), list), FIX(846));
+    CHECK(th->jit_entries == entries + 1);
+    CHECK(call(apply_loop, 4, FIX(2), exact3, FIX(1), make_cons(th, FIX(2), FIX(3))) ==
+          100 + MISER_TRAP_TYPE_ERROR);
+    reset_preserving_kept();
+    CHECK(call(apply_loop, 4, FIX(2), exact3, FIX(1), vm.nil) ==
+          100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
+    reset_preserving_kept();
+
+    /* Keyword spreading from a 7-slot caller frame (dest + size > th->sp). */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    LABEL(loop);
+    I(MOVE, 2, 6); I(APPLY, 1, 6, 1); I(STA_3);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 3);
+    small_caller = asm_end(&a, 7);
+    for (i = 0; i < JIT_THRESHOLD + 4; i++) {
+        CHECK_RESULT(call(keyed, 1, FIX(1)), FIX(321));
+    }
+    list = keep(make_cons(th, FIX(1),
+                          make_cons(th, FIX(4),
+                                    make_cons(th, key, make_cons(th, FIX(7), vm.nil)))));
+    CHECK_RESULT(call(small_caller, 3, FIX(512), keyed, list), FIX(741));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(small_caller, 3, FIX(100), keyed, list), FIX(741));
+    CHECK(th->jit_entries == entries + 2);
+
+    /* Shared &rest preserves tail identity; copied &rest allocates fresh conses. */
+    for (i = 0; i < JIT_THRESHOLD + 4; i++) {
+        CHECK(call(shared_rest, 1, FIX(1)) == VM_RETURNED);
+        CHECK(call(copied_rest, 1, FIX(1)) == VM_RETURNED);
+    }
+    suffix = keep(make_cons(th, FIX(30), vm.nil));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    LABEL(loop);
+    I(LDA_FIXNUM, 10); I(STA_6); I(LDA_FIXNUM, 20); I(STA_7); I(MOVE, 2, 8);
+    I(APPLY, 1, 6, 3); I(STA_3);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 3);
+    long_caller = asm_end(&a, 9);
+    CHECK_LIST(call(long_caller, 3, FIX(512), shared_rest, suffix), FIX(10), FIX(20), FIX(30));
+    entries = th->jit_entries;
+    CHECK_LIST(call(long_caller, 3, FIX(100), shared_rest, suffix), FIX(10), FIX(20), FIX(30));
+    CHECK(th->jit_entries == entries + 2 && cdr(cdr(th->acc)) == suffix);
+    CHECK_LIST(call(long_caller, 3, FIX(10), copied_rest, suffix), FIX(10), FIX(20), FIX(30));
+    CHECK(cdr(cdr(th->acc)) != suffix);
+
+    vm.heap.stress = 1;
+    heap_reset_regions(th);
+    CHECK_LIST(call(long_caller, 3, FIX(4), shared_rest, suffix), FIX(10), FIX(20), FIX(30));
+    CHECK(cdr(cdr(th->acc)) == suffix);
+    vm.heap.stress = 0;
+
+    /* >64 spread arguments fall back to interpreter and resume native caller. */
+    list = vm.nil;
+    for (i = 0; i < 70; i++) {
+        list = make_cons(th, FIX(1), list);
+    }
+    keep(list);
+    CHECK_RESULT(call(small_caller, 3, FIX(4), copied_rest, list), th->acc);
+    CHECK(car(th->acc) == FIX(1));
+    CHECK_RESULT(call(small_caller, 3, FIX(4), sum_rest, list), FIX(70));
+    end();
+    return 0;
+}
 #endif
 
 /* A function that returns STRUCT-REF of its argument. */
@@ -4363,6 +4901,140 @@ int test_relayout(void)
     remove(RELAYOUT_FILE);
     return failed;
 }
+
+#ifdef MISER_JIT
+static int jit_image_barrier_checks(void)
+{
+    struct assembler a;
+    value vec, main_fn, save_fn, *r, mut, ref_x, set_x;
+    int loop, skip, verify_mode;
+
+    /* Build and save an image holding a cons, a value cell, and an
+     * 80-element simple vector whose high slots live on a second card. */
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    vec = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4));
+    r = obj(vec);
+    r[1] = make_cons(th, vm.nil, vm.nil);
+    r[2] = alloc_object(th, MISER_WIDETAG_VALUE_CELL, 0);
+    r[3] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 80);
+    r[4] = symbol();
+    obj(r[4])[MISER_SYMBOL_VALUE] = FIX(0);
+    vm.roots[MISER_ROOT_LISP_ROOTS] = vec;
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_FIXNUM, 0); I(RETURN);
+    main_fn = asm_end(&a, 1);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA_CONST, K(main_fn)); I(STA_1);
+    I(CALL_PRIM, MISER_PRIM_SAVE_IMAGE, 0, 2); I(RETURN);
+    save_fn = asm_end(&a, 2);
+    CHECK(call(save_fn, 1, text(IMAGE_FILE)) == 0);
+    end();
+
+    for (verify_mode = 0; verify_mode <= 1; verify_mode++) {
+        vm_init();
+        vm.heap.stress = 0;
+        vm.heap.verify = verify_mode;
+        CHECK(load(IMAGE_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
+        th = &the_thread;
+        kept_list = root();
+        exit_on_traps();
+        r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+
+        /* Mutate every image object kind only on the final (native) iteration. */
+        asm_begin(&a);
+        loop = asm_label(&a);
+        skip = asm_label(&a);
+        I(ENTRY_EXACT, 11);
+        I(LDA_FIXNUM, 72); I(STA, 11);
+        I(LDA_FIXNUM, 73); I(STA, 12);
+        LABEL(loop);
+        I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, skip);
+        I(LDA, 4); I(SET_CAR, 1);
+        I(LDA, 5); I(SET_CDR, 1);
+        I(LDA, 6); I(CELL_SET, 2);
+        I(LDA, 7); I(OBJECT_SET, 3, 71);
+        I(LDA, 8); I(OBJECT_SET_X, 3, 11);
+        I(LDA, 9); I(SET_SVREF, 3, 12);
+        I(LDA, 10); I(STA_SPECIAL, K(r[4]));
+        LABEL(skip);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LDA_NIL); I(RETURN);
+        mut = asm_end(&a, 13);
+
+        CHECK(!card_dirty(&obj(r[1])[0]) && !card_dirty(&obj(r[2])[MISER_VALUE_CELL_VALUE]));
+        CHECK(!card_dirty(&obj(r[3])[71]) && !card_dirty(&obj(r[4])[MISER_SYMBOL_VALUE]));
+        CHECK_RESULT(call(mut, 11, FIX(1024), r[1], r[2], r[3],
+                          fresh(101), fresh(102), fresh(103),
+                          fresh(104), fresh(105), fresh(106), fresh(107)),
+                     vm.nil);
+        CHECK(th->jit_entries > 0);
+        CHECK(card_dirty(&obj(r[1])[0]) && card_dirty(&obj(r[1])[1]));
+        CHECK(card_dirty(&obj(r[2])[MISER_VALUE_CELL_VALUE]));
+        CHECK(card_dirty(&obj(r[3])[71]) && card_dirty(&obj(r[3])[72]) && card_dirty(&obj(r[3])[74]));
+        CHECK(card_dirty(&obj(r[4])[MISER_SYMBOL_VALUE]));
+
+        /* verify_cards() runs inside collect() when vm.heap.verify is set. */
+        vm.heap.verify = 1;
+        collect();
+        vm.heap.verify = verify_mode;
+        r = obj(vm.roots[MISER_ROOT_LISP_ROOTS]);
+        CHECK(intact(car(r[1]), 101) && intact(cdr(r[1]), 102));
+        CHECK(intact(obj(r[2])[MISER_VALUE_CELL_VALUE], 103));
+        CHECK(intact(obj(r[3])[71], 104) && intact(obj(r[3])[72], 105) && intact(obj(r[3])[74], 106));
+        CHECK(intact(obj(r[4])[MISER_SYMBOL_VALUE], 107));
+
+        /* Native OBJECT-REF-X reads back the slots; check bounds traps too. */
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 3);
+        LABEL(loop);
+        I(LDA, 2); I(OBJECT_REF_X, 1); I(STA_3);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LD_RETURN, 3);
+        ref_x = asm_end(&a, 4);
+        CHECK(call(ref_x, 3, FIX(512), r[3], FIX(72)) == VM_RETURNED && intact(th->acc, 105));
+        CHECK(call(ref_x, 3, FIX(4), FIX(5), FIX(1)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+        reset_preserving_kept();
+        CHECK(call(ref_x, 3, FIX(4), r[3], vm.nil) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+        reset_preserving_kept();
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 4);
+        LABEL(loop);
+        I(LDA, 3); I(OBJECT_SET_X, 1, 2); I(STA_4);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LD_RETURN, 4);
+        set_x = asm_end(&a, 5);
+        CHECK_RESULT(call(set_x, 4, FIX(512), r[3], FIX(75), FIX(99)), FIX(99));
+        CHECK(obj(r[3])[75] == FIX(99));
+        if (verify_mode) {
+            CHECK(call(ref_x, 3, FIX(4), r[3], FIX(0)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+            reset_preserving_kept();
+            CHECK(call(ref_x, 3, FIX(4), r[3], FIX(81)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+            reset_preserving_kept();
+            CHECK(call(set_x, 4, FIX(4), r[3], FIX(81), FIX(7)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+            reset_preserving_kept();
+            CHECK(call(set_x, 4, FIX(4), r[3], FIX(0), FIX(7)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+            reset_preserving_kept();
+        }
+        end();
+    }
+    return 0;
+}
+
+int test_jit_image_barriers(void)
+{
+    int failed;
+
+    remove_image_files();
+    failed = jit_image_barrier_checks();
+    end();
+    remove_image_files();
+    return failed;
+}
+#endif
 
 /* The names of worlds that the VM loads. */
 
