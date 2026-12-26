@@ -16,14 +16,6 @@ Integer powers and perfect rational roots remain exact."))
   (let ((format (power-format z)))
     (values (rep:to-float (realpart z) format) (rep:to-float (imagpart z) format))))
 
-(defmacro %rounded (format primitive &rest arguments)
-  "Return the value of the float PRIMITIVE on ARGUMENTS in FORMAT, computed in
-double precision and rounded once. A platform's single-precision inverse
-functions may instead round pi and its half toward zero, as macOS's do."
-  `(rep:to-float (prim:%primitive ',primitive
-                                  ,@(mapcar (lambda (argument) `(rep:to-float ,argument 3)) arguments))
-                 ,format))
-
 (defun %positive-log (x format)
   (cond ((floatp x) (prim:%primitive 'float-log (rep:to-float x format)))
         ((zerop x) (prim:%primitive 'float-log (rep:to-float 0 format)))
@@ -44,7 +36,7 @@ functions may instead round pi and its half toward zero, as macOS's do."
 (defun %atan2 (y x format)
   (cond ((or (and (floatp y) (> (rep:float-category y) 2))
              (and (floatp x) (> (rep:float-category x) 2)))
-         (%rounded format float-atan2 y x))
+         (prim:%primitive 'float-atan2 (rep:to-float y format) (rep:to-float x format)))
         (t (let* ((ry (rational y)) (rx (rational x))
                   (exponent (cond ((zerop ry) (rational-exponent rx))
                                   ((zerop rx) (rational-exponent ry))
@@ -53,7 +45,7 @@ functions may instead round pi and its half toward zero, as macOS's do."
                   (fx (rep:to-float (shift-rational rx (- exponent)) format)))
              (when (and (floatp y) (zerop y)) (setq fy (float-sign y fy)))
              (when (and (floatp x) (zerop x)) (setq fx (float-sign x fx)))
-             (%rounded format float-atan2 fy fx)))))
+             (prim:%primitive 'float-atan2 fy fx)))))
 
 (defun phase (number)
   "Return the principal phase angle, including the side of a complex branch cut."
@@ -209,7 +201,7 @@ Rational arguments use double intermediates, rounding only the final result."
   (let ((a (realpart number)) (b (imagpart number)) (format (power-format number)))
     (cond ((zerop b)
            (let ((result (if (<= (abs a) 1)
-                             (%rounded format float-asin a)
+                             (prim:%primitive 'float-asin (rep:to-float a format))
                              (complex (float-sign (rep:to-float (if (minusp a) -1 1) format)
                                                   (rep:to-float (/ pi 2) format))
                                       (if (minusp a) (acosh (- a)) (- (acosh a)))))))
@@ -224,7 +216,7 @@ Rational arguments use double intermediates, rounding only the final result."
   (let ((a (realpart number)) (b (imagpart number)) (format (power-format number)))
     (cond ((zerop b)
            (cond ((<= (abs a) 1)
-                  (let ((angle (%rounded format float-acos a)))
+                  (let ((angle (prim:%primitive 'float-acos (rep:to-float a format))))
                     (if (complexp number) (complex angle (- (rep:to-float b format))) angle)))
                  (t (complex (rep:to-float (if (minusp a) pi 0) format)
                              (if (minusp a) (- (acosh (- a))) (acosh a))))))

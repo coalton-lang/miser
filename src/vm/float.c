@@ -158,11 +158,6 @@ static int complex_part(struct thread *th, value *args, value *result)
         d = single ? (double)function##f((float)x) : function(x);          \
         break
 
-#define BINARY(name, function)                                            \
-    case MISER_PRIM_FLOAT_##name:                                         \
-        d = single ? (double)function##f((float)x, (float)y) : function(x, y); \
-        break
-
 int float_prim(struct thread *th, unsigned prim, value *args, value *result)
 {
     value av = args[0], bv = make_fixnum(0);
@@ -240,8 +235,14 @@ int float_prim(struct thread *th, unsigned prim, value *args, value *result)
     UNARY(SIN, sin);
     UNARY(COS, cos);
     UNARY(TAN, tan);
-    UNARY(ASIN, asin);
-    UNARY(ACOS, acos);
+    /* Compute single-float inverse trig in double and narrow once; some
+     * platforms' single-precision libm rounds pi and its half toward zero. */
+    case MISER_PRIM_FLOAT_ASIN:
+        d = asin(x);
+        break;
+    case MISER_PRIM_FLOAT_ACOS:
+        d = acos(x);
+        break;
     UNARY(SINH, sinh);
     UNARY(COSH, cosh);
     UNARY(TANH, tanh);
@@ -250,8 +251,12 @@ int float_prim(struct thread *th, unsigned prim, value *args, value *result)
     UNARY(ATANH, atanh);
     UNARY(FLOOR, floor);
     UNARY(CEILING, ceil);
-    BINARY(ATAN2, atan2);
-    BINARY(POW, pow);
+    case MISER_PRIM_FLOAT_ATAN2:
+        d = atan2(x, y);
+        break;
+    case MISER_PRIM_FLOAT_POW:
+        d = single ? (double)powf((float)x, (float)y) : pow(x, y);
+        break;
     case MISER_PRIM_FLOAT_SCALE:
         bv = args[1];
         if (!scale_exponent(bv, &exponent)) {
@@ -279,7 +284,6 @@ int float_prim(struct thread *th, unsigned prim, value *args, value *result)
 }
 
 #undef UNARY
-#undef BINARY
 
 /* %COMPLEX-OP supplies #(widetag kind add subtract multiply). The
  * operation symbols and kind numbers belong to Lisp, not to the VM. */

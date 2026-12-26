@@ -372,6 +372,15 @@ int test_float_primitives(void)
     CHECK(prim_call(&th, MISER_PRIM_FLOAT_POW, args, &result) == MISER_TRAP_DIVISION_BY_ZERO);
     args[0] = make_single_float(-1);
     CHECK(prim_call(&th, MISER_PRIM_FLOAT_SQRT, args, &result) == MISER_TRAP_FLOATING_POINT_INVALID_OPERATION);
+    args[0] = make_single_float(2);
+    CHECK(prim_call(&th, MISER_PRIM_FLOAT_ASIN, args, &result) == MISER_TRAP_FLOATING_POINT_INVALID_OPERATION);
+    CHECK(prim_call(&th, MISER_PRIM_FLOAT_ACOS, args, &result) == MISER_TRAP_FLOATING_POINT_INVALID_OPERATION);
+    CHECK(N(FLOAT_ASIN, make_single_float(1), 0) == make_single_float((float)asin(1.0)));
+    CHECK(N(FLOAT_ACOS, make_single_float(-1), 0) == make_single_float((float)acos(-1.0)));
+    CHECK(N(FLOAT_ATAN2, make_single_float(0), make_single_float(-1)) ==
+          make_single_float((float)atan2(0.0, -1.0)));
+    CHECK(N(FLOAT_ATAN2, make_single_float(-0x1p-149f), make_single_float(FLT_MAX)) ==
+          make_single_float(-0.0f));
     args[0] = make_single_float(1000);
     CHECK(prim_call(&th, MISER_PRIM_FLOAT_EXP, args, &result) == MISER_TRAP_FLOATING_POINT_OVERFLOW);
     args[0] = FIX(MISER_FLOAT_TRAP_OVERFLOW);
