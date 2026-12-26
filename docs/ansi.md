@@ -171,30 +171,12 @@ departs from a literal reading of that rule. SBCL makes the same choice.
 
 ## Known issues
 
-These are the 50 failures at the revision above, grouped by cause. Names in
-parentheses identify the tests. Some tests require more than the standard does.
-
-### Evaluation and macros
-
-In the run above:
-
-- When assigning to symbol macros, `psetq` evaluated the subforms of the
-  places after the value forms instead of evaluating everything from left to
-  right (`psetq.7`).
-- `(values-list '(a b c . d))` signaled a `type-error` whose datum was the
-  entire dotted list, which satisfies the expected type, `list`
-  (`values-list.error.4`). The datum is now the last tail, `d`.
-- A free `special` declaration in the body of `dolist` did not extend to
-  its result form (`dolist.17`). `with-output-to-string` did not evaluate
-  the `:element-type` form (`with-output-to-string.16`).
-
-These are fixed.
+These are the remaining known failures from the run above, grouped by cause.
+Names in parentheses identify the tests. Some tests require more than the
+standard does.
 
 ### `loop`
 
-- In the run above, the second `it` in `when x collect it and collect it`
-  referred to the value of the test rather than to a user variable named `it`
-  (`loop.14.29`). It now refers to the variable.
 - In `for x from 1 to 5`, Miser increments `x` once more before the loop
   ends. The `finally` clause sees `6` rather than `5`. With
   `of-type (integer 1 5)`, that last step takes `x` outside its declared
@@ -241,21 +223,11 @@ remains an open policy question (`make-sequence.error.15`, `map.error.10`,
   `simple-error` instead of a `type-error` (`read-byte.error.5`,
   `write-byte.error.4`, `clear-input.error.5`, `clear-output.error.3`,
   `finish-output.error.3`, `force-output.error.3`).
-- In the run above, `peek-char` with a peek type of `t` skipped a fixed set
-  of whitespace characters (`peek-char.20`, `peek-char.21`). It now uses
-  the current readtable.
 - On an empty broadcast stream, `fresh-line` returns `t` instead of `nil`
   (`make-broadcast-stream.4`).
 - When the first component of a concatenated stream is exhausted, `listen`
   returns `nil` instead of checking the next component
   (`make-concatenated-stream.30`).
-
-### Pathnames
-
-In the run above, physical pathnames with only a `:wild` or `:newest`
-version printed as `#P""` and were not `equal` to the pathname read back
-(`pathnames-print-and-read-properly`). Miser now ignores physical versions
-in `equal`, as described under [Implementation choices](#implementation-choices).
 
 ### Results the standard permits
 
@@ -263,12 +235,6 @@ in `equal`, as described under [Implementation choices](#implementation-choices)
   `floating-point-underflow`. The CLHS leaves this choice to the
   implementation. The suite flags these tests with a note (`exp.error.8`
   through `exp.error.11`, `expt.error.8` through `expt.error.11`).
-- In the run above, `max` and `min` converted the selected fixnum to a
-  float (`max.2`, `min.2`). This also affected the `max` method combination
-  (`defgeneric-method-combination.max.5`). Miser now returns the selected
-  argument unchanged, even when mixing rationals and floats or different
-  float formats. The [CLHS](https://www.lispworks.com/documentation/HyperSpec/Body/f_max_m.htm)
-  permits either choice.
 - `vector-push-extend` grows a displaced vector to 10 elements where the
   test expects exactly 9. The `extension` argument specifies a minimum
   increase, not an exact one (`vector-push-extend.24`).
