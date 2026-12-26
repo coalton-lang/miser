@@ -1339,7 +1339,7 @@ which a file stream over a descriptor need not have. Source files record
 definition source locations according to MISER-EXT:*SOURCE-TRACKING-POLICY* and
 MISER-EXT:*SOURCE-TRACKING-TRANSLATIONS*. An optimize proclamation that loading
 makes applies to the rest of the file or stream, and ends when LOAD returns.
-VERBOSE prints the name of a file before loading it. PRINT prints the value of
+VERBOSE prints the name of a file, or a stream, before loading it. PRINT prints the value of
 each source form, and after loading a file, how long it took."
   (let ((*package* *package*)
         (*readtable* *readtable*)
@@ -1349,6 +1349,9 @@ each source form, and after loading a file, how long it took."
                                  (miser-internal/streams/streams:file-stream-pathname filespec)))
                   (*load-pathname* (and pathname (merge-pathnames pathname)))
                   (*load-truename* (and pathname (truename filespec))))
+             (when verbose
+               (format t "~&; loading ~A~%" (cond (*load-pathname* (namestring *load-pathname*))
+                                                  (t filespec))))
              (%load-source filespec print
                            (and pathname
                                 (record-source-file pathname *load-truename* *load-pathname*)))

@@ -2300,6 +2300,19 @@ undefined."
       (write-string text out))
     source))
 
+(deftest compile-file-and-load-messages
+  (let* ((source (truename (%write-source "merged.lisp" "(setq *a* '#.*compile-file-pathname*)")))
+         (*default-pathname-defaults* (truename *directory*))
+         (*package* (find-package '#:miser-internal/tests/lisp/compiler))
+         (*a* nil))
+    (load (compile-file "merged.lisp"))
+    (check (equal *a* (merge-pathnames "merged.lisp")))
+    (check (equal *a* source))
+    (with-input-from-string (in "(setq *a* 'loaded)")
+      (check (search "; loading " (with-output-to-string (*standard-output*)
+                                    (load in :verbose t)))))
+    (check (eq *a* 'loaded))))
+
 (deftest function-callees
   (let ((factory (compile nil '(lambda (x)
                                  (declare (optimize (debug 0)))

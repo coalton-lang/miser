@@ -207,10 +207,6 @@ These are fixed.
   and initialization forms do not run in the order their dependencies
   require (`make-load-form.order.8`, `make-load-form.order.13`,
   `make-load-form.order.14`).
-- Given a relative pathname, `compile-file` leaves `*compile-file-truename*`
-  and related pathnames relative (`compile-file.16`).
-- The message printed by `(load stream :verbose t)` differs from what the
-  test expects (`load.8`).
 
 ### Types
 

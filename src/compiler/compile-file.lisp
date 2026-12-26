@@ -352,7 +352,7 @@ compiling; PRINT prints how long compiling took and the size of the tape."
       (format t "~&; compiling ~A~%" (namestring input-file)))
     (multiple-value-bind (tape warnings-p failure-p)
         (compile-source (lambda () (open input-file :external-format external-format))
-                        (pathname input-file) truename *diagnostic-file* output)
+                        (merge-pathnames input-file) truename *diagnostic-file* output)
       (when print
         (%report-compilation input-file output start))
       (values (truename tape) warnings-p failure-p))))
