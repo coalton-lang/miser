@@ -77,6 +77,10 @@ easy to understand and being candid about what you couldn't verify.
 - `docs/design.md`: Explain major compiler and runtime decisions and why
   they matter. Revise in place. Don't log changes or list optimizations.
 - `docs/manual.md`: Document user-visible behavior.
+- `docs/ansi.md`: Document ANSI conformance — suite results, deliberate
+  deviations, extensions, implementation choices, and remaining known
+  issues. Delete resolved entries when fixing them; don't log fixes or
+  past failures there.
 - `README.md`: Include build and test instructions and headline
   performance charts.
 - Keep local rationale near the code and history in commits.
