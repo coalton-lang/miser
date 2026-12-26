@@ -309,7 +309,6 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
 
 + `(dom:create-div &rest keys)` **Function**
 + `(dom:create-img &rest keys)` **Function**
-+ `(dom:create-src &rest keys)` **Function**
 + `(dom:create-button &rest keys)` **Function**
 + `(dom:create-span &rest keys)` **Function**
 
@@ -346,6 +345,20 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   (dom:parent img) ; parentElement as dom:dom or nil
   ```
 
++ `(dom:id NODE)` **Function** / `(setf (dom:id NODE) VALUE)`
+
+  ```lisp
+  (dom:id node)                       ; => "node"
+  (setf (dom:id node) "renamed")
+  ```
+
++ `(dom:inner-html NODE)` **Function** / `(setf (dom:inner-html NODE) VALUE)`
+
+  ```lisp
+  (dom:inner-html node)                    ; raw HTML content
+  (setf (dom:inner-html node) "<p>Hi</p>")
+  ```
+
 + `(dom:style NODE PROPERTY)` **Function** / `(setf (dom:style NODE PROPERTY) VALUE)`
 
   ```lisp
@@ -353,21 +366,49 @@ index use `j:oget` with a Lisp value, e.g. `(j:oget #j:arr i)`.
   (setf (dom:style node "color") "red")
   ```
 
-+ `(dom:width NODE [VALUE])` **Function** — also `height`, `left`, `top`, `margin`
++ `(dom:width NODE &optional UNIT)` **Function** / **Setf** — also `height`, `left`, `top`
+
+  Get or set an inline CSS length. With `UNIT` `nil`, the value is a CSS
+  string. With a unit keyword, the getter returns a number and the setter
+  accepts a number. Supported units are `:px`, `:em`, `:vh` and `:vw`.
 
   ```lisp
-  (dom:width node "3px")       ; set
-  (dom:width node)             ; get => "3px"
-  (setf (dom:width node) "4px") ; setf form
-  (dom:left node "10px")
-  (setf (dom:margin node) "1em")
+  (setf (dom:width node) "3px")       ; set with a CSS string
+  (dom:width node)                     ; => "3px"
+  (setf (dom:width node :px) 4)        ; set 4px
+  (dom:width node :px)                 ; => 4
+  (setf (dom:left node :em) 1.5)
+  (dom:left node :em)                  ; => 1.5
   ```
 
-+ `(dom:hide NODE &optional HIDDEN)` **Function**
+  An unset numeric value returns `nil`. An unsupported unit or a value whose
+  unit does not match signals an error.
+
++ `(dom:margin NODE &optional UNIT)` **Function** / **Setf**
+  — also `padding`. The side accessors `margin-left`, `margin-right`,
+  `margin-top`, `margin-bottom`, `padding-left`, `padding-right`,
+  `padding-top` and `padding-bottom` use the same unit handling.
 
   ```lisp
-  (dom:hide node)    ; node.hidden = true
-  (dom:hide node nil) ; node.hidden = false
+  (setf (dom:margin node) "1em")
+  (setf (dom:padding node :px) 8)
+  (dom:padding node :px)               ; => 8
+  (setf (dom:padding-left node :px) 4)
+  (dom:padding-left node :px)          ; => 4
+  (setf (dom:margin-top node :px) 2)
+  ```
+
++ `(dom:visiblep NODE)` **Function** / `(setf (dom:visiblep NODE) VISIBLE)`
++ `(dom:show NODE)` **Function**
++ `(dom:hide NODE)` **Function**
+
+  Visibility reflects the element's `hidden` property.
+
+  ```lisp
+  (dom:visiblep node)          ; => t
+  (dom:hide node)              ; node.hidden = true
+  (dom:show node)              ; node.hidden = false
+  (setf (dom:visiblep node) nil)
   ```
 
 ## Build
