@@ -1543,7 +1543,7 @@ static int spread_length(struct thread *th, value function, value list, size_t f
         n++;
     }
     if (f != vm.nil && !is_cons(f)) {
-        th->trap_args[0] = list;
+        th->trap_args[0] = f;
         th->trap_args[1] = make_fixnum(MISER_CLASS_LIST);
         return MISER_TRAP_TYPE_ERROR;
     }
@@ -2117,7 +2117,7 @@ static int run(struct thread *th, value fn)
                 TRAP1(MISER_TRAP_TOO_MANY_VALUES, acc);
             }
             if (f != nil) {
-                TYPE_ERROR(acc, MISER_CLASS_LIST);
+                TYPE_ERROR(f, MISER_CLASS_LIST);
             }
             acc = list_to_values(th, acc);
             continue;

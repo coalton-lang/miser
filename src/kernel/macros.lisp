@@ -28,16 +28,20 @@ arguments of a call of NAME, or of (funcall #'name ...)."
 ;;;; Assignment and iteration
 
 (defun %symbol-macro-in-p (pairs environment)
-  "True if one of the variables of PAIRS, the arguments of a PSETQ form, is a
-symbol macro in ENVIRONMENT."
-  (loop
-    (when (null pairs)
-      (return nil))
-    (multiple-value-bind (expansion expandedp) (macroexpand-1 (car pairs) environment)
-      (declare (ignore expansion))
-      (when expandedp
-        (return t)))
-    (setq pairs (cdr (cdr pairs)))))
+  "True if every variable of PAIRS is a symbol and at least one is a symbol
+macro in ENVIRONMENT."
+  (let ((found nil))
+    (loop
+      (when (null pairs)
+        (return found))
+      (unless (symbolp (car pairs))
+        (return nil))
+      (unless found
+        (multiple-value-bind (expansion expandedp) (macroexpand-1 (car pairs) environment)
+          (declare (ignore expansion))
+          (when expandedp
+            (setq found t))))
+      (setq pairs (cdr (cdr pairs))))))
 
 (defmacro psetq (&rest pairs &environment environment)
   "Assign the values of the forms to the variables, in parallel."
