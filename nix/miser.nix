@@ -33,7 +33,7 @@ stdenv.mkDerivation (finalAttrs: {
     pkg-config
     sbcl
   ]
-  ++ lib.optionals stdenv.hostPlatform.isStatic [ libffi ];
+  ++ lib.optionals (!stdenv.hostPlatform.isStatic) [ libffi ];
 
   preBuild = ''
     mkdir -p build
