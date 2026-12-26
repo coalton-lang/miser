@@ -1036,7 +1036,7 @@ static inline int hot_site(struct thread *th, const unsigned char *pc, int warmu
         return 0;
     }
     if (site->pc != pc) {
-        *site = (struct jit_site){pc, NULL, JIT_THRESHOLD};
+        *site = (struct jit_site){.pc = pc, .countdown = JIT_THRESHOLD};
     }
     if (site->countdown > 1) {
         site->countdown--;
