@@ -871,7 +871,7 @@ void image_unload(void)
 
 static int64_t counter_root(void)
 {
-    value c = vm.roots[MISER_ROOT_RELOCATION_COUNTER];
+    value c = word_load(&vm.roots[MISER_ROOT_RELOCATION_COUNTER]);
 
     return is_fixnum(c) ? fixnum_value(c) : 0;
 }

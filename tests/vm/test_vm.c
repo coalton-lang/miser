@@ -4441,6 +4441,57 @@ int test_atomics(void)
     CHECK(unchangeable(closure, MISER_CLOSURE_TEMPLATE));
     CHECK(primitive(MISER_PRIM_COMPARE_AND_SWAP, closure, FIX(2), FIX(1), FIX(2)) == FIX(1));
     CHECK(obj(closure)[2] == FIX(2));
+
+    /* Plain stores publish initialized objects: one thread stores fresh
+     * conses (i . i) with i increasing, while another reads them without a
+     * lock and checks that car and cdr are fixnums, equal, and monotonic. */
+    {
+        value shared = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3));
+        value reader, writer;
+        int done, bad;
+
+        obj(shared)[1] = keep(make_cons(th, FIX(0), FIX(0)));
+        asm_begin(&a);
+        loop = asm_label(&a);
+        done = asm_label(&a);
+        bad = asm_label(&a);
+        I(ENTRY_EXACT, 0);
+        I(LDA_CONST, K(shared)); I(STA, 0);
+        I(LDA_FIXNUM, 0); I(STA, 1);
+        LABEL(loop);
+        I(OBJECT_REF, 0, 1); I(STA, 2);
+        I(CAR); I(CHECK_CLASS, MISER_CLASS_FIXNUM); I(STA, 3);
+        I(GREATER, 1); I(JUMP_IF_NOT_NIL, bad);
+        I(LD_CDR, 2); I(CHECK_CLASS, MISER_CLASS_FIXNUM);
+        I(JUMP_IF_NOT_EQ, 3, bad);
+        I(LDA, 3); I(STA, 1);
+        I(OBJECT_REF, 0, 2); I(JUMP_IF_NIL, loop);
+        I(JUMP, done);
+        LABEL(bad);
+        I(LDA_T); I(OBJECT_SET, 0, 3);
+        LABEL(done);
+        I(RETURN);
+        reader = keep(asm_end(&a, 4));
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 0);
+        I(LDA_CONST, K(shared)); I(STA, 0);
+        I(LDA_FIXNUM, 0); I(STA, 1);
+        I(LDA_CONST, K(FIX(100000))); I(STA, 2);
+        LABEL(loop);
+        I(LDA, 1); I(ADD_FIXNUM, 1); I(STA, 1);
+        I(CONS, 1); I(OBJECT_SET, 0, 1);
+        I(LDA, 1); I(JUMP_IF_NOT_EQ, 2, loop);
+        I(LDA_T); I(OBJECT_SET, 0, 2);
+        I(RETURN);
+        writer = keep(asm_end(&a, 3));
+
+        id[0] = primitive(MISER_PRIM_MAKE_THREAD, reader, 0, 0, 0);
+        CHECK(call(writer, 0) == VM_RETURNED);
+        CHECK(primitive(MISER_PRIM_JOIN_THREAD, id[0], 0, 0, 0) == vm.t);
+        CHECK(obj(shared)[3] == vm.nil);
+    }
     end();
     return 0;
 }

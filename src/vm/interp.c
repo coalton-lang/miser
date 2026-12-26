@@ -638,7 +638,7 @@ static inline value callable(value f, value *name)
 
 static value *undefined_template(void)
 {
-    value f = vm.roots[MISER_ROOT_UNDEFINED_FUNCTION];
+    value f = word_load(&vm.roots[MISER_ROOT_UNDEFINED_FUNCTION]);
 
     return is_function(f) ? template_of(f) : 0;
 }
@@ -749,7 +749,7 @@ int fixnum_arithmetic(unsigned op, value a, value b, value *result)
  * its final tail call. A replacement must see the original operands. */
 int word_handler(struct thread *th, unsigned op)
 {
-    value vector = vm.roots[MISER_ROOT_TRAP_VECTOR], kinds, operation;
+    value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]), kinds, operation;
     const value *handler, *path, *kernel, *ops;
     unsigned trap = op == MISER_OP_ADD ? MISER_TRAP_GENERIC_ADD
                     : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB
@@ -1567,7 +1567,7 @@ static int can_forward_rest(value *tp, size_t fixed)
 size_t collect_keywords(const value *args, size_t count, const value *keys, size_t nkeys,
                         int allow, value *values)
 {
-    value allow_other_keys = vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS];
+    value allow_other_keys = word_load(&vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS]);
     size_t i, j, unknown = count;
     int allow_argument = 0;
 
@@ -3239,7 +3239,7 @@ static int run(struct thread *th, value fn)
          * trapping instruction. If the handler's frame would enter the
          * reserve zone, raise CONTROL-STACK-EXHAUSTED instead. Its
          * handler takes no arguments. */
-        value vector = vm.roots[MISER_ROOT_TRAP_VECTOR];
+        value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
         value handler = nil;
         value *frame = th->sp;
         size_t i, n = trap_arg_counts[trapno];

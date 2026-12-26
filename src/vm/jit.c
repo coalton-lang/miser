@@ -230,7 +230,7 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
     if (trap) {
         unsigned number = op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL
                           : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB : MISER_TRAP_GENERIC_ADD;
-        value vector = vm.roots[MISER_ROOT_TRAP_VECTOR];
+        value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
 
         a = fp[pc[op == MISER_OP_LD_ADD ? 2 : 1]];
         b = op == MISER_OP_LD_ADD ? fp[pc[1]] : acc;
