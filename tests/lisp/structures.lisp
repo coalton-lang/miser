@@ -384,3 +384,30 @@ restarts offered."
       (check (eq *loaded-graph* (svref (car (point-x point)) 0)))
       (check (eql 42 (point-y point))))
     (check (eql 17 (owner-observed *loaded-point*)))))
+
+(defstruct loader path)
+
+(defmethod make-load-form ((loader loader) &optional environment)
+  (declare (ignore environment))
+  `(progn
+     (load ,(loader-path loader))
+     *loaded-point*))
+
+(deftest tape-loads-within-tapes
+  ;; The outer tape loads the inner one when only the start of a list is on the
+  ;; loader's stack. The rest makes the stack and the table of objects grow.
+  (let* ((elements (loop :for i :below 1000 :collect (list i)))
+         (inner "build/inner.tape")
+         (outer "build/outer.tape")
+         (*loaded-graph* nil)
+         (*loaded-point* nil)
+         (miser-internal/compiler/tape:*load-form-compiler* 'miser-internal/compiler/compile-file::%load-form-template))
+    (miser-internal/compiler/tape:write-tape
+     inner (list (list ':call 'set '*loaded-point* elements)))
+    (miser-internal/compiler/tape:write-tape
+     outer (list (list ':call 'set '*loaded-graph*
+                       (list* 'start (make-loader :path inner) (append elements elements)))))
+    (load outer)
+    (check (equal *loaded-point* elements))
+    (check (equal *loaded-graph* (list* 'start elements (append elements elements))))
+    (check (eq (third *loaded-graph*) (nth 1002 *loaded-graph*)))))
