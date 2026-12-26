@@ -422,7 +422,7 @@ static inline const value *specialization(const value *tp, size_t length)
 
 /* Arithmetic shortcuts must follow the live definition and respect
  * the handler's stack limit and debugger entry checks, even for tail calls. */
-static inline const value *arithmetic_target(value name, unsigned arity, size_t available)
+static inline value *arithmetic_target(value name, unsigned arity, size_t available)
 {
     value f;
     const unsigned char *entry;
@@ -439,14 +439,32 @@ static inline const value *arithmetic_target(value name, unsigned arity, size_t 
     return entry[0] == MISER_OP_ENTRY_EXACT && entry[1] == arity ? obj(f) : NULL;
 }
 
-/* Follow #(operation %binary) to #(*kinds* %complex-op i+ i- i*).
+/* The handler of an arithmetic trap, if a call would go straight to its
+ * body: with no poll, debugger entry, or stack growth on the way. Set the
+ * words available to its frame and to those of its tail calls. */
+static inline value *trap_handler(struct thread *th, unsigned trap, unsigned arity,
+                                  size_t *available)
+{
+    value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
+
+    if (th->nread_deadlines || th->nhandles > THREAD_HANDLES - 2 ||
+        atomic_load_explicit(&th->pending, memory_order_relaxed) ||
+        th->regs.fast - th->sp < MISER_FRAME_HEADER_WORDS + 3 ||
+        !is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) || trap >= header_length(obj(vector)[0])) {
+        return NULL;
+    }
+    *available = (size_t)(th->regs.fast - th->sp) - MISER_FRAME_HEADER_WORDS;
+    return arithmetic_target(word_load(&obj(vector)[1 + trap]), arity, *available);
+}
+
+/* Follow #(operation %binary) to #(*kinds* %complex-op i+ i- i* %float-op).
  * Neither the definition nor the kind table is a compile-time constant. */
 static inline const value *arithmetic_path(const value *handler, size_t available,
                                            value *operation, value *kinds)
 {
     const value *wrapper = specialization(handler, 2);
     const value *binary = wrapper ? arithmetic_target(word_load(&wrapper[1]), 3, available) : NULL;
-    const value *path = binary ? specialization(binary, 5) : NULL;
+    const value *path = binary ? specialization(binary, 6) : NULL;
     value name;
 
     if (!path) {
@@ -828,11 +846,10 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
 /* A float or a fixnum in the exact integer range of a double. */
 int comparison_double(value v, double *d);
-/* Guarded shortcuts for the Lisp complex arithmetic handlers. Return
- * zero to run the actual handler. Neither collects or calls Lisp. */
-const value *complex_ops(const value *tp);
-value complex_result(struct thread *th, const value *ops, value op, value a, value b);
-value complex_dispatch(struct thread *th, const value *handler, unsigned op, value a, value b);
+/* A guarded shortcut for the Lisp handler of GENERIC-ADD, SUB, or MUL
+ * when either operand is a real or complex float. Return zero to run the
+ * actual handler. This neither collects nor calls Lisp. */
+value float_dispatch(struct thread *th, unsigned trap, value a, value b);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
  * a trap. */
 int integer_from_s64(struct thread *th, int64_t x, value *result);

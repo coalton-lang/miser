@@ -1422,6 +1422,225 @@ int test_typed_arithmetic(void)
     return 0;
 }
 
+enum { PLUS, MINUS, TIMES, NOPERATIONS };
+
+static const int arithmetic_traps[NOPERATIONS] = {
+    MISER_TRAP_GENERIC_ADD, MISER_TRAP_GENERIC_SUB, MISER_TRAP_GENERIC_MUL
+};
+
+/* (lambda (a b n) (dotimes (i n x) (setq x (op a b)))), for positive N.
+ * The first iteration is interpreted. A thousand suffice to compile the
+ * loop, and from then on the second one is native. */
+static value arithmetic_loop(int op)
+{
+    static const int opcodes[NOPERATIONS] = {ADD, SUB, MUL};
+    struct assembler a;
+    int loop;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    LABEL(loop);
+    I(LDA, 1); I(opcodes[op], 0); I(STA_3);
+    I(LD_ADDI, 2, -1); I(STA_2); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop);
+    I(LD_RETURN, 3);
+    return asm_end(&a, 4);
+}
+
+static value make_complex(value real, value imag)
+{
+    return keep(primitive(MISER_PRIM_FLOAT_COMPLEX, real, imag, 0, 0));
+}
+
+/* No shortcut may assume what a handler does. This one conses its
+ * operands, so it must get every pair with a float just as it was. */
+int test_float_handlers(void)
+{
+    struct assembler a;
+    value handler, f, x[6];
+    int op, i, j, n;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(CONS, 0); I(RETURN);
+    handler = symbol();
+    defun(handler, asm_end(&a, 2));
+    x[0] = FIX(3);
+    x[1] = flonum_encode(-0.0);
+    x[2] = make_single_float(1.5f);
+    x[3] = keep(make_double(th, 1e300));
+    x[4] = make_complex(x[1], x[1]);
+    x[5] = make_complex(x[2], x[2]);
+    for (op = 0; op < NOPERATIONS; op++) {
+        set_trap_handler(arithmetic_traps[op], handler);
+        f = arithmetic_loop(op);
+        for (i = 0; i < 6; i++) {
+            /* The first three have immediate arithmetic with themselves. */
+            for (j = 0; j < 6; j++) {
+                for (n = 1; n <= 1024 && (i != j || i > 2); n += 1023) {
+                    CHECK(call(f, 3, x[i], x[j], FIX(n)) == VM_RETURNED && is_cons(th->acc));
+                    CHECK(car(th->acc) == x[i] && cdr(th->acc) == x[j]);
+                }
+            }
+        }
+    }
+    end();
+    return 0;
+}
+
+/* Describe the function f to the VM by a vector of the n values. */
+static value specialize(value f, int n, ...)
+{
+    value v = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, (uint64_t)n));
+    va_list ap;
+    int i;
+
+    va_start(ap, n);
+    for (i = 1; i <= n; i++) {
+        obj(v)[i] = va_arg(ap, value);
+    }
+    va_end(ap);
+    obj(f)[MISER_TEMPLATE_FLAGS] = v;
+    return f;
+}
+
+/* A function of n arguments that returns NIL. */
+static value nil_function(int n)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, n); I(LDA_NIL); I(RETURN);
+    return asm_end(&a, (unsigned)n);
+}
+
+static int complex_equal(value v, double real, double imag)
+{
+    return is_type(v, MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) &&
+           obj(v)[MISER_COMPLEX_DOUBLE_FLOAT_REAL] == double_bits(real) &&
+           obj(v)[MISER_COMPLEX_DOUBLE_FLOAT_IMAG] == double_bits(imag);
+}
+
+/* Link the handlers as numbers/arithmetic.lisp does. They return NIL, so
+ * any other result is the VM's own. Changing one link must run them. */
+int test_float_shortcuts(void)
+{
+#define D(x) flonum_encode(x)
+#define S(x) make_single_float(x)
+#define CHECK_FLOAT(op, a, b, v)                                          \
+    do {                                                                  \
+        CHECK_RESULT(call(f[op], 3, a, b, FIX(1)), v);                    \
+        CHECK_RESULT(call(f[op], 3, a, b, FIX(2)), v);                    \
+    } while (0)
+#define CHECK_COMPLEX(op, a, b, real, imag)                               \
+    do {                                                                  \
+        CHECK(call(f[op], 3, a, b, FIX(1)) == VM_RETURNED);               \
+        CHECK(complex_equal(th->acc, real, imag));                        \
+        CHECK(call(f[op], 3, a, b, FIX(2)) == VM_RETURNED);               \
+        CHECK(complex_equal(th->acc, real, imag));                        \
+    } while (0)
+    const int64_t limit = INT64_C(1) << 53;
+    value names[NOPERATIONS], handlers[NOPERATIONS], f[NOPERATIONS];
+    value binary, real, complex, kinds, table, z, big, tiny;
+    signed char *kind;
+    int i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    binary = symbol();
+    real = symbol();
+    complex = symbol();
+    kinds = symbol();
+    table = keep(alloc_object(th, MISER_WIDETAG_S8_VECTOR, 256));
+    obj(kinds)[MISER_SYMBOL_VALUE] = table;
+    kind = (signed char *)(obj(table) + 1);
+    memset(kind, -1, 256);
+    kind[MISER_TYPE_CODE_FIXNUM] = 0;
+    kind[MISER_TYPE_CODE_SINGLE_FLOAT] = 2;
+    kind[MISER_TYPE_CODE_FLONUM] = kind[MISER_WIDETAG_DOUBLE_FLOAT] = 3;
+    kind[MISER_WIDETAG_COMPLEX_SINGLE_FLOAT] = 5;
+    kind[MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT] = 6;
+    for (i = 0; i < NOPERATIONS; i++) {
+        names[i] = symbol();
+        handlers[i] = symbol();
+        defun(handlers[i], specialize(nil_function(2), 2, names[i], binary));
+        set_trap_handler(arithmetic_traps[i], handlers[i]);
+        f[i] = arithmetic_loop(i);
+    }
+    defun(binary, specialize(nil_function(3), 6, kinds, complex, vm.nil, vm.nil, vm.nil, real));
+    defun(real, specialize(nil_function(4), 5, names[0], names[1], names[2], FIX(2), FIX(3)));
+    defun(complex, specialize(nil_function(5), 5, names[0], names[1], names[2], FIX(5), FIX(6)));
+
+    for (i = 0; i < 2; i++) {
+#ifdef MISER_JIT
+        uint64_t entries = th->jit_entries;
+#endif
+
+        CHECK_RESULT(call(f[PLUS], 3, S(0.5f), FIX(1), FIX(1024)), S(1.5f));
+        CHECK_RESULT(call(f[MINUS], 3, FIX(1), D(0.25), FIX(1024)), D(0.75));
+        CHECK_RESULT(call(f[MINUS], 3, S(0.5f), D(2.0), FIX(1024)), D(-1.5));
+        CHECK_RESULT(call(f[TIMES], 3, D(0.5), FIX(-3), FIX(1024)), D(-1.5));
+        CHECK_RESULT(call(f[TIMES], 3, S(1.0f), FIX(limit + 1), FIX(1024)), vm.nil);
+#ifdef MISER_JIT
+        /* Mixed operands do not leave native code, even for a handler. */
+        CHECK(th->jit_entries == entries + 5);
+#endif
+    }
+    /* Round once, with ties to even. Leave to Lisp whatever might round
+     * twice or signal. */
+    CHECK_FLOAT(TIMES, FIX(16777217), S(1.0f), S(0x1p24f));
+    CHECK_FLOAT(TIMES, S(1.0f), FIX(16777219), S(0x1.000004p24f));
+    CHECK_FLOAT(TIMES, FIX(-limit), D(1.0), D(-0x1p53));
+    CHECK_FLOAT(TIMES, S(0x1p127f), FIX(2), vm.nil);
+    CHECK_FLOAT(PLUS, S(1.0f), vm.t, vm.nil);
+    big = keep(make_double(th, 0x1p600));
+    CHECK(call(f[TIMES], 3, big, FIX(4), FIX(2)) == VM_RETURNED);
+    CHECK(is_type(th->acc, MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK(bits_double(obj(th->acc)[MISER_DOUBLE_FLOAT_BITS]) == 0x1p602);
+    CHECK_FLOAT(MINUS, big, big, D(0.0));
+    CHECK_FLOAT(TIMES, big, big, vm.nil);
+
+    /* The imaginary part of a real float is a zero with the float's sign.
+     * That of an integer is positive. */
+    z = make_complex(D(1.0), D(-0.0));
+    CHECK_COMPLEX(PLUS, z, D(-2.0), -1.0, -0.0);
+    CHECK_COMPLEX(PLUS, FIX(-2), z, -1.0, 0.0);
+    CHECK_COMPLEX(MINUS, S(2.0f), z, 1.0, 0.0);
+    CHECK_COMPLEX(TIMES, z, D(-0.0), -0.0, 0.0);
+    CHECK_COMPLEX(TIMES, z, z, 1.0, -0.0);
+    /* A product that is not immediate goes to the handler of subtraction
+     * or addition, even if it is too small to affect the result. */
+    CHECK_FLOAT(TIMES, z, big, vm.nil);
+    tiny = make_complex(D(1.0), D(0x1p-200));
+    CHECK_FLOAT(TIMES, tiny, tiny, vm.nil);
+
+    kind[MISER_TYPE_CODE_FIXNUM] = 1;
+    CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);
+    CHECK_FLOAT(TIMES, FIX(2), z, vm.nil);
+    kind[MISER_TYPE_CODE_FIXNUM] = 0;
+    CHECK_FLOAT(TIMES, D(0.5), FIX(2), D(1.0));
+    set_trap_handler(MISER_TRAP_GENERIC_MUL, handlers[PLUS]);
+    CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);
+    set_trap_handler(MISER_TRAP_GENERIC_MUL, handlers[TIMES]);
+    defun(real, nil_function(4));
+    CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);
+    CHECK_FLOAT(TIMES, z, FIX(2), vm.nil);
+    /* Only parts that are not immediate need the kernel for floats here. */
+    CHECK_COMPLEX(PLUS, z, z, 2.0, -0.0);
+    tiny = make_complex(make_double(th, 0x1p-300), D(1.0));
+    CHECK(is_type(tiny, MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT));
+    CHECK_FLOAT(PLUS, z, tiny, vm.nil);
+    defun(complex, nil_function(5));
+    CHECK_FLOAT(PLUS, z, z, vm.nil);
+    end();
+    return 0;
+#undef D
+#undef S
+#undef CHECK_FLOAT
+#undef CHECK_COMPLEX
+}
+
 /* Neither source nor result fits in a fixnum. A replacement handler
  * must still receive the original left operand, rooted across a GC. */
 int test_word_map(void)

@@ -1110,6 +1110,18 @@ only an entry that matches must be tested for it."
               (* ,base ,base))))
         (t form)))
 
+(define-compiler-macro / (&whole form &rest arguments)
+  "Divide one or two numbers without parsing optional and rest arguments."
+  (cond ((not (%proper-count-between-p arguments 1 2)) form)
+        ((null (rest arguments)) `(prim:divide2 1 ,@arguments))
+        (t `(prim:divide2 ,@arguments))))
+
+(define-compiler-macro complex (&whole form &rest arguments)
+  "Construct a complex without parsing an optional argument."
+  (cond ((not (%proper-count-between-p arguments 1 2)) form)
+        ((null (rest arguments)) `(prim:%complex1 ,@arguments))
+        (t `(prim:%complex2 ,@arguments))))
+
 (defun %expand-compiler-macro (form name environment status)
   "Return the expansion of FORM by the compiler macro of the global function
 NAME, and true, or FORM and NIL if there is none, it declines, or NAME is

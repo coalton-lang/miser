@@ -238,21 +238,30 @@ static inline int is_single_float(value v)
     return subtag(v) == MISER_SINGLE_FLOAT_SUBTAG;
 }
 
-static inline value make_single_float(float f)
+static inline uint32_t single_bits(float f)
 {
     uint32_t u;
 
     memcpy(&u, &f, sizeof u);
-    return (value)u << MISER_IMMEDIATE_PAYLOAD_SHIFT | MISER_SINGLE_FLOAT_SUBTAG;
+    return u;
 }
 
-static inline float single_float_value(value v)
+static inline float bits_single(uint32_t u)
 {
-    uint32_t u = (uint32_t)(v >> MISER_IMMEDIATE_PAYLOAD_SHIFT);
     float f;
 
     memcpy(&f, &u, sizeof f);
     return f;
+}
+
+static inline value make_single_float(float f)
+{
+    return (value)single_bits(f) << MISER_IMMEDIATE_PAYLOAD_SHIFT | MISER_SINGLE_FLOAT_SUBTAG;
+}
+
+static inline float single_float_value(value v)
+{
+    return bits_single((uint32_t)(v >> MISER_IMMEDIATE_PAYLOAD_SHIFT));
 }
 
 /* Headers. */
@@ -296,6 +305,31 @@ static inline unsigned widetag_of(value v)
 static inline int is_type(value v, unsigned widetag)
 {
     return is_headered(v) && widetag_of(v) == widetag;
+}
+
+/* The widetag of a headered object, or the code of any other value. */
+static inline unsigned type_code(value v)
+{
+    if (is_fixnum(v)) {
+        return MISER_TYPE_CODE_FIXNUM;
+    }
+    if (is_flonum(v)) {
+        return MISER_TYPE_CODE_FLONUM;
+    }
+    if (is_cons(v)) {
+        return MISER_TYPE_CODE_CONS;
+    }
+    if (is_headered(v)) {
+        return widetag_of(v);
+    }
+    if (is_character(v)) {
+        return MISER_TYPE_CODE_CHARACTER;
+    }
+    if (is_single_float(v)) {
+        return MISER_TYPE_CODE_SINGLE_FLOAT;
+    }
+    return v == MISER_UNBOUND_MARKER ? MISER_TYPE_CODE_UNBOUND_MARKER
+                                     : MISER_TYPE_CODE_TOMBSTONE_MARKER;
 }
 
 static inline value car(value cons)

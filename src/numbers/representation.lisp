@@ -2,13 +2,15 @@
   (:use #:cl)
   (:import-from #:miser-ext #:defglobal)
   (:import-from #:miser-internal/kernel/objects #:mark-specialization)
+  (:import-from #:miser-internal/kernel/primitives #:%complex1 #:%complex2)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:tags #:miser-internal/kernel/widetags))
   (:export
    #:kind #:complex-kind-p #:complex-float-kind-p #:float-kind-p #:double-kind-p #:float-format
    #:check-number #:check-real #:check-integer #:check-float
    #:i+ #:i- #:i* #:i-negate #:i-compare #:i-divide #:i-ash
-   #:i-abs #:i-gcd #:make-ratio #:%make-reduced-ratio #:to-float #:coerce-float #:float-category #:float-negative-p)
+   #:i-abs #:i-gcd #:make-ratio #:%make-reduced-ratio #:to-float #:coerce-float
+   #:float-category #:float-negative-p #:%complex1 #:%complex2)
   (:documentation
    "Numeric representation, canonical construction, and the integer C boundary.
 Kinds are integer 0, ratio 1, single 2, double 3, and rational/single/double
@@ -329,17 +331,36 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
     ((double-float long-float) (to-float x 3))
     (otherwise (error "Not a float result type: ~S." result-type))))
 
+(defun %complex2 (real imag)
+  "COMPLEX of two arguments."
+  (cond ((or (and (prim:%typep real ':double-float) (prim:%typep imag ':double-float))
+             (and (prim:%typep real ':single-float) (prim:%typep imag ':single-float)))
+         (prim:%primitive 'float-complex real imag))
+        ((and (prim:%typep real ':double-float) (prim:%typep imag ':fixnum))
+         (prim:%primitive 'float-complex real (prim:%primitive 'integer-to-double imag)))
+        ((and (prim:%typep real ':fixnum) (prim:%typep imag ':double-float))
+         (prim:%primitive 'float-complex (prim:%primitive 'integer-to-double real) imag))
+        (t
+         (check-real real)
+         (check-real imag)
+         (let ((format (float-format (kind real) (kind imag))))
+           (cond (format
+                  (prim:%primitive 'float-complex (to-float real format) (to-float imag format)))
+                 ((eql imag 0) real)
+                 (t (let ((z (prim:%allocate ':complex-rational 0)))
+                      (prim:%object-set z ':complex-rational ':real real)
+                      (prim:%object-set z ':complex-rational ':imag imag)
+                      z)))))))
+
+(defun %complex1 (real)
+  "COMPLEX of one argument. The missing part is a positive zero."
+  (cond ((prim:%typep real ':double-float) (prim:%primitive 'float-complex real 0d0))
+        ((prim:%typep real ':single-float) (prim:%primitive 'float-complex real 0f0))
+        (t (%complex2 real 0))))
+
 (defun complex (real &optional (imag 0))
   "Construct a canonical complex, coercing float parts to a common format."
-  (check-real real)
-  (check-real imag)
-  (let ((format (float-format (kind real) (kind imag))))
-    (cond (format (prim:%primitive 'float-complex (to-float real format) (to-float imag format)))
-          ((eql imag 0) real)
-          (t (let ((z (prim:%allocate ':complex-rational 0)))
-               (prim:%object-set z ':complex-rational ':real real)
-               (prim:%object-set z ':complex-rational ':imag imag)
-               z)))))
+  (%complex2 real imag))
 
 (defun realpart (x)
   "Return the real component of X."

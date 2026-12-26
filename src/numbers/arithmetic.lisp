@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/numbers/arithmetic
   (:use #:cl)
   (:import-from #:miser-internal/kernel/objects #:mark-specialization)
+  (:import-from #:miser-internal/kernel/primitives #:divide2)
   (:local-nicknames (#:rep #:miser-internal/numbers/representation)
                     (#:prim #:miser-internal/kernel/primitives)
                     (#:traps #:miser-internal/kernel/traps))
@@ -138,18 +139,28 @@ the result is in lowest terms without the GCD of its large terms."
   "Multiply two numbers."
   (%binary ':multiply a b))
 
-;; Describe the paths from generic traps to the complex and integer kernels.
-;; The VM follows the live bindings and declines if any link has changed.
+;; Describe the paths from generic traps to the complex, integer, and float
+;; kernels. The VM follows the live bindings and declines if any link has
+;; changed. The complex and float kernels name their operations and give the
+;; kinds of their single and double operands. In place of a kernel the VM also
+;; does the conversions that it would call.
 (mark-specialization #'add2 '#(:add %binary))
 (mark-specialization #'subtract2 '#(:subtract %binary))
 (mark-specialization #'multiply2 '#(:multiply %binary))
-(mark-specialization #'%binary '#(rep::*kinds* %complex-op rep:i+ rep:i- rep:i*))
-(mark-specialization #'%complex-op '#(#.miser-internal/kernel/widetags:+widetag-complex-double-float+
-                                     6 :add :subtract :multiply))
+(mark-specialization #'%binary '#(rep::*kinds* %complex-op rep:i+ rep:i- rep:i* %float-op))
+(mark-specialization #'%float-op '#(:add :subtract :multiply 2 3))
+(mark-specialization #'%complex-op '#(:add :subtract :multiply 5 6))
 
 (defun divide2 (a b)
   "Divide two numbers, retaining exact rational results."
-  (%binary ':divide a b))
+  (cond ((or (and (prim:%typep a ':double-float) (prim:%typep b ':double-float))
+             (and (prim:%typep a ':single-float) (prim:%typep b ':single-float)))
+         (prim:%primitive 'float-divide a b))
+        ((and (prim:%typep a ':double-float) (prim:%typep b ':fixnum))
+         (prim:%primitive 'float-divide a (prim:%primitive 'integer-to-double b)))
+        ((and (prim:%typep a ':fixnum) (prim:%typep b ':double-float))
+         (prim:%primitive 'float-divide (prim:%primitive 'integer-to-double a) b))
+        (t (%binary ':divide a b))))
 
 (defun %negate (x)
   (rep:check-number x)
@@ -164,41 +175,36 @@ the result is in lowest terms without the GCD of its large terms."
   (cond ((null numbers) 0)
         (t (let ((result (rep:check-number (car numbers))))
              (dolist (x (cdr numbers) result)
-               (setq result (add2 result x)))))))
+               (setq result (+ result x)))))))
 
 (defun * (&rest numbers)
   "Return the product of NUMBERS, or one with no arguments."
   (cond ((null numbers) 1)
         (t (let ((result (rep:check-number (car numbers))))
              (dolist (x (cdr numbers) result)
-               (setq result (multiply2 result x)))))))
+               (setq result (* result x)))))))
 
 (defun - (number &rest more)
   "Negate NUMBER, or subtract MORE from it in order."
   (cond ((null more) (%negate number))
         (t (let ((result (rep:check-number number)))
              (dolist (x more result)
-               (setq result (subtract2 result x)))))))
+               (setq result (- result x)))))))
 
 (defun / (number &optional (divisor nil supplied-p) &rest more)
   "Return NUMBER's reciprocal, or divide it by DIVISOR and then MORE in order."
   (cond ((not supplied-p) (divide2 1 number))
-        ;; Two arguments need no rest list, and like floats need no conversion.
-        ((and (null more)
-              (or (and (prim:%typep number ':double-float) (prim:%typep divisor ':double-float))
-                  (and (prim:%typep number ':single-float) (prim:%typep divisor ':single-float))))
-         (prim:%primitive 'float-divide number divisor))
         (t (let ((result (divide2 number divisor)))
              (dolist (x more result)
                (setq result (divide2 result x)))))))
 
 (defun 1+ (number)
   "Add one to NUMBER."
-  (add2 number 1))
+  (+ number 1))
 
 (defun 1- (number)
   "Subtract one from NUMBER."
-  (subtract2 number 1))
+  (- number 1))
 
 (defun %parts (x)
   "Return the sign of the finite real X, -1, 0, or 1, and nonnegative integers M,

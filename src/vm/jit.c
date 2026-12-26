@@ -67,16 +67,22 @@ static inline struct native_code *callee_code(struct thread *th, value *tp, cons
     return find_or_compile(NULL, site, tp, pc, 0, sample);
 }
 
-static int arithmetic_call(unsigned op)
+/* The trap of an instruction that calls its handler natively, or zero. */
+static unsigned arithmetic_trap(unsigned op)
 {
-    return op == MISER_OP_ADD || op == MISER_OP_LD_ADD || op == MISER_OP_SUB || op == MISER_OP_MUL;
+    return op == MISER_OP_ADD || op == MISER_OP_LD_ADD ? MISER_TRAP_GENERIC_ADD
+           : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB
+           : op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL : 0;
 }
 
-static int complex_float(value v)
+/* Including a complex number with float parts. */
+static int is_float(value v)
 {
-    unsigned w = is_headered(v) ? widetag_of(v) : 0;
+    unsigned code = type_code(v);
 
-    return w == MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT || w == MISER_WIDETAG_COMPLEX_SINGLE_FLOAT;
+    return code == MISER_TYPE_CODE_FLONUM || code == MISER_TYPE_CODE_SINGLE_FLOAT ||
+           code == MISER_WIDETAG_DOUBLE_FLOAT || code == MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT ||
+           code == MISER_WIDETAG_COMPLEX_SINGLE_FLOAT;
 }
 
 #define APPLY_MAX_ARGS 64
@@ -272,9 +278,8 @@ static int SLJIT_FUNC recursive_call(struct thread *th, const unsigned char *pc,
 
 /* Resolve the binding on every call. Before changing any frame, check
  * everything that could require an interpreter slow path, including the
- * entry poll. A numeric trap has its arguments just above the live frame. */
-static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *pc,
-                                       uintptr_t resume, value acc)
+ * entry poll. */
+static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *pc, uintptr_t resume)
 {
     value caller = atomic_load_explicit(&th->fn, memory_order_relaxed);
     value *tp = template_of(caller), *fp = th->fp, *dest, *ctp;
@@ -283,39 +288,16 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
     struct parameters params = {0};
     const unsigned char *entry;
     unsigned op = *pc;
-    int trap = arithmetic_call(op);
     int apply = op == MISER_OP_APPLY || op == MISER_OP_TAIL_APPLY;
-    size_t first, count, size, top;
-    value f, callee, a = 0, b = 0;
+    size_t first = pc[2], count = pc[3], size, top;
+    value f, callee;
     struct native_code *target;
 
     if (th->nread_deadlines) {
         return 0;
     }
-    if (trap) {
-        unsigned number = op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL
-                          : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB : MISER_TRAP_GENERIC_ADD;
-        value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
-
-        a = fp[pc[op == MISER_OP_LD_ADD ? 2 : 1]];
-        b = op == MISER_OP_LD_ADD ? fp[pc[1]] : acc;
-        if ((!complex_float(a) && !complex_float(b)) ||
-            !is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) ||
-            number >= header_length(obj(vector)[0])) {
-            return 0;
-        }
-        f = word_load(&obj(vector)[1 + number]);
-        if (f == vm.nil) {
-            return 0;
-        }
-        first = (size_t)(th->sp - fp) + MISER_FRAME_HEADER_WORDS;
-        count = 2;
-    } else {
-        f = op == MISER_OP_CALL_GLOBAL || op == MISER_OP_TAIL_CALL_GLOBAL
-                ? template_constants(tp)[pc[1]] : fp[pc[1]];
-        first = pc[2];
-        count = pc[3];
-    }
+    f = op == MISER_OP_CALL_GLOBAL || op == MISER_OP_TAIL_CALL_GLOBAL
+            ? template_constants(tp)[pc[1]] : fp[pc[1]];
     /* A recursive call can reuse the current template, but only after
      * checking the live binding and the identity of the closure. */
     if (is_type(f, MISER_WIDETAG_SYMBOL)) {
@@ -371,7 +353,7 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
             args = spread;
         }
     } else {
-        args = trap ? NULL : fp + first;
+        args = fp + first;
     }
     size = template_frame_size(ctp);
     top = (args == spread ? size : (size > count ? size : count)) + (resume ? first : 0);
@@ -389,32 +371,58 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
         }
     } else if (*entry != MISER_OP_ENTRY_EXACT || entry[1] != count || size < count) {
         return 0;
-    } else if (trap && !atomic_load_explicit(&th->pending, memory_order_relaxed)) {
-        value result = complex_dispatch(th, ctp, op, a, b);
-
-        if (result) {
-            th->acc = result;
-            th->mv_count = 1;
-            return resume;
-        }
     }
-    target = callee_code(th, ctp, trap || params.defaults ? NULL : args);
+    target = callee_code(th, ctp, params.defaults ? NULL : args);
     if (!target || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
         return 0;
     }
     dest = call_frame(th, caller, first, args == spread ? 0 : count, resume,
                       (size_t)(pc - template_code(tp)) + instructions[op].length);
-    if (trap) {
-        dest[0] = a;
-        dest[1] = b;
-        th->acc = b;
-    } else if (params.defaults) {
+    if (params.defaults) {
         count = supply_arguments(th, dest, args == spread ? spread : dest, count, rest_tail, params);
     } else if (args == spread && count) {
         memcpy(dest, spread, count * sizeof *dest);
     }
     enter_frame(th, dest, count, size);
     atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
+    return target->body;
+}
+
+/* Do arithmetic on any but a pair of fixnums, flonums, or singles. With a
+ * float among the operands, try the shortcut and then a call of the
+ * handler, whose arguments go just above the live frame. */
+static uintptr_t SLJIT_FUNC native_arithmetic(struct thread *th, const unsigned char *pc,
+                                             uintptr_t resume, value acc)
+{
+    unsigned op = *pc, trap = arithmetic_trap(op);
+    int load = op == MISER_OP_LD_ADD;
+    value *fp = th->fp, *dest, *handler;
+    value a = fp[pc[1 + load]], b = load ? fp[pc[1]] : acc, caller;
+    value result = float_dispatch(th, trap, a, b);
+    size_t available = 0;
+    struct native_code *target;
+
+    if (result) {
+        th->acc = result;
+        th->mv_count = 1;
+        return resume;
+    }
+    handler = is_float(a) || is_float(b) ? trap_handler(th, trap, 2, &available) : NULL;
+    if (!handler || template_frame_size(handler) < 2) {
+        return 0;
+    }
+    target = callee_code(th, handler, NULL);
+    if (!target || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+        return 0;
+    }
+    caller = atomic_load_explicit(&th->fn, memory_order_relaxed);
+    dest = call_frame(th, caller, (size_t)(th->sp - fp) + MISER_FRAME_HEADER_WORDS, 2, resume,
+                      (size_t)(pc - template_code(template_of(caller))) + instructions[op].length);
+    dest[0] = a;
+    dest[1] = b;
+    th->acc = b;
+    enter_frame(th, dest, 2, template_frame_size(handler));
+    atomic_store_explicit(&th->fn, tag_pointer(handler, MISER_FUNCTION_LOWTAG), memory_order_relaxed);
     return target->body;
 }
 
@@ -445,18 +453,6 @@ static int float_primitive(unsigned prim)
     return prim == MISER_PRIM_INTEGER_TO_DOUBLE || prim == MISER_PRIM_INTEGER_TO_SINGLE ||
            (prim >= MISER_PRIM_FLOAT_ADD && prim <= MISER_PRIM_FLOAT_CLASSIFY) ||
            prim == MISER_PRIM_COMPLEX_PART || prim == MISER_PRIM_FLOAT_COMPLEX;
-}
-
-static value SLJIT_FUNC complex_double(struct thread *th)
-{
-    const value *args = th->fp;
-    value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
-    const value *ops = complex_ops(template_of(fn));
-
-    if (!ops || args[3] != word_load(&ops[1]) || args[4] != args[3]) {
-        return 0;
-    }
-    return complex_result(th, ops, args[0], args[1], args[2]);
 }
 
 static int supported_primitive(unsigned prim)
@@ -676,6 +672,7 @@ static void emit_call(struct builder *b, int tail, int recursive)
 {
     struct sljit_compiler *c = b->c;
     struct sljit_jump *resume = NULL;
+    int arithmetic = arithmetic_trap(b->start[b->pc]) != 0;
 
     sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
     sljit_emit_op1(c, SLJIT_MOV_P, B, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)(b->start + b->pc));
@@ -692,11 +689,15 @@ static void emit_call(struct builder *b, int tail, int recursive)
         sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
         sljit_set_label(sljit_emit_jump(c, SLJIT_JUMP), b->points[0].label);
     } else {
-        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, ACC, 0);
-        CALL(c, SLJIT_ARGS4(W, P, P, W, W), native_call);
+        if (arithmetic) {
+            sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, ACC, 0);
+            CALL(c, SLJIT_ARGS4(W, P, P, W, W), native_arithmetic);
+        } else {
+            CALL(c, SLJIT_ARGS3(W, P, P, W), native_call);
+        }
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
         sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
-        if (arithmetic_call(b->start[b->pc])) {
+        if (arithmetic) {
             /* The handler's right argument, or the result on a direct hit. */
             sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
         }
@@ -1255,7 +1256,7 @@ static int float_op(unsigned op)
 static void float_arithmetic(struct builder *b, int op)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *other, *done, *generic, *single_done;
+    struct sljit_jump *other, *done, *generic, *mixed, *single_done;
 
     sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
     other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_FLONUM_TAG);
@@ -1270,7 +1271,8 @@ static void float_arithmetic(struct builder *b, int op)
     sljit_set_label(other, sljit_emit_label(c));
     sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM, MISER_IMMEDIATE_SUBTAG_MASK);
     other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_SINGLE_FLOAT_SUBTAG);
-    check_tag(b, B, MISER_IMMEDIATE_SUBTAG_MASK, MISER_SINGLE_FLOAT_SUBTAG);
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, B, 0, SLJIT_IMM, MISER_IMMEDIATE_SUBTAG_MASK);
+    mixed = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_SINGLE_FLOAT_SUBTAG);
     sljit_emit_op2(c, SLJIT_LSHR, A, 0, A, 0, SLJIT_IMM, MISER_IMMEDIATE_PAYLOAD_SHIFT);
     sljit_emit_op2(c, SLJIT_LSHR, B, 0, B, 0, SLJIT_IMM, MISER_IMMEDIATE_PAYLOAD_SHIFT);
     sljit_emit_fcopy(c, SLJIT_COPY32_TO_F32, SLJIT_FR0, A);
@@ -1279,9 +1281,11 @@ static void float_arithmetic(struct builder *b, int op)
     single_result(b, 1);
     single_done = sljit_emit_jump(c, SLJIT_JUMP);
 
-    /* Resolve the current generic handler before trying its specialization. */
+    /* Any other pair, even if the shortcut can take it, depends on the
+     * current generic handler. */
     sljit_set_label(other, sljit_emit_label(c));
     sljit_set_label(generic, sljit_emit_label(c));
+    sljit_set_label(mixed, sljit_emit_label(c));
     emit_call(b, 0, 0);
     sljit_set_label(done, sljit_emit_label(c));
     sljit_set_label(single_done, sljit_emit_label(c));
@@ -2968,7 +2972,6 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     unsigned next;
     int complete = 0, floats = 0;
     struct sljit_label *body;
-    struct sljit_jump *fast_return = NULL;
 
     if (offset > length || bytes > length - offset) {
         return 0;
@@ -3005,16 +3008,6 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     body = sljit_emit_label(c);
     if (b.carry) {
         import_carry(&b);
-    }
-    if (!loop && entry[0] == MISER_OP_ENTRY_EXACT && entry[1] == 5 && complex_ops(tp)) {
-        struct sljit_jump *ordinary;
-
-        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
-        CALL(c, SLJIT_ARGS1(W, P), complex_double);
-        ordinary = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0);
-        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
-        fast_return = sljit_emit_jump(c, SLJIT_JUMP);
-        sljit_set_label(ordinary, sljit_emit_label(c));
     }
     for (;;) {
         unsigned op = start[b.pc];
@@ -3067,12 +3060,6 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             fallthrough = !tail;
         } else if (!loop && (op == MISER_OP_RETURN || op == MISER_OP_LD_RETURN ||
                              op == MISER_OP_RETURN_MV)) {
-            /* Reuse a real single-value return, including its bytecode
-             * PC when we must return to an interpreted caller. */
-            if (op == MISER_OP_RETURN && fast_return) {
-                sljit_set_label(fast_return, points[b.pc].label);
-                fast_return = NULL;
-            }
             emit_return(&b, op, p);
             complete = 1;
             fallthrough = 0;
@@ -3113,7 +3100,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             break;
         }
     }
-    if (fast_return || !complete) {
+    if (!complete) {
         return 0;
     }
     link_exits(&b, bytes);
