@@ -393,8 +393,7 @@ void thread_reset(struct thread *th)
 {
     unbind_to(th, th->binds.base);
 #ifdef MISER_JIT
-    th->jit_resume.pc = NULL;
-    th->jit_count = 0;
+    jit_forget_returns(th);
     th->jit_inhibited = 0;
 #endif
     th->sp = th->regs.base;
@@ -1032,15 +1031,11 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
 
 #ifdef MISER_JIT
 /* Count short loops across invocations, even when they call other loops.
- * Without warmup, only reuse a compiled body: a miss must not displace
- * another site. A zero count with no code means compilation was declined. */
-static inline int hot_site(struct thread *th, const unsigned char *pc, int warmup)
+ * A zero count with no code means compilation was declined. */
+static inline int hot_site(struct thread *th, const unsigned char *pc)
 {
-    struct jit_site *site = jit_site(th, pc, warmup);
+    struct jit_site *site = jit_site(th, pc, 1);
 
-    if (!warmup && (site->pc != pc || !site->compiled)) {
-        return 0;
-    }
     if (site->pc != pc) {
         *site = (struct jit_site){pc, NULL, JIT_THRESHOLD};
     }
@@ -1049,6 +1044,19 @@ static inline int hot_site(struct thread *th, const unsigned char *pc, int warmu
         return 0;
     }
     return site->countdown || site->compiled;
+}
+
+/* Without self recursion, only reuse a long body or finish compiling one
+ * that a native caller counted down while the cache was full. */
+static inline int hot_callee(struct thread *th, const unsigned char *pc, int recursive, int reuse)
+{
+    struct jit_site *site;
+
+    if (recursive) {
+        return hot_site(th, pc);
+    }
+    site = jit_site(th, pc, 0);
+    return site->pc == pc && (site->compiled ? reuse : site->countdown == 1);
 }
 
 /* Only at the completion of operations which can split a native region,
@@ -1395,11 +1403,13 @@ static inline int store_structure_slot(value object, value name, size_t index, v
  * growing a stack or allocation region to the interpreter at this PC. */
 int jit_step(struct thread *th, const unsigned char *pc, value acc)
 {
-    value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
-    const value *k = template_constants(template_of(fn));
+    value *tp = template_of(atomic_load_explicit(&th->fn, memory_order_relaxed));
+    const value *k = template_constants(tp);
     value v = acc, name, object;
     unsigned slot;
 
+    /* An arithmetic handler needs to know where the live stack ends. */
+    th->sp = th->fp + template_frame_size(tp);
     switch (*pc) {
     case MISER_OP_BIND_X:
         name = th->fp[pc[1]];
@@ -1879,7 +1889,7 @@ static int run(struct thread *th, value fn)
             if (displacement < 0) {
                 POLL();
 #ifdef MISER_JIT
-                if (jit_enabled(th) && hot_site(th, pc, 1)) {
+                if (jit_enabled(th) && hot_site(th, pc)) {
                     count = (size_t)-displacement;
                     goto hot;
                 }
@@ -2061,8 +2071,8 @@ static int run(struct thread *th, value fn)
              * body compiled by a native caller. Keeping a site live across
              * frame setup can make Clang spill pc on every dispatch. */
             if (jit_enabled(th) &&
-                (recursive || tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES)) &&
-                hot_site(th, code, recursive)) {
+                hot_callee(th, code, recursive,
+                           tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES))) {
                 count = 0;
                 goto hot;
             }
@@ -2993,7 +3003,7 @@ static int run(struct thread *th, value fn)
 #ifdef MISER_JIT
         /* Arguments from the interpreter, including APPLY's shared
          * tail, are already in place. Only compile the body. */
-        if (code[0] == MISER_OP_ENTRY && jit_enabled(th) && hot_site(th, code, 1)) {
+        if (code[0] == MISER_OP_ENTRY && jit_enabled(th) && hot_site(th, code)) {
             count = 0;
             goto hot;
         }
@@ -3095,8 +3105,7 @@ static int run(struct thread *th, value fn)
     unwind:
 #ifdef MISER_JIT
         /* A later activation can reuse the abandoned frame and PC. */
-        th->jit_resume.pc = NULL;
-        th->jit_count = 0;
+        jit_forget_returns(th);
 #endif
         /* Exit to control stack entry number target with the current
          * values, running the cleanups of unwind-protects on the way.

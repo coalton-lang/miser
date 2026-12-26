@@ -1884,6 +1884,24 @@ int test_jit_cache(void)
     CHECK(vm.jit_evictions > evictions);
     CHECK(vm.jit_compilations == entries + (uint64_t)span);
     CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, h, 0, 0, 0) == vm.t);
+    /* A callee that warms up while the cache is full must still compile
+     * once it reaches its entry safepoint. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LD_ADDI, 0, 1); I(RETURN);
+    g = asm_end(&a, 1);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(MOVE, 0, 5); I(CALL, 1, 5, 1); I(STA_2);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 2);
+    caller = asm_end(&a, 6);
+    CHECK_RESULT(call(caller, 2, FIX(2 * JIT_THRESHOLD), g), FIX(2));
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, g, 0, 0, 0) == vm.t);
+    entries = th->jit_entries;
+    CHECK_RESULT(call(caller, 2, FIX(16), g), FIX(2));
+    CHECK(th->jit_entries == entries + 1);
     end();
     return 0;
 }
@@ -2262,7 +2280,7 @@ int test_jit_resume(void)
     I(UNCATCH); I(RETURN);
     entries = th->jit_entries;
     CHECK_RESULT(call(asm_end(&a, 7), 1, x), x);
-    CHECK(th->jit_entries == entries + 1 && !th->jit_resume.pc && !th->jit_count &&
+    CHECK(th->jit_entries == entries + 1 && !th->jit_resume.pc && !newest_return(th)->fp &&
           th->bsp == th->binds.base);
     entries = th->jit_entries;
     collections = vm.heap.collections;
@@ -3218,6 +3236,414 @@ static void reset_preserving_kept(void)
     *kept_list = saved;
 }
 
+/* (lambda (x i) (+ x n)), or a closure over n. Return NIL unless the other
+ * registers start out clear, and leave them so that the next frame here
+ * can tell too. */
+static value adder(int n, int closed, unsigned frame)
+{
+    struct assembler a;
+    int bad;
+    unsigned r;
+    value f, closure;
+
+    asm_begin(&a);
+    bad = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    for (r = 2; r < frame; r++) {
+        I(LDA, r); I(JUMP_IF_NOT_NIL, bad);
+    }
+    I(LDA_T);
+    for (r = 2; r < frame; r++) {
+        I(STA, r);
+    }
+    if (closed) {
+        I(LDA_CLOSED, 0);
+    } else {
+        I(LDA_FIXNUM, n);
+    }
+    I(ADD, 0); I(RETURN);
+    LABEL(bad);
+    I(LDA_NIL); I(RETURN);
+    f = asm_end(&a, frame);
+    if (!closed) {
+        return f;
+    }
+    closure = keep(alloc_object(th, MISER_WIDETAG_CLOSURE, 1));
+    obj(closure)[MISER_CLOSURE_TEMPLATE] = f;
+    obj(closure)[MISER_CLOSURE_FIXED_WORDS] = FIX(n);
+    return closure;
+}
+
+/* (lambda (n v k) ...) that calls each of the k functions in v in turn,
+ * both as a local function and after making it the definition of NAME. */
+static value rotation(value name)
+{
+    struct assembler a;
+    int loop, next;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    next = asm_label(&a);
+    I(ENTRY_EXACT, 3); I(LDA_FIXNUM, 0); I(STA_3); I(STA_4); I(LDA_CONST, K(name)); I(STA_5);
+    LABEL(loop);
+    I(LDA, 4); I(SVREF, 1); I(STA_6); I(OBJECT_SET, 5, MISER_SYMBOL_FUNCTION);
+    I(MOVE, 3, 10); I(MOVE, 4, 11); I(CALL, 6, 10, 2); I(STA_3);
+    I(MOVE, 3, 10); I(MOVE, 4, 11); I(CALL_GLOBAL, K(name), 10, 2); I(STA_3);
+    I(LD_ADDI, 4, 1); I(STA_4); I(JUMP_IF_NOT_EQ, 2, next); I(LDA_FIXNUM, 0); I(STA_4);
+    LABEL(next);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 3);
+    return asm_end(&a, 12);
+}
+
+/* (lambda (n f) ...) that calls f on n, n - 1, and so on to 1, and
+ * returns its last value. */
+static value countdown(void)
+{
+    struct assembler a;
+    int loop;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(MOVE, 0, 6); I(CALL, 1, 6, 1); I(STA_2);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 2);
+    return asm_end(&a, 7);
+}
+
+/* No call may go by what its site called before. Closures over the same
+ * code still differ, and a generic function, a symbol, or a global
+ * definition can change at any time. */
+int test_jit_call_sites(void)
+{
+    struct assembler a;
+    value v, name, caller, closure, instance, sym, f, cycle;
+    uint64_t entries;
+    int i, pc;
+
+    boot(1 << 20);
+    exit_on_traps();
+    name = symbol();
+    caller = rotation(name);
+    v = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 8));
+    closure = adder(10, 1, 16);
+    f = keep(alloc_object(th, MISER_WIDETAG_CLOSURE, 1));
+    obj(f)[MISER_CLOSURE_TEMPLATE] = obj(closure)[MISER_CLOSURE_TEMPLATE];
+    obj(f)[MISER_CLOSURE_FIXED_WORDS] = FIX(1000);
+    instance = keep(alloc_object(th, MISER_WIDETAG_FUNCALLABLE_INSTANCE, 0));
+    obj(instance)[MISER_FUNCALLABLE_INSTANCE_FUNCTION] = f;
+    sym = symbol();
+    defun(sym, adder(3, 0, 5));
+    obj(v)[1] = adder(1, 0, 5);
+    obj(v)[2] = closure;
+    obj(v)[3] = f;
+    obj(v)[4] = instance;
+    obj(v)[5] = sym;
+    /* (lambda (x i &optional (j 7)) (+ x j)) */
+    asm_begin(&a);
+    I(ENTRY, K(descriptor(2, 1, 0, 0, 0, 1, FIX(7)))); I(LDA, 2); I(ADD, 0); I(RETURN);
+    obj(v)[6] = asm_end(&a, 3);
+    for (i = 0; i < 2; i++) {
+        entries = th->jit_entries;
+        CHECK_RESULT(call(caller, 3, FIX(600), v, FIX(6)), FIX(2 * 100 * (1 + 10 + 1000 + 1000 + 3 + 7)));
+    }
+    /* The first iteration is interpreted and all others are native. */
+    CHECK(th->jit_entries == entries + 1);
+    /* The first calls with these values are native, and find a warm site. */
+    obj(instance)[MISER_FUNCALLABLE_INSTANCE_FUNCTION] = closure;
+    defun(sym, closure);
+    CHECK_RESULT(call(caller, 3, FIX(6), v, FIX(6)), FIX(2 * (1 + 10 + 1000 + 10 + 10 + 7)));
+    CHECK(th->jit_entries == entries + 2);
+
+    /* Chained symbol -> funcallable-instance -> closure still hits directly. */
+    defun(sym, instance);
+    CHECK_RESULT(call(caller, 3, FIX(6), v, FIX(6)), FIX(2 * (1 + 10 + 1000 + 10 + 10 + 7)));
+    CHECK(th->jit_entries == entries + 3);
+    cycle = keep(alloc_object(th, MISER_WIDETAG_FUNCALLABLE_INSTANCE, 0));
+    obj(cycle)[MISER_FUNCALLABLE_INSTANCE_FUNCTION] = instance;
+    obj(v)[4] = cycle;
+    CHECK_RESULT(call(caller, 3, FIX(6), v, FIX(6)), FIX(2 * (1 + 10 + 1000 + 10 + 10 + 7)));
+
+    /* This has native code too, but not for two arguments. */
+    obj(v)[2] = nil_function(1);
+    CHECK_RESULT(call(countdown(), 2, FIX(512), obj(v)[2]), vm.nil);
+    CHECK(call(caller, 3, FIX(2), v, FIX(2)) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
+    reset_preserving_kept();
+    obj(v)[2] = symbol();
+    CHECK(call(caller, 3, FIX(2), v, FIX(2)) == 100 + MISER_TRAP_UNDEFINED_FUNCTION);
+    reset_preserving_kept();
+    obj(v)[2] = FIX(0);
+    CHECK(call(caller, 3, FIX(2), v, FIX(2)) == 100 + MISER_TRAP_NOT_A_FUNCTION);
+    reset_preserving_kept();
+
+    /* A thread that must stop does so before the next call, with the
+     * instruction still to be done and its whole frame below sp. */
+    defun(name, obj(v)[1]);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(MOVE, 0, 6); I(LDA_FIXNUM, 0);
+    pc = (int)a.length;
+    I(CALL_GLOBAL, K(name), 6, 2); I(ADD, 0); I(RETURN);
+    f = asm_end(&a, 9);
+    obj(v)[2] = f;
+    CHECK_RESULT(call(rotation(name), 3, FIX(1), v, FIX(1)), FIX(2));
+    th->fp = th->regs.base;
+    th->fp[0] = FIX(20);
+    atomic_store(&th->fn, f);
+    jit_run(th, obj(f), 0);
+    CHECK(th->acc == FIX(41) && th->fp == th->regs.base);
+    th->fp[6] = vm.nil;
+    th->sp = NULL;
+    atomic_store(&th->pending, PENDING_STOP);
+    jit_run(th, obj(f), 0);
+    CHECK(th->pc == template_code(obj(f)) + pc && th->acc == FIX(0) && th->fn == f);
+    CHECK(th->fp == th->regs.base && th->sp == th->fp + 9 && th->fp[6] == FIX(20));
+    end();
+    return 0;
+}
+
+/* A function of n arguments that returns NIL or T and fills a line of
+ * the heap, so that only another like it can take its place. */
+static value line_function(int n, int opcode)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, n); I(opcode); I(RETURN);
+    while (a.length < MISER_LINE_BYTES - MISER_TEMPLATE_FIXED_WORDS * WORD_BYTES) {
+        I(NOP);
+    }
+    return asm_end(&a, (unsigned)n);
+}
+
+/* A new function can have the address of a dead one that a site called.
+ * It must run its own code, and count its own arguments. */
+int test_jit_dead_callee(void)
+{
+    value caller, saved, dead, f = 0;
+    int arity, i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    caller = countdown();
+    for (arity = 1; arity <= 2; arity++) {
+        saved = *kept_list;
+        heap_reset_regions(th);
+        dead = line_function(1, LDA_NIL);
+        CHECK_RESULT(call(caller, 2, FIX(512), dead), vm.nil);
+        *kept_list = saved;
+        thread_reset(th);
+        kept_list = root();
+        *kept_list = saved;
+        collect();
+        heap_reset_regions(th);
+        for (i = 0; i < 4096 && f != dead; i++) {
+            f = line_function(arity, LDA_T);
+        }
+        CHECK(f == dead);
+        if (arity == 1) {
+            CHECK_RESULT(call(caller, 2, FIX(2), f), vm.t);
+        } else {
+            CHECK(call(caller, 2, FIX(2), f) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
+        }
+        f = 0;
+    }
+    /* Evict two live callees (one in site->target and one in jit_callees)
+     * via clock pressure and call each once before it recompiles; stale
+     * pointers into unmapped code would jump into freed pages. */
+    {
+        value c1 = nil_function(1), c2 = line_function(1, LDA_T);
+
+        CHECK_RESULT(call(caller, 2, FIX(512), c1), vm.nil);
+        CHECK_RESULT(call(caller, 2, FIX(512), c2), vm.t);
+        collect();
+        collect();
+        CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, c1, 0, 0, 0) == vm.t);
+        for (i = 0; i < 4 * JIT_MAX_BLOCKS &&
+                    (primitive(MISER_PRIM_JIT_COMPILED_P, c1, 0, 0, 0) != vm.nil ||
+                     primitive(MISER_PRIM_JIT_COMPILED_P, c2, 0, 0, 0) != vm.nil);
+             i++) {
+            struct assembler a;
+            int loop;
+
+            asm_begin(&a);
+            loop = asm_label(&a);
+            I(ENTRY_EXACT, 1);
+            LABEL(loop);
+            I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+            I(LD_RETURN, 0);
+            CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+            if (i % 16 == 15) {
+                collect();
+            }
+        }
+        CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, c1, 0, 0, 0) == vm.nil);
+        CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, c2, 0, 0, 0) == vm.nil);
+        CHECK_RESULT(call(caller, 2, FIX(2), c1), vm.nil);
+        CHECK_RESULT(call(caller, 2, FIX(2), c2), vm.t);
+    }
+    end();
+    return 0;
+}
+
+/* Call a function with a smaller frame, which collects on its last call.
+ * The caller's high registers are not live, and the collector doesn't see
+ * them, so they must not still refer to what it freed. */
+int test_jit_exposed_registers(void)
+{
+    struct assembler a;
+    value name, caller, next;
+    int loop, skip, i, r;
+    unsigned long collections;
+    uint64_t entries;
+
+    boot(1 << 20);
+    exit_on_traps();
+    name = symbol();
+    asm_begin(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, skip);
+    I(CALL_PRIM, MISER_PRIM_GC, 1, 1);
+    LABEL(skip);
+    I(LDA_FIXNUM, 5); I(ADD, 0); I(RETURN);
+    defun(name, asm_end(&a, 2));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LDA, 0); I(CONS, 0); I(STA, 30);
+    I(MOVE, 0, 5); I(CALL_GLOBAL, K(name), 5, 1); I(STA_1);
+    I(LDA, 30); I(STA_2);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LDA, 2); I(CONS, 1); I(RETURN);
+    caller = asm_end(&a, 31);
+    /* Compile both, and then don't leave native code but to collect. */
+    CHECK(call(caller, 1, FIX(512)) == VM_RETURNED);
+    entries = th->jit_entries;
+    collections = vm.heap.collections;
+    CHECK(call(caller, 1, FIX(20)) == VM_RETURNED && is_cons(th->acc));
+    CHECK(car(th->acc) == FIX(6) && cdr(th->acc) == vm.nil);
+    CHECK(vm.heap.collections == collections + 1 && th->jit_entries == entries + 2);
+
+    /* (defun f (n a b ... i) (if (= n 0) (list a b) (g (- n 1) b ... i a))),
+     * where G is the same except for the size of its frame. */
+    next = symbol();
+    for (i = 0; i < 2; i++) {
+        unsigned frame = i ? 57 : 24;
+        int bad, done;
+
+        asm_begin(&a);
+        bad = asm_label(&a);
+        done = asm_label(&a);
+        I(ENTRY_EXACT, 10);
+        for (r = 10; r < 24; r += 13) {
+            I(LDA, r); I(JUMP_IF_NOT_NIL, bad); I(LDA_T); I(STA, r);
+        }
+        I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+        I(LD_ADDI, 0, -1); I(STA, 12); I(MOVE, 1, 21);
+        for (r = 2; r < 10; r++) {
+            I(MOVE, r, 11 + r);
+        }
+        I(TAIL_CALL_GLOBAL, K(i ? name : next), 12, 10);
+        LABEL(done);
+        I(LDA_NIL); I(CONS, 2); I(CONS, 1); I(RETURN);
+        LABEL(bad);
+        I(LDA_NIL); I(RETURN);
+        defun(i ? next : name, asm_end(&a, frame));
+    }
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LDA_FIXNUM, 100); I(STA_5);
+    for (r = 1; r < 10; r++) {
+        I(LDA_FIXNUM, r); I(STA, 5 + r);
+    }
+    I(CALL_GLOBAL, K(name), 5, 10); I(STA_1);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 1);
+    caller = asm_end(&a, 15);
+    CHECK_LIST(call(caller, 1, FIX(512)), FIX(2), FIX(3));
+    entries = th->jit_entries;
+    CHECK_LIST(call(caller, 1, FIX(10)), FIX(2), FIX(3));
+    CHECK(th->jit_entries == entries + 1 && th->sp == th->regs.base);
+    end();
+    return 0;
+}
+
+/* Code that is called directly must still look used when collections
+ * evict code that is not. Here only one function and the loop that calls
+ * it are used again. */
+int test_jit_direct_callee_stays(void)
+{
+    struct assembler a;
+    value caller, callee;
+    int loop, i;
+
+    boot(1 << 20);
+    caller = countdown();
+    callee = nil_function(1);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    CHECK_RESULT(call(caller, 2, FIX(2 * JIT_THRESHOLD), callee), vm.nil);
+    for (i = 0; i < 4 * JIT_MAX_BLOCKS && vm.jit_evictions < 500; i++) {
+        CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+        CHECK_RESULT(call(caller, 2, FIX(JIT_THRESHOLD), callee), vm.nil);
+        if (i % 2) {
+            collect();
+        }
+    }
+    CHECK(vm.jit_evictions >= 500 && vm.jit_compilations == (uint64_t)i + 2);
+    end();
+    return 0;
+}
+
+/* Threads share the call sites of one caller but not their callees. Free
+ * all the code now and then, in the middle of their calls. */
+int test_jit_call_threads(void)
+{
+    struct assembler a;
+    value shared, results, id[4];
+    int i, loop;
+
+    boot(1 << 20);
+    exit_on_traps();
+    results = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(MOVE, 1, 6); I(MOVE, 2, 7); I(CALL, 0, 6, 2); I(STA_1);
+    I(TAIL_CALL, 0, 1, 2);
+    shared = asm_end(&a, 8);
+    for (i = 0; i < 4; i++) {
+        value f = adder(i + 1, i & 1, 5 + (unsigned)i);
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 0); I(LDA_CONST, K(FIX(100000))); I(STA_0); I(LDA_FIXNUM, 0); I(STA_1);
+        I(LDA_CONST, K(shared)); I(STA_2); I(LDA_CONST, K(results)); I(STA_3);
+        LABEL(loop);
+        I(LDA_CONST, K(f)); I(STA_7); I(MOVE, 1, 8); I(CALL, 2, 7, 3); I(STA_1);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LDA, 1); I(OBJECT_SET, 3, 1 + i); I(RETURN);
+        id[i] = primitive(MISER_PRIM_MAKE_THREAD, asm_end(&a, 10), 0, 0, 0);
+        CHECK(is_fixnum(id[i]));
+    }
+    for (i = 0; i < 40; i++) {
+        os_sleep(200);
+        CHECK(primitive(i % 4 ? MISER_PRIM_GC : MISER_PRIM_JIT_CLEAR_CACHE, vm.nil, 0, 0, 0) == vm.nil);
+    }
+    for (i = 0; i < 4; i++) {
+        CHECK(primitive(MISER_PRIM_JOIN_THREAD, id[i], 0, 0, 0) == vm.t);
+        CHECK(obj(results)[1 + i] == FIX(200000 * (i + 1)));
+    }
+    end();
+    return 0;
+}
+
 /* Inline MAKE-CELL, CELL-SET, and MAKE-CLOSURE (both <= 8 unrolled and
  * > 8 looped captures), across region refills and closure tail calls. */
 int test_jit_closures(void)
@@ -3271,6 +3697,16 @@ int test_jit_closures(void)
     /* 2000 iterations: sum(1..2000) + 2000 * (55 + 3) = 2001000 + 116000 = 2117000. */
     CHECK_RESULT(call(loop_fn, 2, FIX(2000), out), FIX(2117000));
     CHECK(obj(out)[MISER_VALUE_CELL_VALUE] == FIX(2117000) && th->jit_entries > 0);
+
+    /* With room for them all, calls of new closures stay in native code. */
+    collect();
+    while (th->small.limit - th->small.ptr < MISER_BLOCK_BYTES / 2) {
+        heap_reset_regions(th);
+        symbol();
+    }
+    entries = th->jit_entries;
+    CHECK_RESULT(call(loop_fn, 2, FIX(50), out), FIX(1275 + 50 * 58));
+    CHECK(th->jit_entries == entries + 1);
 
     /* Refill fallback under GC stress. */
     vm.heap.stress = 1;

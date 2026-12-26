@@ -81,16 +81,43 @@ struct region {
 
 #ifdef MISER_JIT
 struct native_code {
+    struct call_site *sites;
+    size_t nsites;
+    /* What a direct call needs. It compares CALLEE with the function, or
+     * with the template of a closure. The clock hand sets it to NO_CALLEE,
+     * so the next call must stop to show that the code is still in use. */
+    _Atomic value callee;
+    uintptr_t entry;            /* with the arguments in place, or 0 */
+    uintptr_t tail_entry;       /* with the arguments still to be moved */
+    uint32_t frame;             /* bytes */
+    uint32_t arity;
     value template;             /* weak */
     const unsigned char *pc;
     size_t loop_bytes;          /* different back edges can share pc */
-    size_t code_bytes;          /* executable space held for the block */
+    size_t code_bytes;          /* space held for the code and its call sites */
     void *code;                 /* C entry point */
-    uintptr_t body;             /* entry from another native frame */
-    atomic_uchar used;          /* clock reference bit */
+    uintptr_t body;             /* with the rest of the frame cleared too */
     unsigned char evicted;      /* marked while sweeping dead or cold blocks */
 };
 
+/* What the code that makes all calls needs to know about one of them.
+ * Threads can race to set the target. Any callee of the right arity will
+ * do, and a single pointer cannot be torn. */
+struct call_site {
+    _Atomic(struct native_code *) target;   /* the first direct callee */
+    const value *function;      /* the word that holds a global function */
+    uintptr_t resume;           /* return address, or 0 for a tail call */
+    uint32_t first;             /* the first argument, in bytes from FP */
+    uint32_t count;
+    uint32_t pc, return_pc;     /* bytecode offsets, the second a fixnum */
+    int resumable;              /* whether to come back after interpreting */
+};
+
+/* Neither is a Lisp value: tagged pointers at address zero. */
+#define NO_CALLEE ((value)MISER_CONS_LOWTAG)
+#define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
+
+#define JIT_CALLEES 256
 #define JIT_SETS 128
 #define JIT_MIN_BYTES ((size_t)768 * 1024)
 #define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
@@ -113,6 +140,13 @@ struct jit_continuation {
     void *code;
     uintptr_t address;
 };
+
+struct jit_return {
+    uintptr_t address;
+    value *fp;                  /* the frame that returns, or NULL */
+    value *caller_fp;
+    uintptr_t unused;           /* offsets wrap at a power of two */
+};
 #endif
 
 /* The interpreter keeps acc, fn, fp, and pc in local variables and
@@ -125,6 +159,9 @@ struct thread {
     const unsigned char *pc;
     unsigned nargs;
     unsigned mv_count;
+    /* Native code tests this pair with one load before a call. */
+    atomic_int pending;
+    unsigned nread_deadlines;
     value *mv_buf;      /* values after the first */
     value *bsp;         /* top of the binding stack */
     value *csp;         /* top of the control stack */
@@ -138,7 +175,6 @@ struct thread {
     value handles[THREAD_HANDLES];
     value trap_args[3];
     struct region small, medium, conses;
-    atomic_int pending;
     unsigned float_traps;
     /* While any unwind-protect cleanup runs, safepoints leave interrupts
      * and finalizers pending. */
@@ -154,7 +190,6 @@ struct thread {
         int64_t rcvtimeo;
         int64_t deadline;
     } read_deadlines[THREAD_READ_DEADLINES];
-    unsigned nread_deadlines;
     /* The last characters found in non-ASCII strings, most recent first,
      * as (string, layout, character index, byte offset), where layout is
      * the string's layout word when it was found; a string of 0 is unused. */
@@ -165,16 +200,15 @@ struct thread {
 #ifdef MISER_JIT
     int jit_inhibited;          /* dynamic extent of WITHOUT-JIT */
     struct jit_site sites[JIT_SETS][2];
+    /* Direct callees by template, for call sites that have several. */
+    struct native_code *jit_callees[JIT_CALLEES];
     struct jit_continuation jit_resume;
     uintptr_t jit_next;         /* a side exit's successor, or zero */
-    /* Recent native returns, newest at jit_head - 1. Older frames fall
-     * back to the ordinary bytecode return offsets in their headers. */
-    struct {
-        uintptr_t address;
-        value *top;
-        ptrdiff_t caller_fp;
-    } jit_returns[JIT_DEPTH];
-    unsigned jit_head, jit_count;
+    /* Recent native returns, the newest at the byte offset jit_head. If
+     * that isn't for the current frame, it returns by way of the ordinary
+     * bytecode offset in its header. */
+    struct jit_return jit_returns[JIT_DEPTH];
+    unsigned jit_head;
     uint64_t jit_entries;
 #endif
     /* The thread's values of special variables, by thread-local index,
@@ -301,6 +335,11 @@ struct vm {
     int jit_enabled;            /* changed only with the world stopped */
     struct native_code **jit;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
+    /* The code for calls and returns, shared by all blocks. */
+    struct {
+        void *code;
+        uintptr_t call_global, call, return_one, return_values;
+    } jit_shared;
     uint32_t *jit_table;        /* open-addressed pc -> index + 1 */
     size_t jit_table_mask;
     uint64_t jit_compilations, jit_evictions;
@@ -660,10 +699,24 @@ static inline int jit_enabled(const struct thread *th)
     return vm.jit_enabled && !th->jit_inhibited;
 }
 
+static inline struct jit_return *newest_return(struct thread *th)
+{
+    return (struct jit_return *)((char *)th->jit_returns + th->jit_head);
+}
+
+/* Return through the interpreter from every frame now on the stack. No
+ * return gets past an entry that names no frame. */
+static inline void jit_forget_returns(struct thread *th)
+{
+    newest_return(th)->fp = NULL;
+    th->jit_resume.pc = NULL;
+}
+
 /* A zero span selects a function body after argument setup, not a loop. */
 void jit_run(struct thread *th, value *tp, size_t bytes);
 void jit_resume(struct thread *th);
 void jit_sweep(int all, size_t live_bytes);
+void jit_clear_stack(struct thread *th);
 int jit_prim(struct thread *th, unsigned prim, const value *args, value *result);
 #endif
 

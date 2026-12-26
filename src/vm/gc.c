@@ -947,6 +947,9 @@ static void collect(struct thread *th, int trim)
             stack_trim(&t->regs, t->sp);
             stack_trim(&t->binds, t->bsp);
             stack_trim(&t->ctl, t->csp);
+#ifdef MISER_JIT
+            jit_clear_stack(t);
+#endif
         }
     }
     now = os_real_time();

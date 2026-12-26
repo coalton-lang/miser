@@ -553,6 +553,14 @@ build/lisp-test-compiler/."))
       (setf (symbol-function '%entry-target) old)))
   (check (equal '(3 2) (%entry-caller 2))))
 
+(defun %push-numbers (n list)
+  (dotimes (i n) (push i list))
+  (identity list))
+
+(deftest tail-call-after-a-loop
+  ;; The JIT replaces the call with a move, and must then return.
+  (check (= 1000 (length (%push-numbers 1000 '())))))
+
 (defun %fresh-cells (n)
   (labels ((collect (i closures)
              (cond ((zerop i) closures)
