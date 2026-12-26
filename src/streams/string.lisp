@@ -246,9 +246,11 @@ call, and clear them."
   "Evaluate BODY with VARIABLE bound to a string output stream, which is closed
 afterward. Return the string written to it; or, if STRING is given, add the
 output to STRING, which has a fill pointer, and return the values of BODY."
-  (declare (ignore element-type))
   (multiple-value-bind (declarations forms) (parse-body body)
-    `(let ((,variable ,(cond (string `(%make-fill-pointer-output-stream ,string))
+    `(let ((,variable ,(cond ((and string element-type)
+                              `(%make-fill-pointer-output-stream (prog1 ,string ,element-type)))
+                             (string `(%make-fill-pointer-output-stream ,string))
+                             (element-type `(make-string-output-stream :element-type ,element-type))
                              (t '(make-string-output-stream)))))
        ,@declarations
        (unwind-protect ,(cond (string `(progn ,@forms))

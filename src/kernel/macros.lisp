@@ -27,8 +27,23 @@ arguments of a call of NAME, or of (funcall #'name ...)."
 
 ;;;; Assignment and iteration
 
-(defmacro psetq (&rest pairs)
+(defun %symbol-macro-in-p (pairs environment)
+  "True if one of the variables of PAIRS, the arguments of a PSETQ form, is a
+symbol macro in ENVIRONMENT."
+  (loop
+    (when (null pairs)
+      (return nil))
+    (multiple-value-bind (expansion expandedp) (macroexpand-1 (car pairs) environment)
+      (declare (ignore expansion))
+      (when expandedp
+        (return t)))
+    (setq pairs (cdr (cdr pairs)))))
+
+(defmacro psetq (&rest pairs &environment environment)
   "Assign the values of the forms to the variables, in parallel."
+  ;; The subforms of the places are evaluated in order with the values.
+  (when (%symbol-macro-in-p pairs environment)
+    (return-from psetq `(psetf ,@pairs)))
   (let ((bindings '())
         (assignments '()))
     (loop

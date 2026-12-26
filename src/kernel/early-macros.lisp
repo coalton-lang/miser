@@ -552,6 +552,15 @@ forms are all compound, is supported here."
           ,@forms
           (go ,top)))))
 
+(defun %special-declarations (declarations)
+  "Return the SPECIAL declarations among DECLARATIONS, which are DECLARE forms."
+  (let ((specials '()))
+    (dolist (declaration declarations)
+      (dolist (specifier (cdr declaration))
+        (when (and (consp specifier) (eq (car specifier) 'special))
+          (push specifier specials))))
+    (and specials (list (cons 'declare (reverse specials))))))
+
 (defmacro dolist ((var list &optional result) &body body)
   "Evaluate BODY with VAR bound to each element of LIST, then RESULT."
   (multiple-value-bind (declarations forms) (parse-body body)
@@ -569,6 +578,7 @@ forms are all compound, is supported here."
                 (go ,top)))
            (let ((,var nil))
              (declare (ignorable ,var))
+             ,@(%special-declarations declarations)
              ,result))))))
 
 (defmacro dotimes ((var count &optional result) &body body)

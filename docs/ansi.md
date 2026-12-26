@@ -176,15 +176,19 @@ parentheses identify the tests. Some tests require more than the standard does.
 
 ### Evaluation and macros
 
-- When assigning to symbol macros, `psetq` evaluates the subforms of the
+In the run above:
+
+- When assigning to symbol macros, `psetq` evaluated the subforms of the
   places after the value forms instead of evaluating everything from left to
   right (`psetq.7`).
-- `(values-list '(a b c . d))` signals a `type-error` with `list` as the
-  expected type. The reported datum is the entire dotted list, which
-  satisfies that type (`values-list.error.4`).
-- A free `special` declaration in the body of `dolist` does not extend to
-  its result form (`dolist.17`). In `with-output-to-string`, it does not
-  extend to the `:element-type` form (`with-output-to-string.16`).
+- `(values-list '(a b c . d))` signaled a `type-error` whose datum was the
+  entire dotted list, which satisfies the expected type, `list`
+  (`values-list.error.4`). The datum is now the last tail, `d`.
+- A free `special` declaration in the body of `dolist` did not extend to
+  its result form (`dolist.17`). `with-output-to-string` did not evaluate
+  the `:element-type` form (`with-output-to-string.16`).
+
+These are fixed.
 
 ### `loop`
 

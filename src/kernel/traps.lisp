@@ -80,7 +80,11 @@ opcode, or -(1 + primitive) for a primitive."
 ;;;; Handlers
 
 (defun %type-error (datum class)
-  (error 'type-error :datum datum :expected-type (nth class *class-types*)))
+  (let ((type (nth class *class-types*)))
+    ;; A dotted list is of type LIST; what is wrong with it is its last tail.
+    (when (and (consp datum) (eq type 'list))
+      (setq datum (cdr (last datum))))
+    (error 'type-error :datum datum :expected-type type)))
 
 (defun %wrong-argument-count (function count)
   (error 'simple-program-error :format-control "~S was called with ~D arguments."
