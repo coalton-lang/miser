@@ -1,2 +1,1 @@
-{ miser, asdf, ... }:
-miser.withTapes [ asdf ]
+{ miser, asdf, ... }: miser.withTapes [ asdf ]

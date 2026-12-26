@@ -44,15 +44,17 @@
           ...
         }:
         let
-          miser-for = targetPkgs: lib.makeScope targetPkgs.newScope (self: {
-            libffi = self.callPackage ./nix/libffi.nix { };
-            miser = self.callPackage ./nix/miser.nix {
-              # Ensure sbcl is never built statically.
-              sbcl = pkgs.sbcl;
-            };
-            asdf = self.callPackage ./nix/asdf.nix { asdfSrc = inputs.asdf; };
-            miser-asdf = self.callPackage ./nix/miser-asdf.nix {  };
-          });
+          miser-for =
+            targetPkgs:
+            lib.makeScope targetPkgs.newScope (self: {
+              libffi = self.callPackage ./nix/libffi.nix { };
+              miser = self.callPackage ./nix/miser.nix {
+                # Ensure sbcl is never built statically.
+                sbcl = pkgs.sbcl;
+              };
+              asdf = self.callPackage ./nix/asdf.nix { asdfSrc = inputs.asdf; };
+              miser-asdf = self.callPackage ./nix/miser-asdf.nix { };
+            });
         in
         {
           treefmt.programs.nixfmt.enable = true;

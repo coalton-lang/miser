@@ -7,7 +7,10 @@ libffiReal.overrideAttrs (old: rec {
   };
 
   patches = [ ];
-  outputs = [ "out" "dev" ];
+  outputs = [
+    "out"
+    "dev"
+  ];
   # Checks take forever.
   doCheck = false;
 

@@ -1,4 +1,12 @@
-{ stdenv, lib, runCommand, pkg-config, sbcl, libffi, ... }:
+{
+  stdenv,
+  lib,
+  runCommand,
+  pkg-config,
+  sbcl,
+  libffi,
+  ...
+}:
 
 let
   readEnv =
@@ -24,26 +32,22 @@ stdenv.mkDerivation (finalAttrs: {
   nativeBuildInputs = [
     pkg-config
     sbcl
-  ] ++ lib.optionals stdenv.hostPlatform.isStatic [
-    libffi
-  ];
+  ]
+  ++ lib.optionals stdenv.hostPlatform.isStatic [ libffi ];
 
   preBuild = ''
-                mkdir -p build
-                tar -xzf ${sljit} -C build sljit-${jit.SLJIT_REV}/sljit_src sljit-${jit.SLJIT_REV}/LICENSE
-              '';
+    mkdir -p build
+    tar -xzf ${sljit} -C build sljit-${jit.SLJIT_REV}/sljit_src sljit-${jit.SLJIT_REV}/LICENSE
+  '';
 
-  makeFlags = [ "release" ] ++
-              lib.optionals stdenv.hostPlatform.isStatic [
-                "LDFLAGS=-static"
-              ];
-  
+  makeFlags = [ "release" ] ++ lib.optionals stdenv.hostPlatform.isStatic [ "LDFLAGS=-static" ];
+
   installPhase = ''
-                runHook preInstall
-                mkdir -p $out/bin/
-                cp -R build/* $out/bin
-                runHook postInstall
-              '';
+    runHook preInstall
+    mkdir -p $out/bin/
+    cp -R build/* $out/bin
+    runHook postInstall
+  '';
 
   meta = {
     description = "An economical implementation of Common Lisp.";
@@ -67,16 +71,16 @@ stdenv.mkDerivation (finalAttrs: {
         deps = [ finalAttrs.finalPackage ] ++ tapes;
         name = (lib.concatMapStringsSep "_" (x: x.name) deps);
       in
-        runCommand name { } ''
-                    mkdir -p $out
-                    cp -r ${finalAttrs.finalPackage}/* $out/
-                    chmod +w $out/bin/modules
-                    ${lib.concatMapStringsSep "\n" (tape: "cp ${tape}/modules/* $out/bin/modules/") (
-                      builtins.tail deps
-                    )}
-                  ''
-        // {
-          meta.mainProgram = "miser";
-        };
+      runCommand name { } ''
+        mkdir -p $out
+        cp -r ${finalAttrs.finalPackage}/* $out/
+        chmod +w $out/bin/modules
+        ${lib.concatMapStringsSep "\n" (tape: "cp ${tape}/modules/* $out/bin/modules/") (
+          builtins.tail deps
+        )}
+      ''
+      // {
+        meta.mainProgram = "miser";
+      };
   };
 })
