@@ -42,6 +42,7 @@ TEST(test_jit_closures)
 TEST(test_jit_specials)
 TEST(test_jit_byte_ops)
 TEST(test_jit_apply)
+TEST(test_jit_wide_ops)
 TEST(test_jit_image_barriers)
 #endif
 TEST(test_branch_widths)

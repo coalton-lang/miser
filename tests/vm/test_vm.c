@@ -41,9 +41,9 @@ static const char *const formats[] = {
 };
 
 struct assembler {
-    unsigned char code[1024];
+    unsigned char code[8192];
     size_t length;
-    value constants[300];
+    value constants[320];
     unsigned nconstants;
     long labels[16];
     unsigned nlabels;
@@ -3742,6 +3742,258 @@ int test_jit_apply(void)
     CHECK_RESULT(call(small_caller, 3, FIX(4), copied_rest, list), th->acc);
     CHECK(car(th->acc) == FIX(1));
     CHECK_RESULT(call(small_caller, 3, FIX(4), sum_rest, list), FIX(70));
+    end();
+    return 0;
+}
+
+/* Fill the constants that a narrow operand can name. */
+static void asm_begin_wide(struct assembler *a)
+{
+    int i;
+
+    asm_begin(a);
+    for (i = 0; i < 300; i++) {
+        asm_constant(a, FIX(-1 - i));
+    }
+}
+
+/* Name registers, constants, and closed-over values beyond 255, none of
+ * which has the same contents as the one 256 below it. The interpreter
+ * makes the first trip around each loop. After that, only a refill or an
+ * instruction left to the interpreter may leave native code. */
+int test_jit_wide_ops(void)
+{
+    struct assembler a;
+    value add, var, late, global, type, point, ten, tail[3], seven, many, f, g, l;
+    int loop, skip, again, kind, count, i, kadd, kvar, ktype;
+    uint64_t entries;
+
+    boot(1 << 20);
+    exit_on_traps();
+    add = symbol();
+    var = symbol();
+    late = symbol();
+    global = symbol();
+    type = symbol();
+    obj(global)[MISER_SYMBOL_VALUE] = FIX(100);
+    point = make_instance(make_layout(type, 3, 0), 3);
+    ten = keep(make_cons(th, FIX(10), vm.nil));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(ADD, 0); I(RETURN);
+    defun(add, asm_end(&a, 2));
+
+    /* (lambda (f x y) (f x y)), or the same with ADD or APPLY. */
+    for (kind = 0; kind < 3; kind++) {
+        asm_begin_wide(&a);
+        I(ENTRY_EXACT, 3); I(MOVE_W, 0, 300); I(MOVE_W, 1, 400); I(MOVE_W, 2, 401);
+        if (kind == 0) {
+            I(TAIL_CALL_GLOBAL_W, K(add), 400, 2);
+        } else {
+            I(kind == 1 ? TAIL_CALL_W : TAIL_APPLY_W, 300, 400, 2);
+        }
+        tail[kind] = asm_end(&a, 402);
+    }
+
+    asm_begin_wide(&a);
+    loop = asm_label(&a);
+    skip = asm_label(&a);
+    again = asm_label(&a);
+    kadd = K(add);
+    kvar = K(var);
+    ktype = K(type);
+    I(ENTRY_EXACT, 2); I(MOVE_W, 1, 300);
+    LABEL(loop);
+    I(LDA_CONST_W, K(FIX(5))); I(STA_W, 301); I(MOVE_W, 301, 302);
+    I(LDA_W, 302); I(BIND_W, kvar); I(LDA_SPECIAL_W, kvar); I(ADD_FIXNUM, 1);
+    I(STA_SPECIAL_W, kvar); I(LDA_SPECIAL_W, kvar); I(UNBIND, 1); I(STA_W, 303);
+    I(LDA_GLOBAL_W, K(global)); I(ADD, 0); I(STRUCT_SET_W, 300, ktype, 2);
+    I(LDA_W, 300); I(STRUCT_TYPEP_W, ktype); I(STA_W, 304);
+    I(LDA_W, 300); I(STRUCT_REF_W, ktype, 2); I(STA_W, 305);
+    I(VALUES_W, 302, 4); I(MV_BIND, 254, 4); I(VALUES_W, 254, 3); I(MV_BIND_W, 310, 4);
+    /* Add 1 and 2, double it, add 10, double it, and add 1, 2, and 10. */
+    I(LDA_FUNCTION_W, kadd); I(STA_W, 306);
+    I(LDA_FIXNUM, 1); I(STA_W, 400); I(LDA_FIXNUM, 2); I(STA_W, 401);
+    I(CALL_GLOBAL_W, kadd, 400, 2); I(STA_W, 400); I(STA_W, 401);
+    I(CALL_W, 306, 400, 2); I(STA_W, 400); I(LDA_CONST_W, K(ten)); I(STA_W, 401);
+    I(APPLY_W, 306, 400, 2); I(STA_W, 400); I(STA_W, 401);
+    I(CALL_PRIM_W, MISER_PRIM_INTEGER_ADD, 400, 2);
+    for (kind = 0; kind < 3; kind++) {
+        I(STA_W, 401); I(LDA_CONST_W, K(tail[kind])); I(STA_W, 307); I(MOVE_W, 306, 400);
+        I(LDA_CONST_W, K(kind == 2 ? ten : FIX(kind + 1))); I(STA_W, 402);
+        I(CALL_W, 307, 400, 3);
+    }
+    I(STA_W, 308);
+    /* A call that is not translated, whose empty area starts at the end
+     * of the frame, is no reason to interpret the rest. */
+    I(LDA_NIL); I(JUMP_IF_NIL, skip); I(MV_CALL_W, 306, 403, 0);
+    LABEL(skip);
+    /* The first binding must leave native code to be given an index. */
+    I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, again); I(BIND_W, K(late)); I(UNBIND, 1);
+    LABEL(again);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ_W, 0, loop);
+    I(LDA_NIL); I(STA_0);
+    for (i = 313; i >= 310; i--) {
+        I(LDA_W, i); push_acc(&a);
+    }
+    I(LDA_W, 257); push_acc(&a); I(LDA_W, 308); push_acc(&a); I(RETURN);
+    f = asm_end(&a, 403);
+    for (i = 0; i < 2; i++) {
+        entries = th->jit_entries;
+        CHECK_LIST(call(f, 2, FIX(512), point), FIX(45), FIX(101), FIX(5), FIX(6), vm.t, vm.nil);
+        CHECK(th->jit_entries == entries + (i ? 1 : 2) && th->bsp == th->binds.base);
+    }
+
+    /* Bind six registers to seven values from a list, then eight to those
+     * six, and list the eight, after adding 8 to the first in acc. The region
+     * has room for one such list but is a cons short of a second. After that
+     * refill native code resumes at STA-0. If only a return is left it need
+     * not, but the next call must still be native. */
+    seven = vm.nil;
+    for (i = 7; i > 0; i--) {
+        seven = keep(make_cons(th, FIX(i), seven));
+    }
+    many = seven;
+    for (i = 7; i < MISER_MULTIPLE_VALUES_LIMIT; i++) {
+        many = make_cons(th, FIX(i), many);
+    }
+    keep(many);
+    for (kind = 0; kind < 2; kind++) {
+        asm_begin(&a);
+        I(ENTRY, K(descriptor(1, 0, 0, 0, 0, 0)));
+        I(LDA, 0); I(VALUES_LIST); I(MV_BIND, 1, 6); I(VALUES, 1, 6); I(MV_BIND_W, 300, 8);
+        I(VALUES_W, 300, 8); I(LDA_W, 300); I(ADD_FIXNUM, 8); I(MV_LIST);
+        if (!kind) {
+            I(STA_0);
+        }
+        I(RETURN);
+        f = asm_end(&a, 308);
+        for (i = 0; i < JIT_THRESHOLD + 3; i++) {
+            if (i == JIT_THRESHOLD) {
+                while (th->conses.limit - th->conses.ptr < (8 + 7) * 2 * WORD_BYTES) {
+                    make_cons(th, vm.nil, vm.nil);
+                }
+                th->conses.limit = th->conses.ptr + (8 + 7) * 2 * WORD_BYTES;
+                entries = th->jit_entries;
+            }
+            CHECK_LIST(call(f, 1, seven), FIX(9), FIX(2), FIX(3), FIX(4), FIX(5), FIX(6),
+                       vm.nil, vm.nil);
+        }
+        CHECK(th->jit_entries == entries + (kind ? 3 : 4));
+        CHECK(call(f, 1, cdr(many)) == VM_RETURNED && nth(1, th->acc) == nth(2, many));
+        CHECK(call(f, 1, many) == 100 + MISER_TRAP_TOO_MANY_VALUES);
+        reset_preserving_kept();
+        CHECK(call(f, 1, make_cons(th, FIX(1), FIX(2))) == 100 + MISER_TRAP_TYPE_ERROR);
+        reset_preserving_kept();
+    }
+
+    /* (defun f (n x) (if (= n 0) x (+ (f (- n 1) x) n))), its tail recursive
+     * form, and the first again with ENTRY, whose calls take the general
+     * path. The interpreter returns from the frames deeper than JIT_DEPTH. */
+    for (kind = 0; kind < 3; kind++) {
+        value name = symbol();
+
+        asm_begin_wide(&a);
+        skip = asm_label(&a);
+        if (kind == 2) {
+            a.constants[0] = descriptor(2, 0, 0, 0, 0, 0);
+            I(ENTRY, 0);
+        } else {
+            I(ENTRY_EXACT, 2);
+        }
+        I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, skip); I(LD_ADDI, 0, -1); I(STA_W, 300);
+        if (kind == 1) {
+            I(LD_ADD, 0, 1); I(STA_W, 301); I(TAIL_CALL_GLOBAL_W, K(name), 300, 2);
+        } else {
+            I(MOVE_W, 1, 301); I(CALL_GLOBAL_W, K(name), 300, 2); I(ADD, 0); I(RETURN);
+        }
+        LABEL(skip);
+        I(LD_RETURN, 1);
+        defun(name, asm_end(&a, 302));
+        for (i = 0; i < 4; i++) {
+            entries = th->jit_entries;
+            CHECK_RESULT(call(name, 2, FIX(100), FIX(7)), FIX(5057));
+        }
+        CHECK(th->jit_entries == entries + 1 && th->sp == th->regs.base);
+    }
+
+    /* The number of a closed-over value is not a register of the closure's
+     * small frame. The larger closure must be allocated as a large object. */
+    for (count = 300; count <= 1100; count += 800) {
+        asm_begin(&a);
+        I(ENTRY_EXACT, 1); I(LDA_CLOSED_W, count - 1); I(ADD, 0); I(STA_0);
+        I(LDA_CLOSED_W, 256); I(ADD, 0); I(RETURN);
+        g = asm_end(&a, 1);
+        asm_begin_wide(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 1); I(LDA_NIL); I(STA_1);
+        I(LDA_FIXNUM, 20); I(STA_W, 4 + 256); I(LDA_FIXNUM, 3); I(STA_W, 3 + count);
+        LABEL(loop);
+        I(MAKE_CLOSURE_W, K(g), 4, count); I(STA_2); I(LDA, 1); I(CONS, 2); I(STA_1);
+        I(LDA_FIXNUM, 1); I(STA_W, 7 + count); I(CALL_W, 2, 7 + count, 1); I(STA_3);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LDA, 1); I(CONS, 3); I(RETURN);
+        f = asm_end(&a, (unsigned)count + 8);
+        CHECK(call(f, 1, FIX(2 * JIT_THRESHOLD)) == VM_RETURNED);
+        /* Leave room for all six of the smaller closures. */
+        collect();
+        while (th->small.limit - th->small.ptr < MISER_BLOCK_BYTES / 2) {
+            heap_reset_regions(th);
+            symbol();
+        }
+        entries = th->jit_entries;
+        CHECK(call(f, 1, FIX(6)) == VM_RETURNED && car(th->acc) == FIX(24));
+        CHECK(th->jit_entries == entries + (count == 300 ? 1 : 6));
+        for (l = cdr(th->acc); l != vm.nil; l = cdr(l)) {
+            value header = obj(car(l))[0];
+
+            CHECK(header_info(header) == (uint64_t)count);
+            CHECK(!(header & HEADER_FLAG(MISER_FLAG_LARGE)) == (count == 300));
+        }
+    }
+
+    /* A wide move changes the register that this loop would otherwise keep
+     * in a native one: (dotimes (i n x) (setq x (+ (aref v i) y))). */
+    f = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 512));
+    CHECK(vector_set(th, f, FIX(510), flonum_encode(1.0)) == PRIM_OK);
+    CHECK(vector_set(th, f, FIX(511), flonum_encode(2.0)) == PRIM_OK);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 4); I(MOVE_W, 2, 300);
+    LABEL(loop);
+    I(LD_LESS, 1, 3); I(JUMP_IF_NIL, skip); I(MOVE_W, 300, 2);
+    I(LD_AREF1_F64, 3, 0); I(ADD_F64, 2); I(STLD4, 0x32); I(ADD_FIXNUM, 1); I(STORE_JUMP, 3, loop);
+    LABEL(skip);
+    I(LD_RETURN, 2);
+    g = asm_end(&a, 301);
+    entries = th->jit_entries;
+    CHECK_RESULT(call(g, 4, f, FIX(512), flonum_encode(0.5), FIX(0)), flonum_encode(2.5));
+    CHECK(th->jit_entries == entries + 1);
+
+    /* Call almost 4000 bytes of code from a loop of over 2000. The first
+     * call of an already compiled body is also native. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0);
+    for (i = 0; i < 1990; i++) {
+        I(ADD_FIXNUM, 1);
+    }
+    I(RETURN);
+    g = asm_end(&a, 1);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(LDA_FIXNUM, 7); I(STA_6); I(CALL, 1, 6, 1);
+    for (i = 0; i < 1000; i++) {
+        I(ADD_FIXNUM, 1);
+    }
+    I(STA_2); I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ_W, 0, loop);
+    I(LD_RETURN, 2);
+    f = asm_end(&a, 7);
+    CHECK_RESULT(call(f, 2, FIX(512), g), FIX(7 + 1990 + 1000));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(f, 2, FIX(100), g), FIX(7 + 1990 + 1000));
+    CHECK(th->jit_entries == entries + 2);
     end();
     return 0;
 }

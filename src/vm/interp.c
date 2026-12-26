@@ -890,6 +890,41 @@ static value list_to_values(struct thread *th, value list)
     return first;
 }
 
+/* What follows as many elements of the list as can be the current
+ * values: NIL if they all can, or a cons if there are too many. */
+static value beyond_values(value list)
+{
+    unsigned n;
+
+    for (n = 0; is_cons(list) && n < MISER_MULTIPLE_VALUES_LIMIT - 1; n++) {
+        list = cdr(list);
+    }
+    return list;
+}
+
+/* Make count registers the current values, and return the first, or NIL. */
+static inline value registers_to_values(struct thread *th, const value *r, size_t count)
+{
+    size_t i;
+
+    for (i = 1; i < count; i++) {
+        th->mv_buf[i - 1] = r[i];
+    }
+    th->mv_count = (unsigned)count;
+    return count ? r[0] : vm.nil;
+}
+
+/* Store the current values, of which acc is the first, in count
+ * registers, padding with NIL. */
+static inline void values_to_registers(const struct thread *th, value acc, value *r, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        r[i] = i >= th->mv_count ? vm.nil : i ? th->mv_buf[i - 1] : acc;
+    }
+}
+
 /* The template that safepoint traps return through. Its frame holds acc
  * and a list of the values the trap interrupted; the handler returns to
  * the instruction after its ENTRY-EXACT, which makes them current again
@@ -1363,20 +1398,24 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
     const value *k = template_constants(template_of(fn));
     value v = acc, name, object;
+    unsigned slot;
 
     switch (*pc) {
+    case MISER_OP_BIND_X:
+        name = th->fp[pc[1]];
+        goto bind;
+    case MISER_OP_BIND_W:
+        name = k[U16(1)];
+        goto bind;
     case MISER_OP_BIND:
-    case MISER_OP_BIND_X: {
-        unsigned slot;
-
-        name = *pc == MISER_OP_BIND ? k[pc[1]] : th->fp[pc[1]];
+        name = k[pc[1]];
+    bind:
         if (!is_type(name, MISER_WIDETAG_SYMBOL) || !(slot = tls_index(name)) ||
             th->binds.fast - th->bsp < 2) {
             return 0;
         }
         bind_special(th, name, slot, acc);
         break;
-    }
     case MISER_OP_UNBIND:
         if (th->bsp - th->binds.base < 2 * pc[1]) {
             return 0;
@@ -1386,14 +1425,27 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     case MISER_OP_STA_SPECIAL:
         store(special_cell(th, k[pc[1]]), acc);
         break;
+    case MISER_OP_STA_SPECIAL_W:
+        store(special_cell(th, k[U16(1)]), acc);
+        break;
+    case MISER_OP_LDA_SPECIAL_W:
+        name = k[U16(1)];
+        goto lda_special;
     case MISER_OP_LDA_SPECIAL:
-        v = word_load(special_cell(th, k[pc[1]]));
+        name = k[pc[1]];
+    lda_special:
+        v = word_load(special_cell(th, name));
         if (v == MISER_UNBOUND_MARKER) {
             return 0;
         }
         break;
+    case MISER_OP_LDA_FUNCTION_W:
+        name = k[U16(1)];
+        goto lda_function;
     case MISER_OP_LDA_FUNCTION:
-        v = global_function(k[pc[1]], &name);
+        name = k[pc[1]];
+    lda_function:
+        v = global_function(name, &name);
         if (is_function(v) && template_of(v) == undefined_template()) {
             return 0;
         }
@@ -1438,6 +1490,37 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         if (!store_structure_slot(th->fp[pc[1]], k[pc[2]], pc[3], acc)) {
             return 0;
         }
+        break;
+    case MISER_OP_STRUCT_SET_W:
+        if (!store_structure_slot(th->fp[U16(1)], k[U16(3)], pc[5], acc)) {
+            return 0;
+        }
+        break;
+    case MISER_OP_VALUES:
+        v = registers_to_values(th, th->fp + pc[1], pc[2]);
+        break;
+    case MISER_OP_VALUES_W:
+        v = registers_to_values(th, th->fp + U16(1), pc[3]);
+        break;
+    case MISER_OP_MV_BIND:
+        values_to_registers(th, acc, th->fp + pc[1], pc[2]);
+        break;
+    case MISER_OP_MV_BIND_W:
+        values_to_registers(th, acc, th->fp + U16(1), pc[3]);
+        break;
+    case MISER_OP_MV_LIST:
+        /* With room for the whole list, make_cons cannot collect. */
+        if (th->conses.limit - th->conses.ptr < (size_t)th->mv_count * 2 * WORD_BYTES) {
+            return 0;
+        }
+        th->acc = acc;
+        values_to_list(th, &v);
+        break;
+    case MISER_OP_VALUES_LIST:
+        if (beyond_values(acc) != vm.nil) {
+            return 0;
+        }
+        v = list_to_values(th, acc);
         break;
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
@@ -2023,29 +2106,21 @@ static int run(struct thread *th, value fn)
         case MISER_OP_VALUES:
         case MISER_OP_VALUES_W: {
             int wide = pc[-1] == MISER_OP_VALUES_W;
-            size_t i;
 
             first = wide ? U16(0) : pc[0];
             count = pc[wide ? 2 : 1];
             pc += wide ? 3 : 2;
-            acc = count ? fp[first] : nil;
-            for (i = 1; i < count; i++) {
-                th->mv_buf[i - 1] = fp[first + i];
-            }
-            th->mv_count = (unsigned)count;
+            acc = registers_to_values(th, fp + first, count);
             continue;
         }
         case MISER_OP_MV_BIND:
         case MISER_OP_MV_BIND_W: {
             int wide = pc[-1] == MISER_OP_MV_BIND_W;
-            size_t i;
 
             first = wide ? U16(0) : pc[0];
             count = pc[wide ? 2 : 1];
             pc += wide ? 3 : 2;
-            for (i = 0; i < count; i++) {
-                fp[first + i] = i >= th->mv_count ? nil : i ? th->mv_buf[i - 1] : acc;
-            }
+            values_to_registers(th, acc, fp + first, count);
             continue;
         }
         case MISER_OP_MV_LIST:
@@ -2058,12 +2133,10 @@ static int run(struct thread *th, value fn)
             }
             acc = th->handles[th->nhandles - 1];
             handle_pop(th, 1);
+            RESUME_NATIVE();
             continue;
         case MISER_OP_VALUES_LIST:
-            count = 0;
-            for (f = acc; is_cons(f) && count < MISER_MULTIPLE_VALUES_LIMIT - 1; f = cdr(f)) {
-                count++;
-            }
+            f = beyond_values(acc);
             if (is_cons(f)) {
                 TRAP1(MISER_TRAP_TOO_MANY_VALUES, acc);
             }
