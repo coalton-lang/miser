@@ -447,6 +447,17 @@ Read any piped output before waiting so the child can't block on a full pipe.
 **Special variables.** New threads see global values, not their creator's
 dynamic bindings.
 
+**Condition waits.** By default, `miser-thread:condition-wait` returns
+`nil` on timeout **without the mutex**, even inside `with-mutex`. If you
+need to inspect protected state on timeout, pass `:reacquire-on-timeout t`.
+Only the wait for notification is then timed, so retaking the mutex can
+take you past the deadline.
+
+To keep the wait interruptible but protect what follows, wrap
+`condition-wait` in `allow-with-interrupts` inside `without-interrupts`.
+`miser-concurrency:receive-message` uses this pattern so an interrupt
+can't run between a successful wait and removing the message.
+
 **Global variables.** All threads share a variable defined with
 `miser-ext:defglobal`. You can't bind it locally or dynamically, declare
 it special, redefine it as a constant or symbol macro, or make it unbound.
