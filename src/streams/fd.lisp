@@ -23,6 +23,7 @@
    #:fd-read-byte
    #:fd-read-bytes
    #:fd-listen
+   #:fd-exhausted-p
    #:fd-input-buffered-p
    #:fd-output-buffered-p
    #:fd-close-action-p
@@ -833,6 +834,13 @@ complete character is available without blocking, else NIL."
 of file, or NIL if no complete character is available yet."
   (%with-input-lock (stream :wait-p nil)
     (%try-char-no-hang stream t)))
+
+(defun fd-exhausted-p (stream)
+  "True if STREAM, on which FD-LISTEN has just returned NIL, is at end of file:
+no input is buffered, but the descriptor can be read without waiting."
+  (%with-input-lock (stream :wait-p nil)
+    (and (>= (%file-start stream) (%file-fill stream))
+         (%input-waiting-p stream))))
 
 (defun fd-listen (stream)
   "True if a complete element is available on STREAM without waiting."

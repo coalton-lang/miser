@@ -46,12 +46,16 @@ is loaded and STREAM is a CLOS instance; signal a TYPE-ERROR otherwise."
   (let ((code (%type-code stream)))
     (unless (and *gray-ops*
                  (or (= code +widetag-standard-instance+)
-                     (= code +widetag-funcallable-instance+)))
+                     (= code +widetag-funcallable-instance+))
+                 (funcall *gray-stream-p* stream))
       (error 'type-error :datum stream :expected-type 'stream)))
   stream)
 
 (defmacro %call-gray (index stream &rest arguments)
-  `(funcall (svref *gray-ops* ,index) (%gray ,stream) ,@arguments))
+  "Call the operation INDEX of Gray streams on STREAM, after checking STREAM."
+  (let ((gray (gensym "STREAM")))
+    `(let ((,gray (%gray ,stream)))
+       (funcall (svref *gray-ops* ,index) ,gray ,@arguments))))
 
 ;;;; Streams made of streams
 
@@ -85,7 +89,10 @@ two-way streams."
         ((echo-stream-p stream) (stream-column (echo-stream-output-stream stream)))
         ((broadcast-stream-p stream)
          (let ((streams (broadcast-stream-streams stream)))
-           (and streams (stream-column (car (last streams))))))
+           ;; Nothing is written to a broadcast stream without components, so
+           ;; it is always at the start of a line.
+           (cond (streams (stream-column (car (last streams))))
+                 (t 0))))
         ((%typep stream ':structure) (%stream-column stream))
         (t (%call-gray 0 stream))))
 
@@ -156,7 +163,7 @@ STREAM-FINISH-OUTPUT if FINISH, or else STREAM-FORCE-OUTPUT."
           ((broadcast-stream-p stream)
            (dolist (target (broadcast-stream-streams stream))
              (%finish target finish)))
-          ((%typep stream ':structure) nil)
+          ((%stream-structure-p stream) nil)
           (finish (%call-gray 3 stream))
           (t (%call-gray 4 stream)))
     nil))
@@ -195,7 +202,7 @@ return STRING."
   "Write a newline to STREAM unless it is at the start of a line, and return
 true if it wrote one."
   (let ((stream (output-designator stream)))
-    (cond ((not (%typep stream ':structure)) (%call-gray 6 stream))
+    (cond ((not (%stream-structure-p stream)) (%call-gray 6 stream))
           ((eql (stream-column stream) 0) nil)
           (t (%write-char #\Newline stream)
              t))))
@@ -212,7 +219,7 @@ true if it wrote one."
   "Discard any buffered output of STREAM, and return NIL."
   (let ((stream (%resolve (output-designator stream))))
     (cond ((file-stream-p stream) (fd-clear-output stream))
-          ((not (%typep stream ':structure)) (%call-gray 7 stream)))
+          ((not (%stream-structure-p stream)) (%call-gray 7 stream)))
     nil))
 
 (defun %not-binary (stream)
@@ -435,16 +442,32 @@ ended at end of file rather than with a newline."
           ((two-way-stream-p stream) (listen (two-way-stream-input-stream stream)))
           ((echo-stream-p stream) (listen (echo-stream-input-stream stream)))
           ((concatenated-stream-p stream)
-           (let ((streams (concatenated-stream-streams stream)))
-             (and streams (listen (car streams)))))
-          ((%typep stream ':structure) nil)
+           ;; A component at its end gives way to the next one.
+           (dolist (component (concatenated-stream-streams stream) nil)
+             (cond ((listen component) (return t))
+                   ((not (%exhausted-p component)) (return nil)))))
+          ((%stream-structure-p stream) nil)
           (t (%call-gray 15 stream)))))
+
+(defun %exhausted-p (stream)
+  "True if STREAM, on which LISTEN has just returned NIL, is known to be at its
+end, rather than waiting for input."
+  (cond ((string-input-stream-p stream) t)
+        ((file-stream-p stream) (fd-exhausted-p stream))
+        ((synonym-stream-p stream) (%exhausted-p (symbol-value (synonym-stream-symbol stream))))
+        ((two-way-stream-p stream) (%exhausted-p (two-way-stream-input-stream stream)))
+        ((echo-stream-p stream) (%exhausted-p (echo-stream-input-stream stream)))
+        ((concatenated-stream-p stream)
+         (dolist (component (concatenated-stream-streams stream) t)
+           (unless (%exhausted-p component)
+             (return nil))))
+        (t nil)))
 
 (defun clear-input (&optional stream)
   "Discard the buffered input of STREAM, and return NIL."
   (let ((stream (%resolve-input (input-designator stream))))
     (cond ((file-stream-p stream) (fd-clear-input stream))
-          ((not (%typep stream ':structure)) (%call-gray 16 stream)))
+          ((not (%stream-structure-p stream)) (%call-gray 16 stream)))
     nil))
 
 ;;;; Streams in general

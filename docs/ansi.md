@@ -212,17 +212,17 @@ remains an open policy question (`make-sequence.error.15`, `map.error.10`,
 
 ### Streams
 
-- Given a non-stream, `read-byte`, `write-byte`, `clear-input`, `clear-output`,
-  `finish-output`, and `force-output` dispatch to Gray stream methods before
-  checking the argument's type. When no method applies, they signal a
-  `simple-error` instead of a `type-error` (`read-byte.error.5`,
+- In the run above, given a non-stream, `read-byte`, `write-byte`,
+  `clear-input`, `clear-output`,
+  `finish-output`, and `force-output` dispatched to Gray stream methods before
+  checking the argument's type. They signaled a `simple-error` instead of a
+  `type-error` (`read-byte.error.5`,
   `write-byte.error.4`, `clear-input.error.5`, `clear-output.error.3`,
-  `finish-output.error.3`, `force-output.error.3`).
-- On an empty broadcast stream, `fresh-line` returns `t` instead of `nil`
-  (`make-broadcast-stream.4`).
-- When the first component of a concatenated stream is exhausted, `listen`
-  returns `nil` instead of checking the next component
-  (`make-concatenated-stream.30`).
+  `finish-output.error.3`, `force-output.error.3`). They now check it first.
+- In the run above, `fresh-line` returned `t` instead of `nil` on an empty
+  broadcast stream (`make-broadcast-stream.4`), and `listen` returned `nil`
+  when the first component of a concatenated stream was exhausted, instead
+  of checking the next one (`make-concatenated-stream.30`). Both are fixed.
 
 ### Results the standard permits
 
