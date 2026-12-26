@@ -300,11 +300,11 @@
          (loopback (%bytes '(127 0 0 1))))
     (%primitive 'os-bind listener loopback 0)
     (%primitive 'os-listen listener 1)
-    (let ((client (%primitive 'os-socket 4 nil)))
-      (%primitive 'os-connect client loopback
+    (let ((client-fd (%primitive 'os-socket 4 nil)))
+      (%primitive 'os-connect client-fd loopback
                   (svref (%primitive 'os-socket-address listener nil) 1))
       (let ((server (make-fd-stream (%primitive 'os-accept listener) :direction :io))
-            (client (make-fd-stream client :direction :io)))
+            (client (make-fd-stream client-fd :direction :io)))
         (write-string (format nil "one~%two~%") server)
         (finish-output server)
         (check (string= (read-line client) "one"))
@@ -317,8 +317,22 @@
         (finish-output client)
         (check (string= (read-line client) "two"))
         (check (string= (read-line server) "reply"))
+        ;; LISTEN on a concatenated stream must not skip a waiting component,
+        ;; and must advance once that component reaches EOF.
+        (let ((concatenated (make-concatenated-stream client (make-string-input-stream "a"))))
+          (check (null (listen concatenated)))
+          (write-char #\x server)
+          (finish-output server)
+          (%primitive 'os-poll (vector client-fd) 1000000)
+          (check (listen concatenated))
+          (check (char= (read-char concatenated) #\x))
+          (check (null (listen concatenated)))
+          (close server)
+          (%primitive 'os-poll (vector client-fd) 1000000)
+          (check (listen concatenated))
+          (check (char= (read-char concatenated) #\a))
+          (check (null (listen concatenated))))
         (close client)
-        (close server)
         (%primitive 'os-close listener)))))
 
 (deftest string-stream-states
@@ -491,7 +505,10 @@
   ;; A package is a structure like most streams, and a class an instance like Gray streams.
   (dolist (object (list 42 (find-package '#:cl) (find-class 'list-input)))
     (dolist (function (list 'read-byte (lambda (stream) (write-byte 0 stream)) 'clear-input
-                            'clear-output 'finish-output 'force-output 'fresh-line 'listen))
+                            'clear-output 'finish-output 'force-output 'fresh-line 'listen
+                            'file-position 'stream-column
+                            (lambda (stream) (read-sequence \"\" stream))
+                            (lambda (stream) (write-sequence #() stream))))
       (check (eq object (handler-case (progn (funcall function object) nil)
                           (type-error (condition) (type-error-datum condition)))))))
   (check (char= (read-char (make-instance 'callable-input :characters (list #\\z))) #\\z))

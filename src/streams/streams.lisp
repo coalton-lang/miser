@@ -93,7 +93,7 @@ two-way streams."
            ;; it is always at the start of a line.
            (cond (streams (stream-column (car (last streams))))
                  (t 0))))
-        ((%typep stream ':structure) (%stream-column stream))
+        ((%stream-structure-p stream) (%stream-column stream))
         (t (%call-gray 0 stream))))
 
 (defun file-stream-pathname (stream)
@@ -433,35 +433,28 @@ ended at end of file rather than with a newline."
   (or (%read-byte stream)
       (%end-of-file stream eof-error-p eof-value)))
 
+(defun %listen (stream)
+  "Return T if a character is available on STREAM without waiting, :EOF if
+STREAM is known to be at end of file, or NIL if it is waiting or unknown."
+  (cond ((string-input-stream-p stream)
+         (cond ((string-listen stream) t)
+               (t ':eof)))
+        ((file-stream-p stream) (fd-listen-status stream))
+        ((synonym-stream-p stream) (%listen (symbol-value (synonym-stream-symbol stream))))
+        ((two-way-stream-p stream) (%listen (two-way-stream-input-stream stream)))
+        ((echo-stream-p stream) (%listen (echo-stream-input-stream stream)))
+        ((concatenated-stream-p stream)
+         ;; A component at its end gives way to the next one.
+         (dolist (component (concatenated-stream-streams stream) ':eof)
+           (let ((status (%listen component)))
+             (unless (eq status ':eof)
+               (return status)))))
+        ((%stream-structure-p stream) nil)
+        (t (and (%call-gray 15 stream) t))))
+
 (defun listen (&optional stream)
   "True if a character is available on STREAM without waiting."
-  (let ((stream (input-designator stream)))
-    (cond ((string-input-stream-p stream) (string-listen stream))
-          ((file-stream-p stream) (fd-listen stream))
-          ((synonym-stream-p stream) (listen (symbol-value (synonym-stream-symbol stream))))
-          ((two-way-stream-p stream) (listen (two-way-stream-input-stream stream)))
-          ((echo-stream-p stream) (listen (echo-stream-input-stream stream)))
-          ((concatenated-stream-p stream)
-           ;; A component at its end gives way to the next one.
-           (dolist (component (concatenated-stream-streams stream) nil)
-             (cond ((listen component) (return t))
-                   ((not (%exhausted-p component)) (return nil)))))
-          ((%stream-structure-p stream) nil)
-          (t (%call-gray 15 stream)))))
-
-(defun %exhausted-p (stream)
-  "True if STREAM, on which LISTEN has just returned NIL, is known to be at its
-end, rather than waiting for input."
-  (cond ((string-input-stream-p stream) t)
-        ((file-stream-p stream) (fd-exhausted-p stream))
-        ((synonym-stream-p stream) (%exhausted-p (symbol-value (synonym-stream-symbol stream))))
-        ((two-way-stream-p stream) (%exhausted-p (two-way-stream-input-stream stream)))
-        ((echo-stream-p stream) (%exhausted-p (echo-stream-input-stream stream)))
-        ((concatenated-stream-p stream)
-         (dolist (component (concatenated-stream-streams stream) t)
-           (unless (%exhausted-p component)
-             (return nil))))
-        (t nil)))
+  (eq (%listen (input-designator stream)) t))
 
 (defun clear-input (&optional stream)
   "Discard the buffered input of STREAM, and return NIL."
@@ -519,7 +512,7 @@ undo what opening it did to its file."
 (defun %input-stream-p (stream)
   "True if the stream structure STREAM can be read from."
   (let ((source (%resolve-input (%stream-structure stream))))
-    (cond ((%typep source ':structure)
+    (cond ((%stream-structure-p source)
            (or (and (file-stream-p source) (fd-input-p source))
                (string-input-stream-p source)
                (echo-stream-p source)
@@ -533,7 +526,7 @@ undo what opening it did to its file."
 (defun %output-stream-p (stream)
   "True if the stream structure STREAM can be written to."
   (let ((target (%resolve (%stream-structure stream))))
-    (cond ((%typep target ':structure)
+    (cond ((%stream-structure-p target)
            (or (and (file-stream-p target) (fd-output-p target))
                (string-output-stream-p target)
                (fill-pointer-output-stream-p target)
@@ -547,7 +540,7 @@ undo what opening it did to its file."
 (defun %interactive-stream-p (stream)
   "True if the stream structure STREAM reads from a terminal."
   (let ((source (%resolve-input (%stream-structure stream))))
-    (cond ((%typep source ':structure) (and (file-stream-p source) (fd-interactive-p source)))
+    (cond ((%stream-structure-p source) (and (file-stream-p source) (fd-interactive-p source)))
           (t (%ask-component 'interactive-stream-p stream source)))))
 
 (defun interactive-stream-p (stream)
@@ -569,7 +562,7 @@ DEFAULT if it has none."
           ((concatenated-stream-p target)
            (let ((streams (concatenated-stream-streams target)))
              (and streams (stream-element-type (first streams)))))
-          ((%typep target ':structure) 'character)
+          ((%stream-structure-p target) 'character)
           (t (%ask-component 'stream-element-type stream target)))))
 
 (defun stream-element-type (stream)
@@ -615,7 +608,7 @@ broadcast stream, use its last component, or return 0."
                               (cond (position-p (file-position last position))
                                     (t (file-position last))))
                             0))
-          ((%typep stream ':structure) nil)
+          ((%stream-structure-p stream) nil)
           (position-p (%call-gray 17 stream position))
           (t (%call-gray 17 stream)))))
 
@@ -666,7 +659,7 @@ SEQUENCE's first element, or NIL if SEQUENCE is not a vector of bytes."
 after the last element stored."
   (let ((end (checked-end (length sequence) start end))
         (file (%resolve-input stream)))
-    (cond ((not (%typep file ':structure))
+    (cond ((not (%stream-structure-p file))
            (%call-gray 18 file sequence start end))
           ((and (file-stream-p file)
                 (multiple-value-bind (data offset) (%byte-data sequence)
@@ -693,7 +686,7 @@ after the last element stored."
 SEQUENCE."
   (let ((end (checked-end (length sequence) start end))
         (file (%resolve stream)))
-    (cond ((not (%typep file ':structure))
+    (cond ((not (%stream-structure-p file))
            (%call-gray 19 file sequence start end))
           ((and (file-stream-p file)
                 (multiple-value-bind (data offset) (%byte-data sequence)

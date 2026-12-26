@@ -23,7 +23,7 @@
    #:fd-read-byte
    #:fd-read-bytes
    #:fd-listen
-   #:fd-exhausted-p
+   #:fd-listen-status
    #:fd-input-buffered-p
    #:fd-output-buffered-p
    #:fd-close-action-p
@@ -731,7 +731,8 @@ needed by UNREAD-CHAR (up to %FILE-LAST)."
   "Check or read the next character of STREAM without blocking.
 When CONSUME is true, return the character, :EOF at end of file, or NIL if
 no complete character is available yet. When CONSUME is false, return T if a
-complete character is available without blocking, else NIL."
+complete character is available without blocking, :EOF at end of file, or NIL
+if no complete character is available yet."
   (%begin-input stream)
   (let* ((pending (%file-pending stream))
          (buffer (%file-buffer stream))
@@ -806,13 +807,13 @@ complete character is available without blocking, else NIL."
                      (when (>= start fill)
                        (when consume
                          (setf (%file-last stream) 0))
-                       (return-from %try-char-no-hang (cond (consume ':eof) (t nil))))
+                       (return-from %try-char-no-hang ':eof))
                      (multiple-value-bind (code size)
                          (decode-code codec buffer start fill t)
                        (cond ((null code)
                               (when consume
                                 (setf (%file-last stream) 0))
-                              (return-from %try-char-no-hang (cond (consume ':eof) (t nil))))
+                              (return-from %try-char-no-hang ':eof))
                              ((and (< code 0) empty-rep)
                               (setf (%file-start stream) (+ start size)))
                              (consume
@@ -835,15 +836,9 @@ of file, or NIL if no complete character is available yet."
   (%with-input-lock (stream :wait-p nil)
     (%try-char-no-hang stream t)))
 
-(defun fd-exhausted-p (stream)
-  "True if STREAM, on which FD-LISTEN has just returned NIL, is at end of file:
-no input is buffered, but the descriptor can be read without waiting."
-  (%with-input-lock (stream :wait-p nil)
-    (and (>= (%file-start stream) (%file-fill stream))
-         (%input-waiting-p stream))))
-
-(defun fd-listen (stream)
-  "True if a complete element is available on STREAM without waiting."
+(defun fd-listen-status (stream)
+  "Return T if a complete element is available on STREAM without waiting,
+:EOF if STREAM is at end of file, or NIL if it would wait for input."
   (%with-input-lock (stream :wait-p nil)
     (cond ((eq (%file-kind stream) ':binary)
            (%begin-input stream)
@@ -864,10 +859,14 @@ no input is buffered, but the descriptor can be read without waiting."
                          ((< count 0) (%os-error stream count))
                          ((= count 0)
                           (%check-read-eof stream)
-                          (return nil))
+                          (return ':eof))
                          (t (%advance-raw-pos stream count)
                             (setf (%file-fill stream) (+ fill count)))))))))
           (t (%try-char-no-hang stream nil)))))
+
+(defun fd-listen (stream)
+  "True if a complete element is available on STREAM without waiting."
+  (eq (fd-listen-status stream) t))
 
 (defun fd-clear-input (stream)
   "Discard the buffered input of the file STREAM."

@@ -210,20 +210,6 @@ The tests expect an error. Whether Miser should reject these result types
 remains an open policy question (`make-sequence.error.15`, `map.error.10`,
 `concatenate.error.6`, `coerce.error.10`).
 
-### Streams
-
-- In the run above, given a non-stream, `read-byte`, `write-byte`,
-  `clear-input`, `clear-output`,
-  `finish-output`, and `force-output` dispatched to Gray stream methods before
-  checking the argument's type. They signaled a `simple-error` instead of a
-  `type-error` (`read-byte.error.5`,
-  `write-byte.error.4`, `clear-input.error.5`, `clear-output.error.3`,
-  `finish-output.error.3`, `force-output.error.3`). They now check it first.
-- In the run above, `fresh-line` returned `t` instead of `nil` on an empty
-  broadcast stream (`make-broadcast-stream.4`), and `listen` returned `nil`
-  when the first component of a concatenated stream was exhausted, instead
-  of checking the next one (`make-concatenated-stream.30`). Both are fixed.
-
 ### Results the standard permits
 
 - On underflow, `exp` and `expt` return zero instead of signaling
