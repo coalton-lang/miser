@@ -199,9 +199,9 @@ standard does.
 - For a positive bignum, `type-of` returns a type that is not a subtype of
   `unsigned-byte`, even though the number itself is an `unsigned-byte`
   (`type-of.1`).
-- CLOS represents the built-in stream classes as instances of
-  `structure-class`, but the type system does not recognize `stream` as a
-  subtype of `structure-object`
+- In the run above, the built-in stream classes were instances of
+  `structure-class`, although `stream` is not a subtype of `structure-object`.
+  They are now instances of `built-in-class`
   (`all-structure-classes-are-subtypes-of-structure-object`,
   `all-structure-classes-are-subtypes-of-structure-object.2`).
 - When `x` is an empty `(vector nil)`, `(stringp x)` and `(typep x 'string)`

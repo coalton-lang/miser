@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/clos/structures
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-internal/kernel/objects #:allocate-structure)
+  (:import-from #:miser-internal/types/classes #:non-structure-layout-p)
   (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
   (:import-from #:miser-internal/kernel/hash-tables #:object-definition-source)
   (:local-nicknames (#:st #:miser-internal/kernel/defstruct) (#:classes #:miser-internal/clos/classes)
@@ -65,12 +66,19 @@
                        (dolist (super (c-supers class))
                          (mop:remove-direct-subclass super class))
                        class)
-                      (t (classes:empty-class name (find-class 'structure-class)))))
+                      ;; The classes of streams are no subclasses of
+                      ;; STRUCTURE-OBJECT, so they are built-in like STREAM.
+                      (t (classes:empty-class
+                          name (find-class (if (non-structure-layout-p layout)
+                                               'built-in-class
+                                               'structure-class))))))
          (parent-layout (st:layout-parent layout))
          (parent (%layout-class parent-layout))
          (inherited (st:layout-length parent-layout))
          (descriptions (st:layout-slots layout))
          (direct nil))
+    (when (eq (class-of class) (find-class 'built-in-class))
+      (setq descriptions '()))
     (dolist (d descriptions)
       (when (>= (st:slot-description-index d) inherited)
         (push (classes:new-slot class (%slot-args d) t) direct)))

@@ -304,6 +304,14 @@
       (check (%check-sub 'fixnum (find-class 'integer) t t))
       (check (%check-sub (find-class 'integer) (find-class 'rational) t t)))))
 
+(deftest classes-of-streams
+  (dolist (name '(stream file-stream string-stream synonym-stream broadcast-stream
+                  concatenated-stream two-way-stream echo-stream))
+    (check (eq (class-of (find-class name)) (find-class 'built-in-class)))
+    (check (subtypep name 'stream))
+    (check (not (subtypep name 'structure-object))))
+  (check (typep (class-of *terminal-io*) 'built-in-class)))
+
 (deftest type-of-and-upgrading
   (dolist (obj (list 0 1 42 -5 (1+ most-positive-fixnum) 3/4 1.0f0 2.0d0
                      #c(1 2) #c(1.0f0 2.0f0) #c(1.0d0 2.0d0)
