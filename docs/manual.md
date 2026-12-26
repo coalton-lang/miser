@@ -375,6 +375,9 @@ update it. Bind it to `#p""` to follow the process's current directory.
 
 - `truename`, `probe-file`, and `directory` resolve symbolic links.
 - `directory` with `:resolve-symlinks nil` returns the names as found.
+- `ensure-directories-exist` accepts directories created concurrently by
+  another caller. Its second value is true only if it created at least
+  one directory itself. `:verbose t` lists only those directories.
 - `rename-file` replaces an existing destination.
 - `miser-sys:replace-file` atomically installs a regular source file at a target path
   (`:if-exists :supersede` preserves existing mode/owner on POSIX and ACLs/attributes
