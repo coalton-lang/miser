@@ -10,6 +10,7 @@
    #:grab-lock
    #:try-grab-lock
    #:release-lock
+   #:wait-lock-released
    #:call-with-lock
    #:with-lock
    #:call-with-system-lock)
@@ -76,15 +77,38 @@ the previous CDR."
     (let ((owner (%primitive 'compare-and-swap lock +lock-owner+ nil self)))
       (when (null owner)
         (return t))
-      (%primitive 'atomic-add lock +lock-waiters+ 1)
-      (%primitive 'park lock +lock-owner+ owner nil)
-      (%primitive 'atomic-add lock +lock-waiters+ -1))))
+      (let ((waiting nil))
+        (unwind-protect
+             (progn
+               (setq waiting (%primitive 'atomic-add lock +lock-waiters+ 1))
+               (%primitive 'park lock +lock-owner+ owner nil))
+          (when waiting
+            (%primitive 'atomic-add lock +lock-waiters+ -1)))))))
 
 (defun release-lock (lock self)
   "Release LOCK if VM thread id SELF holds it, waking any waiters."
   (when (and (eql (%primitive 'compare-and-swap lock +lock-owner+ self nil) self)
              (> (%primitive 'atomic-add lock +lock-waiters+ 0) 0))
     (%primitive 'unpark lock +lock-owner+)))
+
+(defun wait-lock-released (lock timeout)
+  "Wait up to TIMEOUT internal time units for LOCK to have no owner. Return T
+if LOCK became free, or NIL if TIMEOUT elapsed first."
+  (let ((deadline (+ (get-internal-real-time) timeout)))
+    (loop
+      (let ((owner (%object-ref-x lock +lock-owner+)))
+        (unless owner
+          (return t))
+        (let ((left (- deadline (get-internal-real-time))))
+          (when (<= left 0)
+            (return nil))
+          (let ((waiting nil))
+            (unwind-protect
+                 (progn
+                   (setq waiting (%primitive 'atomic-add lock +lock-waiters+ 1))
+                   (%primitive 'park lock +lock-owner+ owner left))
+              (when waiting
+                (%primitive 'atomic-add lock +lock-waiters+ -1)))))))))
 
 (defun call-with-lock (lock function &key (wait-p t))
   "Call FUNCTION while holding LOCK (re-entrant for the owning thread) and
@@ -93,19 +117,15 @@ without calling FUNCTION."
   (let ((self (%primitive 'current-thread)))
     (cond ((eql (%object-ref-x lock +lock-owner+) self)
            (funcall function))
-          (wait-p
-           (let ((taken nil))
-             (unwind-protect
-                  (progn
-                    (grab-lock lock self)
-                    (setq taken t)
-                    (funcall function))
-               (when taken
-                 (release-lock lock self)))))
-          ((try-grab-lock lock self)
-           (unwind-protect (funcall function)
-             (release-lock lock self)))
-          (t nil))))
+          (t
+           (unwind-protect
+                (cond (wait-p
+                       (grab-lock lock self)
+                       (funcall function))
+                      ((try-grab-lock lock self)
+                       (funcall function))
+                      (t nil))
+             (release-lock lock self))))))
 
 (defmacro with-lock ((lock &key (wait-p t)) &body body)
   "Evaluate BODY while holding LOCK, returning its values (or NIL if WAIT-P is

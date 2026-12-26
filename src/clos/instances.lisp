@@ -44,6 +44,23 @@
 (defun read-slot (class instance slot)
   "Read effective SLOT, invoking SLOT-UNBOUND when necessary."
   (let ((value (%value instance slot)))
+    (when (eq value *unbound*)
+      (let ((name (s-name slot)))
+        (loop
+          (let* ((waited (await-instance-migration instance))
+                 (w (current-wrapper instance))
+                 (c (wrapper-class w))
+                 (s (%slot w name)))
+            (cond ((null s)
+                   (return-from read-slot (values (slot-missing c instance name 'slot-value))))
+                  ((and (not (eq s slot)) (not (c-fast-slots (class-of c))))
+                   (return-from read-slot (values (mop:slot-value-using-class c instance s))))
+                  (t
+                   (setq class c
+                         slot s
+                         value (%value instance s))
+                   (when (or (not (eq value *unbound*)) (not waited))
+                     (return))))))))
     (if (eq value *unbound*) (values (slot-unbound class instance (s-name slot))) value)))
 
 (defun %slot (wrapper name)
@@ -191,7 +208,7 @@ or CLASS's own class changes."
 
 (defun make-standard (class initargs)
   "Allocate and initialize an instance using the class's effective default initargs."
-  (unless (c-cpl class) (mop:finalize-inheritance class))
+  (ensure-class-finalized class)
   (let ((args (%defaulted class initargs)))
     (when args
       (%check-initarg-list args)

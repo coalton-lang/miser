@@ -1564,4 +1564,123 @@
         (check (= 9 (permissive-keys 9 :anything 1)))
         (dolist (bad '((:dangling) (:a 1 :dangling) (123 456)))
           (check (handler-case (progn (apply #'permissive-keys 9 bad) nil)
-                   (program-error () t))))))))
+                   (program-error () t))))))
+
+    (deftest metaclass-redefinition-accessor-cleanup-and-egfuc
+      ;; Redefining an existing standard class with a custom metaclass and a
+      ;; superclass of that metaclass validates against the new metaclass.
+      (eval '(defclass redef-custom-meta (standard-class) ()))
+      (eval '(defmethod mop:validate-superclass ((c redef-custom-meta) (s standard-class)) t))
+      (eval '(defclass redef-meta-base () () (:metaclass redef-custom-meta)))
+      (eval '(defclass redef-meta-sub () ()))
+      (eval '(defclass redef-meta-sub (redef-meta-base) ((v :initarg :v)) (:metaclass redef-custom-meta)))
+      (check (eql (slot-value (make-instance 'redef-meta-sub :v 19) 'v) 19))
+      ;; Accessors installed before an error in ACCESSOR-METHODS are still
+      ;; removed on a subsequent redefinition without those accessors, and
+      ;; dependents of the installed accessor GF still receive ADD-METHOD.
+      (eval '(defclass partial-acc-meta (standard-class) ()))
+      (eval '(defmethod mop:validate-superclass ((c partial-acc-meta) (s standard-class)) t))
+      (eval '(defmethod mop:reader-method-class ((c partial-acc-meta) slot &rest initargs)
+               (declare (ignore initargs))
+               (when (eq (mop:slot-definition-name slot) 'b)
+                 (error "boom on second reader"))
+               (call-next-method)))
+      (eval '(defgeneric acc-rollback-a (x)))
+      (let ((notified (list 0))
+            (dep (list ':acc-dep)))
+        (mop:add-dependent #'acc-rollback-a dep)
+        (eval `(defmethod mop:update-dependent ((gf standard-generic-function)
+                                                (d (eql ',dep)) &rest args)
+                 (when (eq (first args) 'add-method)
+                   (incf (car ',notified)))))
+        (eval '(defclass acc-rollback () () (:metaclass partial-acc-meta)))
+        (check (handler-case
+                   (progn
+                     (eval '(defclass acc-rollback ()
+                              ((a :reader acc-rollback-a)
+                               (b :reader acc-rollback-b))
+                              (:metaclass partial-acc-meta)))
+                     nil)
+                 (error () t)))
+        (check (= (car notified) 1))
+        (eval '(defclass acc-rollback () () (:metaclass partial-acc-meta)))
+        (check (null (mop:generic-function-methods #'acc-rollback-a))))
+      ;; A custom FINALIZE-INHERITANCE method can materialize an unresolved
+      ;; forward-referenced superclass during MAKE-INSTANCE or ENSURE-FINALIZED.
+      (eval '(defclass autoload-meta (standard-class) ()))
+      (eval '(defmethod mop:validate-superclass ((c autoload-meta) (s standard-class)) t))
+      (eval '(defmethod mop:finalize-inheritance :before ((c autoload-meta))
+               (dolist (sup (mop:class-direct-superclasses c))
+                 (when (typep sup 'mop:forward-referenced-class)
+                   (mop:ensure-class (class-name sup)
+                                     :direct-superclasses (list (find-class 'standard-object))
+                                     :direct-slots (list (list ':name 'auto
+                                                               ':initform 88
+                                                               ':initfunction (lambda () 88))))))))
+      (eval '(defclass autoload-child (autoload-missing-super) () (:metaclass autoload-meta)))
+      (check (eql (slot-value (make-instance 'autoload-child) 'auto) 88))
+      ;; Reading an unbound slot on a class with a custom SLOT-VALUE-USING-CLASS
+      ;; method invokes SLOT-UNBOUND without recursing indefinitely.
+      (eval '(defclass svuc-unbound-meta (standard-class) ()))
+      (eval '(defmethod mop:validate-superclass ((c svuc-unbound-meta) (s standard-class)) t))
+      (eval '(defmethod mop:slot-value-using-class :around
+                 ((c svuc-unbound-meta) obj slot)
+               (declare (ignore obj slot))
+               (call-next-method)))
+      (eval '(defclass svuc-unbound-box () (raw lazy) (:metaclass svuc-unbound-meta)))
+      (eval '(defmethod slot-unbound ((c svuc-unbound-meta) (obj svuc-unbound-box) (name (eql 'lazy)))
+               (setf (slot-value obj 'lazy) ':computed)))
+      (let ((box (make-instance 'svuc-unbound-box)))
+        (check (handler-case (progn (slot-value box 'raw) nil)
+                 (unbound-slot () t)))
+        (check (eq (slot-value box 'lazy) ':computed)))
+      ;; CHANGE-CLASS inside UPDATE-INSTANCE-FOR-REDEFINED-CLASS completes in one
+      ;; call, and bulk migration does not churn dispatch caches.
+      (let ((uirc-cc-calls (list 0)))
+        (eval '(defclass uirc-cc-target () ((z :initform 7))))
+        (eval '(defclass uirc-cc-src () ((x :initarg :x))))
+        (let ((obj (make-instance 'uirc-cc-src :x 3)))
+          (eval '(defclass uirc-cc-src () ((x :initarg :x) (y :initform 4))))
+          (eval `(defmethod update-instance-for-redefined-class :after
+                     ((o uirc-cc-src) added discarded plist &rest initargs)
+                   (declare (ignore added discarded plist initargs))
+                   (incf (car ',uirc-cc-calls))
+                   (change-class o 'uirc-cc-target)))
+          (check (eql (slot-value obj 'z) 7))
+          (check (eq (class-of obj) (find-class 'uirc-cc-target)))
+          (check (= (car uirc-cc-calls) 1))))
+      (eval '(defclass bulk-mig () ((a :initarg :a))))
+      (let ((items (loop :for i :below 1000 :collect (make-instance 'bulk-mig :a i))))
+        (eval '(defclass bulk-mig () ((a :initarg :a) (b :initform 1))))
+        (let ((before (miser-ext:get-bytes-consed)))
+          (dolist (it items)
+            (check (= (slot-value it 'b) 1)))
+          (check (< (- (miser-ext:get-bytes-consed) before) (* 4 1024 1024)))))
+      ;; Passing NIL explicitly to ENSURE-CLASS-USING-CLASS or
+      ;; ENSURE-GENERIC-FUNCTION-USING-CLASS creates a fresh metaobject per AMOP.
+      (eval '(defclass ecuc-fresh () ()))
+      (let ((first-cls (find-class 'ecuc-fresh))
+            (second-cls (mop:ensure-class-using-class nil 'ecuc-fresh)))
+        (check (not (eq first-cls second-cls)))
+        (check (eq (find-class 'ecuc-fresh) second-cls)))
+      (eval '(defgeneric egfuc-fresh (x)))
+      (let ((first-gf #'egfuc-fresh)
+            (second-gf (mop:ensure-generic-function-using-class nil 'egfuc-fresh :lambda-list '(x))))
+        (check (not (eq first-gf second-gf)))
+        (check (eq #'egfuc-fresh second-gf)))
+      ;; ENSURE-GENERIC-FUNCTION invokes ENSURE-GENERIC-FUNCTION-USING-CLASS
+      ;; even when called with no options on an existing generic function.
+      (let ((egfuc-calls (list 0)))
+        (eval '(defclass tracked-egfuc-gf (standard-generic-function) ()
+                 (:metaclass mop:funcallable-standard-class)))
+        (eval `(defmethod mop:ensure-generic-function-using-class :around
+                   ((gf tracked-egfuc-gf) name &rest args)
+                 (declare (ignore name args))
+                 (incf (car ',egfuc-calls))
+                 (call-next-method)))
+        (eval '(defgeneric tracked-egfuc-op (x) (:generic-function-class tracked-egfuc-gf)))
+        (setf (car egfuc-calls) 0)
+        (ensure-generic-function 'tracked-egfuc-op)
+        (eval '(defmethod tracked-egfuc-op ((x integer)) x))
+        (check (>= (car egfuc-calls) 2))))))
+

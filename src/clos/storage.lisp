@@ -186,6 +186,14 @@ dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
       (when (eql (prim:%primitive 'cas-symbol-value '*constructor-epoch* old new) old)
         (return new)))))
 
+(defun next-constructor-epoch ()
+  "Atomically advance and return *CONSTRUCTOR-EPOCH*."
+  (loop
+    (let* ((old *constructor-epoch*)
+           (new (1+ old)))
+      (when (eql (prim:%primitive 'cas-symbol-value '*constructor-epoch* old new) old)
+        (return new)))))
+
 (defun constructor-bindings-p ()
   "False if a function has been replaced or wrapped, for example by TRACE."
   (dolist (entry *constructor-generics* t)
