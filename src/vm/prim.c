@@ -444,7 +444,7 @@ static int fnv1a_bytes(struct thread *th, value *args, value *result)
 
 /* Return the current (non-obsolete) CLOS wrapper of V, or vm.nil if V needs
  * the Lisp slow path (array header, condition, obsolete instance, unfinalized
- * class). Acquire loads synchronize with release fences before wrapper stores. */
+ * class). Acquire loads synchronize with release stores of wrappers. */
 static value clos_current_wrapper(value v, value builtins)
 {
     value w;
@@ -1404,9 +1404,9 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
             return prim_type_error(th, args[0], MISER_CLASS_FIXNUM);
         }
         if (prim == MISER_PRIM_SET_ROOT) {
-            vm.roots[fixnum_value(args[0])] = args[1];
+            word_store(&vm.roots[fixnum_value(args[0])], args[1]);
         }
-        *result = vm.roots[fixnum_value(args[0])];
+        *result = word_load(&vm.roots[fixnum_value(args[0])]);
         return PRIM_OK;
     case MISER_PRIM_ADDRESS:
         *result = make_fixnum((int64_t)(args[0] >> 3));
