@@ -194,11 +194,11 @@ standard does.
 
 - `upgraded-array-element-type` does not preserve the subtype relationship
   for some pairs of types in the suite (`upgraded-array-element-type.8`).
-- `subtypep` gives an incorrect answer for complex types with bounded
-  component types (`subtypep-complex.8`).
-- For a positive bignum, `type-of` returns a type that is not a subtype of
-  `unsigned-byte`, even though the number itself is an `unsigned-byte`
-  (`type-of.1`).
+- In the run above, `subtypep` gave an incorrect answer for complex types
+  with bounded component types (`subtypep-complex.8`), and `type-of` returned
+  `bignum` for a positive bignum, which is not a subtype of `unsigned-byte`,
+  although the number is one. Both are fixed. `type-of.1` still fails, but
+  only for an empty `(vector nil)`, whose case is described below.
 - In the run above, the built-in stream classes were instances of
   `structure-class`, although `stream` is not a subtype of `structure-object`.
   They are now instances of `built-in-class`
