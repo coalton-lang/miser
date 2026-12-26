@@ -90,16 +90,18 @@ struct native_code {
     unsigned long last_use;     /* most recent GC interval */
 };
 
-#define JIT_SETS 128
-#define JIT_BLOCKS 128
+#define JIT_SETS 512
+#define JIT_BLOCKS 512
 #define JIT_THRESHOLD 256
 #define JIT_REUSE_BYTES 128
-#define JIT_DEPTH 64
+#define JIT_DEPTH 256
 
 struct jit_site {
     const unsigned char *pc;
     struct native_code *compiled;
-    unsigned countdown;
+    uint16_t countdown;
+    uint16_t reused;            /* second chance at eviction */
+    unsigned shape;             /* nonzero only for a compiled exact-arity body */
 };
 
 /* A single optional continuation, invalidated with the site cache.
