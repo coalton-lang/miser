@@ -261,6 +261,37 @@
   (check (eql (fround 1.5d0) 2d0))
   (check (eql (ffloor .5) 0.0)))
 
+(deftest float-rounding-boundaries
+  ;; Compare with exact rational division on either side of 1/2, at the
+  ;; last representable half-integer, and at the ends of each format.
+  (dolist (magnitude (list 0f0 least-positive-single-float most-positive-single-float
+                           (ext:make-single-float #x3effffff) .5f0
+                           (ext:make-single-float #x3f000001) 8388607.5f0
+                           0d0 least-positive-double-float most-positive-double-float
+                           (ext:make-double-float #x3fdfffff #xffffffff) .5d0
+                           (ext:make-double-float #x3fe00000 1) 4503599627370495.5d0))
+    (dolist (x (list magnitude (- magnitude)))
+      (multiple-value-bind (q r) (round (rational x))
+        (let ((remainder (if (zerop x) x (float r x))))
+          (check (equal (multiple-value-list (round x)) (list q remainder)))
+          (check (equal (multiple-value-list (fround x))
+                        (list (float-sign x (float q x)) remainder)))))))
+  (check (equal (multiple-value-list (round -1.5f0 1d0)) '(-2 .5d0)))
+  (ext:with-float-traps-masked (:invalid)
+    (dolist (x (list ext:single-float-negative-infinity (ext:make-double-float #x7ff80000 1)))
+      (dolist (operation '(round fround))
+        (check (handler-case (progn (funcall operation x) nil)
+                 (floating-point-invalid-operation () t)))))))
+
+(deftest round-small-doubles
+  (ext:gc)
+  (let ((before (ext:get-bytes-consed)) (x -256d0) (sum 0))
+    (dotimes (i 2049)
+      (incf sum (round x))
+      (incf x .25d0))
+    (check (zerop sum))
+    (check (< (- (ext:get-bytes-consed) before) 16384))))
+
 (deftest float-comparisons
   (check (< (/ 1 10) .1d0 .1f0))
   (check (= (rational .1d0) .1d0))

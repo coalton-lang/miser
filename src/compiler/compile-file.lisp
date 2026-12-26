@@ -131,7 +131,7 @@ inlining, or open-coding."
        (not (env:lookup-function environment (first form)))
        (not (macro-function (first form) environment))
        (not (compiler-macro-function (first form) environment))
-       (not (convert:proclaimed-function-type (first form)))
+       (not (convert:proclaimed-function-type (first form) environment))
        (not (and (eq (env:inline-status environment (first form)) 'inline)
                  (prim:%global-inline-expansion (first form))))
        (not (codegen:primitive-function-p (first form) (length (rest form))))

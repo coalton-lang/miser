@@ -427,31 +427,28 @@ rounded as OPERATION says, and the remainder."
 (defun %float-quotient (operation float floating)
   "Return the quotient of the finite FLOAT by one, rounded as OPERATION says,
 as an integer, or as a float of FLOAT's format if FLOATING; and the remainder."
-  (let* ((down (prim:%primitive 'float-floor float))
-         (q (case operation
-              ((floor) down)
-              ((ceiling) (prim:%primitive 'float-ceiling float))
-              ((truncate)
-               (cond ((rep:float-negative-p float) (prim:%primitive 'float-ceiling float))
-                     (t down)))
-              (otherwise
-               ;; FLOAT minus its floor is exact, and so is the floor plus one
-               ;; whenever that difference is not zero.
-               (let ((fraction (prim:%primitive 'float-subtract float down))
-                     (half (prim:%primitive 'float-scale (rep:to-float 1 (rep:kind float)) -1)))
-                 (case (compare2 fraction half)
-                   ((-1) down)
-                   ((1) (prim:%primitive 'float-add down (rep:to-float 1 (rep:kind float))))
-                   (otherwise
-                    (cond ((evenp (prim:%primitive 'float-to-integer down)) down)
-                          (t (prim:%primitive 'float-add down
-                                              (rep:to-float 1 (rep:kind float))))))))))))
+  (let* ((down (case operation
+                 ((floor) t)
+                 ((ceiling) nil)
+                 (otherwise (>= float 0))))
+         (q (if down
+                (prim:%primitive 'float-floor float)
+                (prim:%primitive 'float-ceiling float)))
+         (r (if (= q 0) float (prim:%primitive 'float-subtract float q))))
+    ;; Start ROUND with TRUNCATE so R is exact even for tiny negative inputs.
+    ;; With a fractional part, both neighboring integers are representable.
+    (when (and (eq operation 'round)
+               (or (> r .5f0) (< r -.5f0)
+                   (and (= r (if down .5f0 -.5f0))
+                        (oddp (prim:%primitive 'float-to-integer q)))))
+      (let ((step (if down 1f0 -1f0)))
+        (setq q (prim:%primitive 'float-add q step)
+              r (prim:%primitive 'float-subtract r step))))
     (values (cond ((not floating) (prim:%primitive 'float-to-integer q))
-                  ;; A zero quotient has the sign of FLOAT.
-                  ((eql (rep:float-category q) 0) (float-sign float q))
+                  ;; Give zero the sign and format of FLOAT.
+                  ((= q 0) (prim:%primitive 'float-multiply float 0f0))
                   (t q))
-            (cond ((eql (rep:float-category float) 0) float)
-                  (t (prim:%primitive 'float-subtract float q))))))
+            r)))
 
 (defun quotient-remainder (operation number divisor &optional floating)
   "Round NUMBER/DIVISOR exactly, optionally returning a float quotient.
@@ -461,10 +458,10 @@ Convert a float remainder only after computing the exact rational result."
       (error 'division-by-zero :operation operation :operands (list number divisor)))
     (return-from quotient-remainder
       (%integer-quotient-remainder operation number divisor)))
-  (rep:check-real number)
-  (rep:check-real divisor)
   (when (and (eql divisor 1) (floatp number) (< (rep:float-category number) 3))
     (return-from quotient-remainder (%float-quotient operation number floating)))
+  (rep:check-real number)
+  (rep:check-real divisor)
   (when (zerop divisor)
     (error 'division-by-zero :operation operation :operands (list number divisor)))
   (let* ((format (rep:float-format (rep:kind number) (rep:kind divisor)))

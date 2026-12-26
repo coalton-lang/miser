@@ -89,7 +89,8 @@ definitions here serve FUNCALL and APPLY."))
   "Like DOLIST, but signal a TYPE-ERROR if LIST does not end in NIL."
   (let ((tail (gensym "TAIL")))
     `(do ((,tail ,list (cdr ,tail)))
-         ((endp ,tail) ,result)
+         ((null ,tail) ,result)
+       ;; CAR signals the error that ENDP would, at less cost.
        (let ((,var (car ,tail)))
          ,@body))))
 
@@ -283,16 +284,22 @@ satisfy TEST-NOT, or are EQL if both are NIL."
   (cond (key (funcall key element))
         (t element)))
 
+(defmacro %scan-by-test (scan item element key test test-not)
+  "Choose once, for a whole list, how to compare ITEM with the form ELEMENT as
+KEY, TEST, and TEST-NOT ask. The local macro SCAN makes the loop of each choice
+from the form that compares, which calls no function for EQL and EQ."
+  `(cond ((or ,key ,test-not) (,scan (satisfies-test-p ,item ,element ,key ,test ,test-not)))
+         ((or (null ,test) (eq ,test 'eql) (eq ,test #'eql)) (,scan (eql ,item ,element)))
+         ((or (eq ,test 'eq) (eq ,test #'eq)) (,scan (eq ,item ,element)))
+         (t (,scan (funcall ,test ,item ,element)))))
+
 (defun member (item list &key key test test-not)
   "Return the tail of LIST whose first element satisfies the test with ITEM."
   (macrolet ((scan (match)
                `(do ((tail list (cdr tail)))
-                    ((endp tail) nil)
+                    ((null tail) nil)
                   (when ,match (return tail)))))
-    (cond ((or key test-not) (scan (satisfies-test-p item (car tail) key test test-not)))
-          ((or (null test) (eq test 'eql) (eq test #'eql)) (scan (eql item (car tail))))
-          ((or (eq test 'eq) (eq test #'eq)) (scan (eq item (car tail))))
-          (t (scan (funcall test item (car tail)))))))
+    (%scan-by-test scan item (car tail) key test test-not)))
 
 (defun member-if (predicate list &key key)
   "Return the tail of LIST whose first element satisfies PREDICATE."
@@ -310,9 +317,10 @@ satisfy TEST-NOT, or are EQL if both are NIL."
 
 (defun assoc (item alist &key key test test-not)
   "Return the first entry of ALIST whose car satisfies the test with ITEM."
-  (%dolist (entry alist nil)
-    (when (and entry (satisfies-test-p item (car entry) key test test-not))
-      (return entry))))
+  (macrolet ((scan (match)
+               `(%dolist (entry alist nil)
+                  (when (and entry ,match) (return entry)))))
+    (%scan-by-test scan item (car entry) key test test-not)))
 
 (defun assoc-if (predicate alist &key key)
   "Return the first entry of ALIST whose car satisfies PREDICATE."
@@ -328,9 +336,10 @@ satisfy TEST-NOT, or are EQL if both are NIL."
 
 (defun rassoc (item alist &key key test test-not)
   "Return the first entry of ALIST whose cdr satisfies the test with ITEM."
-  (%dolist (entry alist nil)
-    (when (and entry (satisfies-test-p item (cdr entry) key test test-not))
-      (return entry))))
+  (macrolet ((scan (match)
+               `(%dolist (entry alist nil)
+                  (when (and entry ,match) (return entry)))))
+    (%scan-by-test scan item (cdr entry) key test test-not)))
 
 (defun rassoc-if (predicate alist &key key)
   "Return the first entry of ALIST whose cdr satisfies PREDICATE."

@@ -232,7 +232,11 @@ The innermost tag identifies the executing expression, including after
 return from a nested argument expression."
   (destructuring-bind (position operator &rest vars) site
     (%load-constant (list 'prim:%debug-site position operator (mapcar 'var-name vars)
-                          (mapcar (lambda (var) (runtime-check-type (var-type var))) vars)))
+                          (mapcar (lambda (var)
+                                    (when (var-type var)
+                                      (let ((type (runtime-check-type (var-type var))))
+                                        (unless (eq type t) type))))
+                                  vars)))
     (let ((descriptor (%acc-register))
           (cells '()))
       (dolist (var vars)

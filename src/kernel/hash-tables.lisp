@@ -242,6 +242,7 @@ that die meanwhile to the next time finalizers run, such as the next GC."
 
 ;;;; Hashing
 
+(declaim (inline %mix))
 (defun %mix (hash value)
   (logand (+ (* hash 31) value) #xFFFFFFF))
 
@@ -349,6 +350,9 @@ elements of ARRAY, and return the hash and true if one depends on an address."
                     (multiple-value-bind (cdr-hash cdr-address)
                         (%equal-hash (cdr object) (- depth 1))
                       (values (%mix car-hash cdr-hash) (or car-address cdr-address)))))))
+        ;; The last clause would hash these too, but most elements of keys that
+        ;; are lists are symbols or fixnums, so test for them first.
+        ((or (symbolp object) (%typep object ':fixnum)) (%eq-hash object))
         ((simple-string-p object) (values (%string-hash object nil) nil))
         ((non-simple-string-p object) (values (%string-hash (ensure-simple-string object) nil) nil))
         ((bit-vector-p object) (%array-hash object depth '%equal-hash))

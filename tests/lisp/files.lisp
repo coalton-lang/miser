@@ -124,6 +124,47 @@ the rest of the system interface."))
   (delete-file (%file "module.lisp"))
   (delete-directory (%file "module/")))
 
+(defun %ensure-with-race (pathspec create)
+  ;; Let the other caller create the first missing prefix after we look it
+  ;; up but before we try to make it.
+  (let* ((stat 'miser-internal/pathnames/files::%stat)
+         (lookup (fdefinition stat))
+         (probe (lambda (name prefix)
+                  (let ((found (funcall lookup name prefix)))
+                    (when (and (not found) create)
+                      (funcall (shiftf create nil) prefix))
+                    found))))
+    (miser-internal/kernel/symbols:encapsulate stat probe)
+    (unwind-protect (ensure-directories-exist pathspec :verbose t)
+      (miser-internal/kernel/symbols:unencapsulate stat probe))))
+
+(deftest concurrent-directory-creation
+  (ensure-directories-exist *directory*)
+  (let ((directory (%file "race/"))
+        (child (%file "race/shared/child/"))
+        (blocked (%file "race/file/"))
+        (*standard-output* (make-string-output-stream)))
+    (unwind-protect
+         (progn
+           (multiple-value-bind (path created)
+               (%ensure-with-race directory #'ensure-directories-exist)
+             (check (eq path directory))
+             (check (not created)))
+           (check (zerop (length (get-output-stream-string *standard-output*))))
+           (check (nth-value 1 (%ensure-with-race child #'ensure-directories-exist)))
+           (check (probe-file child))
+           (check (= 1 (count #\Newline (get-output-stream-string *standard-output*))))
+           (flet ((create-file (prefix)
+                    (declare (ignore prefix))
+                    (with-open-file (out (%file "race/file") :direction ':output)
+                      (write-char #\x out))))
+             (check (handler-case (progn (%ensure-with-race blocked #'create-file) nil)
+                      (file-error (condition)
+                        (equal (file-error-pathname condition) (merge-pathnames blocked))))))
+           (check (handler-case (progn (ensure-directories-exist blocked) nil)
+                    (file-error () t))))
+      (delete-directory directory :recursive t))))
+
 (deftest file-system
   (ensure-directories-exist (%file "sub/deeper/"))
   (setf (logical-pathname-translations "TEST-FILES")

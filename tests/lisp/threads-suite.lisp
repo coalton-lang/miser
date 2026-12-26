@@ -73,6 +73,118 @@
         (mt:join-thread thread)))
     (check (zerop (%snapshot buffer 1)))))
 
+(defun %check-interrupted-wait-exit (notify)
+  ;; Hold the queue lock so that the interrupt arrives after the wait has
+  ;; succeeded or timed out, but before the waiter can leave the queue.
+  (let* ((queue (mt:make-waitqueue))
+         (guard (miser-internal/threads/threads::waitqueue-lock queue))
+         (mutex (mt:make-mutex))
+         (ready (mt:make-semaphore))
+         (other nil))
+    (flet ((start (timeout)
+             (let ((thread
+                     (mt:make-thread
+                      (lambda ()
+                        (mt:with-mutex (mutex)
+                          (mt:signal-semaphore ready)
+                          (let ((result (catch 'cancel
+                                          (mt:condition-wait queue mutex :timeout timeout))))
+                            (values result (mt:holding-mutex-p mutex))))))))
+               (check (mt:wait-on-semaphore ready :timeout 2))
+               thread)))
+      (when notify
+        (setq other (start 5)))
+      (let ((target (start (if notify 5 0.25))))
+        (mt:with-mutex (mutex)
+          (when notify (mt:condition-notify queue))
+          (mt:grab-mutex guard))
+        (unwind-protect
+             (let ((limit (+ (get-internal-real-time) (* 2 internal-time-units-per-second))))
+               (loop :until (plusp (miser-internal/threads/threads::mutex-waiters guard))
+                     :do (when (> (get-internal-real-time) limit)
+                           (error "The waiter did not reach queue removal."))
+                         (mt:thread-yield))
+               (when (and notify (eq (mt:mutex-owner mutex) other))
+                 (rotatef target other))
+               (mt:interrupt-thread target (lambda () (throw 'cancel ':cancelled))))
+          (mt:release-mutex guard))
+        (check (equal (multiple-value-list (mt:join-thread target :timeout 2))
+                      '(:cancelled t)))
+        (when other
+          (unwind-protect
+               (check (eq t (mt:join-thread other :timeout 1 :default ':stuck)))
+            (mt:condition-broadcast queue)
+            (mt:join-thread other :timeout 2)))))))
+
+(defun %check-condition-notifications ()
+  (let ((mutex (mt:make-mutex))
+        (queue (mt:make-waitqueue))
+        (ready (mt:make-semaphore))
+        (woken (mt:make-semaphore)))
+    (check (handler-case (progn (mt:condition-notify queue -1) nil)
+             (type-error (condition) (eql -1 (type-error-datum condition)))))
+    ;; Once the caller takes MUTEX after READY, the waiter is on QUEUE.
+    (flet ((start (&key (timeout 3) reacquire-on-timeout)
+             (let ((thread
+                     (mt:make-thread
+                      (lambda ()
+                        (mt:with-mutex (mutex)
+                          (mt:signal-semaphore ready)
+                          (catch 'cancel
+                            (when (mt:condition-wait queue mutex :timeout timeout
+                                                     :reacquire-on-timeout reacquire-on-timeout)
+                              (mt:signal-semaphore woken)
+                              t)))))))
+               (check (mt:wait-on-semaphore ready :timeout 2))
+               thread)))
+      (let ((threads (loop :repeat 5 :collect (start))))
+        (mt:with-mutex (mutex)
+          (mt:condition-notify queue 0)
+          (mt:condition-notify queue)
+          (mt:condition-notify queue 2))
+        (check (mt:wait-on-semaphore woken :n 3 :timeout 2))
+        (check (null (mt:wait-on-semaphore woken :timeout 0.05)))
+        (mt:condition-broadcast queue)
+        (dolist (thread threads)
+          (check (mt:join-thread thread))))
+
+      ;; A timeout while retaking MUTEX must not cost the other waiter its wakeup.
+      (let* ((other (start))
+             (short (start :timeout 0.05)))
+        (mt:with-mutex (mutex)
+          (mt:condition-notify queue)
+          (check (null (mt:join-thread short :timeout 1 :default ':stuck))))
+        (check (mt:join-thread other)))
+
+      ;; With unconditional reacquisition, a timely notification still
+      ;; succeeds if the notifier holds MUTEX past the deadline.
+      (let ((thread (start :timeout 0.25 :reacquire-on-timeout t)))
+        (mt:with-mutex (mutex)
+          (mt:condition-notify queue)
+          (check (eq ':waiting (mt:join-thread thread :timeout 0.5 :default ':waiting))))
+        (check (mt:join-thread thread :timeout 2)))
+
+      ;; Cancel a waiter during a notification. Only the other original
+      ;; waiter may consume it, not the one that arrives in the meantime.
+      (let* ((other (start))
+             (cancelled (start))
+             (paused (mt:make-semaphore))
+             (resume (mt:make-semaphore)))
+        (mt:with-mutex (mutex)
+          (mt:interrupt-thread cancelled
+                               (lambda ()
+                                 (mt:signal-semaphore paused)
+                                 (mt:wait-on-semaphore resume :timeout 2)
+                                 (throw 'cancel ':cancelled)))
+          (check (mt:wait-on-semaphore paused :timeout 1))
+          (mt:condition-notify queue))
+        (let ((late (start :timeout 0.1)))
+          (mt:with-mutex (mutex)
+            (mt:signal-semaphore resume))
+          (check (eq ':cancelled (mt:join-thread cancelled)))
+          (check (mt:join-thread other))
+          (check (null (mt:join-thread late))))))))
+
 (defun run-thread-suite ()
   ;; Suppression is local to this thread and survives a nested unwind.
   (let ((enabled (miser-jit:jit-enabled-p)))
@@ -90,10 +202,16 @@
     (multiple-value-bind (sum self) (mt:join-thread thread)
       (check (= sum 3))
       (check (eq self thread)))
+    (check (equal "adder" (mt:thread-name thread)))
     (check (not (mt:thread-alive-p thread)))
     (check (not (member thread (mt:list-all-threads))))
     (check (mt:main-thread-p))
     (check (eq (mt:join-thread mt:*current-thread* :default ':self) ':self)))
+
+  (check (null (mt:join-thread
+                (mt:make-thread (lambda () (mt:thread-name mt:*current-thread*))))))
+  (check (handler-case (mt:join-thread (mt:make-thread (lambda () nil) :name ':worker))
+           (type-error (condition) (eq ':worker (type-error-datum condition)))))
 
   ;; thread-joining
   (let ((threads (loop :repeat 50
@@ -245,7 +363,31 @@
     (mt:release-mutex mutex)
     (check (null (mt:mutex-owner mutex))))
 
+  ;; A scoped acquisition releases only its own share, even on a nonlocal exit.
+  (let ((lock (mt:make-recursive-lock)))
+    (flet ((try-elsewhere ()
+             (mt:join-thread
+              (mt:make-thread (lambda () (mt:with-recursive-lock (lock :wait-p nil) t))))))
+      (check (catch 'out
+               (mt:with-recursive-lock (lock)
+                 (check (mt:grab-recursive-lock lock :waitp nil))
+                 (mt:with-recursive-lock (lock :timeout 0)
+                   (throw 'out t)))))
+      (check (not (try-elsewhere)))
+      (check (mt:join-thread
+              (mt:make-thread
+               (lambda ()
+                 (and (not (mt:grab-recursive-lock lock :timeout 0.01))
+                      (handler-case (progn (mt:release-recursive-lock lock) nil)
+                        (simple-error () t)))))))
+      (check (not (try-elsewhere)))
+      (mt:release-recursive-lock lock)
+      (check (try-elsewhere))))
+
   ;; condition-variables
+  (%check-condition-notifications)
+  (%check-interrupted-wait-exit t)
+  (%check-interrupted-wait-exit nil)
   (let ((mutex (mt:make-mutex))
         (queue (mt:make-waitqueue))
         (items '()))
@@ -259,6 +401,8 @@
         (mt:condition-notify queue))
       (check (eq (mt:join-thread consumer) ':item)))
     (mt:grab-mutex mutex)
+    (check (null (mt:condition-wait queue mutex :timeout 0 :reacquire-on-timeout t)))
+    (check (mt:holding-mutex-p mutex))
     (check (null (mt:condition-wait queue mutex :timeout 0.01)))
     (check (null (mt:mutex-owner mutex)))
     (check (handler-case (progn (mt:condition-wait queue mutex :timeout 0.01) nil)
