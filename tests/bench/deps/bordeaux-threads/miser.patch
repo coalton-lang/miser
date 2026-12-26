@@ -220,29 +220,22 @@ index e9a8d16..0e6f1bc 100644
    (with-lock-held ((%semaphore-lock semaphore))
      (if (plusp (%semaphore-counter semaphore))
 diff --git a/apiv2/atomics.lisp b/apiv2/atomics.lisp
-index 0328b17..668009a 100644
+index 0328b17..16ee489 100644
 --- a/apiv2/atomics.lisp
 +++ b/apiv2/atomics.lisp
-@@ -22,12 +22,43 @@
+@@ -22,12 +22,36 @@
               (eql ,tmp (mp:compare-and-swap ,place ,tmp ,new))))
    #+genera `(sys:store-conditional (scl:locf ,place) ,old ,new)
    #+lispworks `(system:compare-and-swap ,place ,old ,new)
-+  #+miser (with-gensyms (tmp-old tmp-new cur)
-+            `(let ((,tmp-old ,old)
-+                   (,tmp-new ,new))
-+               (cond ((and (typep ,tmp-old 'fixnum) (typep ,tmp-new 'fixnum))
-+                      (eq ,tmp-old
-+                          (miser-thread:compare-and-swap ,place ,tmp-old ,tmp-new)))
-+                     (t
-+                      ;; Miser's CAS compares by EQ. For equal but distinct
-+                      ;; bignums, retry with the exact object read from PLACE.
-+                      (loop
-+                        (let ((,cur ,place))
-+                          (unless (= ,cur ,tmp-old)
-+                            (return nil))
-+                          (when (eq (miser-thread:compare-and-swap ,place ,cur ,tmp-new)
-+                                    ,cur)
-+                            (return t))))))))
++  #+miser (with-gensyms (expected desired seen)
++            `(let ((,expected ,old)
++                   (,desired ,new))
++               (loop
++                 (let ((,seen (miser-thread:compare-and-swap ,place ,expected ,desired)))
++                   (cond ((eq ,seen ,expected) (return t))
++                         ((/= ,seen ,expected) (return nil))
++                         ;; Equal bignums need not be EQ. Retry with the stored object.
++                         (t (setf ,expected ,seen)))))))
    #+sbcl (with-gensyms (tmp)
             `(let ((,tmp ,old))
                (eql ,tmp (sb-ext:compare-and-swap ,place ,old ,new))))
@@ -268,7 +261,7 @@ index 0328b17..668009a 100644
  (defmacro atomic-decf (place &optional (delta 1))
    (declare (ignorable place delta))
    #+allegro `(excl:decf-atomic ,place ,delta)
-@@ -37,8 +68,9 @@
+@@ -37,8 +61,9 @@
    #+ecl `(- (mp:atomic-decf ,place ,delta) ,delta)
    #+genera `(process:atomic-decf ,place ,delta)
    #+lispworks `(system:atomic-decf ,place ,delta)
@@ -279,7 +272,7 @@ index 0328b17..668009a 100644
    (signal-not-implemented 'atomic-decf))
  
  (defmacro atomic-incf (place &optional (delta 1))
-@@ -50,8 +82,9 @@
+@@ -50,8 +75,9 @@
    #+ecl `(+ (mp:atomic-incf ,place ,delta) ,delta)
    #+genera `(process:atomic-incf ,place ,delta)
    #+lispworks `(system:atomic-incf ,place ,delta)
@@ -290,7 +283,7 @@ index 0328b17..668009a 100644
    (signal-not-implemented 'atomic-incf))
  
  (deftype %atomic-integer-value ()
-@@ -65,7 +98,7 @@
+@@ -65,7 +91,7 @@
  increment, decrement and swap.
  The counter is a machine word: 32/64 bits depending on CPU."
  
@@ -299,7 +292,7 @@ index 0328b17..668009a 100644
    (cell (make-array 1 :element-type t))
    #+(or amilisp clisp cmu sbcl)
    (cell 0 :type %atomic-integer-value)
-@@ -76,16 +109,16 @@ The counter is a machine word: 32/64 bits depending on CPU."
+@@ -76,16 +102,16 @@ The counter is a machine word: 32/64 bits depending on CPU."
    (print-unreadable-object (aint stream :type t :identity t)
      (format stream "~S" (atomic-integer-value aint))))
  
