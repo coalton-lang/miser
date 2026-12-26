@@ -656,6 +656,20 @@
     (check (%near (/ (realpart angle) 1d-200) (/ 1d0 (sqrt 3d0))))
     (check (%near (imagpart angle) (- (acosh 2d0))))))
 
+(deftest inverse-trigonometric-rounding
+  ;; The nearest single floats to pi and its half are above them.
+  (let ((pi-single (coerce pi 'single-float))
+        (half (coerce (/ pi 2) 'single-float)))
+    (check (eql (asin 1f0) half))
+    (check (eql (asin -1f0) (- half)))
+    (check (eql (acos 0f0) half))
+    (check (eql (acos -1f0) pi-single))
+    (check (eql (atan 1f0 0f0) half))
+    (check (eql (atan 0f0 -1f0) pi-single))
+    (check (eql (atan -0f0 -1f0) (- pi-single)))
+    (check (eql (phase -1f0) pi-single))
+    (check (eql (asin 0.5f0) (coerce (asin 0.5d0) 'single-float)))))
+
 (deftest exact-and-floating-powers
   (check (= (expt (/ 8 27) (/ 1 3)) (/ 2 3)))
   (check (= (expt (/ 16 81) (/ 1 2)) (/ 4 9)))
