@@ -859,6 +859,77 @@ of one list, without making a closure, binding its parameter afresh for each."
                     (locally (declare (notinline every))
                       (every ,fn ,seq)))))))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %list-search-p (arguments environment)
+    "True if there are at least two ARGUMENTS and the code of %LIST-SEARCH and its
+users would mean the same in ENVIRONMENT."
+    (and (consp arguments) (consp (rest arguments))
+         (notany (lambda (operator) (lookup-function environment operator))
+                 '(let tagbody go when unless if and setq car cdr eq eql))))
+
+  (defun %search-test (arguments)
+    "Return EQ or EQL if that is the test of MEMBER or ASSOC with ARGUMENTS and
+they give no other option. Otherwise return NIL."
+    (let ((options (cddr arguments)))
+      (cond ((null options) 'eql)
+            ((and (eq (first options) ':test) (consp (rest options)) (null (cddr options)))
+             (let ((test (second options)))
+               (and (consp test) (member (first test) '(function quote))
+                    (consp (rest test)) (null (cddr test))
+                    (find (second test) '(eq eql)))))
+            (t nil))))
+
+  (defun %list-search (tail found next-tail)
+    "Step the variable TAIL to NEXT-TAIL until it is empty or FOUND is true. FOUND
+must read the CAR of TAIL, which checks that it is a list."
+    (let ((next (make-symbol "NEXT")))
+      `(tagbody
+          ,next
+          (when ,tail
+            (unless ,found
+              (setq ,tail ,next-tail)
+              (go ,next)))))))
+
+(define-compiler-macro member (&whole form &rest arguments &environment environment)
+  "Search in place with EQ or EQL. The loop takes about as much code as a call."
+  (let ((test (and (%list-search-p arguments environment) (%search-test arguments)))
+        (item (make-symbol "ITEM"))
+        (tail (make-symbol "TAIL")))
+    (cond (test
+           `(let ((,item ,(first arguments))
+                  (,tail ,(second arguments)))
+              ,(%list-search tail `(,test ,item (car ,tail)) `(cdr ,tail))
+              ,tail))
+          (t form))))
+
+(define-compiler-macro assoc (&whole form &rest arguments &environment environment)
+  "Search in place with EQ or EQL. The CAR of an entry that is NIL is NIL too, so
+only an entry that matches must be tested for it."
+  (let ((test (and (%list-search-p arguments environment) (%search-test arguments)))
+        (item (make-symbol "ITEM"))
+        (tail (make-symbol "TAIL")))
+    (cond (test
+           `(let ((,item ,(first arguments))
+                  (,tail ,(second arguments)))
+              ,(%list-search tail
+                             `(and (,test ,item (car (car ,tail))) (car ,tail))
+                             `(cdr ,tail))
+              (car ,tail)))
+          (t form))))
+
+(define-compiler-macro getf (&whole form &rest arguments &environment environment)
+  "Search the property list in place."
+  (let ((tail (make-symbol "TAIL"))
+        (indicator (make-symbol "INDICATOR"))
+        (default (make-symbol "DEFAULT")))
+    (cond ((and (%list-search-p arguments environment) (null (cdddr arguments)))
+           `(let ((,tail ,(first arguments))
+                  (,indicator ,(second arguments))
+                  (,default ,(third arguments)))
+              ,(%list-search tail `(eq ,indicator (car ,tail)) `(cdr (cdr ,tail)))
+              (if ,tail (car (cdr ,tail)) ,default)))
+          (t form))))
+
 (define-compiler-macro equalp (&whole form &rest arguments &environment environment)
   "Open-code EQUALP for identical objects and unequal fixnums."
   (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))

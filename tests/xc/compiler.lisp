@@ -1019,6 +1019,23 @@ it call."
                     "(lambda (l) (flet ((car (x) (g x))) (mapcar (lambda (x) (car x)) l)))"))
     (check (%calls (%compile source) "MAPCAR") "~A does not call MAPCAR" source)))
 
+(deftest open-coded-searches
+  (flet ((searches (source)
+           (intersection '("MEMBER" "ASSOC" "GETF")
+                         (mapcar 'symbol-name (%called (%compile source)))
+                         :test 'string=)))
+    (dolist (source '("(lambda (x l) (member x l))"
+                      "(lambda (x l) (member x l :test 'eq))"
+                      "(lambda (x l) (funcall #'assoc x l :test #'eql))"
+                      "(lambda (x l) (getf l x (g)))"))
+      (check (null (searches source)) "~A calls a function to search" source))
+    ;; Other options and a local CAR, which the loop would call, leave the call.
+    (dolist (source '("(lambda (x l) (member x l :test 'equal))"
+                      "(lambda (x l) (member x l :test 'eq :key 'f))"
+                      "(lambda (x l) (assoc x l :test-not 'eq))"
+                      "(lambda (x l) (flet ((car (x) (g x))) (getf (car l) x)))"))
+      (check (searches source) "~A does not call a function to search" source))))
+
 (deftest setf-function-names
   (let ((template (%compile "(lambda (x) (funcall #'(setf foo) 1 x) #'(setf foo))")))
     (check (equal (mapcar 'ir:function-cell-name
@@ -1117,7 +1134,8 @@ creates stands for itself as (:create template)."
          (empty (%tape-octets name '()))
          (end (1- (length empty))))
     ;; Insert one operation before :END, with nothing on the stack.
-    (dolist (op (list '(:vector 1)
+    (dolist (op (list '(:cons) '(:symbol 0) '(:thunk) '(:call 0)
+                      '(:vector 1)
                       (list ':vector array-dimension-limit) ; must fail before allocation
                       '(:template 0 0 0 0)                 ; missing name
                       '(:template 0 1 0 0)))               ; missing constant
