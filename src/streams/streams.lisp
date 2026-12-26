@@ -3,8 +3,8 @@
         #:miser-internal/streams/string #:miser-internal/streams/composite)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings
-                #:make-builder #:builder-add-char #:builder-add-bytes #:builder-string
-                #:decode-char #:char-offset #:ensure-simple-string)
+                #:make-builder #:builder-add-char #:builder-add-bytes #:builder-length
+                #:builder-string #:decode-char #:char-offset #:ensure-simple-string)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-array-header+ #:+widetag-standard-instance+
                 #:+widetag-funcallable-instance+)
   (:import-from #:miser-internal/reader/reader #:whitespace-char-p)
@@ -394,20 +394,21 @@ skip up to that character."
 
 (defun %read-line (stream eof-error-p eof-value)
   "Read a line of the stream structure STREAM, as READ-LINE does."
-  (when (file-stream-p stream)
-    (let ((line (fd-buffered-line stream)))
-      (when line
-        (return-from %read-line (values line nil)))))
-  (let ((builder (make-builder))
-        (any nil))
-    (loop
-      (let ((character (read-string-input-char stream (%read-char stream))))
-        (cond ((null character)
-               (return (cond (any (values (builder-string builder) t))
-                             (t (values (%end-of-file stream eof-error-p eof-value) t)))))
-              ((char= character #\Newline) (return (values (builder-string builder) nil)))
-              (t (setq any t)
-                 (builder-add-char builder character)))))))
+  (let ((file (file-stream-p stream)))
+    (when file
+      (let ((line (fd-buffered-line stream)))
+        (when line
+          (return-from %read-line (values line nil)))))
+    (let ((builder (make-builder)))
+      (loop
+        (when file
+          (fd-read-run stream builder))
+        (let ((character (read-string-input-char stream (%read-char stream))))
+          (cond ((null character)
+                 (return (cond ((> (builder-length builder) 0) (values (builder-string builder) t))
+                               (t (values (%end-of-file stream eof-error-p eof-value) t)))))
+                ((char= character #\Newline) (return (values (builder-string builder) nil)))
+                (t (builder-add-char builder character))))))))
 
 (defun read-line (&optional stream (eof-error-p t) eof-value recursive-p)
   "Read a line of STREAM and return it without its newline, and true if the line
