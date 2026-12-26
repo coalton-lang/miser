@@ -39,90 +39,31 @@
           self',
           inputs',
           pkgs,
+          lib,
           system,
           ...
         }:
+        let
+          miser-for =
+            targetPkgs:
+            lib.makeScope targetPkgs.newScope (self: {
+              libffi = self.callPackage ./nix/libffi.nix { };
+              miser = self.callPackage ./nix/miser.nix {
+                # Ensure sbcl is never built statically.
+                sbcl = pkgs.sbcl;
+              };
+              asdf = self.callPackage ./nix/asdf.nix { asdfSrc = inputs.asdf; };
+              miser-asdf = self.callPackage ./nix/miser-asdf.nix { };
+            });
+        in
         {
           treefmt.programs.nixfmt.enable = true;
           treefmt.programs.nixfmt.strict = true;
 
-          packages.asdf = pkgs.stdenvNoCC.mkDerivation {
-            name = "asdf";
-            src = inputs.asdf;
-            nativeBuildInputs = [
-              pkgs.gnumake
-              config.packages.miser
-            ];
-
-            buildPhase = ''
-              make
-              patch -p1 -d "build" < ${./tests/bench/deps/asdf/miser.patch}
-              ${pkgs.lib.getExe config.packages.miser} --eval '(compile-file "build/asdf.lisp" :output-file (merge-pathnames "build/asdf.tape"))'
-            '';
-
-            installPhase = ''
-              mkdir -p $out/modules/
-              cp build/asdf.tape $out/modules/
-            '';
-          };
-
-          packages.miser = pkgs.stdenv.mkDerivation {
-            name = "miser";
-            src = pkgs.lib.cleanSource ./.;
-            nativeBuildInputs = with pkgs; [
-              sbcl
-              libffi
-            ];
-
-            buildPhase = ''
-              runHook preBuild
-              make release
-              runHook postBuild
-            '';
-
-            installPhase = ''
-              runHook preInstall
-              mkdir -p $out/bin/
-              cp -R build/* $out/bin
-              runHook postInstall
-            '';
-
-            meta = {
-              description = "An economical implementation of Common Lisp.";
-              homepage = "https://github.com/coalton-lang/miser";
-              platforms = [
-                "i686-linux"
-                "x86_64-linux"
-                "aarch64-linux"
-                "x86_64-darwin"
-                "aarch64-darwin"
-                "x86_64-windows"
-                "aarch64-windows"
-              ];
-              mainProgram = "miser";
-            };
-            passthru = {
-              withTapes =
-                tapes:
-                let
-                  deps = [ config.packages.miser ] ++ tapes;
-                  name = (pkgs.lib.concatMapStringsSep "_" (x: x.name) deps);
-                in
-                pkgs.runCommand name { } ''
-                  mkdir -p $out
-                  cp -r ${config.packages.miser}/* $out/
-                  chmod +w $out/bin/modules
-                  ${pkgs.lib.concatMapStringsSep "\n" (tape: "cp ${tape}/modules/* $out/bin/modules/") (
-                    builtins.tail deps
-                  )}
-                ''
-                // {
-                  meta.mainProgram = "miser";
-                };
-            };
-          };
-
-          packages.miser-asdf = (config.packages.miser.withTapes [ config.packages.asdf ]);
+          packages.miser = (miser-for pkgs).miser;
+          packages.miser-asdf = (miser-for pkgs).miser-asdf;
+          packages.miser-static = (miser-for pkgs.pkgsStatic).miser;
+          packages.miser-asdf-static = (miser-for pkgs.pkgsStatic).miser-asdf;
         };
     };
 }
