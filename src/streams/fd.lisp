@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/streams/fd
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/streams/base #:miser-internal/streams/external-formats)
-  (:import-from #:miser-internal/kernel/strings #:decode-char)
+  (:import-from #:miser-internal/kernel/strings #:builder-add-bytes #:decode-char)
   (:import-from #:miser-internal/kernel/locks #:make-lock #:lock-owner #:try-grab-lock #:release-lock)
   (:export
    #:file-stream-p
@@ -17,6 +17,7 @@
    #:fd-interactive-p
    #:fd-read-char
    #:fd-buffered-line
+   #:fd-read-run
    #:fd-read-char-no-hang
    #:fd-unread-char
    #:fd-read-byte
@@ -473,26 +474,74 @@ STREAM, or signal a STREAM-DECODING-ERROR."
           (t (setf (%file-pending stream) (cdr (coerce replacement 'list)))
              (char replacement 0)))))
 
+;;; READ-LINE copies runs of characters from the buffer. A run is unread input up
+;;; to a newline, or to a character whose bytes are not the ones it has in a
+;;; string, which are UTF-8. FD-READ-CHAR reads what comes between runs, and alone
+;;; fills the buffer, so that a line ends at the first end of file it meets.
+
+(declaim (inline %ascii-codec-p))
+(defun %ascii-codec-p (codec)
+  "True if in CODEC the bytes below #x80 are exactly the ASCII characters."
+  (or (eq codec ':utf-8) (eq codec ':latin-1) (eq codec ':ascii)))
+
+(defun %run-end (stream)
+  "Return the index in the buffer of the file STREAM of the end of the run,
+perhaps empty, that starts its unread input; or NIL if it has no runs."
+  (let ((codec (%file-codec stream)))
+    (when (and (or (eq (%file-mode stream) ':read)
+                   (and (%file-out-buffer stream) (fd-open-p stream)))
+               (null (%file-pending stream))
+               (%ascii-codec-p codec))
+      (let ((buffer (%file-buffer stream))
+            (i (%file-start stream))
+            (fill (%file-fill stream))
+            (crlf (eq (%file-newline stream) ':crlf)))
+        (loop
+          (when (= i fill)
+            (return i))
+          (let ((byte (%byte-ref buffer i)))
+            (cond ((< 13 byte #x80) (setq i (+ i 1)))
+                  ((>= byte #x80)
+                   (unless (eq codec ':utf-8)
+                     (return i))
+                   (multiple-value-bind (code size) (decode-code codec buffer i fill nil)
+                     (unless (and code (>= code 0))
+                       (return i))
+                     (setq i (+ i size))))
+                  ((or (= byte 10) (and crlf (= byte 13))) (return i))
+                  (t (setq i (+ i 1))))))))))
+
 (defun fd-buffered-line (stream)
-  "Read a complete ASCII line already in STREAM's input buffer, or return NIL
-without consuming input if the character decoder is needed."
+  "Read the next line of the file STREAM and return it without its newline, if
+one buffered run holds all of it; or else return NIL and read nothing."
   (%with-input-lock (stream)
-    (unless (and (or (eq (%file-mode stream) ':read)
-                     (and (%file-out-buffer stream) (fd-open-p stream)))
-                 (null (%file-pending stream))
-                 (member (%file-codec stream) '(:utf-8 :ascii :latin-1)))
-      (return-from fd-buffered-line nil))
-    (let ((buffer (%file-buffer stream))
-          (start (%file-start stream))
-          (end (%file-fill stream)))
-      (do ((i start (1+ i)))
-          ((= i end) nil)
-        (let ((byte (%byte-ref buffer i)))
-          (cond ((= byte 10)
-                 (setf (%file-start stream) (1+ i)
-                       (%file-last stream) 1)
-                 (return (%primitive 'string-from-bytes buffer start i)))
-                ((or (>= byte #x80) (= byte 13)) (return nil))))))))
+    (let ((end (%run-end stream)))
+      (when end
+        (let* ((buffer (%file-buffer stream))
+               (start (%file-start stream))
+               (left (- (%file-fill stream) end))
+               (size (cond ((= left 0) nil)
+                           ((= (%byte-ref buffer end) 10) 1)
+                           ((and (= (%byte-ref buffer end) 13)
+                                 (> left 1)
+                                 (= (%byte-ref buffer (+ end 1)) 10))
+                            2)
+                           (t nil))))
+          (when size
+            (setf (%file-start stream) (+ end size)
+                  (%file-last stream) size)
+            (%primitive 'string-from-bytes buffer start end)))))))
+
+(defun fd-read-run (stream builder)
+  "Read the run that starts the buffered input of the file STREAM, if there is
+one, and add it to BUILDER."
+  (%with-input-lock (stream)
+    (let ((start (%file-start stream))
+          (end (%run-end stream)))
+      (when (and end (< start end))
+        (builder-add-bytes builder (%file-buffer stream) start end)
+        (setf (%file-start stream) end
+              (%file-last stream) 0)))))
 
 (defun fd-read-char (stream)
   "Return the next character of the file STREAM, or NIL at end of file."
@@ -506,10 +555,11 @@ without consuming input if the character decoder is needed."
                    (%file-last stream) -1)
              (car pending))
             ((and (< start (%file-fill stream))
-                  (eq (%file-codec stream) ':utf-8)
+                  (%ascii-codec-p (%file-codec stream))
                   (< (%byte-ref buffer start) #x80)
-                  (not (= (%byte-ref buffer start) 13)))
-             ;; Most characters are ASCII, which UTF-8 encodes as themselves.
+                  (not (and (= (%byte-ref buffer start) 13)
+                            (eq (%file-newline stream) ':crlf))))
+             ;; Most characters are ASCII, which needs no decoding.
              (setf (%file-start stream) (+ start 1)
                    (%file-last stream) 1)
              (code-char (%byte-ref buffer start)))
