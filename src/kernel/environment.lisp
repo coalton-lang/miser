@@ -42,16 +42,21 @@ the cold world, so their definitions here serve Miser once it runs."))
             (t (setq plist (cdr (cdr plist))))))))
 
 (defun %defun (name function)
-  (check-package-lock "Defining the function" name)
-  (cond ((symbolp name)
-         (when (%property name 'macro)
-           (%set-property name 'macro nil))
-         (%object-set name ':symbol ':function function))
-        (t (%object-set (%function-cell name) ':function-cell ':function function)))
-  name)
+  (let ((symbol (%name-symbol name)))
+    (check-package-lock "Defining the function" name)
+    (when (%property symbol 'miser-internal/kernel/defstruct:structure-function)
+      (remprop symbol 'miser-internal/kernel/defstruct:structure-function))
+    (cond ((symbolp name)
+           (when (%property name 'macro)
+             (%set-property name 'macro nil))
+           (%object-set name ':symbol ':function function))
+          (t (%object-set (%function-cell name) ':function-cell ':function function)))
+    name))
 
 (defun %defmacro (name expander)
   (check-package-lock "Defining the macro" name)
+  (when (%property name 'miser-internal/kernel/defstruct:structure-function)
+    (remprop name 'miser-internal/kernel/defstruct:structure-function))
   (%set-property name 'macro expander)
   (%object-set name ':symbol ':function
                (%primitive 'root #.(miser-internal/bootstrap/genesis:root ':undefined-function)))
@@ -303,14 +308,21 @@ fall back to a shared helper template). Return OBJECT."
 
 (defun remove-compile-time-properties (symbol)
   "Remove from SYMBOL the definitions that only the compiler uses: macros,
-compiler macros, symbol macro expansions, inlining, and function types.
-Stripping calls it when it removes the compiler. Special proclamations and the
-presence of symbol macros are kept so runtime checks still detect conflicts
-with DEFGLOBAL and package locks."
+compiler macros, symbol macro expansions, inlining, function types, and
+open-coded structure functions. Stripping calls it when it removes the
+compiler. Special proclamations and the presence of symbol macros are kept so
+runtime checks still detect conflicts with DEFGLOBAL and package locks."
   (dolist (indicator '(macro compiler-macro-expander setf-compiler-macro-expander
                        inline-status setf-inline
-                       inline-expansion setf-inline-expansion ftype setf-ftype))
+                       inline-expansion setf-inline-expansion ftype setf-ftype
+                       miser-internal/kernel/defstruct:structure-function))
     (remprop symbol indicator))
+  (let ((description (%property symbol 'miser-internal/kernel/defstruct::structure-description)))
+    (when (and description (not (getf description ':type)) (getf description ':predicate))
+      (%set-property symbol 'miser-internal/kernel/defstruct::structure-description
+                     (list ':include (getf description ':include)
+                           ':slots (getf description ':slots)
+                           ':constructor (getf description ':constructor)))))
   (when (nth-value 1 (%property symbol 'symbol-macro))
     (%set-property symbol 'symbol-macro t))
   symbol)

@@ -304,7 +304,29 @@
       (check (%check-sub 'fixnum (find-class 'integer) t t))
       (check (%check-sub (find-class 'integer) (find-class 'rational) t t)))))
 
+(deftest classes-of-streams
+  (dolist (name '(stream file-stream string-stream synonym-stream broadcast-stream
+                  concatenated-stream two-way-stream echo-stream))
+    (let* ((class (find-class name))
+           (proto (miser-mop:class-prototype class)))
+      (check (eq (class-of class) (find-class 'built-in-class)))
+      (check (subtypep name 'stream))
+      (check (not (subtypep name 'structure-object)))
+      (check (typep proto name))))
+  (check (not (open-stream-p (miser-mop:class-prototype (find-class 'file-stream)))))
+  (check (typep (miser-mop:class-prototype (find-class 'logical-pathname)) 'logical-pathname))
+  (check (typep (miser-mop:class-prototype (find-class 'restart)) 'restart))
+  (dolist (s (list (make-string-input-stream "") (make-string-output-stream)))
+    (let ((class (class-of s)))
+      (check (eq (class-of (miser-mop:class-prototype class)) class))))
+  (check (typep (class-of *terminal-io*) 'built-in-class)))
+
 (deftest type-of-and-upgrading
+  (dolist (integer (list 0 1 2 most-positive-fixnum (1+ most-positive-fixnum) (expt 2 100)))
+    (check (typep integer (type-of integer)))
+    (check (subtypep (type-of integer) 'unsigned-byte)))
+  (check (eq (type-of (1+ most-positive-fixnum)) (type-of (expt 2 100))))
+  (check (eq (type-of (1- most-negative-fixnum)) 'bignum))
   (dolist (obj (list 0 1 42 -5 (1+ most-positive-fixnum) 3/4 1.0f0 2.0d0
                      #c(1 2) #c(1.0f0 2.0f0) #c(1.0d0 2.0d0)
                      #\a 'nil 't ':kw 'sym '(1 . 2)

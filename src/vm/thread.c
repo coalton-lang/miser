@@ -27,9 +27,20 @@ static atomic_int lot_ready;
 
 int threads_init(void)
 {
+    int i;
+
     vm.world = os_mutex_new();
     vm.world_changed = os_cond_new();
-    return vm.world && vm.world_changed ? 0 : -1;
+    if (!vm.world || !vm.world_changed) {
+        return -1;
+    }
+    for (i = 0; i < STRING_LOCKS; i++) {
+        vm.string_locks[i] = os_mutex_new();
+        if (!vm.string_locks[i]) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 void threads_free(void)
@@ -40,6 +51,10 @@ void threads_free(void)
         os_mutex_free(lot[i].mutex);
         os_cond_free(lot[i].cond);
         lot[i].mutex = lot[i].cond = 0;
+    }
+    for (i = 0; i < STRING_LOCKS; i++) {
+        os_mutex_free(vm.string_locks[i]);
+        vm.string_locks[i] = 0;
     }
     atomic_store(&lot_ready, 0);
     os_mutex_free(vm.world);

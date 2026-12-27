@@ -81,17 +81,47 @@ struct region {
 
 #ifdef MISER_JIT
 struct native_code {
+    struct call_site *sites;
+    size_t nsites;
+    /* What a direct call needs. It compares CALLEE with the function, or
+     * with the template of a closure. The clock hand sets it to NO_CALLEE,
+     * so the next call must stop to show that the code is still in use. */
+    _Atomic value callee;
+    uintptr_t entry;            /* with the arguments in place, or 0 */
+    uintptr_t tail_entry;       /* with the arguments still to be moved */
+    uint32_t frame;             /* bytes */
+    uint32_t arity;
     value template;             /* weak */
     const unsigned char *pc;
     size_t loop_bytes;          /* different back edges can share pc */
-    size_t code_bytes;          /* executable space reported by SLJIT */
+    size_t code_bytes;          /* space held for the code and its call sites */
     void *code;                 /* C entry point */
-    uintptr_t body;             /* entry from another native frame */
-    unsigned long last_use;     /* most recent GC interval */
+    uintptr_t body;             /* with the rest of the frame cleared too */
+    unsigned char evicted;      /* marked while sweeping dead or cold blocks */
 };
 
+/* What the code that makes all calls needs to know about one of them.
+ * Threads can race to set the target. Any callee of the right arity will
+ * do, and a single pointer cannot be torn. */
+struct call_site {
+    _Atomic(struct native_code *) target;   /* the first direct callee */
+    const value *function;      /* the word that holds a global function */
+    uintptr_t resume;           /* return address, or 0 for a tail call */
+    uint32_t first;             /* the first argument, in bytes from FP */
+    uint32_t count;
+    uint32_t pc, return_pc;     /* bytecode offsets, the second a fixnum */
+    int resumable;              /* whether to come back after interpreting */
+};
+
+/* Neither is a Lisp value: tagged pointers at address zero. */
+#define NO_CALLEE ((value)MISER_CONS_LOWTAG)
+#define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
+
+#define JIT_CALLEES 256
 #define JIT_SETS 128
-#define JIT_BLOCKS 128
+#define JIT_MIN_BYTES ((size_t)768 * 1024)
+#define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
+#define JIT_MAX_BLOCKS 1024
 #define JIT_THRESHOLD 256
 #define JIT_REUSE_BYTES 128
 #define JIT_DEPTH 64
@@ -102,13 +132,20 @@ struct jit_site {
     unsigned countdown;
 };
 
-/* A single optional continuation, invalidated with the site cache.
+/* A single optional continuation, invalidated when code is retired.
  * Losing it (including to a nested exit) just means interpreting. */
 struct jit_continuation {
     const unsigned char *pc;
     value *fp;
     void *code;
     uintptr_t address;
+};
+
+struct jit_return {
+    uintptr_t address;
+    value *fp;                  /* the frame that returns, or NULL */
+    value *caller_fp;
+    uintptr_t unused;           /* offsets wrap at a power of two */
 };
 #endif
 
@@ -122,6 +159,9 @@ struct thread {
     const unsigned char *pc;
     unsigned nargs;
     unsigned mv_count;
+    /* Native code tests this pair with one load before a call. */
+    atomic_int pending;
+    unsigned nread_deadlines;
     value *mv_buf;      /* values after the first */
     value *bsp;         /* top of the binding stack */
     value *csp;         /* top of the control stack */
@@ -135,7 +175,6 @@ struct thread {
     value handles[THREAD_HANDLES];
     value trap_args[3];
     struct region small, medium, conses;
-    atomic_int pending;
     unsigned float_traps;
     /* While any unwind-protect cleanup runs, safepoints leave interrupts
      * and finalizers pending. */
@@ -151,7 +190,6 @@ struct thread {
         int64_t rcvtimeo;
         int64_t deadline;
     } read_deadlines[THREAD_READ_DEADLINES];
-    unsigned nread_deadlines;
     /* The last characters found in non-ASCII strings, most recent first,
      * as (string, layout, character index, byte offset), where layout is
      * the string's layout word when it was found; a string of 0 is unused. */
@@ -162,15 +200,15 @@ struct thread {
 #ifdef MISER_JIT
     int jit_inhibited;          /* dynamic extent of WITHOUT-JIT */
     struct jit_site sites[JIT_SETS][2];
+    /* Direct callees by template, for call sites that have several. */
+    struct native_code *jit_callees[JIT_CALLEES];
     struct jit_continuation jit_resume;
     uintptr_t jit_next;         /* a side exit's successor, or zero */
-    /* Native returns belong to the running code or its continuation.
-     * The Lisp frames always contain ordinary bytecode return offsets. */
-    struct {
-        uintptr_t address;
-        value *top;
-    } jit_returns[JIT_DEPTH];
-    unsigned jit_depth;
+    /* Recent native returns, the newest at the byte offset jit_head. If
+     * that isn't for the current frame, it returns by way of the ordinary
+     * bytecode offset in its header. */
+    struct jit_return jit_returns[JIT_DEPTH];
+    unsigned jit_head;
     uint64_t jit_entries;
 #endif
     /* The thread's values of special variables, by thread-local index,
@@ -284,6 +322,9 @@ struct vm {
     /* The world lock guards the threads, the heap's blocks, and the
      * following; world_changed is broadcast when they change. */
     void *world, *world_changed;
+#define STRING_LOCK_BITS 6
+#define STRING_LOCKS (1 << STRING_LOCK_BITS)
+    void *string_locks[STRING_LOCKS]; /* striped locks for string mutations */
     int stopping;                 /* a thread is stopping the world */
     unsigned running;             /* threads in THREAD_RUNNING */
     int last_thread_id;
@@ -292,8 +333,15 @@ struct vm {
     void *callback_list;          /* the callbacks, which ffi.c frees */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
-    struct native_code jit[JIT_BLOCKS];
-    size_t njit;
+    struct native_code **jit;
+    size_t njit, jit_capacity, jit_hand, jit_code_bytes;
+    /* The code for calls and returns, shared by all blocks. */
+    struct {
+        void *code;
+        uintptr_t call_global, call, return_one, return_values;
+    } jit_shared;
+    uint32_t *jit_table;        /* open-addressed pc -> index + 1 */
+    size_t jit_table_mask;
     uint64_t jit_compilations, jit_evictions;
 #endif
 };
@@ -413,7 +461,7 @@ static inline const value *specialization(const value *tp, size_t length)
 
 /* Arithmetic shortcuts must follow the live definition and respect
  * the handler's stack limit and debugger entry checks, even for tail calls. */
-static inline const value *arithmetic_target(value name, unsigned arity, size_t available)
+static inline value *arithmetic_target(value name, unsigned arity, size_t available)
 {
     value f;
     const unsigned char *entry;
@@ -430,14 +478,32 @@ static inline const value *arithmetic_target(value name, unsigned arity, size_t 
     return entry[0] == MISER_OP_ENTRY_EXACT && entry[1] == arity ? obj(f) : NULL;
 }
 
-/* Follow #(operation %binary) to #(*kinds* %complex-op i+ i- i*).
+/* The handler of an arithmetic trap, if a call would go straight to its
+ * body: with no poll, debugger entry, or stack growth on the way. Set the
+ * words available to its frame and to those of its tail calls. */
+static inline value *trap_handler(struct thread *th, unsigned trap, unsigned arity,
+                                  size_t *available)
+{
+    value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
+
+    if (th->nread_deadlines || th->nhandles > THREAD_HANDLES - 2 ||
+        atomic_load_explicit(&th->pending, memory_order_relaxed) ||
+        th->regs.fast - th->sp < MISER_FRAME_HEADER_WORDS + 3 ||
+        !is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) || trap >= header_length(obj(vector)[0])) {
+        return NULL;
+    }
+    *available = (size_t)(th->regs.fast - th->sp) - MISER_FRAME_HEADER_WORDS;
+    return arithmetic_target(word_load(&obj(vector)[1 + trap]), arity, *available);
+}
+
+/* Follow #(operation %binary) to #(*kinds* %complex-op i+ i- i* %float-op).
  * Neither the definition nor the kind table is a compile-time constant. */
 static inline const value *arithmetic_path(const value *handler, size_t available,
                                            value *operation, value *kinds)
 {
     const value *wrapper = specialization(handler, 2);
     const value *binary = wrapper ? arithmetic_target(word_load(&wrapper[1]), 3, available) : NULL;
-    const value *path = binary ? specialization(binary, 5) : NULL;
+    const value *path = binary ? specialization(binary, 6) : NULL;
     value name;
 
     if (!path) {
@@ -633,10 +699,24 @@ static inline int jit_enabled(const struct thread *th)
     return vm.jit_enabled && !th->jit_inhibited;
 }
 
+static inline struct jit_return *newest_return(struct thread *th)
+{
+    return (struct jit_return *)((char *)th->jit_returns + th->jit_head);
+}
+
+/* Return through the interpreter from every frame now on the stack. No
+ * return gets past an entry that names no frame. */
+static inline void jit_forget_returns(struct thread *th)
+{
+    newest_return(th)->fp = NULL;
+    th->jit_resume.pc = NULL;
+}
+
 /* A zero span selects a function body after argument setup, not a loop. */
 void jit_run(struct thread *th, value *tp, size_t bytes);
 void jit_resume(struct thread *th);
-void jit_sweep(int all);
+void jit_sweep(int all, size_t live_bytes);
+void jit_clear_stack(struct thread *th);
 int jit_prim(struct thread *th, unsigned prim, const value *args, value *result);
 #endif
 
@@ -819,27 +899,78 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
 /* A float or a fixnum in the exact integer range of a double. */
 int comparison_double(value v, double *d);
-/* Guarded shortcuts for the Lisp complex arithmetic handlers. Return
- * zero to run the actual handler. Neither collects or calls Lisp. */
-const value *complex_ops(const value *tp);
-value complex_result(struct thread *th, const value *ops, value op, value a, value b);
-value complex_dispatch(struct thread *th, const value *handler, unsigned op, value a, value b);
+/* A guarded shortcut for the Lisp handler of GENERIC-ADD, SUB, or MUL
+ * when either operand is a real or complex float. Return zero to run the
+ * actual handler. This neither collects nor calls Lisp. */
+value float_dispatch(struct thread *th, unsigned trap, value a, value b);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
  * a trap. */
 int integer_from_s64(struct thread *th, int64_t x, value *result);
 int integer_from_u64(struct thread *th, uint64_t x, value *result);
+static inline unsigned string_lock_index(value s)
+{
+    return (unsigned)((((uint64_t)(uintptr_t)object_address(s) >> 3) *
+                       UINT64_C(0x9E3779B97F4A7C15)) >>
+                      (64 - STRING_LOCK_BITS));
+}
+
+static inline void *string_mutex(value s)
+{
+    return vm.string_locks[string_lock_index(s)];
+}
+
+/* Bits 0..29 of a string's layout fixnum count same-width writes; bits 30..60
+ * count character-boundary changes. Cached offsets depend only on the latter. */
+#define STRING_WRITE_BITS 30
+#define STRING_WRITE_MASK ((INT64_C(1) << STRING_WRITE_BITS) - 1)
+
+static inline value string_layout_key(value layout)
+{
+    if (layout == vm.nil) {
+        return make_fixnum(0);
+    }
+    if (is_fixnum(layout) && fixnum_value(layout) >= 0) {
+        return make_fixnum(fixnum_value(layout) >> STRING_WRITE_BITS);
+    }
+    return layout;
+}
+
+/* True if an inline string moved to a string buffer after holder was read. */
+static inline int inline_string_moved(value object, value holder)
+{
+    if (object != holder || !is_type(object, MISER_WIDETAG_STRING)) {
+        return 0;
+    }
+    atomic_thread_fence(memory_order_acquire);
+    return (word_load(obj(object)) & HEADER_FLAG(MISER_FLAG_INDIRECT)) != 0;
+}
+
+/* A consistent snapshot of a string's backing storage and metadata. */
+struct string_view {
+    const unsigned char *bytes;
+    const value *index_slot;
+    size_t length;
+    value holder;
+    value layout;
+    int ascii;
+};
+void string_snapshot(value s, struct string_view *view);
+const unsigned char *held_string_bytes(value s, size_t *bytes, value *holder);
 /* The UTF-8 bytes of a string, and their number in *bytes. */
 const unsigned char *string_bytes(value s, size_t *bytes);
 /* The length of the UTF-8 sequence that starts with byte, and the code of
  * the character it encodes. */
 size_t utf8_length(unsigned byte);
 uint32_t utf8_decode(const unsigned char *s);
+uint32_t utf8_decode_bounded(const unsigned char *s, size_t avail);
 /* The byte offset and the code of character i of a string, which must
  * exist. */
+size_t string_view_offset(struct thread *th, value s, const struct string_view *view, size_t i);
 size_t string_offset(struct thread *th, value s, size_t i);
 uint32_t string_char(struct thread *th, value s, size_t i);
 /* Remember that character i of the string s starts at byte offset, as
  * after a store into s. */
+void string_remember_layout(struct thread *th, value s, value layout, size_t i, size_t offset);
 void string_remember(struct thread *th, value s, size_t i, size_t offset);
 /* The layout word of a non-ASCII string identifies the byte offsets of
  * its characters. It holds NIL, a layout number, or an index. Changing
@@ -1028,6 +1159,11 @@ int image_embedded(long fd, uint64_t *start);
  * objects in a mapping of its own; if not, store why not in why, of size
  * bytes. */
 int image_check(long fd, uint64_t start, char *why, size_t bytes);
+/* Relocate the image in the word-aligned buffer data, of size bytes, in
+ * place to preferred base new_base, checking its header and objects; if
+ * it cannot be rebased, store why not in why, of size bytes, and return
+ * 0. */
+int image_rebase(unsigned char *data, size_t size, uint64_t new_base, char *why, size_t bytes);
 /* Load the image at offset start of the file open on fd, taking ownership
  * of fd even on failure. Return 0, or print why not, naming the file path,
  * and return -1. */

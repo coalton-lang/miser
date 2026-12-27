@@ -494,6 +494,10 @@ a CLOS instance or class slot.
 **Floating point.** Each thread starts with overflow, invalid operation,
 and division by zero traps enabled. Rounding is to nearest, ties to even.
 
+**Packages.** Symbol lookups, `intern`, `read`, and single package
+operations are safe across threads. `defpackage` updates a package in
+stages, so define shared packages before using them from other threads.
+
 **Hash tables.** `make-hash-table` accepts three additional options:
 
 - `:hash-function` supplies a hash function for a custom test.

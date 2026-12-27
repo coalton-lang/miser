@@ -52,6 +52,16 @@ signals, or NIL if it signals none."
       (check (equal (store-error (lambda () (fill empty 'y))) '(y nil)))
       (check (eq (fill empty 'y :start 1 :end 1) empty)))))
 
+(deftest vectors-of-element-type-nil-are-not-strings
+  (dolist (vector (list (make-array 0 :element-type nil)
+                        (make-array 0 :element-type nil :adjustable t)))
+    (check (not (stringp vector)))
+    (dolist (type '(string base-string simple-string simple-base-string (string 0)))
+      (check (not (typep vector type)))
+      (check (equal (multiple-value-list (subtypep (type-of vector) type)) '(nil t))))
+    (check (not (typep vector 'string)))
+    (check (typep vector '(vector nil)))))
+
 (deftest numeric-vector-limits
   (dolist (case '(((signed-byte 64) -9223372036854775808 -2305843009213693953
                   -2305843009213693952 2305843009213693951 2305843009213693952)
@@ -313,3 +323,27 @@ signals, or NIL if it signals none."
     (check (eql (vector-push #\x (make-array 1 :fill-pointer 1)) nil))
     (check (handler-case (vector-push-extend #\x v 0)
              (type-error () t)))))
+
+(deftest schar-setf
+  (let ((s (copy-seq "abc"))
+        (order '()))
+    (check (eql (setf (schar (progn (push 1 order) s)
+                             (progn (push 2 order) 1))
+                      (progn (push 3 order) #\λ))
+                #\λ))
+    (check (equal order '(3 2 1)))
+    (check (string= s "aλc"))
+    (locally (declare (optimize (safety 0)))
+      (check (eql (setf (schar s 2) #\z) #\z))
+      (check (string= s "aλz"))
+      (let ((v (vector 1 2)))
+        (check (equal (%type-error (lambda () (setf (schar v 0) #\a)))
+                      (list v 'simple-string)))))
+    (locally (declare (notinline (setf schar)))
+      (check (eql (setf (schar s 0) #\Q) #\Q))
+      (check (string= s "Qλz")))
+    (let ((displaced (make-array 2 :element-type 'character :displaced-to s)))
+      (check (equal (%type-error (lambda () (setf (schar displaced 0) #\x)))
+                    (list displaced 'simple-string))))
+    (check (equal (%type-error (lambda () (setf (schar s 3) #\x))) '(3 (integer 0 (3)))))
+    (check (equal (%type-error (lambda () (setf (schar s 0) 42))) '(42 character)))))

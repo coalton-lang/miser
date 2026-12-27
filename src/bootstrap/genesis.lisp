@@ -36,10 +36,10 @@ and image header fields in layout.lisp by keywords with their names.
 
 Packages are structure instances whose layout slot holds the symbol PACKAGE,
 with the slots listed in *PACKAGE-SLOTS*. Each symbol table is a simple vector:
-element 0 is the number of symbols, and then come pairs of a symbol's name
-hash, as a fixnum, and the symbol, with NIL for an empty pair; the number of
-pairs is a power of two at least twice the count, and a symbol is found by
-probing linearly from its hash modulo that number. Root LISP-ROOTS is a
+element 0 is the number of symbols, and then come the slots, with 0 for an
+empty slot; the number of slots is a power of two at least twice the count, and
+a symbol is found from the name hash in its header by probing linearly modulo
+that number. Root LISP-ROOTS is a
 simple vector whose element 0 is the list of all packages. The trap vector
 is NIL for now. The function cell of each (setf name) function is the
 property SETF-FUNCTION-CELL of the symbol. The debug info records of
@@ -74,9 +74,6 @@ the offset of its record there."))
            (layout-constant ':most-positive-fixnum))))
 
 ;;;; The simulated heap
-
-(defparameter *preferred-base* #x1000000000
-  "The address where cold worlds ask to be mapped.")
 
 (defparameter *package-slots*
   '(name nicknames use-list used-by-list local-nicknames shadowing-symbols internal-symbols
@@ -482,14 +479,14 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
 (defun %table (entries)
   "Return a heap symbol table of ENTRIES, a list of (name . symbol)."
   (let* ((capacity (max 8 (ash 1 (integer-length (* 2 (length entries))))))
-         (words (make-array (1+ (* 2 capacity)) :initial-element *nil*)))
+         (empty (%fixnum-word 0))
+         (words (make-array (1+ capacity) :initial-element empty)))
     (setf (aref words 0) (%fixnum-word (length entries)))
     (dolist (entry entries)
       (let ((index (logand (fnv-1a (car entry)) (1- capacity))))
-        (loop :until (eq (aref words (1+ (* 2 index))) *nil*)
+        (loop :until (eql (aref words (1+ index)) empty)
               :do (setf index (logand (1+ index) (1- capacity))))
-        (setf (aref words (1+ (* 2 index))) (%fixnum-word (fnv-1a (car entry)))
-              (aref words (+ 2 (* 2 index))) (cdr entry))))
+        (setf (aref words (1+ index)) (cdr entry))))
     (%vector (coerce words 'list))))
 
 (defun %fill-package (package)
@@ -669,7 +666,7 @@ perform the tape OPERATIONS, as a last tape would, and return the image."
 (defun %pad (stream from to)
   (loop :repeat (- to from) :do (write-byte 0 stream)))
 
-(defun write-world (image path &key (base *preferred-base*))
+(defun write-world (image path &key (base (layout-constant ':image-base)))
   "Lay out IMAGE at BASE and write it as a world file to PATH."
   (let* ((alignment (layout-constant ':segment-alignment))
          (card-bytes (layout-constant ':card-bytes))

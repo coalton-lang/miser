@@ -398,7 +398,7 @@ void thread_reset(struct thread *th)
 {
     unbind_to(th, th->binds.base);
 #ifdef MISER_JIT
-    th->jit_resume.pc = NULL;
+    jit_forget_returns(th);
     th->jit_inhibited = 0;
 #endif
     th->sp = th->regs.base;
@@ -594,30 +594,6 @@ static int typep_class(value v, unsigned class)
     }
 }
 
-static unsigned type_code(value v)
-{
-    if (is_fixnum(v)) {
-        return MISER_TYPE_CODE_FIXNUM;
-    }
-    if (is_flonum(v)) {
-        return MISER_TYPE_CODE_FLONUM;
-    }
-    if (is_cons(v)) {
-        return MISER_TYPE_CODE_CONS;
-    }
-    if (is_headered(v)) {
-        return widetag_of(v);
-    }
-    if (is_character(v)) {
-        return MISER_TYPE_CODE_CHARACTER;
-    }
-    if (is_single_float(v)) {
-        return MISER_TYPE_CODE_SINGLE_FLOAT;
-    }
-    return v == MISER_UNBOUND_MARKER ? MISER_TYPE_CODE_UNBOUND_MARKER
-                                     : MISER_TYPE_CODE_TOMBSTONE_MARKER;
-}
-
 /* Return the template or closure that a call of f runs, or 0 if f is not
  * callable. Store the symbol or function name called through, if any,
  * in *name. */
@@ -643,7 +619,7 @@ static inline value callable(value f, value *name)
 
 static value *undefined_template(void)
 {
-    value f = vm.roots[MISER_ROOT_UNDEFINED_FUNCTION];
+    value f = word_load(&vm.roots[MISER_ROOT_UNDEFINED_FUNCTION]);
 
     return is_function(f) ? template_of(f) : 0;
 }
@@ -754,23 +730,16 @@ int fixnum_arithmetic(unsigned op, value a, value b, value *result)
  * its final tail call. A replacement must see the original operands. */
 int word_handler(struct thread *th, unsigned op)
 {
-    value vector = vm.roots[MISER_ROOT_TRAP_VECTOR], kinds, operation;
+    value kinds = 0, operation = 0;
     const value *handler, *path, *kernel, *ops;
     unsigned trap = op == MISER_OP_ADD ? MISER_TRAP_GENERIC_ADD
                     : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB
                     : op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL : MISER_TRAP_GENERIC_ARITHMETIC;
     int logical = trap == MISER_TRAP_GENERIC_ARITHMETIC;
     unsigned index;
-    size_t available;
+    size_t available = 0;
 
-    if (th->nread_deadlines || th->nhandles > THREAD_HANDLES - 2 ||
-        atomic_load_explicit(&th->pending, memory_order_relaxed) ||
-        th->regs.fast - th->sp < MISER_FRAME_HEADER_WORDS + 3 ||
-        !is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) || trap >= header_length(obj(vector)[0])) {
-        return 0;
-    }
-    available = (size_t)(th->regs.fast - th->sp) - MISER_FRAME_HEADER_WORDS;
-    handler = arithmetic_target(word_load(&obj(vector)[1 + trap]), logical ? 3 : 2, available);
+    handler = trap_handler(th, trap, logical ? 3 : 2, &available);
     if (!handler) {
         return 0;
     }
@@ -872,14 +841,15 @@ static int map_words(struct thread *th, const unsigned char *pc, const value *fp
 /* The bytes of a u8-vector, of the UTF-8 encoding of a string, or of a
  * template's bytecode, and their number in *bytes, or 0 if v is none of
  * these. */
-static const unsigned char *byte_data(value v, size_t *bytes)
+static const unsigned char *byte_data(value v, size_t *bytes, value *holder)
 {
+    *holder = v;
     if (is_type(v, MISER_WIDETAG_U8_VECTOR)) {
         *bytes = header_length(obj(v)[0]);
         return (const unsigned char *)(obj(v) + 1);
     }
     if (is_type(v, MISER_WIDETAG_STRING)) {
-        return string_bytes(v, bytes);
+        return held_string_bytes(v, bytes, holder);
     }
     if (is_type(v, MISER_WIDETAG_TEMPLATE)) {
         *bytes = (size_t)fixnum_value(obj(v)[MISER_TEMPLATE_BYTECODE_LENGTH]);
@@ -922,6 +892,41 @@ static value list_to_values(struct thread *th, value list)
     }
     th->mv_count = n;
     return first;
+}
+
+/* What follows as many elements of the list as can be the current
+ * values: NIL if they all can, or a cons if there are too many. */
+static value beyond_values(value list)
+{
+    unsigned n;
+
+    for (n = 0; is_cons(list) && n < MISER_MULTIPLE_VALUES_LIMIT - 1; n++) {
+        list = cdr(list);
+    }
+    return list;
+}
+
+/* Make count registers the current values, and return the first, or NIL. */
+static inline value registers_to_values(struct thread *th, const value *r, size_t count)
+{
+    size_t i;
+
+    for (i = 1; i < count; i++) {
+        th->mv_buf[i - 1] = r[i];
+    }
+    th->mv_count = (unsigned)count;
+    return count ? r[0] : vm.nil;
+}
+
+/* Store the current values, of which acc is the first, in count
+ * registers, padding with NIL. */
+static inline void values_to_registers(const struct thread *th, value acc, value *r, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        r[i] = i >= th->mv_count ? vm.nil : i ? th->mv_buf[i - 1] : acc;
+    }
 }
 
 /* The template that safepoint traps return through. Its frame holds acc
@@ -1046,15 +1051,11 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
 
 #ifdef MISER_JIT
 /* Count short loops across invocations, even when they call other loops.
- * Without warmup, only reuse a compiled body: a miss must not displace
- * another site. A zero count with no code means compilation was declined. */
-static inline int hot_site(struct thread *th, const unsigned char *pc, int warmup)
+ * A zero count with no code means compilation was declined. */
+static inline int hot_site(struct thread *th, const unsigned char *pc)
 {
-    struct jit_site *site = jit_site(th, pc, warmup);
+    struct jit_site *site = jit_site(th, pc, 1);
 
-    if (!warmup && (site->pc != pc || !site->compiled)) {
-        return 0;
-    }
     if (site->pc != pc) {
         *site = (struct jit_site){pc, NULL, JIT_THRESHOLD};
     }
@@ -1063,6 +1064,19 @@ static inline int hot_site(struct thread *th, const unsigned char *pc, int warmu
         return 0;
     }
     return site->countdown || site->compiled;
+}
+
+/* Without self recursion, only reuse a long body or finish compiling one
+ * that a native caller counted down while the cache was full. */
+static inline int hot_callee(struct thread *th, const unsigned char *pc, int recursive, int reuse)
+{
+    struct jit_site *site;
+
+    if (recursive) {
+        return hot_site(th, pc);
+    }
+    site = jit_site(th, pc, 0);
+    return site->pc == pc && (site->compiled ? reuse : site->countdown == 1);
 }
 
 /* Only at the completion of operations which can split a native region,
@@ -1409,23 +1423,29 @@ static inline int store_structure_slot(value object, value name, size_t index, v
  * growing a stack or allocation region to the interpreter at this PC. */
 int jit_step(struct thread *th, const unsigned char *pc, value acc)
 {
-    value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
-    const value *k = template_constants(template_of(fn));
+    value *tp = template_of(atomic_load_explicit(&th->fn, memory_order_relaxed));
+    const value *k = template_constants(tp);
     value v = acc, name, object;
+    unsigned slot;
 
+    /* An arithmetic handler needs to know where the live stack ends. */
+    th->sp = th->fp + template_frame_size(tp);
     switch (*pc) {
+    case MISER_OP_BIND_X:
+        name = th->fp[pc[1]];
+        goto bind;
+    case MISER_OP_BIND_W:
+        name = k[U16(1)];
+        goto bind;
     case MISER_OP_BIND:
-    case MISER_OP_BIND_X: {
-        unsigned slot;
-
-        name = *pc == MISER_OP_BIND ? k[pc[1]] : th->fp[pc[1]];
+        name = k[pc[1]];
+    bind:
         if (!is_type(name, MISER_WIDETAG_SYMBOL) || !(slot = tls_index(name)) ||
             th->binds.fast - th->bsp < 2) {
             return 0;
         }
         bind_special(th, name, slot, acc);
         break;
-    }
     case MISER_OP_UNBIND:
         if (th->bsp - th->binds.base < 2 * pc[1]) {
             return 0;
@@ -1435,14 +1455,27 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     case MISER_OP_STA_SPECIAL:
         store(special_cell(th, k[pc[1]]), acc);
         break;
+    case MISER_OP_STA_SPECIAL_W:
+        store(special_cell(th, k[U16(1)]), acc);
+        break;
+    case MISER_OP_LDA_SPECIAL_W:
+        name = k[U16(1)];
+        goto lda_special;
     case MISER_OP_LDA_SPECIAL:
-        v = word_load(special_cell(th, k[pc[1]]));
+        name = k[pc[1]];
+    lda_special:
+        v = word_load(special_cell(th, name));
         if (v == MISER_UNBOUND_MARKER) {
             return 0;
         }
         break;
+    case MISER_OP_LDA_FUNCTION_W:
+        name = k[U16(1)];
+        goto lda_function;
     case MISER_OP_LDA_FUNCTION:
-        v = global_function(k[pc[1]], &name);
+        name = k[pc[1]];
+    lda_function:
+        v = global_function(name, &name);
         if (is_function(v) && template_of(v) == undefined_template()) {
             return 0;
         }
@@ -1467,17 +1500,19 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     }
     case MISER_OP_OBJECT_REF:
     case MISER_OP_OBJECT_SET:
-    case MISER_OP_OBJECT_REF_X: {
-        int64_t index = *pc == MISER_OP_OBJECT_REF_X ? fixnum_value(acc) : pc[2];
+    case MISER_OP_OBJECT_REF_X:
+    case MISER_OP_OBJECT_SET_X: {
+        value raw = *pc == MISER_OP_OBJECT_REF_X ? acc
+                    : *pc == MISER_OP_OBJECT_SET_X ? th->fp[pc[2]] : make_fixnum(pc[2]);
 
         object = th->fp[pc[1]];
-        if ((*pc == MISER_OP_OBJECT_REF_X && !is_fixnum(acc)) || !object_word(object, index)) {
+        if (!is_fixnum(raw) || !object_word(object, fixnum_value(raw))) {
             return 0;
         }
-        if (*pc == MISER_OP_OBJECT_SET) {
-            store(&obj(object)[index], acc);
+        if (*pc == MISER_OP_OBJECT_SET || *pc == MISER_OP_OBJECT_SET_X) {
+            store(&obj(object)[fixnum_value(raw)], acc);
         } else {
-            v = word_load(&obj(object)[index]);
+            v = word_load_acquire(&obj(object)[fixnum_value(raw)]);
         }
         break;
     }
@@ -1486,13 +1521,36 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             return 0;
         }
         break;
-    case MISER_OP_SET_CAR:
-    case MISER_OP_SET_CDR:
-        object = th->fp[pc[1]];
-        if (!is_cons(object)) {
+    case MISER_OP_STRUCT_SET_W:
+        if (!store_structure_slot(th->fp[U16(1)], k[U16(3)], pc[5], acc)) {
             return 0;
         }
-        store(&obj(object)[*pc == MISER_OP_SET_CDR], acc);
+        break;
+    case MISER_OP_VALUES:
+        v = registers_to_values(th, th->fp + pc[1], pc[2]);
+        break;
+    case MISER_OP_VALUES_W:
+        v = registers_to_values(th, th->fp + U16(1), pc[3]);
+        break;
+    case MISER_OP_MV_BIND:
+        values_to_registers(th, acc, th->fp + pc[1], pc[2]);
+        break;
+    case MISER_OP_MV_BIND_W:
+        values_to_registers(th, acc, th->fp + U16(1), pc[3]);
+        break;
+    case MISER_OP_MV_LIST:
+        /* With room for the whole list, make_cons cannot collect. */
+        if (th->conses.limit - th->conses.ptr < (size_t)th->mv_count * 2 * WORD_BYTES) {
+            return 0;
+        }
+        th->acc = acc;
+        values_to_list(th, &v);
+        break;
+    case MISER_OP_VALUES_LIST:
+        if (beyond_values(acc) != vm.nil) {
+            return 0;
+        }
+        v = list_to_values(th, acc);
         break;
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
@@ -1505,35 +1563,27 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     case MISER_OP_BYTE_REF:
     case MISER_OP_BYTE_LENGTH: {
         size_t length;
-        const unsigned char *bytes = byte_data(*pc == MISER_OP_BYTE_REF ? th->fp[pc[1]] : acc,
-                                               &length);
+        value target = *pc == MISER_OP_BYTE_REF ? th->fp[pc[1]] : acc, holder;
+        const unsigned char *bytes;
+        unsigned char byte;
 
-        if (!bytes) {
-            return 0;
-        }
-        if (*pc == MISER_OP_BYTE_LENGTH) {
-            v = make_fixnum((int64_t)length);
-        } else {
+        do {
+            bytes = byte_data(target, &length, &holder);
+            if (!bytes) {
+                return 0;
+            }
+            if (*pc == MISER_OP_BYTE_LENGTH) {
+                v = make_fixnum((int64_t)length);
+                break;
+            }
             if (!is_fixnum(acc) || acc >= make_fixnum((int64_t)length)) {
                 return 0;
             }
-            v = make_fixnum(bytes[acc >> MISER_FIXNUM_TAG_BITS]);
-        }
+            byte = bytes[acc >> MISER_FIXNUM_TAG_BITS];
+            v = make_fixnum(byte);
+        } while (*pc == MISER_OP_BYTE_REF && inline_string_moved(target, holder));
         break;
     }
-    case MISER_OP_BYTE_SET:
-        object = th->fp[pc[1]];
-        if (!is_type(object, MISER_WIDETAG_U8_VECTOR) ||
-            !store_element(object, th->fp[pc[2]], acc, 0)) {
-            return 0;
-        }
-        break;
-    case MISER_OP_VECTOR_LENGTH:
-        if (!is_data_vector(acc)) {
-            return 0;
-        }
-        v = make_fixnum((int64_t)header_info(obj(acc)[0]));
-        break;
     default:
         return 0;
     }
@@ -1557,7 +1607,7 @@ static int spread_length(struct thread *th, value function, value list, size_t f
         n++;
     }
     if (f != vm.nil && !is_cons(f)) {
-        th->trap_args[0] = list;
+        th->trap_args[0] = f;
         th->trap_args[1] = make_fixnum(MISER_CLASS_LIST);
         return MISER_TRAP_TYPE_ERROR;
     }
@@ -1587,7 +1637,7 @@ static int can_forward_rest(value *tp, size_t fixed)
 size_t collect_keywords(const value *args, size_t count, const value *keys, size_t nkeys,
                         int allow, value *values)
 {
-    value allow_other_keys = vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS];
+    value allow_other_keys = word_load(&vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS]);
     size_t i, j, unknown = count;
     int allow_argument = 0;
 
@@ -1862,7 +1912,7 @@ static int run(struct thread *th, value fn)
             if (displacement < 0) {
                 POLL();
 #ifdef MISER_JIT
-                if (jit_enabled(th) && hot_site(th, pc, 1)) {
+                if (jit_enabled(th) && hot_site(th, pc)) {
                     count = (size_t)-displacement;
                     goto hot;
                 }
@@ -2044,8 +2094,8 @@ static int run(struct thread *th, value fn)
              * body compiled by a native caller. Keeping a site live across
              * frame setup can make Clang spill pc on every dispatch. */
             if (jit_enabled(th) &&
-                (recursive || tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES)) &&
-                hot_site(th, code, recursive)) {
+                hot_callee(th, code, recursive,
+                           tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES))) {
                 count = 0;
                 goto hot;
             }
@@ -2089,29 +2139,21 @@ static int run(struct thread *th, value fn)
         case MISER_OP_VALUES:
         case MISER_OP_VALUES_W: {
             int wide = pc[-1] == MISER_OP_VALUES_W;
-            size_t i;
 
             first = wide ? U16(0) : pc[0];
             count = pc[wide ? 2 : 1];
             pc += wide ? 3 : 2;
-            acc = count ? fp[first] : nil;
-            for (i = 1; i < count; i++) {
-                th->mv_buf[i - 1] = fp[first + i];
-            }
-            th->mv_count = (unsigned)count;
+            acc = registers_to_values(th, fp + first, count);
             continue;
         }
         case MISER_OP_MV_BIND:
         case MISER_OP_MV_BIND_W: {
             int wide = pc[-1] == MISER_OP_MV_BIND_W;
-            size_t i;
 
             first = wide ? U16(0) : pc[0];
             count = pc[wide ? 2 : 1];
             pc += wide ? 3 : 2;
-            for (i = 0; i < count; i++) {
-                fp[first + i] = i >= th->mv_count ? nil : i ? th->mv_buf[i - 1] : acc;
-            }
+            values_to_registers(th, acc, fp + first, count);
             continue;
         }
         case MISER_OP_MV_LIST:
@@ -2124,17 +2166,15 @@ static int run(struct thread *th, value fn)
             }
             acc = th->handles[th->nhandles - 1];
             handle_pop(th, 1);
+            RESUME_NATIVE();
             continue;
         case MISER_OP_VALUES_LIST:
-            count = 0;
-            for (f = acc; is_cons(f) && count < MISER_MULTIPLE_VALUES_LIMIT - 1; f = cdr(f)) {
-                count++;
-            }
+            f = beyond_values(acc);
             if (is_cons(f)) {
                 TRAP1(MISER_TRAP_TOO_MANY_VALUES, acc);
             }
             if (f != nil) {
-                TYPE_ERROR(acc, MISER_CLASS_LIST);
+                TYPE_ERROR(f, MISER_CLASS_LIST);
             }
             acc = list_to_values(th, acc);
             continue;
@@ -2624,7 +2664,7 @@ static int run(struct thread *th, value fn)
                 INDEX_ERROR(a, make_fixnum(slot), object_limit(a));
             }
             if (pc[-3] == MISER_OP_OBJECT_REF) {
-                acc = word_load(&obj(a)[slot]);
+                acc = word_load_acquire(&obj(a)[slot]);
                 FOLLOW(JUMP_IF_NIL, conditional_jump);
                 goto store_result;
             }
@@ -2636,7 +2676,7 @@ static int run(struct thread *th, value fn)
             if (!is_fixnum(acc) || !object_word(a, fixnum_value(acc))) {
                 INDEX_ERROR(a, acc, object_limit(a));
             }
-            acc = word_load(&obj(a)[fixnum_value(acc)]);
+            acc = word_load_acquire(&obj(a)[fixnum_value(acc)]);
             continue;
         case MISER_OP_OBJECT_SET_X:
             a = fp[pc[0]];
@@ -2732,20 +2772,25 @@ static int run(struct thread *th, value fn)
         case MISER_OP_BYTE_REF: {
             size_t length = 0;
             const unsigned char *bytes;
+            value holder;
+            unsigned char byte;
 
             f = fp[pc[0]];
             pc += 1;
-            bytes = byte_data(f, &length);
-            if (!bytes) {
-                TYPE_ERROR(f, MISER_CLASS_U8_VECTOR);
-            }
-            if (!is_fixnum(acc)) {
-                TYPE_ERROR(acc, MISER_CLASS_FIXNUM);
-            }
-            if (acc >= make_fixnum((int64_t)length)) {
-                INDEX_ERROR(f, acc, length);
-            }
-            acc = make_fixnum(bytes[acc >> MISER_FIXNUM_TAG_BITS]);
+            do {
+                bytes = byte_data(f, &length, &holder);
+                if (!bytes) {
+                    TYPE_ERROR(f, MISER_CLASS_U8_VECTOR);
+                }
+                if (!is_fixnum(acc)) {
+                    TYPE_ERROR(acc, MISER_CLASS_FIXNUM);
+                }
+                if (acc >= make_fixnum((int64_t)length)) {
+                    INDEX_ERROR(f, acc, length);
+                }
+                byte = bytes[acc >> MISER_FIXNUM_TAG_BITS];
+            } while (inline_string_moved(f, holder));
+            acc = make_fixnum(byte);
             continue;
         }
         case MISER_OP_BYTE_SET:
@@ -2761,8 +2806,9 @@ static int run(struct thread *th, value fn)
             continue;
         case MISER_OP_BYTE_LENGTH: {
             size_t length = 0;
+            value holder;
 
-            if (!byte_data(acc, &length)) {
+            if (!byte_data(acc, &length, &holder)) {
                 TYPE_ERROR(acc, MISER_CLASS_U8_VECTOR);
             }
             acc = make_fixnum((int64_t)length);
@@ -2980,7 +3026,7 @@ static int run(struct thread *th, value fn)
 #ifdef MISER_JIT
         /* Arguments from the interpreter, including APPLY's shared
          * tail, are already in place. Only compile the body. */
-        if (code[0] == MISER_OP_ENTRY && jit_enabled(th) && hot_site(th, code, 1)) {
+        if (code[0] == MISER_OP_ENTRY && jit_enabled(th) && hot_site(th, code)) {
             count = 0;
             goto hot;
         }
@@ -3082,7 +3128,7 @@ static int run(struct thread *th, value fn)
     unwind:
 #ifdef MISER_JIT
         /* A later activation can reuse the abandoned frame and PC. */
-        th->jit_resume.pc = NULL;
+        jit_forget_returns(th);
 #endif
         /* Exit to control stack entry number target with the current
          * values, running the cleanups of unwind-protects on the way.
@@ -3262,11 +3308,22 @@ static int run(struct thread *th, value fn)
          * trapping instruction. If the handler's frame would enter the
          * reserve zone, raise CONTROL-STACK-EXHAUSTED instead. Its
          * handler takes no arguments. */
-        value vector = vm.roots[MISER_ROOT_TRAP_VECTOR];
+        value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
         value handler = nil;
         value *frame = th->sp;
         size_t i, n = trap_arg_counts[trapno];
 
+        /* The native and portable paths use the same checked chain of
+         * live definitions. Never skip an entry poll or a debugger frame. */
+        if (trapno >= MISER_TRAP_GENERIC_ADD && trapno <= MISER_TRAP_GENERIC_MUL) {
+            value v = float_dispatch(th, (unsigned)trapno, th->trap_args[0], th->trap_args[1]);
+
+            if (v) {
+                acc = v;
+                th->mv_count = 1;
+                continue;
+            }
+        }
         if (is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) &&
             (size_t)trapno < header_info(obj(vector)[0])) {
             handler = word_load(&obj(vector)[1 + trapno]);
@@ -3282,26 +3339,6 @@ static int run(struct thread *th, value fn)
         if (status == STACK_OVERFLOW && trapno != MISER_TRAP_CONTROL_STACK_EXHAUSTED) {
             trapno = MISER_TRAP_CONTROL_STACK_EXHAUSTED;
             goto trap;
-        }
-        /* The native and portable paths use the same checked chain of
-         * live definitions. Never skip an entry poll or a debugger frame. */
-        if ((trapno == MISER_TRAP_GENERIC_ADD || trapno == MISER_TRAP_GENERIC_SUB ||
-             trapno == MISER_TRAP_GENERIC_MUL) &&
-            is_type(th->trap_args[0], MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) &&
-            is_type(th->trap_args[1], MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT) &&
-            !th->nread_deadlines && !atomic_load_explicit(&th->pending, memory_order_relaxed) &&
-            template_frame_size(ctp) <= (size_t)(th->regs.fast - frame) - MISER_FRAME_HEADER_WORDS &&
-            fixnum_value(ctp[MISER_TEMPLATE_BYTECODE_LENGTH]) > 2 &&
-            template_code(ctp)[0] == MISER_OP_ENTRY_EXACT && template_code(ctp)[1] == 2) {
-            unsigned operation = trapno == MISER_TRAP_GENERIC_MUL ? MISER_OP_MUL
-                                 : trapno == MISER_TRAP_GENERIC_SUB ? MISER_OP_SUB : MISER_OP_ADD;
-            value z = complex_dispatch(th, ctp, operation, th->trap_args[0], th->trap_args[1]);
-
-            if (z) {
-                acc = z;
-                th->mv_count = 1;
-                continue;
-            }
         }
         frame[0] = fn;
         frame[1] = make_fixnum(pc - code);
