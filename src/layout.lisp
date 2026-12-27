@@ -137,7 +137,9 @@ room left for the others its body needs.")
     (large-object-bytes 8192 "Size from which an object gets its own allocation.")
     (card-bytes 512 "Bytes of image covered by one card byte.")
     (segment-alignment 65536 "Alignment of the image mapping in the file and in memory.")
-    (image-base #x1000000000 "The preferred base of portable images, 64 GB.")
+    (image-base #x1000000000
+     "The default preferred base of images, 64 GB, used by genesis and by executables other than
+Mach-O. Saving a running world keeps the loaded image's preferred base.")
     (macos-image-base #x10000000000
      "The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for
 the GPU and often uses the addresses just above for itself.")

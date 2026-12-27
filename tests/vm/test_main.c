@@ -91,6 +91,11 @@ int main(int argc, char **argv)
         CHECK(fd >= 0 && image_embedded(fd, &start));
         CHECK(image_load(fd, argv[2], start) == 0);
         CHECK(!vm.image.copied);
+#ifdef __APPLE__
+        CHECK(vm.image.preferred_base == MISER_MACOS_IMAGE_BASE);
+#else
+        CHECK(vm.image.preferred_base == MISER_IMAGE_BASE);
+#endif
 #ifndef __EMSCRIPTEN__
         CHECK(sizeof(void *) < 8 || vm.image.relocations == 0);
 #endif

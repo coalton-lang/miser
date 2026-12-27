@@ -11,11 +11,12 @@
  * structure, on a 32-bit VM, when it must relocate them, or before
  * RUN-WORLD or --relayout commits to a world.
  *
- * Saving lays out the objects reachable from the roots in the order a
- * breadth-first traversal finds them, then writes them there, so that
- * an image depends only on its objects and not on their addresses. With
- * a profile of a session, it lays out the objects that the session used
- * first, in that order too.
+ * Saving lays out the objects reachable from the roots at the loaded
+ * image's preferred base (or MISER_IMAGE_BASE when none is loaded) in
+ * the order a breadth-first traversal finds them, then writes them
+ * there, so that an image depends only on its objects and not on their
+ * addresses. With a profile of a session, it lays out the objects that
+ * the session used first, in that order too.
  */
 
 #include <stdio.h>
@@ -1694,6 +1695,9 @@ long image_save(const char *path, value function, unsigned flags, uint64_t contr
     sv.rebuild_cold = !sv.omit_cold &&
                       (sv.omit_docstrings || sv.omit_sources || sv.omit_lambda_lists);
     sv.control_stack_mb = control_stack_mb;
+    /* Keep the loaded image's preferred base (1 TB inside a Mach-O
+     * executable, 64 GB in genesis worlds); WRITE-PROGRAM rebases when
+     * packaging for another container. */
     sv.base = vm.image.preferred_base ? vm.image.preferred_base : MISER_IMAGE_BASE;
     memcpy(sv.roots, vm.roots, sizeof sv.roots);
     sv.roots[MISER_ROOT_INITIAL_FUNCTION] = function;

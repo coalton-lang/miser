@@ -107,7 +107,7 @@
 #define MISER_CARD_BYTES 512
 /* Alignment of the image mapping in the file and in memory. */
 #define MISER_SEGMENT_ALIGNMENT 65536
-/* The preferred base of portable images, 64 GB. */
+/* The default preferred base of images, 64 GB, used by genesis and by executables other than Mach-O. Saving a running world keeps the loaded image's preferred base. */
 #define MISER_IMAGE_BASE UINT64_C(68719476736)
 /* The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for the GPU and often uses the addresses just above for itself. */
 #define MISER_MACOS_IMAGE_BASE UINT64_C(1099511627776)
