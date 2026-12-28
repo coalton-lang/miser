@@ -212,7 +212,7 @@
     (setf (gethash key table) 1)
     (dotimes (i 20)
       (setf (gethash (list i) table) i))
-    (miser-internal/kernel/primitives:%gc nil)
+    (miser-internal/kernel/primitives:%primitive 'gc nil)
     (check (= (gethash key table) 1))
     (check (<= 1 (hash-table-count table) 21))))
 

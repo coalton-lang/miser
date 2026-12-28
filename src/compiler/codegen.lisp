@@ -1601,14 +1601,11 @@ second are quiet, so that no one can tell."
   (%emit ':lda-const (%constant (target:unbound-marker)))
   (%single-value-done context))
 
-(defun %gen-call-prim (name)
-  (lambda (arguments context)
-    (%emit ':call-prim (target:primitive name) (%fill-area arguments 0))
-    (%single-value-done context)))
-
 (defun %gen-primitive (arguments context)
   "Open-code (prim:%primitive 'name argument...) as a call of the C primitive NAME."
-  (funcall (%gen-call-prim (%constant-argument (first arguments))) (rest arguments) context))
+  (%emit ':call-prim (target:primitive (%constant-argument (first arguments)))
+         (%fill-area (rest arguments) 0))
+  (%single-value-done context))
 
 (defun %gen-ternary (op)
   "Open-code a store with OP, which takes the object and an index in registers and
@@ -1684,10 +1681,6 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'prim:%allocate 2 (%gen-allocate ':allocate))
         (list 'prim:%allocate-vector 2 (%gen-allocate ':allocate-vector))
         (list 'prim:%unboundp 1 '%gen-unboundp)
-        (list 'prim:%write-bytes 4 (%gen-call-prim ':write-bytes))
-        (list 'prim:%read-bytes 4 (%gen-call-prim ':read-bytes))
-        (list 'prim:%exit 1 (%gen-call-prim ':exit))
-        (list 'prim:%gc 1 (%gen-call-prim ':gc))
         (list 'char-code 1 (%gen-unary ':char-code)) (list 'char-int 1 (%gen-unary ':char-code))
         (list 'code-char 1 (%gen-unary ':code-char))
         (list 'logand '(2) (%gen-arithmetic ':logand)) (list 'logior '(2) (%gen-arithmetic ':logior))

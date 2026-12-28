@@ -224,7 +224,7 @@ finalizers of the objects that die meanwhile are called after it."
 (defun gc (&key full)
   "Collect garbage, including the image if FULL, then run the finalizers of the
 objects that died. Return NIL."
-  (%gc full)
+  (%primitive 'gc full)
   (run-pending-finalizers)
   nil)
 

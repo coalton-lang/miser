@@ -1150,13 +1150,12 @@ static int heap_statistics(struct thread *th, value *result)
     return PRIM_OK;
 }
 
-/* SAVE-IMAGE (path function), and WRITE-IMAGE (path function flags
- * control-stack-size). */
-static int save_image(struct thread *th, unsigned prim, value *args, value *result)
+/* WRITE-IMAGE (path function flags control-stack-size). */
+static int write_image(struct thread *th, value *args, value *result)
 {
     value path = args[0], function = args[1];
-    unsigned flags = 0;
-    uint64_t stack_mb = 0;
+    unsigned flags;
+    uint64_t stack_mb;
     char *name;
     long code;
 
@@ -1166,18 +1165,16 @@ static int save_image(struct thread *th, unsigned prim, value *args, value *resu
     if (!is_function(function)) {
         return prim_type_error(th, function, MISER_CLASS_FUNCTION);
     }
-    if (prim == MISER_PRIM_WRITE_IMAGE) {
-        if (!is_fixnum(args[2])) {
-            return prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
-        }
-        flags = (unsigned)(fixnum_value(args[2]) &
-                           (MISER_IMAGE_OMIT_COLD | MISER_IMAGE_OMIT_DOCSTRINGS |
-                            MISER_IMAGE_OMIT_SOURCES | MISER_IMAGE_OMIT_LAMBDA_LISTS));
-        if (!is_fixnum(args[3]) || !valid_stack_size((uint64_t)fixnum_value(args[3]))) {
-            return prim_type_error(th, args[3], MISER_CLASS_FIXNUM);
-        }
-        stack_mb = (uint64_t)fixnum_value(args[3]);
+    if (!is_fixnum(args[2])) {
+        return prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
     }
+    flags = (unsigned)(fixnum_value(args[2]) &
+                       (MISER_IMAGE_OMIT_COLD | MISER_IMAGE_OMIT_DOCSTRINGS |
+                        MISER_IMAGE_OMIT_SOURCES | MISER_IMAGE_OMIT_LAMBDA_LISTS));
+    if (!is_fixnum(args[3]) || !valid_stack_size((uint64_t)fixnum_value(args[3]))) {
+        return prim_type_error(th, args[3], MISER_CLASS_FIXNUM);
+    }
+    stack_mb = (uint64_t)fixnum_value(args[3]);
     name = c_string(path);
     code = os_invalid();
     if (name) {
@@ -1188,11 +1185,7 @@ static int save_image(struct thread *th, unsigned prim, value *args, value *resu
         world_unlock();
         free(name);
     }
-    if (prim == MISER_PRIM_SAVE_IMAGE && code == 0) {
-        th->exit_code = 0;
-        return PRIM_EXIT;
-    }
-    *result = make_fixnum(prim == MISER_PRIM_SAVE_IMAGE ? -1 : code);
+    *result = make_fixnum(code);
     return PRIM_OK;
 }
 
@@ -1405,9 +1398,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_WEAKEN_FROM_ROOTS:
         *result = gc_weaken_from_roots(th, args[0]) == 0 ? vm.t : vm.nil;
         return PRIM_OK;
-    case MISER_PRIM_SAVE_IMAGE:
     case MISER_PRIM_WRITE_IMAGE:
-        return save_image(th, prim, args, result);
+        return write_image(th, args, result);
     case MISER_PRIM_HEAP_STATISTICS:
         return heap_statistics(th, result);
     case MISER_PRIM_RELOCATION_COUNTER:

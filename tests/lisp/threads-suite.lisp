@@ -719,7 +719,7 @@
   (let ((box (list nil)))
     (mt:join-thread (mt:make-thread 'register-garbage :arguments (list box)))
     (mt:without-interrupts
-      (miser-internal/kernel/primitives:%gc nil)
+      (miser-internal/kernel/primitives:%primitive 'gc nil)
       (miser-internal/threads/threads::%finalizers-pending)
       (check (null (car box))))
     (check (eq (car box) ':finalized)))

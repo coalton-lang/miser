@@ -16,15 +16,8 @@
    #:widetag
    #:type-code
    #:object-slot-index
-   #:type-class
    #:operand-kind-bytes
-   #:operand-kind-signed-p
    #:opcode
-   #:opcode-operands
-   #:trap
-   #:primitive
-   #:root
-   #:image-header-index
    #:abi-fingerprint)
   (:documentation
    "The single source of truth for the boundary between the C VM and Lisp.
@@ -77,7 +70,6 @@ this file."
     (fixnum-tag-mask 3 "Mask selecting the fixnum and flonum tag bits.")
     (fixnum-tag 0 "Low two bits of a fixnum.")
     (flonum-tag 2 "Low two bits of a flonum, an immediate double-float.")
-    (lowtag-bits 3 "Low bits of a word that tag a pointer or immediate.")
     (lowtag-mask 7 "Mask selecting the low three tag bits.")
     (cons-lowtag 1 "Low three bits of a pointer to a cons.")
     (object-lowtag 3 "Low three bits of a pointer to a headered object.")
@@ -115,9 +107,6 @@ this file."
     (weakness-value 3 "Weakness kind: pairs whose value is weak.")
     (weakness-key-and-value 4 "Weakness kind: pairs that need both key and value live.")
     (weakness-key-or-value 5 "Weakness kind: pairs that need either key or value live.")
-
-    ;; Strings.
-    (string-index-stride 32 "Characters between entries of a non-ASCII string's index, which is not built yet.")
 
     ;; Frames and calls.
     (frame-header-words 3 "Words of frame header below a frame's first register.")
@@ -873,10 +862,6 @@ including subnormals. Overflow obeys the thread's float trap mask.")
     (float-classify (float)
      "Return a fixnum category: 0 zero, 1 subnormal, 2 normal, 3 infinity, 4 NaN;
 add 8 if the sign bit is set. Classification does not signal float exceptions.")
-    (save-image (path function)
-     "Write the objects reachable from the roots to an image file named by the string PATH,
-with FUNCTION as its initial function, and exit with status 0. Return -1 if the image
-cannot be written.")
     (relocation-counter ()
      "Return the relocation counter, a fixnum that changes when objects move.")
     (make-template (name frame-size constants bytecode) "A new template with the constants of the simple vector and the bytes of the u8-vector.")
@@ -963,10 +948,6 @@ FAMILY is 4 or IPv6 if it is 6. A socket's address is a u8-vector of 4 or 16 byt
     (os-bind (fd address port)
      "Give socket FD the ADDRESS and PORT, where port 0 picks a free one, and return 0.")
     (os-listen (fd backlog) "Make socket FD accept connections, BACKLOG of them waiting, and return 0.")
-    (os-connect (fd address port) "Connect socket FD to ADDRESS and PORT, and return 0.")
-    (os-accept (fd)
-     "Return the descriptor of a new socket for the next connection to socket FD, or NIL if an
-interrupt came first.")
     (os-socket-address (fd peer)
      "Return #(address port) of socket FD, or with PEER true, of the socket connected to it.")
     (os-send-to (fd object start end address port)
@@ -1034,9 +1015,10 @@ the sum is not a fixnum, and return the sum.")
      "Make every memory access before it come before every one after it, for every thread, and
 return NIL.")
     (write-image (path function flags control-stack-size)
-     "Write an image as SAVE-IMAGE does, with FLAGS a sum of IMAGE- flags, whose main thread gets
-a control stack of the fixnum CONTROL-STACK-SIZE megabytes, or the VM's default if it is 0, and
-return 0, or a negative error code, instead of exiting.")
+     "Write the objects reachable from the roots to an image file named by the string PATH, with
+FUNCTION as its initial function, FLAGS a sum of IMAGE- flags, and a main thread control stack
+of the fixnum CONTROL-STACK-SIZE megabytes, or the VM's default if it is 0. Return 0, or a
+negative error code.")
     (os-executable-path ()
      "Return the absolute name of the running VM's file, or a negative error code.")
     (os-process-id () "Return the id of the VM's process.")
@@ -1290,38 +1272,10 @@ the start of the file, all little-endian. A field's index is its position.")
          (slots (rest (assoc ':slots (rest entry)))))
     (1+ (%position-or-error slot slots 'first "object slot"))))
 
-(defun type-class (name)
-  "Return the number of the type class NAME."
-  (%position-or-error name *type-classes* 'first "type class"))
-
 (defun operand-kind-bytes (kind)
   "Return the size in bytes of an operand of KIND."
   (second (assoc kind *operand-kinds*)))
 
-(defun operand-kind-signed-p (kind)
-  "Return true if operands of KIND are signed."
-  (third (assoc kind *operand-kinds*)))
-
 (defun opcode (name)
   "Return the number of the opcode NAME."
   (%position-or-error name *opcodes* 'first "opcode"))
-
-(defun opcode-operands (name)
-  "Return the list of operand kinds of the opcode NAME."
-  (second (nth (opcode name) *opcodes*)))
-
-(defun trap (name)
-  "Return the number of the trap NAME."
-  (%position-or-error name *traps* 'first "trap"))
-
-(defun primitive (name)
-  "Return the number of the primitive NAME."
-  (%position-or-error name *primitives* 'first "primitive"))
-
-(defun root (name)
-  "Return the number of the image root NAME."
-  (%position-or-error name *roots* 'first "root"))
-
-(defun image-header-index (name)
-  "Return the word index of the image header field NAME."
-  (%position-or-error name *image-header* 'first "image header field"))

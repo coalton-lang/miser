@@ -189,7 +189,7 @@
   (check (= (abs (complex 3 4)) 5))
   (check (%near (abs (signum (complex 3d0 4d0))) 1d0))
   (let ((z (complex 1d300 -1d300)))
-    (prim:%gc t)
+    (prim:%primitive 'gc t)
     (check (= (realpart z) 1d300))
     (check (= (imagpart z) -1d300))
     (check (%near (/ z z) (complex 1d0 0d0)))

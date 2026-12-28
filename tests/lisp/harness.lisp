@@ -73,4 +73,4 @@ of a function, its arguments are evaluated once and shown in the failure."
         (setq failed (+ failed 1))))
     (format t "~D of ~D tests failed.~%" failed (list-length tests))
     (finish-output)
-    (miser-internal/kernel/primitives:%exit (cond ((= failed 0) 0) (t 1)))))
+    (miser-internal/kernel/primitives:%primitive 'exit (cond ((= failed 0) 0) (t 1)))))
