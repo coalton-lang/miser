@@ -798,6 +798,64 @@ static int rebase_image_prim(struct thread *th, value *args, value *result)
     return *result ? PRIM_OK : prim_heap_error(th, 3 * strlen(why) + 32);
 }
 
+int prepare_safe_bytes(struct thread *th, value object, value start, value end, int into,
+                       size_t max_length, unsigned char local[SAFE_BYTES_LOCAL],
+                       unsigned char **bytes, size_t *length, value *holder,
+                       unsigned char **copied)
+{
+    size_t n;
+    int status;
+
+    *copied = 0;
+    if (!into && is_type(object, MISER_WIDETAG_STRING)) {
+        void *mutex = string_mutex(object);
+        struct string_view view;
+        unsigned char *buf;
+
+        os_mutex_lock(mutex);
+        string_snapshot(object, &view);
+        if (prim_check_range(th, object, start, end, view.length) != PRIM_OK) {
+            os_mutex_unlock(mutex);
+            return MISER_TRAP_INDEX_OUT_OF_BOUNDS;
+        }
+        n = (size_t)(fixnum_value(end) - fixnum_value(start));
+        if (n > max_length) {
+            n = max_length;
+        }
+        if (view.holder != object) {
+            os_mutex_unlock(mutex);
+            *bytes = (unsigned char *)view.bytes + fixnum_value(start);
+            *length = n;
+            *holder = view.holder;
+            return PRIM_OK;
+        }
+        if (n <= SAFE_BYTES_LOCAL) {
+            buf = local;
+        } else {
+            *copied = malloc(n);
+            if (!*copied) {
+                os_mutex_unlock(mutex);
+                return prim_heap_error(th, n);
+            }
+            buf = *copied;
+        }
+        if (n) {
+            memcpy(buf, view.bytes + fixnum_value(start), n);
+        }
+        os_mutex_unlock(mutex);
+        *bytes = buf;
+        *length = n;
+        *holder = make_fixnum(0);
+        return PRIM_OK;
+    }
+    status = byte_range(th, object, start, end, into, bytes, &n, holder);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    *length = n > max_length ? max_length : n;
+    return PRIM_OK;
+}
+
 int enter_safe_holding(struct thread *th, value holder)
 {
     if (th->nhandles == THREAD_HANDLES) {
@@ -1025,7 +1083,7 @@ static long read_pipe_interruptible(struct thread *th, long fd, unsigned char *b
 static int transfer(struct thread *th, int reading, value *args, value *result)
 {
     value fd = args[0], holder;
-    unsigned char *bytes;
+    unsigned char local[SAFE_BYTES_LOCAL], *bytes, *copied = 0;
     size_t length;
     int status;
     long n;
@@ -1033,16 +1091,15 @@ static int transfer(struct thread *th, int reading, value *args, value *result)
     if (!is_fixnum(fd) || fd < make_fixnum(0) || fd > make_fixnum(INT32_MAX)) {
         return prim_type_error(th, fd, MISER_CLASS_FIXNUM);
     }
-    status = byte_range(th, args[1], args[2], args[3], reading, &bytes, &length, &holder);
+    /* The OS reports the number of bytes transferred as a signed long. */
+    status = prepare_safe_bytes(th, args[1], args[2], args[3], reading, LONG_MAX, local, &bytes,
+                                &length, &holder, &copied);
     if (status == PRIM_OK) {
         status = enter_safe_holding(th, holder);
     }
     if (status != PRIM_OK) {
+        free(copied);
         return status;
-    }
-    /* The OS reports the number of bytes transferred as a signed long. */
-    if (length > LONG_MAX) {
-        length = LONG_MAX;
     }
     if (reading) {
         long fd_num = (long)fixnum_value(fd);
@@ -1059,6 +1116,7 @@ static int transfer(struct thread *th, int reading, value *args, value *result)
         n = os_write((long)fixnum_value(fd), bytes, length);
     }
     leave_safe_holding(th);
+    free(copied);
     *result = n < 0 && os_error_kind(n) == OS_ERROR_INTERRUPTED ? vm.nil : make_fixnum(n);
     return PRIM_OK;
 }

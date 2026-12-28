@@ -25,10 +25,15 @@
 
 size_t os_page_size(void)
 {
-    SYSTEM_INFO info;
+    static size_t size;
 
-    GetSystemInfo(&info);
-    return info.dwPageSize;
+    if (!size) {
+        SYSTEM_INFO info;
+
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+    }
+    return size;
 }
 
 void *os_reserve(size_t bytes, size_t align)

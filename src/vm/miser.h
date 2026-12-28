@@ -19,6 +19,7 @@
 
 _Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
 _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
+_Static_assert(LINE_BYTES % (2 * WORD_BYTES) == 0, "a cons lies in one line");
 
 #define REGISTER_RESERVE ((size_t)64 * 1024)
 #define SMALL_RESERVE ((size_t)16 * 1024)
@@ -293,6 +294,9 @@ struct block {
     uint64_t marks[GRANULES_PER_BLOCK / 64];     /* a mark bit per word */
 };
 
+_Static_assert(BLOCK_BYTES / 4096 <= 8 * sizeof(((struct block *)0)->released),
+               "released page mask fits");
+
 #define FIRST_LINE ((sizeof(struct block) + LINE_BYTES - 1) / LINE_BYTES)
 
 /* A contiguous run of blocks from one OS reservation, at most 64. */
@@ -317,6 +321,7 @@ _Static_assert(sizeof(struct large) % WORD_BYTES == 0, "large objects start on a
 struct heap {
     struct chunk *chunks;
     struct block *partial[2];     /* blocks with free lines, by kind */
+    struct block *small_partial;  /* partial object blocks skipped for medium holes */
     struct large *large;
     size_t allocated;             /* bytes handed out since the last collection */
     uint64_t total_allocated;     /* bytes handed out before it */
@@ -645,15 +650,16 @@ static inline int room_to_box(struct thread *th)
 void heap_reset_regions(struct thread *th);
 
 /* gc.c */
+void gc_free(void);
 /* The size in words of the headered object at p, header included. */
 size_t object_words(const value *p);
 /* Describe the words of the object at p that hold values. */
 struct shape {
-    uint32_t tagged;    /* bit i: word i (from 1) is tagged */
+    uint32_t tagged;    /* bit i: word i (from 1) is tagged and strong */
     uint32_t weak;      /* bit i: word i is weak */
-    size_t tail_start;  /* the tail's tagged or weak words */
+    size_t tail_start;  /* the tail's weak words [tail_start, weak_end) */
+    size_t weak_end;    /* and strong words [weak_end, tail_end) */
     size_t tail_end;
-    int tail_weak;
     size_t words;
 };
 void object_shape(const value *p, struct shape *s);
@@ -669,6 +675,7 @@ size_t layout_words(unsigned widetag, uint64_t info);
  * is not valid. */
 uint64_t layout_bytes(unsigned widetag, uint64_t info);
 void gc_collect(struct thread *th);
+void gc_collect_trim(struct thread *th);
 /* The bytes of the heap that are committed: the blocks in use, less the
  * pages that a trim gave back, the unused blocks kept committed, and the
  * large objects. */
@@ -685,8 +692,8 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out);
  * does when full. Return 0, or -1 if memory runs out first. */
 int gc_weaken_from_roots(struct thread *th, value initial);
 int gc_is_live(value v);
-/* Whether word i of the object at p, of shape s, is tagged and not weak. */
-int strong_word(const value *p, const struct shape *s, size_t i);
+/* Whether word i of an object of shape s is tagged and not weak. */
+int strong_word(const struct shape *s, size_t i);
 /* Collection and image saving share the handling of weak references.
  * The live predicate tells whether an object is reachable.
  * weak_trace makes live with keep the other half of each pair of the
@@ -1187,6 +1194,14 @@ int byte_range(struct thread *th, value object, value start, value end, int into
  * the thread has no room for the handle. Leave it after the call. */
 int enter_safe_holding(struct thread *th, value holder);
 void leave_safe_holding(struct thread *th);
+#define SAFE_BYTES_LOCAL 4096
+/* Like byte_range, for a call that enters the safe state: copy inline
+ * strings into local or *copied first so concurrent mutation cannot
+ * shrink or overwrite their storage during a collection. */
+int prepare_safe_bytes(struct thread *th, value object, value start, value end, int into,
+                       size_t max_length, unsigned char local[SAFE_BYTES_LOCAL],
+                       unsigned char **bytes, size_t *length, value *holder,
+                       unsigned char **copied);
 
 /* thread.c */
 static inline int thread_interrupted(const struct thread *th)

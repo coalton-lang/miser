@@ -139,6 +139,13 @@ void os_decommit(void *p, size_t bytes)
 #endif
     /* On macOS MADV_DONTNEED does not free the pages at once. */
     if (reserve_pages(p, bytes, MAP_FIXED) == MAP_FAILED) {
+#ifdef __linux__
+        /* If vm.max_map_count refused to split the VMA, MADV_DONTNEED
+         * still frees and zeroes private anonymous pages in place. */
+        if (madvise(p, bytes, MADV_DONTNEED) == 0) {
+            return;
+        }
+#endif
         perror("miser: cannot decommit pages");
         abort();
     }

@@ -315,6 +315,11 @@ static int interrupt_thread(struct thread *th, value id, value *result)
 {
     struct thread *t;
 
+    if (id == vm.nil) {
+        atomic_fetch_or_explicit(&th->pending, PENDING_FINALIZERS, memory_order_relaxed);
+        *result = vm.t;
+        return PRIM_OK;
+    }
     world_lock();
     t = find_thread(id);
     if (t && t->state == THREAD_EXITED) {
@@ -340,7 +345,7 @@ static int changeable_word(const value *p, const struct shape *s, size_t i)
 {
     unsigned w = header_widetag(p[0]);
 
-    return strong_word(p, s, i) && w != MISER_WIDETAG_STRING &&
+    return strong_word(s, i) && w != MISER_WIDETAG_STRING &&
            w != MISER_WIDETAG_STRING_BUFFER && w != MISER_WIDETAG_TEMPLATE &&
            w != MISER_WIDETAG_EXIT_POINT &&
            !(w == MISER_WIDETAG_CLOSURE && i == MISER_CLOSURE_TEMPLATE);

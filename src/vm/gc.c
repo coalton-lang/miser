@@ -3,10 +3,11 @@
  * A collection marks every object reachable from the roots and the
  * dirty cards of the image, marking each object's bit and the lines it
  * covers. It then processes ephemerons and sweeps. Unmarked lines
- * become holes, empty blocks and pages go back to the system, and
- * unmarked large objects are freed. Mark state lives in the block
- * headers. Only a full collection traces image objects, marking them in
- * a separate bitmap. Other collections treat all image objects as live.
+ * become holes, excess empty blocks and trimmed pages go back to the
+ * system, and unmarked large objects are freed. Mark state lives in the
+ * block headers. Only a full collection traces image objects, marking
+ * them in a separate bitmap. Other collections treat all image objects
+ * as live.
  */
 
 #include <stdio.h>
@@ -14,8 +15,9 @@
 
 #include "miser.h"
 
-#define WARM_BLOCKS 4     /* unused blocks kept committed: 128 KB */
-#define POISON 0xA5       /* fills free lines when MISER_GC_STRESS or _THRESHOLD is set */
+#define WARM_BLOCKS 4         /* unused blocks kept committed on a trim: 128 KB */
+#define MAX_WARM_BLOCKS 64    /* unused blocks kept committed between cycles: 2 MB */
+#define POISON 0x5A           /* fills free lines in debug modes; leaves MISER_FLAG_LARGE clear */
 
 static const struct layout {
     unsigned char fixed;
@@ -30,6 +32,14 @@ static const struct layout {
 #undef X
 };
 
+/* The weakness of a weak vector header, or 0 if its kind is not a weak one. */
+static unsigned weakness(value h)
+{
+    unsigned kind = header_weakness(h);
+
+    return kind >= MISER_WEAKNESS_ELEMENT && kind <= MISER_WEAKNESS_KEY_OR_VALUE ? kind : 0;
+}
+
 void object_shape(const value *p, struct shape *s)
 {
     value h = p[0];
@@ -43,8 +53,7 @@ void object_shape(const value *p, struct shape *s)
     l = &layouts[w];
     s->tagged = l->tagged;
     s->weak = l->weak;
-    s->tail_start = s->tail_end = l->fixed;
-    s->tail_weak = l->tail_kind == MISER_SLOT_WEAK;
+    s->tail_start = s->weak_end = s->tail_end = l->fixed;
     if (w == MISER_WIDETAG_STRING) {
         if (h & HEADER_FLAG(MISER_FLAG_INDIRECT)) {
             s->tagged = 1u << 1;
@@ -61,6 +70,15 @@ void object_shape(const value *p, struct shape *s)
         s->words = l->fixed + (l->tail_kind ? (size_t)info : 0);
         if (l->tail_kind == MISER_SLOT_TAGGED || l->tail_kind == MISER_SLOT_WEAK) {
             s->tail_end = s->words;
+            if (l->tail_kind == MISER_SLOT_WEAK) {
+                unsigned kind = weakness(h);
+
+                if (kind == MISER_WEAKNESS_ELEMENT) {
+                    s->weak_end = s->tail_end;
+                } else if (kind) {
+                    s->weak_end = s->tail_end - (s->tail_end - s->tail_start) % 2;
+                }
+            }
         }
         if (w == MISER_WIDETAG_TEMPLATE) {
             value length = p[MISER_TEMPLATE_BYTECODE_LENGTH];
@@ -166,6 +184,29 @@ static struct {
     int weakening;            /* true during gc_weaken_from_roots pass */
 } gc;
 
+/* Ephemeron pairs waiting for an unmarked key or value to become live. */
+static struct {
+    struct waiter {
+        value *half;          /* the object that the pair waits for */
+        const value *other;   /* the word of the half to mark then */
+        size_t next;          /* the next waiter in its bucket, plus 1 */
+    } *waiters;
+    size_t count, capacity;
+    size_t *buckets;          /* the first waiter of each, plus 1 */
+    unsigned bits;            /* the number of buckets is 2^bits */
+    int overflow;             /* fall back to weak_trace if allocation fails */
+} waiting;
+
+void gc_free(void)
+{
+    free(gc.stack);
+    free(gc.image_marks);
+    free(waiting.waiters);
+    free(waiting.buckets);
+    memset(&gc, 0, sizeof gc);
+    memset(&waiting, 0, sizeof waiting);
+}
+
 static struct block *block_of(const void *p)
 {
     return (struct block *)((uintptr_t)p & ~(uintptr_t)(BLOCK_BYTES - 1));
@@ -191,12 +232,16 @@ static int image_marked(const value *p)
 
 int gc_is_live(value v)
 {
-    value *p = object_address(v);
+    value *p;
     struct block *b;
     size_t g;
 
-    if (!heap_pointer(v)) {
-        return !gc.image_marks || !is_pointer(v) || image_marked(p);
+    if (!is_pointer(v)) {
+        return 1;
+    }
+    p = object_address(v);
+    if (in_image(p)) {
+        return !gc.image_marks || image_marked(p);
     }
     if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
         return ((struct large *)p - 1)->mark != 0;
@@ -221,25 +266,55 @@ static void push(value v)
     gc.stack[gc.depth++] = v;
 }
 
+static int needs_scan(const value *p, const struct shape *s)
+{
+    return s->tagged || s->weak || s->tail_start < s->tail_end ||
+           header_widetag(p[0]) == MISER_WIDETAG_STACK || waiting.count;
+}
+
 /* Mark the object v refers to, if it is in the heap, or in the image in
- * a full collection, and unmarked, and push it to be scanned. Return 1
- * if this marked it. */
+ * a full collection, and unmarked, and push it if it needs scanning.
+ * Return 1 if this marked it. */
 static int mark(value v)
 {
-    value *p = object_address(v);
+    value *p;
     struct block *b;
-    size_t g, words, line, last;
+    struct shape s;
+    size_t g, line, last_line;
 
-    if (!heap_pointer(v)) {
-        if (!gc.image_marks || !is_pointer(v) || image_marked(p)) {
+    if (!is_pointer(v)) {
+        return 0;
+    }
+    p = object_address(v);
+    if (in_image(p)) {
+        if (!gc.image_marks || image_marked(p)) {
             return 0;
         }
         g = image_offset(p) / WORD_BYTES;
         gc.image_marks[g / 64] |= (uint64_t)1 << (g % 64);
+        if (is_cons(v)) {
+            push(v);
+        } else {
+            object_shape(p, &s);
+            if (needs_scan(p, &s)) {
+                push(v);
+            }
+        }
+        return 1;
+    }
+    if (is_cons(v)) {
+        b = block_of(p);
+        g = granule(b, p);
+        if (b->marks[g / 64] >> (g % 64) & 1) {
+            return 0;
+        }
+        b->marks[g / 64] |= (uint64_t)1 << (g % 64);
+        b->lines[g / (LINE_BYTES / WORD_BYTES)] = 1;
+        gc.live += 2 * WORD_BYTES;
         push(v);
         return 1;
     }
-    if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
+    if (p[0] & HEADER_FLAG(MISER_FLAG_LARGE)) {
         struct large *l = (struct large *)p - 1;
 
         if (l->mark) {
@@ -247,7 +322,10 @@ static int mark(value v)
         }
         l->mark = 1;
         gc.live += l->bytes;
-        push(v);
+        object_shape(p, &s);
+        if (needs_scan(p, &s)) {
+            push(v);
+        }
         return 1;
     }
     b = block_of(p);
@@ -256,13 +334,14 @@ static int mark(value v)
         return 0;
     }
     b->marks[g / 64] |= (uint64_t)1 << (g % 64);
-    words = is_cons(v) ? 2 : object_words(p);
-    last = (g + words) * WORD_BYTES - 1;
-    for (line = g * WORD_BYTES / LINE_BYTES; line <= last / LINE_BYTES; line++) {
-        b->lines[line] = 1;
+    object_shape(p, &s);
+    line = g / (LINE_BYTES / WORD_BYTES);
+    last_line = (g + s.words - 1) / (LINE_BYTES / WORD_BYTES);
+    memset(b->lines + line, 1, last_line - line + 1);
+    gc.live += s.words * WORD_BYTES;
+    if (needs_scan(p, &s)) {
+        push(v);
     }
-    gc.live += words * WORD_BYTES;
-    push(v);
     return 1;
 }
 
@@ -279,35 +358,15 @@ static value *chained_next(const value *p)
     return p[1] == 1 ? 0 : (value *)(uintptr_t)(p[1] & ~(value)1);
 }
 
-/* The weakness of a weak vector, or 0 if its kind is not a weak one. */
-static unsigned weakness(const value *p)
+/* Whether word i of an object of shape s is weak. */
+static int weak_word(const struct shape *s, size_t i)
 {
-    unsigned kind = header_weakness(p[0]);
-
-    return kind >= MISER_WEAKNESS_ELEMENT && kind <= MISER_WEAKNESS_KEY_OR_VALUE ? kind : 0;
+    return (i < 32 && (s->weak >> i & 1)) || (i >= s->tail_start && i < s->weak_end);
 }
 
-/* Whether word i of the object at p, of shape s, is weak; a pair
- * kind's unpaired last element is strong. */
-static int weak_word(const value *p, const struct shape *s, size_t i)
+int strong_word(const struct shape *s, size_t i)
 {
-    unsigned kind;
-
-    if (i < 32 && (s->weak >> i & 1)) {
-        return 1;
-    }
-    if (!s->tail_weak || i < s->tail_start || i >= s->tail_end) {
-        return 0;
-    }
-    kind = weakness(p);
-    return kind == MISER_WEAKNESS_ELEMENT ||
-           (kind && !((s->tail_end - s->tail_start) % 2 && i == s->tail_end - 1));
-}
-
-int strong_word(const value *p, const struct shape *s, size_t i)
-{
-    return (i < 32 && (s->tagged >> i & 1)) ||
-           (i >= s->tail_start && i < s->tail_end && !weak_word(p, s, i));
+    return (i < 32 && (s->tagged >> i & 1)) || (i >= s->weak_end && i < s->tail_end);
 }
 
 static void trace_range(const value *p, size_t n, int (*keep)(value))
@@ -351,7 +410,7 @@ static void scan_special(value *p)
     }
     if (w == MISER_WIDETAG_WEAK_POINTER) {
         chain(p, &gc.weak_pointers);
-    } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p)) {
+    } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p[0])) {
         chain(p, &gc.weak_vectors);
     } else if (w == MISER_WIDETAG_STACK && !gc.weakening) {
         trace_stack(p, mark);
@@ -360,8 +419,9 @@ static void scan_special(value *p)
 
 static void scan(value v)
 {
-    value *p = obj(v);
+    value *p = object_address(v);
     struct shape s;
+    uint32_t mask;
     size_t i;
 
     if (is_cons(v)) {
@@ -371,10 +431,13 @@ static void scan(value v)
     }
     object_shape(p, &s);
     scan_special(p);
-    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
-        if (strong_word(p, &s, i)) {
+    for (mask = s.tagged >> 1, i = 1; mask; i++, mask >>= 1) {
+        if (mask & 1) {
             mark(p[i]);
         }
+    }
+    for (i = s.weak_end; i < s.tail_end; i++) {
+        mark(p[i]);
     }
 }
 
@@ -427,24 +490,39 @@ static int scan_card(size_t card)
         }
         while (p < hi) {
             struct shape s;
-            size_t i = p < lo ? (size_t)(lo - p) : 1;
-            size_t to;
+            size_t from = p < lo ? (size_t)(lo - p) : 1;
+            size_t to, i;
             int dead = gc.image_marks && !image_marked(p);
+            int obj_refs = 0;
 
             if (!object_shape_within(p, end, &s)) {
                 vm_fatal("malformed image: an object does not fit in the image");
             }
             to = p + s.words > hi ? (size_t)(hi - p) : s.words;
-            if (!gc.image_marks) {
-                scan_special(p);
-            }
-            for (; i < to; i++) {
-                int strong = strong_word(p, &s, i);
+            if (from < 32) {
+                uint32_t mask = (s.tagged | s.weak) >> from;
 
-                if ((strong || weak_word(p, &s, i)) && heap_pointer(p[i])) {
-                    refs |= card_word(&p[i], strong, dead);
+                for (i = from; mask && i < to; i++, mask >>= 1) {
+                    if ((mask & 1) && heap_pointer(p[i])) {
+                        obj_refs |= card_word(&p[i], (s.tagged >> i) & 1, dead);
+                    }
                 }
             }
+            i = from > s.tail_start ? from : s.tail_start;
+            for (; i < to && i < s.weak_end; i++) {
+                if (heap_pointer(p[i])) {
+                    obj_refs |= card_word(&p[i], 0, dead);
+                }
+            }
+            for (; i < to && i < s.tail_end; i++) {
+                if (heap_pointer(p[i])) {
+                    obj_refs |= card_word(&p[i], 1, dead);
+                }
+            }
+            if (obj_refs && !gc.image_marks) {
+                scan_special(p);
+            }
+            refs |= obj_refs;
             p += s.words;
         }
     } else if (offset >= im->conses_offset && offset < im->conses_offset + im->conses_bytes) {
@@ -464,12 +542,20 @@ static int scan_card(size_t card)
 
 static void scan_cards(void)
 {
-    size_t i;
+    const unsigned char *cards = (const unsigned char *)vm.image.cards;
+    const unsigned char *at = cards, *end;
 
-    for (i = 0; i < vm.image.cards_count; i++) {
-        if (atomic_load_explicit(&vm.image.cards[i], memory_order_relaxed) && !scan_card(i)) {
+    if (!cards) {
+        return;
+    }
+    end = cards + vm.image.cards_count;
+    while (at < end && (at = memchr(at, 1, (size_t)(end - at))) != 0) {
+        size_t i = (size_t)(at - cards);
+
+        if (!scan_card(i)) {
             atomic_store_explicit(&vm.image.cards[i], 0, memory_order_relaxed);
         }
+        at++;
     }
 }
 
@@ -489,7 +575,7 @@ static int pair_survives(unsigned kind, int key, int val)
 
 int weak_trace(value *p, int (*live)(value), int (*keep)(value))
 {
-    unsigned kind = weakness(p);
+    unsigned kind = weakness(p[0]);
     size_t n = header_length(p[0]);
     value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
     size_t i;
@@ -513,36 +599,24 @@ int weak_trace(value *p, int (*live)(value), int (*keep)(value))
  * that the phase takes time in proportion to the pairs and the objects
  * marked, even for a chain of pairs whose keys the values of others hold.
  * The weak vectors that the phase finds are added to it as it goes. */
-static struct {
-    struct waiter {
-        value *half;          /* the object that the pair waits for */
-        const value *other;   /* the word of the half to mark then */
-        size_t next;          /* the next waiter in its bucket, plus 1 */
-    } *waiters;
-    size_t count, capacity;
-    size_t *buckets;          /* the first waiter of each, plus 1 */
-    unsigned bits;            /* the number of buckets is 2^bits */
-} waiting;
-
 static size_t wait_bucket(const value *half)
 {
     return (size_t)(((uint64_t)(uintptr_t)half >> 3) * UINT64_C(0x9E3779B97F4A7C15) >>
                     (64 - waiting.bits));
 }
 
-static int wait_rehash(unsigned bits, int fatal)
+static int wait_rehash(unsigned bits)
 {
+    size_t *buckets;
     size_t i;
 
-    free(waiting.buckets);
-    waiting.buckets = calloc((size_t)1 << bits, sizeof *waiting.buckets);
-    if (!waiting.buckets) {
-        if (fatal) {
-            vm_fatal("out of memory for the pairs of weak vectors");
-        }
+    if (bits >= sizeof(size_t) * 8 || !(buckets = calloc((size_t)1 << bits, sizeof *buckets))) {
+        waiting.overflow = 1;
         return -1;
     }
+    free(waiting.buckets);
     waiting.bits = bits;
+    waiting.buckets = buckets;
     for (i = 0; i < waiting.count; i++) {
         size_t b = wait_bucket(waiting.waiters[i].half);
 
@@ -554,25 +628,26 @@ static int wait_rehash(unsigned bits, int fatal)
 
 /* Make the pair whose half is the word other wait for the object that
  * the word half refers to. */
-static int wait_for(value half, const value *other, int fatal)
+static int wait_for(value half, const value *other)
 {
     size_t b;
 
+    if (waiting.overflow) {
+        return -1;
+    }
     if (waiting.count == waiting.capacity) {
         size_t n = waiting.capacity ? 2 * waiting.capacity : 256;
-        struct waiter *w = realloc(waiting.waiters, n * sizeof *w);
+        struct waiter *w = n > waiting.capacity ? realloc(waiting.waiters, n * sizeof *w) : 0;
 
         if (!w) {
-            if (fatal) {
-                vm_fatal("out of memory for the pairs of weak vectors");
-            }
+            waiting.overflow = 1;
             return -1;
         }
         waiting.waiters = w;
         waiting.capacity = n;
     }
     if ((!waiting.buckets || waiting.count >= (size_t)1 << (waiting.bits - 1)) &&
-        wait_rehash(waiting.buckets ? waiting.bits + 1 : 9, fatal) != 0) {
+        wait_rehash(waiting.buckets ? waiting.bits + 1 : 9) != 0) {
         return -1;
     }
     b = wait_bucket(object_address(half));
@@ -604,9 +679,9 @@ static void waiting_free(void)
 
 /* Mark the other half of each pair of the weak vector at p that is known
  * to survive, and make each pair that may yet survive waiting. */
-static int trace_pairs(const value *p, int (*live)(value), int (*keep)(value), int fatal)
+static int trace_pairs(const value *p, int (*live)(value), int (*keep)(value))
 {
-    unsigned kind = weakness(p);
+    unsigned kind = weakness(p[0]);
     size_t n = header_length(p[0]);
     const value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
     size_t i;
@@ -621,8 +696,8 @@ static int trace_pairs(const value *p, int (*live)(value), int (*keep)(value), i
                 keep(key ? e[i + 1] : e[i]);
             }
         } else if (!key) {
-            if ((kind != MISER_WEAKNESS_VALUE && wait_for(e[i], &e[i + 1], fatal) != 0) ||
-                (kind != MISER_WEAKNESS_KEY && wait_for(e[i + 1], &e[i], fatal) != 0)) {
+            if ((kind != MISER_WEAKNESS_VALUE && wait_for(e[i], &e[i + 1]) != 0) ||
+                (kind != MISER_WEAKNESS_KEY && wait_for(e[i + 1], &e[i]) != 0)) {
                 return -1;
             }
         }
@@ -633,12 +708,13 @@ static int trace_pairs(const value *p, int (*live)(value), int (*keep)(value), i
 static void process_ephemerons(void)
 {
     value *done = 0;
+    int overflow;
 
     for (;;) {
         value *first = gc.weak_vectors, *p;
 
         for (p = first; p != done; p = chained_next(p)) {
-            trace_pairs(p, gc_is_live, mark, 1);
+            trace_pairs(p, gc_is_live, mark);
         }
         done = first;
         while (gc.depth > 0) {
@@ -653,7 +729,20 @@ static void process_ephemerons(void)
             break;
         }
     }
+    overflow = waiting.overflow;
     waiting_free();
+    while (overflow) {
+        value *p;
+        int again = 0;
+
+        for (p = gc.weak_vectors; p; p = chained_next(p)) {
+            again |= weak_trace(p, gc_is_live, mark);
+        }
+        drain();
+        if (!again) {
+            break;
+        }
+    }
 }
 
 int weak_clear(value *p, int (*live)(value))
@@ -671,7 +760,7 @@ int weak_clear(value *p, int (*live)(value))
         p[MISER_WEAK_POINTER_LINK] = 0;
         return died;
     }
-    kind = weakness(p);
+    kind = weakness(p[0]);
     n = header_length(p[0]);
     e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
     count = p[MISER_WEAK_VECTOR_DEAD_COUNT];
@@ -720,10 +809,11 @@ static int clear_weak(void)
 static int finalizers_handled(void)
 {
     value v = vm.roots[MISER_ROOT_TRAP_VECTOR];
+    const value *p = object_address(v);
 
-    return is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) &&
-           header_info(obj(v)[0]) > MISER_TRAP_FINALIZERS_PENDING &&
-           obj(v)[1 + MISER_TRAP_FINALIZERS_PENDING] != vm.nil;
+    return is_headered(v) && header_widetag(p[0]) == MISER_WIDETAG_SIMPLE_VECTOR &&
+           header_info(p[0]) > MISER_TRAP_FINALIZERS_PENDING &&
+           p[1 + MISER_TRAP_FINALIZERS_PENDING] != vm.nil;
 }
 
 static struct block *chunk_block(const struct chunk *c, unsigned i)
@@ -748,21 +838,25 @@ static void clear_marks(void)
     }
 }
 
-/* Make block i of c unused. Keep a few committed; the sweep releases
- * the others together once it knows whether the chunk itself survives. */
-static void release_block(struct chunk *c, unsigned i, size_t page, int poison)
+/* Make block i of c unused. Keep up to warm_limit blocks committed; the
+ * sweep releases the others together once it knows whether the chunk
+ * itself survives. Return bit i if the block should be decommitted. */
+static uint64_t release_block(struct chunk *c, unsigned i, size_t page, size_t warm_limit,
+                              int poison)
 {
     struct block *b = chunk_block(c, i);
     uint64_t bit = (uint64_t)1 << i;
 
     c->free |= bit;
-    if (page > BLOCK_BYTES || (vm.heap.warm_blocks < WARM_BLOCKS && !b->released)) {
+    if (page > BLOCK_BYTES || (vm.heap.warm_blocks < warm_limit && !b->released)) {
         if (poison) {
             memset((char *)b + sizeof *b, POISON, BLOCK_BYTES - sizeof *b);
         }
         c->warm |= bit;
         vm.heap.warm_blocks++;
+        return 0;
     }
+    return bit;
 }
 
 /* Each set bit names a unit of memory to give back. Decommit adjacent
@@ -814,27 +908,39 @@ static void sweep(int trim)
     struct chunk **link = &vm.heap.chunks;
     struct large **next = &vm.heap.large;
     size_t page = os_page_size();
+    size_t next_target = gc.live / 2 > GC_MIN_THRESHOLD ? gc.live / 2 : GC_MIN_THRESHOLD;
+    size_t warm_limit = trim ? WARM_BLOCKS : next_target / BLOCK_BYTES;
     int poison = vm.heap.stress || vm.heap.fixed_threshold;
 
+    if (warm_limit > MAX_WARM_BLOCKS) {
+        warm_limit = MAX_WARM_BLOCKS;
+    }
     vm.heap.partial[BLOCK_OBJECTS] = vm.heap.partial[BLOCK_CONSES] = 0;
+    vm.heap.small_partial = 0;
     while (*link) {
         struct chunk *c = *link;
         uint64_t all = c->nblocks == 64 ? ~(uint64_t)0 : ((uint64_t)1 << c->nblocks) - 1;
-        uint64_t used = ~c->free;
+        uint64_t decommit = 0;
         unsigned i, j;
 
         for (i = 0; i < c->nblocks; i++) {
             struct block *b = chunk_block(c, i);
+            uint64_t bit = (uint64_t)1 << i;
             unsigned free_lines = 0;
 
-            if (c->free >> i & 1) {
+            if (c->free & bit) {
+                if ((c->warm & bit) && page <= BLOCK_BYTES && vm.heap.warm_blocks > warm_limit) {
+                    c->warm &= ~bit;
+                    vm.heap.warm_blocks--;
+                    decommit |= bit;
+                }
                 continue;
             }
             for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
                 free_lines += !b->lines[j];
             }
             if (free_lines == LINES_PER_BLOCK - FIRST_LINE) {
-                release_block(c, i, page, poison);
+                decommit |= release_block(c, i, page, warm_limit, poison);
                 continue;
             }
             if (free_lines) {
@@ -845,7 +951,22 @@ static void sweep(int trim)
                 }
             }
         }
-        if (c->free == all) {
+        if (page > BLOCK_BYTES) {
+            unsigned span = (unsigned)(page / BLOCK_BYTES);
+            uint64_t mask = span >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << span) - 1;
+
+            for (i = 0; i + span <= c->nblocks && vm.heap.warm_blocks > warm_limit; i += span) {
+                uint64_t group = mask << i;
+
+                if ((c->warm & group) == group) {
+                    c->warm &= ~group;
+                    vm.heap.warm_blocks -= span;
+                    decommit |= group;
+                }
+            }
+        }
+        if (c->free == all &&
+            (trim || !c->warm || (page > BLOCK_BYTES && vm.heap.warm_blocks > warm_limit))) {
             for (i = 0; i < c->nblocks; i++) {
                 vm.heap.warm_blocks -= c->warm >> i & 1;
             }
@@ -853,7 +974,7 @@ static void sweep(int trim)
             os_release(c->base, c->bytes);
             free(c);
         } else {
-            decommit_runs(c->base, BLOCK_BYTES, used & c->free & ~c->warm);
+            decommit_runs(c->base, BLOCK_BYTES, decommit);
             link = &c->next;
         }
     }
@@ -981,7 +1102,7 @@ static void verify_cards(void)
             vm_fatal("malformed image: an object does not fit in the image");
         }
         for (i = 1; i < s.words && (i < 32 || i < s.tail_end) && !bad; i++) {
-            if ((strong_word(p, &s, i) || weak_word(p, &s, i)) && heap_pointer(p[i]) &&
+            if ((strong_word(&s, i) || weak_word(&s, i)) && heap_pointer(p[i]) &&
                 !atomic_load(&im->cards[image_offset(&p[i]) >> CARD_SHIFT])) {
                 bad = &p[i];
                 fprintf(stderr, "miser: word %zu of an object of widetag %u at image offset "
@@ -1065,12 +1186,7 @@ static void collect(struct thread *th, int trim)
         if (t->state != THREAD_EXITED) {
             value *high = stack_high_water(&t->regs, t->fp, t->sp);
 
-            /* A foreign callback creates a nested base frame above live outer
-             * frames that stack_high_water stops before; keep regs committed
-             * until the callback returns. */
-            if (!t->callbacks) {
-                stack_trim(&t->regs, high);
-            }
+            stack_trim(&t->regs, high);
             stack_trim(&t->binds, t->bsp);
             stack_trim(&t->ctl, t->csp);
 #ifdef MISER_JIT
@@ -1112,6 +1228,11 @@ static void collect(struct thread *th, int trim)
 void gc_collect(struct thread *th)
 {
     collect(th, 0);
+}
+
+void gc_collect_trim(struct thread *th)
+{
+    collect(th, 1);
 }
 
 void gc_collect_all(struct thread *th, int full)
@@ -1410,6 +1531,7 @@ static void census_scan(value v)
 {
     const value *p = object_address(v);
     struct shape s;
+    uint32_t mask;
     unsigned w;
     size_t i;
 
@@ -1422,15 +1544,18 @@ static void census_scan(value v)
     w = header_widetag(p[0]);
     if (w == MISER_WIDETAG_WEAK_POINTER) {
         ptr_list_push(&cs.weak_pointers, p);
-    } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p)) {
+    } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p[0])) {
         ptr_list_push(&cs.weak_vectors, p);
     } else if (w == MISER_WIDETAG_STACK) {
         trace_stack(p, census_mark);
     }
-    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
-        if (strong_word(p, &s, i)) {
+    for (mask = s.tagged >> 1, i = 1; mask; i++, mask >>= 1) {
+        if (mask & 1) {
             census_mark(p[i]);
         }
+    }
+    for (i = s.weak_end; i < s.tail_end; i++) {
+        census_mark(p[i]);
     }
 }
 
@@ -1511,7 +1636,7 @@ static void run_census(size_t used_blocks, size_t large_count, uint64_t *out)
         size_t upto = cs.weak_vectors.count;
 
         for (i = scanned_weak; i < upto && !cs.oom; i++) {
-            if (trace_pairs(cs.weak_vectors.items[i], census_is_live, census_mark, 0) != 0) {
+            if (trace_pairs(cs.weak_vectors.items[i], census_is_live, census_mark) != 0) {
                 cs.oom = 1;
             }
         }
@@ -1554,7 +1679,7 @@ static void run_census(size_t used_blocks, size_t large_count, uint64_t *out)
     }
     for (i = 0; i < cs.weak_vectors.count; i++) {
         const value *p = cs.weak_vectors.items[i];
-        unsigned kind = weakness(p);
+        unsigned kind = weakness(p[0]);
         size_t n = header_length(p[0]);
         const value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
 
@@ -1735,6 +1860,9 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
             for (b = vm.heap.partial[k]; b; b = b->next) {
                 count_holes(b, FIRST_LINE, &single_holes, &multi_holes, &multi_lines);
             }
+        }
+        for (b = vm.heap.small_partial; b; b = b->next) {
+            count_holes(b, FIRST_LINE, &single_holes, &multi_holes, &multi_lines);
         }
         for (i = 0; i < vm.image.cards_count; i++) {
             dirty_cards += atomic_load_explicit(&vm.image.cards[i], memory_order_relaxed) != 0;
