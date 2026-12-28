@@ -107,7 +107,7 @@ size_t utf8_length(unsigned byte)
     return byte < 0x80 ? 1 : byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4;
 }
 
-uint32_t utf8_decode(const unsigned char *s)
+static uint32_t utf8_decode(const unsigned char *s)
 {
     uint32_t c = s[0];
 
@@ -143,8 +143,7 @@ uint32_t utf8_decode_bounded(const unsigned char *s, size_t avail)
 /* Find character i of a non-ASCII string, walking from whichever is
  * nearest: the string's start, or the thread's last position in the same
  * string, if its layout has not changed since, forward or back; and
- * remember it. An index in the layout word would give another start,
- * but nothing builds one yet. */
+ * remember it. */
 size_t string_view_offset(struct thread *th, value s, const struct string_view *view, size_t i)
 {
     const struct string_position *cache = th->string_cache, *last;
@@ -159,16 +158,8 @@ size_t string_view_offset(struct thread *th, value s, const struct string_view *
            : cache[0].string == s && cache[0].layout == key        ? &cache[0]
            : cache[1].string == s && cache[1].layout == key        ? &cache[1]
                                                                    : 0;
-    if (is_type(index, MISER_WIDETAG_U64_VECTOR)) {
-        size_t idx_off = (size_t)obj(index)[1 + i / MISER_STRING_INDEX_STRIDE];
-
-        if (idx_off <= length) {
-            at = idx_off;
-            from = i - i % MISER_STRING_INDEX_STRIDE;
-        }
-    }
     if (last && last->offset <= length &&
-        (last->character > i ? last->character - i : i - last->character) < i - from) {
+        (last->character > i ? last->character - i : i - last->character) < i) {
         at = last->offset;
         from = last->character;
     }
@@ -192,14 +183,6 @@ size_t string_view_offset(struct thread *th, value s, const struct string_view *
     return at;
 }
 
-size_t string_offset(struct thread *th, value s, size_t i)
-{
-    struct string_view view;
-
-    string_snapshot(s, &view);
-    return string_view_offset(th, s, &view, i);
-}
-
 void string_remember_layout(struct thread *th, value s, value layout, size_t i, size_t offset)
 {
     struct string_position *cache = th->string_cache;
@@ -217,27 +200,12 @@ void string_remember_layout(struct thread *th, value s, value layout, size_t i, 
     cache[0].offset = offset;
 }
 
-void string_remember(struct thread *th, value s, size_t i, size_t offset)
-{
-    string_remember_layout(th, s, string_layout(s), i, offset);
-}
-
 value string_layout(value s)
 {
     struct string_view view;
 
     string_snapshot(s, &view);
     return view.layout;
-}
-
-value string_new_layout(value s)
-{
-    value old = string_layout(s);
-    int64_t epoch = is_fixnum(old) && fixnum_value(old) >= 0
-                        ? (fixnum_value(old) >> STRING_WRITE_BITS) + 1
-                        : 1;
-
-    return make_fixnum(epoch << STRING_WRITE_BITS);
 }
 
 uint32_t string_char(struct thread *th, value s, size_t i)

@@ -909,7 +909,7 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
             code = os_bind(small(args[0]), &address);
         } else {
             enter_safe(th);
-            code = os_connect(small(args[0]), &address);
+            code = os_connect_timeout(small(args[0]), &address, -1);
             leave_safe(th);
         }
         *result = make_fixnum(code);

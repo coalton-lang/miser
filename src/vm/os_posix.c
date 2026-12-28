@@ -1528,11 +1528,6 @@ long os_connect_timeout(long fd, const struct os_address *a, int64_t microsecond
     return code;
 }
 
-long os_connect(long fd, const struct os_address *a)
-{
-    return os_connect_timeout(fd, a, -1);
-}
-
 long os_accept(long fd)
 {
     int s;
@@ -2107,10 +2102,7 @@ long os_environ(char ***list, size_t *count)
 #ifdef __APPLE__
     env = *_NSGetEnviron();
 #else
-    {
-        extern char **environ;
-        env = environ;
-    }
+    env = environ;
 #endif
     for (; env && *env; env++) {
         if (os_add_string(&out, &n, &room, strdup(*env)) != 0) {

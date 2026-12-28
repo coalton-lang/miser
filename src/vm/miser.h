@@ -36,8 +36,6 @@ static inline int valid_stack_size(uint64_t mb)
 /* Status returned by vm_call when RUN-WORLD asks to replace the world with
  * next_world. */
 #define VM_RUN_WORLD (-3)
-/* Exit status after a trap that has no handler. */
-#define VM_TRAP_EXIT 70
 
 /* Bits of a thread's pending word, polled at safepoints. */
 #define PENDING_INTERRUPT 1
@@ -84,8 +82,9 @@ struct native_code {
     struct call_site *sites;
     size_t nsites;
     /* What a direct call needs. It compares CALLEE with the function, or
-     * with the template of a closure. The clock hand sets it to NO_CALLEE,
-     * so the next call must stop to show that the code is still in use. */
+     * with the template of a closure. The clock hand clears it to a
+     * sentinel value, so the next call must stop to show that the code
+     * is still in use. */
     _Atomic value callee;
     uintptr_t entry;            /* with the arguments in place, or 0 */
     uintptr_t tail_entry;       /* with the arguments still to be moved */
@@ -113,17 +112,11 @@ struct call_site {
     int resumable;              /* whether to come back after interpreting */
 };
 
-/* Neither is a Lisp value: tagged pointers at address zero. */
-#define NO_CALLEE ((value)MISER_CONS_LOWTAG)
-#define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
-
 #define JIT_CALLEES 256
 #define JIT_SETS 128
 #define JIT_MIN_BYTES ((size_t)768 * 1024)
-#define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
 #define JIT_MAX_BLOCKS 1024
 #define JIT_THRESHOLD 256
-#define JIT_REUSE_BYTES 128
 #define JIT_DEPTH 64
 
 struct jit_site {
@@ -254,7 +247,6 @@ struct large {
     struct large *next;
     size_t bytes;
     uint64_t mark;
-    uint64_t pad;
 };
 
 _Static_assert(sizeof(struct large) % WORD_BYTES == 0, "large objects start on a word boundary");
@@ -518,17 +510,6 @@ static inline const value *arithmetic_path(const value *handler, size_t availabl
     return is_type(*kinds, MISER_WIDETAG_S8_VECTOR) ? path : NULL;
 }
 
-/* A return can expose slots above a smaller callee's sp. Nothing live
- * across a call is above its header, and a collection may have freed the
- * objects in these unscanned slots. */
-static inline void raise_sp(struct thread *th, value *top, value nil)
-{
-    while (th->sp < top) {
-        *th->sp++ = nil;
-    }
-    th->sp = top;
-}
-
 /* Lower bound on the automatic collection threshold, in bytes. */
 #define GC_MIN_THRESHOLD ((size_t)1024 * 1024)
 
@@ -756,15 +737,9 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
                 value *result);
 /* The thread that last called vm_call on this system thread, or 0. */
 struct thread *vm_current_thread(void);
-enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
-/* Make the count words of s from from usable, committing them. Return
- * STACK_OVERFLOW if they pass the limit, which opens the reserve
- * zone, or STACK_EXHAUSTED if they cannot be reached at all. */
-int stack_reach(struct stack *s, value *from, size_t count);
 /* Return the committed words of s well above top to the system. */
 void stack_trim(struct stack *s, value *top);
 int float_trap(double result, double x, double y, int division, unsigned mask);
-void print_value(int fd, value v);
 
 /* Only these bits may be set in a tagged unsigned byte. Testing the
  * complement checks both the fixnum tag and the range, including sign. */
@@ -961,22 +936,18 @@ const unsigned char *string_bytes(value s, size_t *bytes);
 /* The length of the UTF-8 sequence that starts with byte, and the code of
  * the character it encodes. */
 size_t utf8_length(unsigned byte);
-uint32_t utf8_decode(const unsigned char *s);
 uint32_t utf8_decode_bounded(const unsigned char *s, size_t avail);
 /* The byte offset and the code of character i of a string, which must
  * exist. */
 size_t string_view_offset(struct thread *th, value s, const struct string_view *view, size_t i);
-size_t string_offset(struct thread *th, value s, size_t i);
 uint32_t string_char(struct thread *th, value s, size_t i);
 /* Remember that character i of the string s starts at byte offset, as
  * after a store into s. */
 void string_remember_layout(struct thread *th, value s, value layout, size_t i, size_t offset);
-void string_remember(struct thread *th, value s, size_t i, size_t offset);
 /* The layout word of a non-ASCII string identifies the byte offsets of
- * its characters. It holds NIL, a layout number, or an index. Changing
- * the offsets invalidates cached positions by storing a new number. */
+ * its characters. It holds NIL or a layout number. Changing the offsets
+ * invalidates cached positions by storing a new number. */
 value string_layout(value s);
-value string_new_layout(value s);
 
 /* array.c */
 /* A simple or numeric vector with a valid index. As an unsigned word a
