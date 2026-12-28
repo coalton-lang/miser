@@ -79,7 +79,7 @@
       (when (eql (%primitive 'cas-symbol-value '*wrapper-hash* old new) old)
         (return new)))))
 
-(defstruct (wrapper (:constructor make-wrapper (class slots size)))
+(defstruct (wrapper (:constructor make-wrapper (class slots size)) (:copier nil))
   "An immutable instance layout, except for the link to its replacement and the
 initialization arguments that MAKE-INSTANCE remembers for its class. Its HASH
 spreads wrappers over the buckets of dispatch caches."
@@ -211,27 +211,15 @@ wrapper remembers may have become wrong.")
 
 (defun next-slot-epoch ()
   "Atomically advance and return *SLOT-EPOCH*."
-  (loop
-    (let* ((old *slot-epoch*)
-           (new (1+ old)))
-      (when (eql (%primitive 'cas-symbol-value '*slot-epoch* old new) old)
-        (return new)))))
+  (increment-epoch '*slot-epoch*))
 
 (defun next-initarg-epoch ()
   "Atomically advance and return *INITARG-EPOCH*."
-  (loop
-    (let* ((old *initarg-epoch*)
-           (new (1+ old)))
-      (when (eql (%primitive 'cas-symbol-value '*initarg-epoch* old new) old)
-        (return new)))))
+  (increment-epoch '*initarg-epoch*))
 
 (defun next-dispatch-epoch ()
   "Atomically advance and return *DISPATCH-EPOCH*."
-  (loop
-    (let* ((old *dispatch-epoch*)
-           (new (1+ old)))
-      (when (eql (%primitive 'cas-symbol-value '*dispatch-epoch* old new) old)
-        (return new)))))
+  (increment-epoch '*dispatch-epoch*))
 
 (defun (setf raw-wrapper) (value instance) (replace-wrapper instance value))
 (defun (setf raw-slots) (value instance) (replace-slots instance value))
@@ -510,8 +498,7 @@ methods, slots, or classes are still found when clearing or materializing docs."
   "Record OBJECT weakly in the global *DOCUMENTED-METAOBJECTS* table."
   (let ((table (%object-ref '*documented-metaobjects* ':symbol ':value)))
     (when table
-      (with-locked-hash-table (table)
-        (setf (gethash object table) t))))
+      (setf (gethash object table) t)))
   object)
 
 (defun map-documented-metaobjects (function)

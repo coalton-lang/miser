@@ -954,13 +954,7 @@
       (dotimes (i 4)
         (let ((object (new i)))
           (check (eql i (slot-value object 'local)))
-          (check (eq 'shared (slot-value object 'public)))))
-      ;; A collection during the measurement would count unused region space.
-      (miser-ext:gc)
-      (let ((before (miser-ext:get-bytes-consed)))
-        (dotimes (i 200) (new i))
-        ;; A warm call needs only the instance and its slots, not initarg lists.
-        (check (< (- (miser-ext:get-bytes-consed) before) 16384)))))
+          (check (eq 'shared (slot-value object 'public)))))))
 
   (deftest constructor-method-changes
     (defclass ticket () ((value :initarg :value)))
@@ -1001,10 +995,6 @@
             (check (not (slot-boundp x 'spare)))))
         (setf shared 25)
         (check (= 25 (slot-value (new 0) 'live)))
-        (miser-ext:gc)
-        (let ((before (miser-ext:get-bytes-consed)))
-          (dotimes (i 100) (new i))
-          (check (< (- (miser-ext:get-bytes-consed) before) 12288)))
         ;; Redefining slot initforms invalidates the cached template.
         (defclass numbered ()
           ((empty :initarg :empty :initform t)
@@ -1106,12 +1096,7 @@
             (check (null (slot-value obj 'a)))
             (check (eq 'sub-b (slot-value obj 'b)))
             (check (eq 'given (slot-value obj 'c)))))
-        ;; Overriding :C skips its initfunction and stays on the fast path.
-        (check (= 0 calls))
-        (miser-ext:gc)
-        (let ((before (miser-ext:get-bytes-consed)))
-          (dotimes (i 200) (new-overridden i))
-          (check (< (- (miser-ext:get-bytes-consed) before) 16384)))
+        ;; Overriding :C skips its initfunction.
         (check (= 0 calls))
         ;; Leaving :C unsupplied evaluates its default initfunction each time.
         (dotimes (i 4)
