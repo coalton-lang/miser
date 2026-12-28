@@ -803,9 +803,12 @@ pause during collection.
   If you build the list before saving the world and leave it unchanged,
   ordinary collections skip that traversal.
 
-`time` reports allocation and GC time for a form. `room` reports heap
-usage and cumulative GC time. Set `MISER_GC_VERBOSE` to see the duration
-of each collection and how much memory it freed.
+`time` reports allocation and GC time for a form. `room` reports memory
+use without forcing a collection: `(room nil)` prints dynamic heap
+usage, `(room)` adds image, stack, JIT, and GC totals, and `(room t)`
+adds block and line fragmentation (including line density), space
+details, and a live object census by type. Set `MISER_GC_VERBOSE` to see
+the duration of each collection and how much memory it freed.
 
 ### Statistical profiling
 

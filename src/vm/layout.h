@@ -271,6 +271,8 @@
 #define MISER_WRAPPER_SUCCESSOR_SLOT 3
 /* The slot of a CLOS wrapper that holds its dispatch hash fixnum. */
 #define MISER_WRAPPER_HASH_SLOT 4
+/* Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start. */
+#define MISER_ROOM_CENSUS_OFFSET 65
 
 /* Widetags. */
 #define MISER_WIDETAG_SYMBOL 1
@@ -1095,7 +1097,9 @@
 #define MISER_PRIM_OS_DETACH_SOCKET 177
 /* Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be rebased. */
 #define MISER_PRIM_REBASE_IMAGE 178
-#define MISER_PRIM_COUNT 179
+/* Snapshot memory statistics without forcing a collection, and return a new simple vector of fixnums: 16 summary words when DETAILED is NIL, or heap layout, hole, stack, image, weak, finalizer (if DETAILED is a symbol naming the finalizer list), and non-destructive reachable-object census entries starting at ROOM-CENSUS-OFFSET when DETAILED is true. */
+#define MISER_PRIM_ROOM_STATISTICS 179
+#define MISER_PRIM_COUNT 180
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1277,7 +1281,8 @@
     X(INTEGER_GCD, "integer-gcd", 2) \
     X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
     X(OS_DETACH_SOCKET, "os-detach-socket", 1) \
-    X(REBASE_IMAGE, "rebase-image", 2)
+    X(REBASE_IMAGE, "rebase-image", 2) \
+    X(ROOM_STATISTICS, "room-statistics", 1)
 
 /* Image roots. */
 /* The symbol NIL. */

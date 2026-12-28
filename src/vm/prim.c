@@ -360,10 +360,14 @@ int prim_type_error(struct thread *th, value datum, unsigned class)
     return MISER_TRAP_TYPE_ERROR;
 }
 
+static value clamped_fixnum(uint64_t u)
+{
+    return make_fixnum((int64_t)(u > MISER_MOST_POSITIVE_FIXNUM ? MISER_MOST_POSITIVE_FIXNUM : u));
+}
+
 int prim_heap_error(struct thread *th, uint64_t bytes)
 {
-    th->trap_args[0] = make_fixnum((int64_t)(bytes > MISER_MOST_POSITIVE_FIXNUM
-                                              ? MISER_MOST_POSITIVE_FIXNUM : bytes));
+    th->trap_args[0] = clamped_fixnum(bytes);
     return MISER_TRAP_HEAP_EXHAUSTED;
 }
 
@@ -1150,6 +1154,25 @@ static int heap_statistics(struct thread *th, value *result)
     return PRIM_OK;
 }
 
+static int room_statistics(struct thread *th, value detailed_arg, value *result)
+{
+    uint64_t out[ROOM_DETAILED_WORDS];
+    size_t n = detailed_arg != vm.nil ? ROOM_DETAILED_WORDS : ROOM_SUMMARY_WORDS;
+    size_t i;
+    value v;
+
+    gc_room_statistics(th, detailed_arg, out);
+    v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, n);
+    if (!v) {
+        return heap_exhausted(th, n + 1);
+    }
+    for (i = 0; i < n; i++) {
+        obj(v)[1 + i] = clamped_fixnum(out[i]);
+    }
+    *result = v;
+    return PRIM_OK;
+}
+
 /* WRITE-IMAGE (path function flags control-stack-size). */
 static int write_image(struct thread *th, value *args, value *result)
 {
@@ -1402,6 +1425,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return write_image(th, args, result);
     case MISER_PRIM_HEAP_STATISTICS:
         return heap_statistics(th, result);
+    case MISER_PRIM_ROOM_STATISTICS:
+        return room_statistics(th, args[0], result);
     case MISER_PRIM_RELOCATION_COUNTER:
         *result = make_fixnum(relocation_counter());
         return PRIM_OK;

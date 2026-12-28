@@ -327,6 +327,25 @@ the rest of the system interface."))
   (check (stringp (car *command-line*)))
   (check (plusp (length (machine-type)))))
 
+(defun %ephemeral-weak-pointer (box)
+  (setf (car box) (miser-ext:make-weak-pointer (list 'ephemeral)))
+  nil)
+
+(deftest room-diagnostics
+  (when (and (null (getenv "MISER_GC_STRESS")) (null (getenv "MISER_GC_THRESHOLD")))
+    (miser-ext:gc)
+    (let ((box (list nil)))
+      (%ephemeral-weak-pointer box)
+      (let ((s (miser-internal/kernel/primitives:%primitive 'room-statistics t)))
+        (check (plusp (svref s 61)))
+        (check (nth-value 1 (miser-ext:weak-pointer-value (car box)))))))
+  (dolist (mode '(nil :default t))
+    (let ((out (with-output-to-string (*standard-output*)
+                 (check (null (multiple-value-list (room mode)))))))
+      (check (plusp (length out)))))
+  (check (handler-case (progn (room ':invalid) nil)
+           (type-error () t))))
+
 (deftest random-bytes
   (let ((empty (os-random-bytes 0))
         (a (os-random-bytes 32))

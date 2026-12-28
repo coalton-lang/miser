@@ -24,6 +24,7 @@
                 #:weak-vector-ref #:weak-vector-length
                 #:finalize #:cancel-finalization #:gc #:get-bytes-consed)
   (:export
+   #:*finalizers*
    #:refresh-relocation-epoch
    #:run-pending-finalizers
    #:call-saving

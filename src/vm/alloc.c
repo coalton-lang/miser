@@ -142,6 +142,20 @@ static struct block *new_block(int kind)
         if (os_commit(at, page > BLOCK_BYTES ? page : BLOCK_BYTES) != 0) {
             return 0;
         }
+        if (page > BLOCK_BYTES) {
+            uintptr_t lo = (uintptr_t)at, hi = lo + page;
+            unsigned j;
+
+            for (j = 0; j < c->nblocks; j++) {
+                uintptr_t bj = (uintptr_t)(c->base + (size_t)j * BLOCK_BYTES);
+
+                if (j != i && (c->free >> j & 1) && !(c->warm >> j & 1) &&
+                    bj >= lo && bj + BLOCK_BYTES <= hi) {
+                    c->warm |= (uint64_t)1 << j;
+                    vm.heap.warm_blocks++;
+                }
+            }
+        }
     }
     c->free &= ~((uint64_t)1 << i);
     memset(b, 0, sizeof *b);
