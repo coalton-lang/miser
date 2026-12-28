@@ -220,7 +220,8 @@ single-threaded and use Node's filesystem directly, not a browser's.
 `make test` runs the C VM tests, including native loops, calls and exits
 when the JIT is built. `make JIT=0 test` tests the interpreter-only build.
 With SBCL installed, `make test-lisp`
-runs the Lisp tests, `make test-xc` the cross-compiler tests, and
+runs the Lisp tests, `make test-examples` runs the example scripts,
+`make test-xc` the cross-compiler tests, and
 `make test-subsets` the subset builds and delivery checks.
 `make self-host` checks that Miser rebuilds itself byte for byte.
 
