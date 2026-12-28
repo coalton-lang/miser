@@ -10,6 +10,7 @@
    #:opcode-operands
    #:+short-store-base+
    #:wide-form
+   #:*switch-failures*
    #:operand-size
    #:operand-signed-p
    #:jump-operand-p
@@ -199,6 +200,10 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
 (defun primitive (name)
   "Return the number of the C primitive NAME."
   (%position name *primitives* "primitive"))
+
+(defglobal *switch-failures* '#.(mapcar 'first layout:*switch-failures*)
+  "Why SWITCH-STACK makes no switch. It then returns -1 minus the position of
+the reason.")
 
 (defglobal *object-slots*
   '#.(mapcar (lambda (entry)

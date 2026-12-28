@@ -217,6 +217,14 @@
 #define MISER_TLS_INDEX_LIMIT 65536
 /* The word in a thread's slot for a special variable that the thread has not bound. */
 #define MISER_NO_BINDING_MARKER 37
+/* STACK-STATE: the stack holds an entry function and has not run yet. */
+#define MISER_STACK_STATE_NEW 0
+/* STACK-STATE: the stack is suspended and can be switched to. */
+#define MISER_STACK_STATE_SUSPENDED 1
+/* STACK-STATE: a thread is running on this stack. */
+#define MISER_STACK_STATE_RUNNING 2
+/* STACK-STATE: the stack has ended, was released, or came from a saved world. */
+#define MISER_STACK_STATE_DEAD 3
 /* WRITE-IMAGE flag: write an empty cold section. */
 #define MISER_IMAGE_OMIT_COLD 1
 /* WRITE-IMAGE flag: omit docstrings from template debug info and rebuild the cold section. */
@@ -308,7 +316,8 @@
 #define MISER_WIDETAG_FOREIGN_POINTER 31
 #define MISER_WIDETAG_EXIT_POINT 32
 #define MISER_WIDETAG_FUNCTION_CELL 33
-#define MISER_WIDETAG_COUNT 33
+#define MISER_WIDETAG_STACK 34
+#define MISER_WIDETAG_COUNT 34
 #define MISER_WIDETAG_LIST(X) \
     X(SYMBOL, "symbol") \
     X(SIMPLE_VECTOR, "simple-vector") \
@@ -342,7 +351,8 @@
     X(WEAK_VECTOR, "weak-vector") \
     X(FOREIGN_POINTER, "foreign-pointer") \
     X(EXIT_POINT, "exit-point") \
-    X(FUNCTION_CELL, "function-cell")
+    X(FUNCTION_CELL, "function-cell") \
+    X(STACK, "stack")
 
 /* Type codes of objects without a header. */
 #define MISER_TYPE_CODE_FIXNUM 200
@@ -539,6 +549,11 @@
 #define MISER_FUNCTION_CELL_FUNCTION 2
 #define MISER_FUNCTION_CELL_FIXED_WORDS 3
 
+/* stack. */
+/* raw word */
+#define MISER_STACK_CONTEXT 1
+#define MISER_STACK_FIXED_WORDS 2
+
 /* X(NAME, fixed words, tagged word mask, weak word mask, tail kind, tail bits): bit I of a mask is word I; tail kind 0 means no tail. */
 #define MISER_OBJECT_LIST(X) \
     X(SYMBOL, 6, 0x3E, 0x0, 0, 0) \
@@ -573,7 +588,8 @@
     X(WEAK_VECTOR, 3, 0x4, 0x0, 3, 64) \
     X(FOREIGN_POINTER, 2, 0x0, 0x0, 0, 0) \
     X(EXIT_POINT, 3, 0x6, 0x0, 0, 0) \
-    X(FUNCTION_CELL, 3, 0x6, 0x0, 0, 0)
+    X(FUNCTION_CELL, 3, 0x6, 0x0, 0, 0) \
+    X(STACK, 2, 0x0, 0x0, 0, 0)
 
 /* Type classes. */
 /* Every object. */
@@ -1099,7 +1115,19 @@
 #define MISER_PRIM_REBASE_IMAGE 178
 /* Snapshot memory statistics without forcing a collection, and return a new simple vector of fixnums: 16 summary words when DETAILED is NIL, or heap layout, hole, stack, image, weak, finalizer (if DETAILED is a symbol naming the finalizer list), and non-destructive reachable-object census entries starting at ROOM-CENSUS-OFFSET when DETAILED is true. */
 #define MISER_PRIM_ROOM_STATISTICS 179
-#define MISER_PRIM_COUNT 180
+/* Return a new STACK object. If FUNCTION is NIL, return the current thread's main stack (creating it once lazily). Otherwise create a new fiber stack owned by the current thread that will call FUNCTION with one argument when first switched to, with a register stack of STACK-SIZE bytes (a positive fixnum) or NIL for the VM default. The function must not return. */
+#define MISER_PRIM_MAKE_STACK 180
+/* Switch the current thread from its active stack to STACK, passing VALUE. If STACK is new, its stacks are allocated (starting at cleanup depth 1) and its function is called with VALUE; if suspended, its SWITCH-STACK returns VALUE. MODE controls suspension and interrupt deferral: NIL suspends and restores STACK's saved interrupt hold (yield); fixnum 0 or 1 suspends and sets STACK's interrupt hold for a resume (1 if Lisp interrupts are deferred, else inheriting the caller's hold or nonzero cleanup depth); T (any other non-NIL value) unwinds the outgoing non-main stack's bindings, frees its OS stacks immediately, and restores STACK's saved interrupt hold. Return a negative fixnum from *SWITCH-FAILURES*, having changed nothing, if the switch cannot be made. */
+#define MISER_PRIM_SWITCH_STACK 181
+/* Free the OS stacks of a new or suspended non-main STACK immediately, marking it dead, and return T. Return NIL, having done nothing, if STACK is a main stack, is running, is already dead, or is on another thread's active call chain. */
+#define MISER_PRIM_RELEASE_STACK 182
+/* Return the current state of STACK as one of STACK-STATE-NEW, STACK-STATE-SUSPENDED, STACK-STATE-RUNNING, or STACK-STATE-DEAD. */
+#define MISER_PRIM_STACK_STATE 183
+/* Change the owning VM thread id of a new or suspended non-main STACK to the positive fixnum THREAD-ID and return T, or return NIL if STACK is a main stack, running, dead, or on another thread's active call chain. */
+#define MISER_PRIM_MIGRATE_STACK 184
+/* Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth and recompute the effective hold, returning T. */
+#define MISER_PRIM_FIBER_CLEANUP_HOLD 185
+#define MISER_PRIM_COUNT 186
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1282,7 +1310,25 @@
     X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
     X(OS_DETACH_SOCKET, "os-detach-socket", 1) \
     X(REBASE_IMAGE, "rebase-image", 2) \
-    X(ROOM_STATISTICS, "room-statistics", 1)
+    X(ROOM_STATISTICS, "room-statistics", 1) \
+    X(MAKE_STACK, "make-stack", 2) \
+    X(SWITCH_STACK, "switch-stack", 3) \
+    X(RELEASE_STACK, "release-stack", 1) \
+    X(STACK_STATE, "stack-state", 1) \
+    X(MIGRATE_STACK, "migrate-stack", 2) \
+    X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1)
+
+/* What SWITCH-STACK returns when it makes no switch. */
+/* There is no memory for new stacks. */
+#define MISER_SWITCH_NO_MEMORY (-1)
+/* The thread is inside a foreign callback. */
+#define MISER_SWITCH_IN_CALLBACK (-2)
+/* The stack has ended or was released. */
+#define MISER_SWITCH_DEAD (-3)
+/* The stack belongs to another thread. */
+#define MISER_SWITCH_OTHER_THREAD (-4)
+/* The stack is already running. */
+#define MISER_SWITCH_BUSY (-5)
 
 /* Image roots. */
 /* The symbol NIL. */

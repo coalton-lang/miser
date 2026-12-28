@@ -259,16 +259,20 @@ printer and exit with status 1."
                      (%raw-report condition)
                      (%primitive 'exit 1)))))
     ;; The commands run outside any cleanup that the error interrupted, where
-    ;; the VM would hold Ctrl-C back; leaving the debugger, which is always a
-    ;; transfer of control, restores the cleanup depth where it lands.
+    ;; the VM would hold Ctrl-C back (including a cleanup-sourced fiber hold).
+    ;; Restore a lifted fiber hold on exit so CONTINUE inside a cleanup keeps
+    ;; the rest of the cleanup protected.
     (%primitive 'set-cleanup-depth 0)
-    (call-with-debugging-environment
-     (lambda ()
-       (loop
-         (with-simple-restart (abort "Return to debug level ~D." level)
-           (format stream "~&~D] " level)
-           (finish-output stream)
-           (%command restarts stream)))))))
+    (%primitive 'fiber-cleanup-hold nil)
+    (unwind-protect
+         (call-with-debugging-environment
+          (lambda ()
+            (loop
+              (with-simple-restart (abort "Return to debug level ~D." level)
+                (format stream "~&~D] " level)
+                (finish-output stream)
+                (%command restarts stream)))))
+      (%primitive 'fiber-cleanup-hold t))))
 
 ;;;; Entering the debugger
 

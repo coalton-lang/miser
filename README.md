@@ -98,6 +98,7 @@ and performance.
 - `MISER-JIT`: [native execution controls and diagnostics](docs/manual.md#just-in-time-compilation).
 - `MISER-THREAD`: threads, mutexes, condition variables, semaphores, timeouts,
   atomics, and interrupt control.
+- `MISER-FIBER`: fibers, cooperatively scheduled stacks that a thread switches between.
 - `MISER-MOP`: the metaobject protocol.
 - `MISER-GRAY`: Gray streams.
 - `MISER-SOCKET`: [TCP and UDP sockets](docs/manual.md#sockets) and DNS.

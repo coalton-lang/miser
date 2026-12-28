@@ -163,6 +163,7 @@ static struct {
     value *weak_vectors;
     size_t live;
     uint64_t *image_marks;    /* a bit per word of the image, in a full collection */
+    int weakening;            /* true during gc_weaken_from_roots pass */
 } gc;
 
 static struct block *block_of(const void *p)
@@ -309,15 +310,51 @@ int strong_word(const value *p, const struct shape *s, size_t i)
            (i >= s->tail_start && i < s->tail_end && !weak_word(p, s, i));
 }
 
-/* Chain a weak pointer or weak vector so the weak phases see it. */
-static void defer_weak(value *p)
+static void trace_range(const value *p, size_t n, int (*keep)(value))
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        keep(p[i]);
+    }
+}
+
+/* Trace a MISER_WIDETAG_STACK object's entry function and parked stacks. */
+static void trace_stack(const value *p, int (*keep)(value))
+{
+    const struct fiber *f = (const struct fiber *)(uintptr_t)p[MISER_STACK_CONTEXT];
+
+    if (f) {
+        int st = fiber_meta_state(atomic_load_explicit(&f->meta, memory_order_relaxed));
+
+        if (st == MISER_STACK_STATE_NEW) {
+            keep(f->fn);
+        } else if (st == MISER_STACK_STATE_SUSPENDED) {
+            trace_range(f->context.regs.base,
+                        (size_t)(f->context.sp - f->context.regs.base), keep);
+            trace_range(f->context.binds.base,
+                        (size_t)(f->context.bsp - f->context.binds.base), keep);
+            trace_range(f->context.ctl.base,
+                        (size_t)(f->context.csp - f->context.ctl.base), keep);
+            keep(f->fn);
+        }
+    }
+}
+
+/* Chain weak objects for the weak phases and trace parked fiber stacks. */
+static void scan_special(value *p)
 {
     unsigned w = header_widetag(p[0]);
 
+    if (w < MISER_WIDETAG_WEAK_POINTER) {
+        return;
+    }
     if (w == MISER_WIDETAG_WEAK_POINTER) {
         chain(p, &gc.weak_pointers);
     } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p)) {
         chain(p, &gc.weak_vectors);
+    } else if (w == MISER_WIDETAG_STACK && !gc.weakening) {
+        trace_stack(p, mark);
     }
 }
 
@@ -333,7 +370,7 @@ static void scan(value v)
         return;
     }
     object_shape(p, &s);
-    defer_weak(p);
+    scan_special(p);
     for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
         if (strong_word(p, &s, i)) {
             mark(p[i]);
@@ -399,7 +436,7 @@ static int scan_card(size_t card)
             }
             to = p + s.words > hi ? (size_t)(hi - p) : s.words;
             if (!gc.image_marks) {
-                defer_weak(p);
+                scan_special(p);
             }
             for (; i < to; i++) {
                 int strong = strong_word(p, &s, i);
@@ -833,15 +870,6 @@ static void sweep(int trim)
     }
 }
 
-static void trace_range(const value *p, size_t n, int (*keep)(value))
-{
-    size_t i;
-
-    for (i = 0; i < n; i++) {
-        keep(p[i]);
-    }
-}
-
 static void trace_thread_roots(const struct thread *t, int (*keep)(value))
 {
     trace_range(t->regs.base, (size_t)(t->sp - t->regs.base), keep);
@@ -853,6 +881,12 @@ static void trace_thread_roots(const struct thread *t, int (*keep)(value))
         trace_range(t->mv_buf, t->mv_count - 1, keep);
     }
     trace_range(t->handles, t->nhandles, keep);
+    if (t->fiber) {
+        keep(t->fiber->object);
+    }
+    if (t->main_fiber && t->main_fiber != t->fiber) {
+        keep(t->main_fiber->object);
+    }
     if (vm.tls_count) {
         trace_range(t->tls + 1, vm.tls_count, keep);
     }
@@ -869,6 +903,65 @@ static void trace_vm_roots(int (*keep)(value))
         if (t->state != THREAD_EXITED) {
             trace_thread_roots(t, keep);
         }
+    }
+}
+
+/* Reclaim dead and unreachable parked fibers under stop-the-world, and trim
+ * and clear live parked stacks. Runs after weak clearing and before sweep(). */
+static void sweep_fibers(void)
+{
+    struct fiber *f = vm.fibers, *next;
+    struct thread *t;
+
+    while (f) {
+        int st = fiber_meta_state(atomic_load_explicit(&f->meta, memory_order_relaxed));
+        int live = gc_is_live(f->object);
+
+        next = f->next;
+        if (st == MISER_STACK_STATE_DEAD || (!live && st != MISER_STACK_STATE_RUNNING)) {
+            for (t = vm.threads; t; t = t->next) {
+                struct fiber *u;
+
+                for (u = t->fiber; u && !u->main; u = u->caller) {
+                    if (u->caller == f) {
+                        u->caller = f->caller;
+                        fiber_recompute_holds(t);
+                        break;
+                    }
+                }
+            }
+            if (st == MISER_STACK_STATE_DEAD && live) {
+                word_store(&obj(f->object)[MISER_STACK_CONTEXT], 0);
+            }
+            if (st == MISER_STACK_STATE_SUSPENDED) {
+                context_free(&f->context);
+            } else {
+                free(f->context.read_deadlines);
+            }
+            fiber_update_charge_locked(f, 0);
+            if (f->prev) {
+                f->prev->next = f->next;
+            } else {
+                vm.fibers = f->next;
+            }
+            if (f->next) {
+                f->next->prev = f->prev;
+            }
+            free(f);
+        } else if (st == MISER_STACK_STATE_SUSPENDED) {
+            value *high = stack_high_water(&f->context.regs, f->context.fp, f->context.sp);
+
+            stack_trim(&f->context.regs, high);
+            stack_trim(&f->context.binds, f->context.bsp);
+            stack_trim(&f->context.ctl, f->context.csp);
+            if (!f->main) {
+                fiber_update_charge_locked(f, fiber_charge_bytes(f));
+            }
+#ifdef MISER_JIT
+            jit_clear_context(&f->context, high);
+#endif
+        }
+        f = next;
     }
 }
 
@@ -944,6 +1037,9 @@ static void collect(struct thread *th, int trim)
 #ifdef MISER_JIT
     jit_sweep(0, gc.live);
 #endif
+    if (vm.fibers) {
+        sweep_fibers();
+    }
     if (gc.image_marks) {
         scan_cards();
     }
@@ -967,11 +1063,18 @@ static void collect(struct thread *th, int trim)
     }
     for (t = vm.threads; t; t = t->next) {
         if (t->state != THREAD_EXITED) {
-            stack_trim(&t->regs, t->sp);
+            value *high = stack_high_water(&t->regs, t->fp, t->sp);
+
+            /* A foreign callback creates a nested base frame above live outer
+             * frames that stack_high_water stops before; keep regs committed
+             * until the callback returns. */
+            if (!t->callbacks) {
+                stack_trim(&t->regs, high);
+            }
             stack_trim(&t->binds, t->bsp);
             stack_trim(&t->ctl, t->csp);
 #ifdef MISER_JIT
-            jit_clear_stack(t);
+            jit_clear_stack(t, high);
 #endif
         }
     }
@@ -990,6 +1093,14 @@ static void collect(struct thread *th, int trim)
     target = gc.live / 2 * vm.heap.scale;
     vm.heap.threshold = vm.heap.fixed_threshold ? vm.heap.fixed_threshold
                         : target > GC_MIN_THRESHOLD ? target : GC_MIN_THRESHOLD;
+    {
+        size_t parked = vm.heap.parked_stack_bytes;
+        size_t growth = parked / 2 > GC_MIN_THRESHOLD ? parked / 2 : GC_MIN_THRESHOLD;
+
+        vm.heap.parked_stack_threshold = vm.heap.fixed_threshold
+                                             ? parked + vm.heap.fixed_threshold
+                                             : parked + growth;
+    }
     if (vm.heap.verbose) {
         fprintf(stderr, "; GC %lu: %.3f ms, %zu KB allocated, %zu KB freed, %zu KB live, heap %zu KB\n",
                 vm.heap.collections, (double)elapsed / 1000.0, allocated / 1024,
@@ -1040,6 +1151,7 @@ int gc_weaken_from_roots(struct thread *th, value initial)
      * objects too, which only a sweep clears otherwise, start again for
      * an ordinary full collection. */
     clear_marks();
+    gc.weakening = 1;
     for (i = 0; i < MISER_ROOT_COUNT; i++) {
         if (i != MISER_ROOT_INITIAL_FUNCTION) {
             mark(vm.roots[i]);
@@ -1048,6 +1160,7 @@ int gc_weaken_from_roots(struct thread *th, value initial)
     mark(initial);
     drain();
     process_ephemerons();
+    gc.weakening = 0;
     for (p = gc.weak_vectors; p; p = next) {
         next = chained_next(p);
         weak_clear(p, gc_is_live);
@@ -1311,6 +1424,8 @@ static void census_scan(value v)
         ptr_list_push(&cs.weak_pointers, p);
     } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p)) {
         ptr_list_push(&cs.weak_vectors, p);
+    } else if (w == MISER_WIDETAG_STACK) {
+        trace_stack(p, census_mark);
     }
     for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
         if (strong_word(p, &s, i)) {
@@ -1521,6 +1636,7 @@ static uint64_t add_stack(const struct stack *s, const value *top, uint64_t *tri
 void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
 {
     const struct thread *t;
+    const struct fiber *f;
     size_t page = os_page_size();
     int full = detailed != vm.nil;
     uint64_t threads = 0, bump_bytes = 0, stacks_committed = 0, tls_committed = 0;
@@ -1549,6 +1665,14 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
                             add_stack(&t->binds, t->bsp, full ? out + 39 : 0) +
                             add_stack(&t->ctl, t->csp, full ? out + 42 : 0);
         tls_committed += (uint64_t)t->tls_words * WORD_BYTES;
+    }
+    for (f = vm.fibers; f; f = f->next) {
+        if (fiber_meta_state(atomic_load_explicit(&f->meta, memory_order_relaxed)) ==
+            MISER_STACK_STATE_SUSPENDED) {
+            stacks_committed += add_stack(&f->context.regs, f->context.sp, full ? out + 36 : 0) +
+                                add_stack(&f->context.binds, f->context.bsp, full ? out + 39 : 0) +
+                                add_stack(&f->context.ctl, f->context.csp, full ? out + 42 : 0);
+        }
     }
     allocated = vm.heap.allocated > bump_bytes ? vm.heap.allocated - bump_bytes : 0;
     headroom = vm.heap.stress || vm.heap.allocated >= vm.heap.threshold

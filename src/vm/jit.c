@@ -3851,36 +3851,37 @@ void jit_run(struct thread *th, value *tp, size_t bytes)
  * callee. They hold valid values unless a collection has skipped them. If
  * the stack may now end within a caller's frame, only the interpreter can
  * return to it. */
-void jit_clear_stack(struct thread *th)
+static void clear_stack_frames(struct stack *regs, value *sp, value *high, struct thread *th)
 {
-    value *fp = th->fp, *high = th->sp, *p;
+    value *p;
 
-    if (th->sp == th->regs.base) {
-        jit_forget_returns(th);
+    if (sp == regs->base) {
+        if (th) {
+            jit_forget_returns(th);
+        }
         return;
     }
-    while (fp >= th->regs.base + MISER_FRAME_HEADER_WORDS && fp <= th->sp) {
-        value caller = fp[MISER_FRAME_CALLER_FUNCTION];
-        value *end;
-
-        if (caller == vm.nil) {
-            break;
+    if (high > regs->fast) {
+        if (th) {
+            jit_forget_returns(th);
         }
-        fp = th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
-        end = fp + template_frame_size(template_of(caller));
-        if (end > high) {
-            high = end;
+        if (high > regs->committed) {
+            high = regs->committed;
         }
     }
-    if (high > th->regs.fast) {
-        jit_forget_returns(th);
-        if (high > th->regs.committed) {
-            high = th->regs.committed;
-        }
-    }
-    for (p = th->sp; p < high; p++) {
+    for (p = sp; p < high; p++) {
         *p = vm.nil;
     }
+}
+
+void jit_clear_stack(struct thread *th, value *high)
+{
+    clear_stack_frames(&th->regs, th->sp, high, th);
+}
+
+void jit_clear_context(struct context *c, value *high)
+{
+    clear_stack_frames(&c->regs, c->sp, high, NULL);
 }
 
 void jit_sweep(int all, size_t live_bytes)

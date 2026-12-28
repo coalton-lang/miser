@@ -128,8 +128,8 @@ Common Lisp don't yet have upstream support for Miser.
 
 ASDF finds the shipped [extension systems](#extensions) automatically.
 In an `.asd` file, name them in `:depends-on`, for example
-`:depends-on ("miser-socket")`. The `miser-concurrency` and `miser-prof`
-systems also load `miser-thread`. Without ASDF, `(require "miser-socket")`
+`:depends-on ("miser-socket")`. The `miser-concurrency`, `miser-fiber`, and
+`miser-prof` systems also load `miser-thread`. Without ASDF, `(require "miser-socket")`
 still works. Load an extension before reading forms that refer to its package.
 
 If you move `miser`, keep the `modules` directory next to it. Release
@@ -330,6 +330,7 @@ for deviations from the standard and known issues.
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
 | `MISER-THREAD` | ASDF system `miser-thread` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
+| `MISER-FIBER` | ASDF system `miser-fiber` | Cooperatively scheduled stacks that a thread switches between. Loads `miser-thread` |
 | `MISER-CONCURRENCY` | ASDF system `miser-concurrency` | Concurrent data structures built on `MISER-THREAD`, including thread-safe FIFO mailboxes |
 | `MISER-SOCKET` | ASDF system `miser-socket` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
 | `MISER-TERM` | ASDF system `miser-term` | [Terminal](#terminal) raw mode, dimensions, timed raw input with resize notification, and Unicode display widths |

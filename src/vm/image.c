@@ -1566,6 +1566,8 @@ static size_t write_object(value *p)
         weak_clear(q, placed);
     } else if (w == MISER_WIDETAG_FOREIGN_POINTER) {
         q[MISER_FOREIGN_POINTER_ADDRESS] = 0;
+    } else if (w == MISER_WIDETAG_STACK) {
+        q[MISER_STACK_CONTEXT] = 0;
     } else if (w == MISER_WIDETAG_TEMPLATE && sv.omit_cold) {
         q[MISER_TEMPLATE_DEBUG_INFO] = vm.nil;
     } else if (w == MISER_WIDETAG_TEMPLATE && sv.rebuild_cold) {
