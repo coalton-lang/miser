@@ -246,7 +246,11 @@ includes, and itself.")
     (wrapper-successor-slot 3
      "The slot of a CLOS wrapper that holds its replacement wrapper, or NIL.")
     (wrapper-hash-slot 4
-     "The slot of a CLOS wrapper that holds its dispatch hash fixnum."))
+     "The slot of a CLOS wrapper that holds its dispatch hash fixnum.")
+
+    ;; ROOM-STATISTICS census start index.
+    (room-census-offset 65
+     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
@@ -1200,7 +1204,12 @@ open socket.")
     (rebase-image (bytes base)
      "Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative
 fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be
-rebased."))
+rebased.")
+    (room-statistics (detailed)
+     "Snapshot memory statistics without forcing a collection, and return a new simple vector
+of fixnums: 16 summary words when DETAILED is NIL, or heap layout, hole, stack, image, weak,
+finalizer (if DETAILED is a symbol naming the finalizer list), and non-destructive
+reachable-object census entries starting at ROOM-CENSUS-OFFSET when DETAILED is true."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

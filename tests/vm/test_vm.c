@@ -613,6 +613,96 @@ int test_weak_chain(void)
     return 0;
 }
 
+/* ROOM-STATISTICS counts live objects, ephemerons, weak references,
+ * finalizers, large objects, headroom, and holes without collecting or
+ * mutating the heap. */
+int test_room_statistics(void)
+{
+    uint64_t base[ROOM_DETAILED_WORDS], a[ROOM_DETAILED_WORDS], b[ROOM_DETAILED_WORDS];
+    size_t u8_base = MISER_ROOM_CENSUS_OFFSET + 4 * MISER_WIDETAG_U8_VECTOR;
+    size_t sv_base = MISER_ROOM_CENSUS_OFFSET + 4 * MISER_WIDETAG_SIMPLE_VECTOR;
+    size_t cons_base = MISER_ROOM_CENSUS_OFFSET;
+    value *k1, *live_large, *live_cons, first, second, wp_live, wp_dead, dead_target, fin;
+    value *e1, *e2;
+    int i;
+
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    fin = symbol();
+    gc_room_statistics(th, vm.t, base);
+    k1 = root();
+    live_large = root();
+    live_cons = root();
+    *k1 = fresh(1);
+    *live_large = alloc_object(th, MISER_WIDETAG_U8_VECTOR, MISER_LARGE_OBJECT_BYTES);
+    (void)alloc_object(th, MISER_WIDETAG_U8_VECTOR, MISER_LARGE_OBJECT_BYTES);
+    *live_cons = make_cons(th, FIX(10), vm.nil);
+    (void)make_cons(th, FIX(20), vm.nil);
+    obj(fin)[MISER_SYMBOL_VALUE] = make_cons(th, vm.t, make_cons(th, vm.t, vm.nil));
+    dead_target = fresh(99);
+    wp_live = weak_pointer(*k1);
+    wp_dead = weak_pointer(dead_target);
+    first = weak_vector(MISER_WEAKNESS_KEY, 2);
+    second = weak_vector(MISER_WEAKNESS_KEY, 2);
+    e1 = obj(first) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    e2 = obj(second) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    e1[0] = *k1;
+    e1[1] = e2[0] = fresh(2);
+    e2[1] = fresh(3);
+
+    vm.heap.threshold = vm.heap.allocated + 128;
+    gc_room_statistics(th, fin, a);
+    CHECK(vm.heap.collections == base[6]);
+    CHECK(a[3] == 128 && a[25] > 0);
+    vm.heap.threshold = vm.heap.allocated;
+    gc_room_statistics(th, vm.nil, b);
+    CHECK(b[3] == 0);
+    vm.heap.threshold = (size_t)-1;
+
+    CHECK(a[51] == 2 && a[52] == 1);
+    CHECK(a[23] == base[23] + 2 && a[56] == base[56] + 1);
+    CHECK(a[u8_base] == base[u8_base] + 1);
+    CHECK(a[cons_base] == base[cons_base] + 3 &&
+          a[cons_base + 1] == base[cons_base + 1] + 6 * WORD_BYTES);
+    CHECK(a[sv_base] == base[sv_base] + 3);
+    /* wp_dead is pending clearance, not yet broken. */
+    CHECK(a[59] == 1 && a[60] == 0 && a[61] == 1);
+    CHECK(a[62] == 2 && a[63] == 0 && a[64] == 0);
+    CHECK(a[54] * LINE_BYTES >= a[55]);
+    /* Neither weak pointers nor weak vectors were cleared or linked. */
+    CHECK(obj(wp_live)[MISER_WEAK_POINTER_VALUE] == *k1);
+    CHECK(obj(wp_dead)[MISER_WEAK_POINTER_VALUE] == dead_target);
+    CHECK(obj(first)[MISER_WEAK_VECTOR_LINK] == 0);
+    CHECK(e1[0] == *k1 && intact(e2[1], 3));
+
+    /* Dropping k1 makes k1, k2, and v3 unreachable before any GC runs. */
+    *k1 = vm.nil;
+    gc_room_statistics(th, fin, b);
+    CHECK(vm.heap.collections == base[6]);
+    CHECK(b[sv_base] + 3 == a[sv_base]);
+    CHECK(b[59] == 0 && b[60] == 0 && b[61] == 2);
+    CHECK(b[63] == 0 && b[64] == 2);
+    CHECK(e1[0] != MISER_TOMBSTONE_MARKER && e2[0] != MISER_TOMBSTONE_MARKER);
+
+    /* Alternate live and dead runs to produce holes on collection. */
+    for (i = 0; i < 40; i++) {
+        value v = alloc_object(th, MISER_WIDETAG_U8_VECTOR, 160);
+
+        if (i % 2 == 0) {
+            *live_cons = make_cons(th, v, *live_cons);
+        }
+    }
+    collect();
+    gc_room_statistics(th, fin, b);
+    CHECK(b[6] == base[6] + 1);
+    CHECK(b[23] == 1 && b[56] == 1);
+    CHECK(b[59] == 0 && b[60] == 2 && b[61] == 0);
+    CHECK(b[63] == 2 && b[64] == 0);
+    CHECK(b[26] > 0 || b[27] > 0);
+    end();
+    return 0;
+}
+
 /* Calls. */
 
 #define ITERATIONS 10000000

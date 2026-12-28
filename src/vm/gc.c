@@ -265,15 +265,6 @@ static int mark(value v)
     return 1;
 }
 
-static void mark_range(const value *p, size_t n)
-{
-    size_t i;
-
-    for (i = 0; i < n; i++) {
-        mark(p[i]);
-    }
-}
-
 static void chain(value *p, value **list)
 {
     if (!p[1]) {
@@ -488,7 +479,7 @@ int weak_trace(value *p, int (*live)(value), int (*keep)(value))
 static struct {
     struct waiter {
         value *half;          /* the object that the pair waits for */
-        value *other;         /* the word of the half to mark then */
+        const value *other;   /* the word of the half to mark then */
         size_t next;          /* the next waiter in its bucket, plus 1 */
     } *waiters;
     size_t count, capacity;
@@ -502,27 +493,31 @@ static size_t wait_bucket(const value *half)
                     (64 - waiting.bits));
 }
 
-static void wait_rehash(unsigned bits)
+static int wait_rehash(unsigned bits, int fatal)
 {
     size_t i;
 
     free(waiting.buckets);
-    waiting.bits = bits;
     waiting.buckets = calloc((size_t)1 << bits, sizeof *waiting.buckets);
     if (!waiting.buckets) {
-        vm_fatal("out of memory for the pairs of weak vectors");
+        if (fatal) {
+            vm_fatal("out of memory for the pairs of weak vectors");
+        }
+        return -1;
     }
+    waiting.bits = bits;
     for (i = 0; i < waiting.count; i++) {
         size_t b = wait_bucket(waiting.waiters[i].half);
 
         waiting.waiters[i].next = waiting.buckets[b];
         waiting.buckets[b] = i + 1;
     }
+    return 0;
 }
 
 /* Make the pair whose half is the word other wait for the object that
  * the word half refers to. */
-static void wait_for(value half, value *other)
+static int wait_for(value half, const value *other, int fatal)
 {
     size_t b;
 
@@ -531,60 +526,71 @@ static void wait_for(value half, value *other)
         struct waiter *w = realloc(waiting.waiters, n * sizeof *w);
 
         if (!w) {
-            vm_fatal("out of memory for the pairs of weak vectors");
+            if (fatal) {
+                vm_fatal("out of memory for the pairs of weak vectors");
+            }
+            return -1;
         }
         waiting.waiters = w;
         waiting.capacity = n;
     }
-    if (!waiting.buckets || waiting.count >= (size_t)1 << (waiting.bits - 1)) {
-        wait_rehash(waiting.buckets ? waiting.bits + 1 : 9);
+    if ((!waiting.buckets || waiting.count >= (size_t)1 << (waiting.bits - 1)) &&
+        wait_rehash(waiting.buckets ? waiting.bits + 1 : 9, fatal) != 0) {
+        return -1;
     }
     b = wait_bucket(object_address(half));
     waiting.waiters[waiting.count].half = object_address(half);
     waiting.waiters[waiting.count].other = other;
     waiting.waiters[waiting.count].next = waiting.buckets[b];
     waiting.buckets[b] = ++waiting.count;
+    return 0;
 }
 
 /* Mark the other halves of the pairs that wait for the object at p. */
-static void wake(const value *p)
+static void wake(const value *p, int (*keep)(value))
 {
     size_t i;
 
     for (i = waiting.buckets[wait_bucket(p)]; i; i = waiting.waiters[i - 1].next) {
         if (waiting.waiters[i - 1].half == p) {
-            mark(*waiting.waiters[i - 1].other);
+            keep(*waiting.waiters[i - 1].other);
         }
     }
 }
 
+static void waiting_free(void)
+{
+    free(waiting.waiters);
+    free(waiting.buckets);
+    memset(&waiting, 0, sizeof waiting);
+}
+
 /* Mark the other half of each pair of the weak vector at p that is known
  * to survive, and make each pair that may yet survive waiting. */
-static void trace_pairs(value *p)
+static int trace_pairs(const value *p, int (*live)(value), int (*keep)(value), int fatal)
 {
     unsigned kind = weakness(p);
     size_t n = header_length(p[0]);
-    value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
+    const value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
     size_t i;
 
     for (i = 0; kind > MISER_WEAKNESS_ELEMENT && kind != MISER_WEAKNESS_KEY_AND_VALUE && i + 1 < n;
          i += 2) {
-        int key = gc_is_live(e[i]);
-        int val = gc_is_live(e[i + 1]);
+        int key = live(e[i]);
+        int val = live(e[i + 1]);
 
         if (key != val) {
             if (pair_survives(kind, key, val)) {
-                mark(key ? e[i + 1] : e[i]);
+                keep(key ? e[i + 1] : e[i]);
             }
         } else if (!key) {
-            if (kind != MISER_WEAKNESS_VALUE) {
-                wait_for(e[i], &e[i + 1]);
-            }
-            if (kind != MISER_WEAKNESS_KEY) {
-                wait_for(e[i + 1], &e[i]);
+            if ((kind != MISER_WEAKNESS_VALUE && wait_for(e[i], &e[i + 1], fatal) != 0) ||
+                (kind != MISER_WEAKNESS_KEY && wait_for(e[i + 1], &e[i], fatal) != 0)) {
+                return -1;
             }
         }
     }
+    return 0;
 }
 
 static void process_ephemerons(void)
@@ -595,14 +601,14 @@ static void process_ephemerons(void)
         value *first = gc.weak_vectors, *p;
 
         for (p = first; p != done; p = chained_next(p)) {
-            trace_pairs(p);
+            trace_pairs(p, gc_is_live, mark, 1);
         }
         done = first;
         while (gc.depth > 0) {
             value v = gc.stack[--gc.depth];
 
             if (waiting.count) {
-                wake(object_address(v));
+                wake(object_address(v), mark);
             }
             scan(v);
         }
@@ -610,9 +616,7 @@ static void process_ephemerons(void)
             break;
         }
     }
-    free(waiting.waiters);
-    free(waiting.buckets);
-    memset(&waiting, 0, sizeof waiting);
+    waiting_free();
 }
 
 int weak_clear(value *p, int (*live)(value))
@@ -829,24 +833,42 @@ static void sweep(int trim)
     }
 }
 
-/* Mark the roots of thread t, and make it start its allocation regions
- * and its string cache afresh. */
-static void mark_thread(struct thread *t)
+static void trace_range(const value *p, size_t n, int (*keep)(value))
 {
-    heap_reset_regions(t);
-    /* A string that dies could leave its address to another. */
-    t->string_cache[0].string = t->string_cache[1].string = 0;
-    mark_range(t->regs.base, (size_t)(t->sp - t->regs.base));
-    mark_range(t->binds.base, (size_t)(t->bsp - t->binds.base));
-    mark_range(t->ctl.base, (size_t)(t->csp - t->ctl.base));
-    mark(t->acc);
-    mark(t->fn);
-    if (t->mv_count > 1) {
-        mark_range(t->mv_buf, t->mv_count - 1);
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        keep(p[i]);
     }
-    mark_range(t->handles, t->nhandles);
+}
+
+static void trace_thread_roots(const struct thread *t, int (*keep)(value))
+{
+    trace_range(t->regs.base, (size_t)(t->sp - t->regs.base), keep);
+    trace_range(t->binds.base, (size_t)(t->bsp - t->binds.base), keep);
+    trace_range(t->ctl.base, (size_t)(t->csp - t->ctl.base), keep);
+    keep(t->acc);
+    keep(atomic_load_explicit(&t->fn, memory_order_relaxed));
+    if (t->mv_count > 1) {
+        trace_range(t->mv_buf, t->mv_count - 1, keep);
+    }
+    trace_range(t->handles, t->nhandles, keep);
     if (vm.tls_count) {
-        mark_range(t->tls + 1, vm.tls_count);
+        trace_range(t->tls + 1, vm.tls_count, keep);
+    }
+}
+
+static void trace_vm_roots(int (*keep)(value))
+{
+    const struct thread *t;
+
+    trace_range(vm.roots, MISER_ROOT_COUNT, keep);
+    keep(vm.safepoint);
+    trace_range(vm.callbacks, vm.callback_count, keep);
+    for (t = vm.threads; t; t = t->next) {
+        if (t->state != THREAD_EXITED) {
+            trace_thread_roots(t, keep);
+        }
     }
 }
 
@@ -902,14 +924,14 @@ static void collect(struct thread *th, int trim)
     gc.live = 0;
 
     /* Mark from the roots and, unless tracing the image, its dirty cards. */
-    mark_range(vm.roots, MISER_ROOT_COUNT);
-    mark(vm.safepoint);
-    mark_range(vm.callbacks, vm.callback_count);
     for (t = vm.threads; t; t = t->next) {
         if (t->state != THREAD_EXITED) {
-            mark_thread(t);
+            heap_reset_regions(t);
+            /* A string that dies could leave its address to another. */
+            t->string_cache[0].string = t->string_cache[1].string = 0;
         }
     }
+    trace_vm_roots(mark);
     if (!gc.image_marks) {
         scan_cards();
     }
@@ -1047,4 +1069,593 @@ int gc_weaken_from_roots(struct thread *th, value initial)
     start_world();
     world_unlock();
     return 0;
+}
+
+/* Read-only heap and image inspection for ROOM. Marks live in temporary C
+ * tables so neither heap blocks, weak links, nor image pages are written. */
+
+struct ptr_map {
+    const void **keys;
+    size_t *indices;
+    size_t mask;
+};
+
+struct ptr_list {
+    const value **items;
+    size_t count, capacity;
+};
+
+static struct {
+    struct ptr_map block_map, large_map;
+    uint64_t *block_marks;
+    unsigned char *block_lines;
+    unsigned char *large_marks;
+    uint64_t *image_marks;
+    value *stack;
+    size_t depth, capacity;
+    struct ptr_list weak_pointers, weak_vectors;
+    uint64_t live_block_object_bytes;
+    uint64_t live_large_count, live_large_object_bytes, live_large_committed_bytes;
+    uint64_t heap_count[MISER_WIDETAG_COUNT + 1];
+    uint64_t heap_bytes[MISER_WIDETAG_COUNT + 1];
+    uint64_t image_count[MISER_WIDETAG_COUNT + 1];
+    uint64_t image_bytes[MISER_WIDETAG_COUNT + 1];
+    int oom;
+} cs;
+
+static size_t ptr_hash(const void *p, unsigned shift)
+{
+    uint64_t h = ((uint64_t)(uintptr_t)p >> shift) * UINT64_C(0x9E3779B97F4A7C15);
+
+    return (size_t)(h ^ (h >> 32));
+}
+
+static int ptr_map_init(struct ptr_map *m, size_t count)
+{
+    size_t cap = 16;
+
+    memset(m, 0, sizeof *m);
+    if (!count) {
+        return 0;
+    }
+    while (cap < 2 * count) {
+        if (cap > SIZE_MAX / 2) {
+            return -1;
+        }
+        cap *= 2;
+    }
+    m->keys = calloc(cap, sizeof *m->keys);
+    m->indices = calloc(cap, sizeof *m->indices);
+    if (!m->keys || !m->indices) {
+        free(m->keys);
+        free(m->indices);
+        memset(m, 0, sizeof *m);
+        return -1;
+    }
+    m->mask = cap - 1;
+    return 0;
+}
+
+static void ptr_map_put(struct ptr_map *m, const void *key, size_t index, unsigned shift)
+{
+    size_t slot = ptr_hash(key, shift) & m->mask;
+
+    while (m->keys[slot]) {
+        slot = (slot + 1) & m->mask;
+    }
+    m->keys[slot] = key;
+    m->indices[slot] = index + 1;
+}
+
+static size_t ptr_map_get(const struct ptr_map *m, const void *key, unsigned shift)
+{
+    size_t slot;
+
+    if (!m->keys) {
+        return 0;
+    }
+    slot = ptr_hash(key, shift) & m->mask;
+    while (m->keys[slot]) {
+        if (m->keys[slot] == key) {
+            return m->indices[slot];
+        }
+        slot = (slot + 1) & m->mask;
+    }
+    return 0;
+}
+
+static void ptr_list_push(struct ptr_list *l, const value *p)
+{
+    if (l->count == l->capacity) {
+        size_t n = l->capacity ? 2 * l->capacity : 64;
+        const value **items = realloc(l->items, n * sizeof *items);
+
+        if (!items) {
+            cs.oom = 1;
+            return;
+        }
+        l->items = items;
+        l->capacity = n;
+    }
+    l->items[l->count++] = p;
+}
+
+static void census_push(value v)
+{
+    if (cs.depth == cs.capacity) {
+        size_t n = cs.capacity ? 2 * cs.capacity : 1024;
+        value *s = realloc(cs.stack, n * sizeof *s);
+
+        if (!s) {
+            cs.oom = 1;
+            return;
+        }
+        cs.stack = s;
+        cs.capacity = n;
+    }
+    cs.stack[cs.depth++] = v;
+}
+
+static int census_is_live(value v)
+{
+    const value *p;
+    size_t id, g;
+
+    if (!is_pointer(v)) {
+        return 1;
+    }
+    p = object_address(v);
+    if (in_image(p)) {
+        g = image_offset(p) / WORD_BYTES;
+        return cs.image_marks != 0 && (cs.image_marks[g / 64] >> (g % 64) & 1) != 0;
+    }
+    if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
+        id = ptr_map_get(&cs.large_map, (const struct large *)p - 1, 3);
+        return id != 0 && cs.large_marks[id - 1] != 0;
+    }
+    id = ptr_map_get(&cs.block_map, block_of(p), 15);
+    if (!id) {
+        return 0;
+    }
+    g = granule(block_of(p), p);
+    return (cs.block_marks[(id - 1) * (GRANULES_PER_BLOCK / 64) + g / 64] >> (g % 64) & 1) != 0;
+}
+
+static int census_mark(value v)
+{
+    const value *p;
+    const struct block *b;
+    uint64_t *marks;
+    unsigned char *lines;
+    size_t id, g, words, line, last;
+    unsigned type;
+
+    if (cs.oom || !is_pointer(v)) {
+        return 0;
+    }
+    p = object_address(v);
+    if (in_image(p)) {
+        if (!cs.image_marks) {
+            return 0;
+        }
+        g = image_offset(p) / WORD_BYTES;
+        if (cs.image_marks[g / 64] >> (g % 64) & 1) {
+            return 0;
+        }
+        cs.image_marks[g / 64] |= (uint64_t)1 << (g % 64);
+        words = is_cons(v) ? 2 : object_words(p);
+        type = is_cons(v) ? 0 : header_widetag(p[0]);
+        cs.image_count[type]++;
+        cs.image_bytes[type] += (uint64_t)words * WORD_BYTES;
+        census_push(v);
+        return 1;
+    }
+    if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
+        const struct large *l = (const struct large *)p - 1;
+
+        id = ptr_map_get(&cs.large_map, l, 3);
+        if (!id || cs.large_marks[id - 1]) {
+            return 0;
+        }
+        cs.large_marks[id - 1] = 1;
+        words = object_words(p);
+        type = header_widetag(p[0]);
+        cs.heap_count[type]++;
+        cs.heap_bytes[type] += (uint64_t)words * WORD_BYTES;
+        cs.live_large_count++;
+        cs.live_large_object_bytes += (uint64_t)words * WORD_BYTES;
+        cs.live_large_committed_bytes += l->bytes;
+        census_push(v);
+        return 1;
+    }
+    b = block_of(p);
+    id = ptr_map_get(&cs.block_map, b, 15);
+    if (!id) {
+        return 0;
+    }
+    marks = cs.block_marks + (id - 1) * (GRANULES_PER_BLOCK / 64);
+    lines = cs.block_lines + (id - 1) * LINES_PER_BLOCK;
+    g = granule(b, p);
+    if (marks[g / 64] >> (g % 64) & 1) {
+        return 0;
+    }
+    marks[g / 64] |= (uint64_t)1 << (g % 64);
+    words = is_cons(v) ? 2 : object_words(p);
+    type = is_cons(v) ? 0 : header_widetag(p[0]);
+    last = (g + words) * WORD_BYTES - 1;
+    for (line = g * WORD_BYTES / LINE_BYTES; line <= last / LINE_BYTES; line++) {
+        lines[line] = 1;
+    }
+    cs.heap_count[type]++;
+    cs.heap_bytes[type] += (uint64_t)words * WORD_BYTES;
+    cs.live_block_object_bytes += (uint64_t)words * WORD_BYTES;
+    census_push(v);
+    return 1;
+}
+
+static void census_scan(value v)
+{
+    const value *p = object_address(v);
+    struct shape s;
+    unsigned w;
+    size_t i;
+
+    if (is_cons(v)) {
+        census_mark(p[1]);
+        census_mark(p[0]);
+        return;
+    }
+    object_shape(p, &s);
+    w = header_widetag(p[0]);
+    if (w == MISER_WIDETAG_WEAK_POINTER) {
+        ptr_list_push(&cs.weak_pointers, p);
+    } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p)) {
+        ptr_list_push(&cs.weak_vectors, p);
+    }
+    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
+        if (strong_word(p, &s, i)) {
+            census_mark(p[i]);
+        }
+    }
+}
+
+static void census_free(void)
+{
+    waiting_free();
+    free(cs.block_map.keys);
+    free(cs.block_map.indices);
+    free(cs.large_map.keys);
+    free(cs.large_map.indices);
+    free(cs.block_marks);
+    free(cs.block_lines);
+    free(cs.large_marks);
+    free(cs.image_marks);
+    free(cs.stack);
+    free(cs.weak_pointers.items);
+    free(cs.weak_vectors.items);
+    memset(&cs, 0, sizeof cs);
+}
+
+static void run_census(size_t used_blocks, size_t large_count, uint64_t *out)
+{
+    const struct chunk *c;
+    const struct large *l;
+    size_t image_words = vm.image.span / WORD_BYTES;
+    size_t idx = 0, scanned_weak = 0, i, j;
+    uint64_t live_blocks = 0, live_lines = 0;
+    uint64_t wp_live = 0, wp_broken = 0, wp_dead = 0, wv_tombstones = 0, wv_dead = 0;
+
+    memset(&cs, 0, sizeof cs);
+    if (ptr_map_init(&cs.block_map, used_blocks) != 0 ||
+        ptr_map_init(&cs.large_map, large_count) != 0) {
+        census_free();
+        return;
+    }
+    if (used_blocks) {
+        if (used_blocks > SIZE_MAX / (GRANULES_PER_BLOCK / 64) ||
+            used_blocks > SIZE_MAX / LINES_PER_BLOCK) {
+            census_free();
+            return;
+        }
+        cs.block_marks = calloc(used_blocks * (GRANULES_PER_BLOCK / 64), sizeof *cs.block_marks);
+        cs.block_lines = calloc(used_blocks * LINES_PER_BLOCK, sizeof *cs.block_lines);
+        if (!cs.block_marks || !cs.block_lines) {
+            census_free();
+            return;
+        }
+        for (c = vm.heap.chunks; c; c = c->next) {
+            for (i = 0; i < c->nblocks; i++) {
+                if (!(c->free >> i & 1)) {
+                    ptr_map_put(&cs.block_map, chunk_block(c, (unsigned)i), idx++, 15);
+                }
+            }
+        }
+    }
+    if (large_count) {
+        cs.large_marks = calloc(large_count, sizeof *cs.large_marks);
+        if (!cs.large_marks) {
+            census_free();
+            return;
+        }
+        for (idx = 0, l = vm.heap.large; l; l = l->next) {
+            ptr_map_put(&cs.large_map, l, idx++, 3);
+        }
+    }
+    if (image_words) {
+        cs.image_marks = calloc((image_words + 63) / 64, sizeof *cs.image_marks);
+        if (!cs.image_marks) {
+            census_free();
+            return;
+        }
+    }
+    trace_vm_roots(census_mark);
+    while (cs.depth > 0 && !cs.oom) {
+        census_scan(cs.stack[--cs.depth]);
+    }
+    while (!cs.oom && scanned_weak < cs.weak_vectors.count) {
+        size_t upto = cs.weak_vectors.count;
+
+        for (i = scanned_weak; i < upto && !cs.oom; i++) {
+            if (trace_pairs(cs.weak_vectors.items[i], census_is_live, census_mark, 0) != 0) {
+                cs.oom = 1;
+            }
+        }
+        scanned_weak = upto;
+        while (cs.depth > 0 && !cs.oom) {
+            value v = cs.stack[--cs.depth];
+
+            if (waiting.count) {
+                wake(object_address(v), census_mark);
+            }
+            census_scan(v);
+        }
+    }
+    if (cs.oom) {
+        census_free();
+        return;
+    }
+    for (i = 0; i < used_blocks; i++) {
+        const unsigned char *lines = cs.block_lines + i * LINES_PER_BLOCK;
+        uint64_t marked = 0;
+
+        for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
+            marked += lines[j] != 0;
+        }
+        if (marked) {
+            live_blocks++;
+            live_lines += marked;
+        }
+    }
+    for (i = 0; i < cs.weak_pointers.count; i++) {
+        value target = cs.weak_pointers.items[i][MISER_WEAK_POINTER_VALUE];
+
+        if (target == MISER_UNBOUND_MARKER) {
+            wp_broken++;
+        } else if (!census_is_live(target)) {
+            wp_dead++;
+        } else {
+            wp_live++;
+        }
+    }
+    for (i = 0; i < cs.weak_vectors.count; i++) {
+        const value *p = cs.weak_vectors.items[i];
+        unsigned kind = weakness(p);
+        size_t n = header_length(p[0]);
+        const value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
+
+        for (j = 0; kind == MISER_WEAKNESS_ELEMENT && j < n; j++) {
+            wv_dead += !census_is_live(e[j]);
+        }
+        for (j = 0; kind > MISER_WEAKNESS_ELEMENT && j + 1 < n; j += 2) {
+            if (e[j] == MISER_TOMBSTONE_MARKER) {
+                wv_tombstones++;
+            } else if (!pair_survives(kind, census_is_live(e[j]), census_is_live(e[j + 1]))) {
+                wv_dead++;
+            }
+        }
+    }
+    out[52] = 1;
+    out[53] = live_blocks;
+    out[54] = live_lines;
+    out[55] = cs.live_block_object_bytes;
+    out[56] = cs.live_large_count;
+    out[57] = cs.live_large_object_bytes;
+    out[58] = cs.live_large_committed_bytes;
+    out[59] = wp_live;
+    out[60] = wp_broken;
+    out[61] = wp_dead;
+    out[62] = cs.weak_vectors.count;
+    out[63] = wv_tombstones;
+    out[64] = wv_dead;
+    for (i = 0; i <= MISER_WIDETAG_COUNT; i++) {
+        size_t base = MISER_ROOM_CENSUS_OFFSET + 4 * i;
+
+        out[base + 0] = cs.heap_count[i];
+        out[base + 1] = cs.heap_bytes[i];
+        out[base + 2] = cs.image_count[i];
+        out[base + 3] = cs.image_bytes[i];
+    }
+    census_free();
+}
+
+static void count_holes(const struct block *b, unsigned from, uint64_t *single_holes,
+                        uint64_t *multi_holes, uint64_t *multi_lines)
+{
+    unsigned to;
+
+    while (from < LINES_PER_BLOCK) {
+        while (from < LINES_PER_BLOCK && b->lines[from]) {
+            from++;
+        }
+        for (to = from; to < LINES_PER_BLOCK && !b->lines[to]; to++) {
+        }
+        if (from < to) {
+            if (to - from == 1) {
+                (*single_holes)++;
+            } else {
+                (*multi_holes)++;
+                *multi_lines += to - from;
+            }
+        }
+        from = to;
+    }
+}
+
+static uint64_t page_align(size_t bytes, size_t page)
+{
+    return bytes ? ((uint64_t)bytes + page - 1) / page * page : 0;
+}
+
+static uint64_t add_stack(const struct stack *s, const value *top, uint64_t *triple)
+{
+    uint64_t committed = (uint64_t)(size_t)(s->committed - s->base) * WORD_BYTES;
+
+    if (triple) {
+        triple[0] += (uint64_t)(size_t)(top - s->base) * WORD_BYTES;
+        triple[1] += committed;
+        triple[2] += (uint64_t)(size_t)(s->end - s->base) * WORD_BYTES;
+    }
+    return committed;
+}
+
+void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
+{
+    const struct thread *t;
+    size_t page = os_page_size();
+    int full = detailed != vm.nil;
+    uint64_t threads = 0, bump_bytes = 0, stacks_committed = 0, tls_committed = 0;
+    uint64_t single_holes = 0, multi_holes = 0, multi_lines = 0;
+    uint64_t allocated, headroom;
+
+    memset(out, 0, (full ? ROOM_DETAILED_WORDS : ROOM_SUMMARY_WORDS) * sizeof *out);
+    world_lock();
+    stop_world(th);
+    for (t = vm.threads; t; t = t->next) {
+        const struct region *regions[3] = {&t->small, &t->medium, &t->conses};
+        unsigned r;
+
+        if (t->state == THREAD_EXITED) {
+            continue;
+        }
+        threads++;
+        for (r = 0; r < 3; r++) {
+            bump_bytes += regions[r]->limit - regions[r]->ptr;
+            if (full && regions[r]->block) {
+                count_holes(regions[r]->block, regions[r]->line, &single_holes, &multi_holes,
+                            &multi_lines);
+            }
+        }
+        stacks_committed += add_stack(&t->regs, t->sp, full ? out + 36 : 0) +
+                            add_stack(&t->binds, t->bsp, full ? out + 39 : 0) +
+                            add_stack(&t->ctl, t->csp, full ? out + 42 : 0);
+        tls_committed += (uint64_t)t->tls_words * WORD_BYTES;
+    }
+    allocated = vm.heap.allocated > bump_bytes ? vm.heap.allocated - bump_bytes : 0;
+    headroom = vm.heap.stress || vm.heap.allocated >= vm.heap.threshold
+                   ? 0 : vm.heap.threshold - vm.heap.allocated;
+    out[0] = vm.heap.live;
+    out[1] = allocated;
+    out[2] = vm.heap.threshold;
+    out[3] = headroom;
+    out[4] = heap_committed();
+    out[5] = vm.heap.total_allocated + allocated;
+    out[6] = vm.heap.collections;
+    out[7] = vm.heap.gc_time > 0 ? (uint64_t)vm.heap.gc_time : 0;
+    out[8] = page_align(vm.image.span, page);
+    out[9] = page_align(vm.image.cold_map_bytes, page);
+    out[10] = page_align(vm.image.starts_map_bytes, page) + vm.image.cards_bytes;
+    out[11] = threads;
+    out[12] = stacks_committed + tls_committed;
+#ifdef MISER_JIT
+    out[13] = 1;
+    out[14] = vm.njit;
+    out[15] = vm.jit_code_bytes;
+#endif
+    if (full) {
+        const struct chunk *c;
+        const struct large *l;
+        const struct block *b;
+        size_t i;
+        unsigned k, p;
+        uint64_t chunk_count = 0, chunks_reserved = 0;
+        uint64_t object_blocks = 0, cons_blocks = 0, free_blocks = 0, trimmed_bytes = 0;
+        uint64_t large_count = 0, large_committed = 0;
+        uint64_t dirty_cards = 0, finalizers = 0;
+
+        for (c = vm.heap.chunks; c; c = c->next) {
+            chunk_count++;
+            chunks_reserved += c->bytes;
+            for (k = 0; k < c->nblocks; k++) {
+                if (c->free >> k & 1) {
+                    if (!(c->warm >> k & 1)) {
+                        free_blocks++;
+                    }
+                } else {
+                    b = chunk_block(c, k);
+                    if (b->kind == BLOCK_CONSES) {
+                        cons_blocks++;
+                    } else {
+                        object_blocks++;
+                    }
+                    for (p = 0; p < 8; p++) {
+                        trimmed_bytes += (uint64_t)(b->released >> p & 1) * page;
+                    }
+                }
+            }
+        }
+        for (l = vm.heap.large; l; l = l->next) {
+            large_count++;
+            large_committed += l->bytes;
+        }
+        for (k = 0; k < 2; k++) {
+            for (b = vm.heap.partial[k]; b; b = b->next) {
+                count_holes(b, FIRST_LINE, &single_holes, &multi_holes, &multi_lines);
+            }
+        }
+        for (i = 0; i < vm.image.cards_count; i++) {
+            dirty_cards += atomic_load_explicit(&vm.image.cards[i], memory_order_relaxed) != 0;
+        }
+        if (is_type(detailed, MISER_WIDETAG_SYMBOL)) {
+            value list = *special_cell(th, detailed);
+
+            for (; is_cons(list); list = object_address(list)[1]) {
+                finalizers++;
+            }
+        }
+        out[16] = chunk_count;
+        out[17] = chunks_reserved;
+        out[18] = object_blocks;
+        out[19] = cons_blocks;
+        out[20] = vm.heap.warm_blocks;
+        out[21] = free_blocks;
+        out[22] = trimmed_bytes;
+        out[23] = large_count;
+        out[24] = large_committed;
+        out[25] = bump_bytes;
+        out[26] = single_holes;
+        out[27] = multi_holes;
+        out[28] = multi_lines * LINE_BYTES;
+        out[29] = vm.image.objects_bytes;
+        out[30] = vm.image.conses_bytes;
+        out[31] = vm.image.cold_bytes;
+        out[32] = vm.image.cards_count;
+        out[33] = dirty_cards;
+        out[34] = !vm.image.span ? 0
+                  : vm.image.copied ? 3
+                  : (uint64_t)(uintptr_t)vm.image.base != vm.image.preferred_base ? 2
+                                                                                  : 1;
+        out[35] = vm.image.relocations;
+        out[45] = vm.tls_count;
+        out[46] = tls_committed;
+#ifdef MISER_JIT
+        out[47] = vm.jit_enabled != 0;
+        out[48] = vm.jit_compilations;
+        out[49] = vm.jit_evictions;
+#endif
+        out[50] = (object_blocks + cons_blocks) * FIRST_LINE * LINE_BYTES;
+        out[51] = finalizers;
+        run_census((size_t)(object_blocks + cons_blocks), (size_t)large_count, out);
+    }
+    start_world();
+    world_unlock();
 }

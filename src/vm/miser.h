@@ -610,6 +610,9 @@ size_t heap_committed(void);
 /* Collect, having stopped every other thread; if full, find the image
  * objects that nothing refers to as well, which weak objects then lose. */
 void gc_collect_all(struct thread *th, int full);
+#define ROOM_SUMMARY_WORDS 16
+#define ROOM_DETAILED_WORDS (MISER_ROOM_CENSUS_OFFSET + 4 * (MISER_WIDETAG_COUNT + 1))
+void gc_room_statistics(struct thread *th, value detailed, uint64_t *out);
 /* WEAKEN-FROM-ROOTS: having stopped every other thread, clear the entries
  * of weak vectors for what the roots, with initial in place of the
  * initial function, do not reach, and then collect as gc_collect_all
