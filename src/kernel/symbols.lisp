@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/kernel/symbols
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf)
   (:import-from #:miser-internal/kernel/environment
-                #:%name-symbol #:%property #:inline-expansion #:setf-inline-expansion)
+                #:%name-symbol #:%property #:inline-expansion #:setf-inline-expansion
+                #:note-documented-symbol)
   (:import-from #:miser-ext #:symbol-global-value)
   (:import-from #:miser-internal/kernel/early-macros #:check-package-lock)
   (:import-from #:miser-internal/kernel/setf #:%get-setf-expansion)
@@ -17,8 +18,6 @@
    #:*function-documentation-hook*
    #:*cold-string-decoder*
    #:*documentation-indicators*
-   #:*pending-documented-symbols*
-   #:*documented-symbol-recorder*
    #:remove-documentation
    #:clear-object-documentation
    #:package-documentation
@@ -71,7 +70,7 @@ src/kernel/packages.lisp defines, access."))
   (check-type symbol symbol)
   (%object-set symbol ':symbol ':plist plist)
   (when (%plist-has-documentation-p plist)
-    (%note-documented-symbol symbol))
+    (note-documented-symbol symbol))
   plist)
 
 (defsetf symbol-plist %set-symbol-plist)
@@ -318,26 +317,13 @@ symbol or (setf symbol), of DOC-TYPE is kept."
 offset of a record of it in the cold section."
   string)
 
-(defvar *pending-documented-symbols* '()
-  "Symbols given documentation during cold init before weak hash tables exist.")
-
-(defvar *documented-symbol-recorder* nil
-  "Hook installed by hash-tables.lisp to record documented symbols weakly.")
-
-(defun %note-documented-symbol (symbol)
-  (let ((hook (and (boundp '*documented-symbol-recorder*) *documented-symbol-recorder*)))
-    (cond (hook (funcall hook symbol))
-          (t (setq *pending-documented-symbols*
-                   (cons symbol (and (boundp '*pending-documented-symbols*)
-                                     *pending-documented-symbols*)))))))
-
 (defun %set-documentation (name doc-type documentation)
   "Set the documentation of NAME of DOC-TYPE to DOCUMENTATION, a string, the
 offset of a string in the cold section, or NIL, and return DOCUMENTATION."
   (multiple-value-bind (symbol indicator) (%documentation-place name doc-type)
     (cond (documentation
            (setf (get symbol indicator) documentation)
-           (%note-documented-symbol symbol))
+           (note-documented-symbol symbol))
           (t (remprop symbol indicator)))
     documentation))
 
@@ -430,7 +416,7 @@ COPY-PROPERTIES, its value, function, and a copy of its property list."
       (%object-set copy ':symbol ':function (%object-ref symbol ':symbol ':function))
       (%object-set copy ':symbol ':plist (copy-list (symbol-plist symbol)))
       (when (%plist-has-documentation-p (symbol-plist copy))
-        (%note-documented-symbol copy)))
+        (note-documented-symbol copy)))
     copy))
 
 (defvar *gensym-counter* 0

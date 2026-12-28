@@ -37,8 +37,7 @@ or a symbol whose name is one, designates."
 
 (defun %lower-code-p (code)
   (or (<= 97 code 122)
-      (and (<= #xDF code #xFF) (/= code #xF7) (/= code #xDF) (/= code #xFF))
-      (= code #xFF)
+      (and (<= #xE0 code #xFF) (/= code #xF7))
       (= code #xB5)))
 
 (defun upper-case-p (character)

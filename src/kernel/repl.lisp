@@ -6,13 +6,11 @@
   (:import-from #:miser-internal/kernel/packages
                 #:lock-system-packages #:call-with-packed-package-tables)
   (:import-from #:miser-internal/kernel/system
-                #:reinitialize #:with-exit-catch #:*other-threads-hook* #:*platform-features*
-                #:*program-arguments*)
+                #:reinitialize #:with-exit-catch #:*platform-features* #:*program-arguments*)
   (:import-from #:miser-ext #:gc #:disable-debugger #:enable-debugger)
   (:import-from #:miser-exe #:run-world)
   (:import-from #:miser-sys #:exit #:*command-line* #:getenv #:*exit-hooks*)
   (:export
-   #:repl
    #:toplevel
    #:%interact
    #:program-entry

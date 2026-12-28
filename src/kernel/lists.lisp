@@ -543,20 +543,19 @@ and :NCONC and :TAILS-NCONC splice it in as NCONC does."
     (otherwise end)))
 
 (defun %map1 (function list accumulate)
-  "Call FUNCTION on each element of LIST, or on each tail if ACCUMULATE is one of
-:TAILS, :TAILS-LIST, and :TAILS-NCONC, and return LIST for :EACH and :TAILS,
-or else the values as %ACCUMULATE builds them."
+  "Call FUNCTION on each element of LIST (for :NCONC) or on each tail of LIST
+(for :TAILS, :TAILS-LIST, and :TAILS-NCONC), returning LIST for :TAILS or else
+the values as %ACCUMULATE builds them."
   (let* ((head (list nil))
          (end head)
-         (tails-p (member accumulate '(:tails :tails-list :tails-nconc))))
+         (tails-p (not (eq accumulate ':nconc))))
     (do ((tail list (cdr tail)))
         ((endp tail))
       (setq end (%accumulate end
                              (funcall function (cond (tails-p tail) (t (car tail))))
                              accumulate)))
-    (case accumulate
-      ((:each :tails) list)
-      (otherwise (cdr head)))))
+    (cond ((eq accumulate ':tails) list)
+          (t (cdr head)))))
 
 (defun %map (function lists accumulate)
   (cond ((null (cdr lists)) (%map1 function (car lists) accumulate))

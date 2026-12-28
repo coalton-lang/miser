@@ -19,13 +19,19 @@ as the debugger asks for it, so even a deep stack needs few frame objects."))
 
 (in-package #:miser-internal/conditions/frames)
 
-(defstruct (activation (:constructor make-activation (function name arguments step)))
+(defstruct (activation (:constructor make-activation (function name arguments step))
+                       (:copier nil))
   "A private catch around a function compiled with DEBUG >= 2."
-  function name arguments step (break-on-return-p nil))
+  (function nil :read-only t)
+  (name nil :read-only t)
+  (arguments nil :read-only t)
+  step
+  (break-on-return-p nil))
 
-(defstruct (site (:constructor %debug-site (bindings)))
+(defstruct (site (:constructor %debug-site (bindings))
+                 (:copier nil))
   "An expression's (%debug-site position operator names types) descriptor and cells."
-  bindings)
+  (bindings nil :read-only t))
 
 (defstruct (frame (:constructor %make-frame (function pc tags index)) (:copier nil)
                   (:print-object %print-frame-object))
