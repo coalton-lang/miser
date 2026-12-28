@@ -385,6 +385,130 @@ restarts offered."
       (check (eql 42 (point-y point))))
     (check (eql 17 (owner-observed *loaded-point*)))))
 
+(defvar *load-events*)
+
+(defun %compile-literal (*loaded-graph*)
+  "Compile and load a reference to the graph, returning its copy and the
+order in which its load forms ran."
+  (let ((*package* (find-package '#:miser-internal/tests/lisp/structures))
+        (*load-events* '())
+        (source "build/graph-literal.lisp"))
+    (with-open-file (out source :direction ':output :if-exists ':supersede)
+      (write-line "(setq *loaded-graph* '#.*loaded-graph*)" out))
+    (let ((tape (compile-file source :verbose nil :print nil)))
+      (setf *loaded-graph* nil)
+      (load tape)
+      (values *loaded-graph* (nreverse *load-events*)))))
+
+(defstruct node name early late)
+
+(defmethod make-load-form ((node node) &optional environment)
+  (declare (ignore environment))
+  (let ((name (node-name node)))
+    (values `(progn
+               (push '(create ,name) *load-events*)
+               (make-node :name ',name :early ',(node-early node)))
+            `(progn
+               (setf (node-late ',node) ',(node-late node))
+               (push '(init ,name) *load-events*)))))
+
+(deftest tape-load-form-order
+  ;; Creation and initialization impose opposite orders, regardless of
+  ;; which end of the chain the file mentions first.
+  (let* ((a (make-node :name 'a))
+         (b (make-node :name 'b :early a))
+         (c (make-node :name 'c :early (vector b a))))
+    (setf (node-late a) (list c b)
+          (node-late b) c)
+    (dolist (root (list a c))
+      (check (equal (nth-value 1 (%compile-literal root))
+                    '((create a) (create b) (create c) (init c) (init b) (init a))))))
+  ;; Filling the point can create B. It must not displace A's independent
+  ;; initialization from immediately after A's creation.
+  (let ((a (make-node :name 'a :late 42)))
+    (setf (node-early a) (make-point :x a :y (make-node :name 'b :early a)))
+    (check (equal (nth-value 1 (%compile-literal a))
+                  '((create a) (init a) (create b) (init b))))))
+
+(deftest tape-nested-initializations
+  (let* ((a (make-node :name 'a))
+         (b (make-node :name 'b))
+         (c (make-node :name 'c))
+         (outer (vector a b))
+         (inner (vector c)))
+    (setf (node-late a) outer
+          (node-late b) inner
+          (node-late c) (list inner a))
+    (multiple-value-bind (copy events) (%compile-literal outer)
+      (let* ((a (svref copy 0))
+             (inner (node-late (svref copy 1)))
+             (links (node-late (svref inner 0))))
+        (check (eq copy (node-late a)))
+        (check (eq inner (first links)))
+        (check (eq a (second links))))
+      (dolist (name '(a b c))
+        (check (= 1 (count (list 'create name) events :test 'equal)))
+        (check (= 1 (count (list 'init name) events :test 'equal)))))))
+
+(deftest tape-shared-cycle
+  ;; The scan enters the cycle through X; A's initialization enters it through Z.
+  (dolist (constructor '(list vector))
+    (let* ((b (make-node :name 'b))
+           (a (make-node :name 'a :early b))
+           (z (vector nil))
+           (x (vector (funcall constructor z))))
+      (setf (node-late b) (vector (make-point :x a) x)
+            (node-late a) z
+            (svref z 0) x)
+      (let* ((a (%compile-literal a))
+             (z (node-late a))
+             (x (svref z 0)))
+        (check (eq (elt (svref x 0) 0) z))
+        (check (eq x (svref (node-late (node-early a)) 1)))))))
+
+(defstruct ticket number)
+(defstruct receipt count)
+(defvar *registry*)
+
+(defmethod make-load-form ((ticket ticket) &optional environment)
+  (declare (ignore environment))
+  (values '(make-ticket)
+          `(progn
+             (setf (ticket-number ',ticket) ,(ticket-number ticket))
+             (push (cons ',ticket ',*registry*) *load-events*))))
+
+(defmethod make-load-form ((receipt receipt) &optional environment)
+  (declare (ignore environment))
+  (values '(make-receipt)
+          `(setf (receipt-count ',receipt) (hash-table-count ',*registry*))))
+
+(deftest tape-structural-keys
+  ;; Registration needs only the table's identity. Insertion needs the
+  ;; initialized numbers, and the receipt needs the entries in place.
+  (let* ((*registry* (make-hash-table :test 'equalp))
+         (tickets (make-hash-table :test 'equalp)))
+    (setf (gethash (make-ticket :number 1) tickets) 'one
+          (gethash (make-ticket :number 2) tickets) 'two
+          (gethash tickets *registry*) 'registered
+          (gethash 'receipt *registry*) (make-receipt))
+    (multiple-value-bind (copy registrations) (%compile-literal (list tickets *registry*))
+      (destructuring-bind (tickets registry) copy
+        (check (= 2 (receipt-count (gethash 'receipt registry))))
+        (check (eq (gethash tickets registry) 'registered))
+        (check (= 2 (hash-table-count tickets)))
+        (check (eq (gethash (make-ticket :number 1) tickets) 'one))
+        (check (eq (gethash (make-ticket :number 2) tickets) 'two))
+        (check (= 2 (length registrations)))
+        (check (every (lambda (pair) (eq (cdr pair) registry)) registrations)))))
+  ;; A key can also contain a table supplied by its creation form.
+  (let* ((*registry* (make-hash-table :test 'equalp))
+         (table (make-hash-table :test 'equalp))
+         (key (make-node :early table)))
+    (setf (gethash 0 table) (make-ticket :number 1)
+          (gethash key *registry*) 'found)
+    (destructuring-bind (registry key) (%compile-literal (list *registry* key))
+      (check (eq (gethash key registry) 'found)))))
+
 (defstruct loader path)
 
 (defmethod make-load-form ((loader loader) &optional environment)

@@ -64,7 +64,7 @@ running executable, if there is one, found when the world starts."))
 (defglobal *tape-magic* "MISERTAP"
   "The bytes at the start of every tape file.")
 
-(defconstant +tape-version+ 3
+(defconstant +tape-version+ 4
   "The version of the tape format.")
 
 (defconstant +tape-abi-fingerprint+
@@ -78,7 +78,7 @@ running executable, if there is one, found when the world starts."))
   '(:end :ref :save :nil :t :integer :ratio :single-float :double-float :complex :character
     :string :package :symbol :uninterned :cons :list :list* :vector :template
     :unbound-marker :cell :patch :thunk :call :function-cell :create :init :array :pathname
-    :cold-string :structure :slots :hash-table :entries)
+    :cold-string :structure :slots :hash-table :entries :store)
   "Tape operations; an operation's code is its position.")
 
 (defun tape-opcode (name)
@@ -424,10 +424,13 @@ tape's file in turn."
                       (%operation-case code
                         ((:ref) (svref table (uint)))
                         ((:nil) nil)
-                        ((:save)
+                        ((:save :store)
                          (when (= saved (length table))
                            (setf table (%grown table)))
-                         (setf (svref table saved) (svref stack (1- top)))
+                         (setf (svref table saved)
+                               (if (= code #.(tape-opcode ':store))
+                                   (pop-item)
+                                   (svref stack (1- top))))
                          (incf saved)
                          (return-from operation))
                         ((:structure) (funcall make ':structure (pop-item) (uint)))

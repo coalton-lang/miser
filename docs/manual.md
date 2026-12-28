@@ -1141,7 +1141,8 @@ subprocess and a Lisp stream that isn't a file stream.
 
 ### Upgrading
 
-- **Tapes:** recompile. The Miser version, VM fingerprint and selected language features must match.
+- **Tapes:** recompile. The tape format, Miser version, VM fingerprint
+  and selected language features must match.
 - **Worlds:** rebuild for the new VM.
 - **Executables:** no action needed. Each carries its own VM.
 

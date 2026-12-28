@@ -124,6 +124,13 @@ A tape identifies the symbol by package and name. The
 top-level forms, so a `defpackage` can run before the loader interns
 symbols in that package. It needs no compiler.
 
+Creating a tree node can require its children, but initializing each
+child can require its parent. For cycles like this, the
+[tape writer](../src/compiler/tape.lisp) orders the creation forms from
+`make-load-form` first, then places each initialization as early as its
+dependencies allow. The loader saves these objects by number, off the
+operand stack, so it can create them in a different order than it uses them.
+
 The VM saves the objects reachable from the world's roots, including
 the new entry function. Objects reachable only from the saving thread's
 stacks are left behind. [Stripping](../src/ext/stripping.lisp) can

@@ -1150,7 +1150,7 @@ creates stands for itself as (:create template)."
          (empty (%tape-octets name '()))
          (end (1- (length empty))))
     ;; Insert one operation before :END, with nothing on the stack.
-    (dolist (op (list '(:cons) '(:symbol 0) '(:thunk) '(:call 0)
+    (dolist (op (list '(:cons) '(:symbol 0) '(:thunk) '(:call 0) '(:store)
                       '(:vector 1)
                       (list ':vector array-dimension-limit) ; must fail before allocation
                       '(:template 0 0 0 0)                 ; missing name
