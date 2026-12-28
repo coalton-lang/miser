@@ -7,13 +7,14 @@
                 #:name-hash #:package-documentation #:set-package-documentation
                 #:package-source #:set-package-source)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
+  (:import-from #:miser-internal/kernel/objects #:weak-vector-from-list)
   (:import-from #:miser-internal/kernel/locks #:make-lock #:call-with-system-lock)
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/strings
                 #:make-builder #:builder-add-string #:builder-add-integer #:builder-string
                 #:ensure-simple-string)
   (:import-from #:miser-ext
-                #:simple-program-error #:make-weak-vector #:weak-vector-ref
+                #:simple-program-error #:weak-vector-ref
                 #:package-local-nicknames #:add-package-local-nickname
                 #:remove-package-local-nickname #:package-locally-nicknamed-by-list
                 #:lock-package #:unlock-package #:package-locked-p #:without-package-locks
@@ -517,10 +518,33 @@ recording whether its package lock was already approved."
                (t (setq target pkg)
                   (funcall step pkg checked))))))))
 
+(defun %call-with-two-live-packages (package other step)
+  "Run STEP under *PACKAGE-LOCK* with the live packages for PACKAGE and OTHER
+and a box recording whether PACKAGE's lock was already approved."
+  (let ((other-designator (%designator other))
+        (other-target nil))
+    (%call-with-live-package package
+      (lambda (pkg checked)
+        (multiple-value-bind (other-pkg problem)
+            (%resolve-live-package (or other-target other-designator) other)
+          (cond (problem (values *retry-tag* problem))
+                (t (setq other-target other-pkg)
+                   (funcall step pkg other-pkg checked))))))))
+
 (defun %check-lock-step (pkg checked operation &optional name)
   (when (and (not (car checked)) (%locked-violation-p pkg))
     (setf (car checked) t)
     (lambda () (%signal-package-locked pkg operation name))))
+
+(eval-when (:compile-toplevel :execute)
+  (defmacro %with-unlocked-step ((package checked operation &optional (name nil name-p)) &body body)
+    (let ((lock (gensym "LOCK")))
+      `(let ((,lock (%check-lock-step ,package ,checked ,operation ,@(when name-p (list name)))))
+         (cond (,lock (values *retry-tag* ,lock))
+               (t ,@body))))))
+
+(defun %remove-eq (item list)
+  (list-remove-if (lambda (other) (eq other item)) list))
 
 (defun package-locked-p (package)
   "True if PACKAGE is locked."
@@ -616,32 +640,24 @@ Packages made afterwards, such as a program's, stay unlocked."
 
 (defun add-package-local-nickname (nickname actual-package &optional (package *package*))
   "Make NICKNAME a local nickname of ACTUAL-PACKAGE in PACKAGE, and return PACKAGE."
-  (let ((nickname (%copy-string (string nickname)))
-        (actual-designator (%designator actual-package))
-        (actual-target nil))
-    (%call-with-live-package package
-      (lambda (pkg checked)
-        (multiple-value-bind (actual actual-problem)
-            (%resolve-live-package (or actual-target actual-designator) actual-package)
-          (cond (actual-problem (values *retry-tag* actual-problem))
-                (t (setq actual-target actual)
-                   (let ((existing (assoc nickname (%package-local-nicknames pkg) :test 'string=)))
-                     (cond ((and existing (not (eq (cdr existing) actual)))
-                            (let ((prior (cdr existing)))
-                              (values *retry-tag*
-                                      (lambda ()
-                                        (error 'simple-package-error
-                                               :package pkg
-                                               :format-control "~S is already a local nickname of ~S in ~S."
-                                               :format-arguments (list nickname prior pkg))))))
-                           (existing pkg)
-                           (t (let ((lock (%check-lock-step
-                                           pkg checked "Adding the local nickname" nickname)))
-                                (cond (lock (values *retry-tag* lock))
-                                      (t (setf (%package-local-nicknames pkg)
-                                               (%publish (cons (cons nickname actual)
-                                                               (%package-local-nicknames pkg))))
-                                         pkg)))))))))))))
+  (let ((nickname (%copy-string (string nickname))))
+    (%call-with-two-live-packages package actual-package
+      (lambda (pkg actual checked)
+        (let ((existing (assoc nickname (%package-local-nicknames pkg) :test 'string=)))
+          (cond ((and existing (not (eq (cdr existing) actual)))
+                 (let ((prior (cdr existing)))
+                   (values *retry-tag*
+                           (lambda ()
+                             (error 'simple-package-error
+                                    :package pkg
+                                    :format-control "~S is already a local nickname of ~S in ~S."
+                                    :format-arguments (list nickname prior pkg))))))
+                (existing pkg)
+                (t (%with-unlocked-step (pkg checked "Adding the local nickname" nickname)
+                     (setf (%package-local-nicknames pkg)
+                           (%publish (cons (cons nickname actual)
+                                           (%package-local-nicknames pkg))))
+                     pkg))))))))
 
 (defun remove-package-local-nickname (nickname &optional (package *package*))
   "Remove the local nickname NICKNAME from PACKAGE, and return true if it was there."
@@ -650,13 +666,10 @@ Packages made afterwards, such as a program's, stay unlocked."
       (lambda (pkg checked)
         (let ((entry (assoc nickname (%package-local-nicknames pkg) :test 'string=)))
           (cond ((null entry) nil)
-                (t (let ((lock (%check-lock-step
-                                pkg checked "Removing the local nickname" (car entry))))
-                     (cond (lock (values *retry-tag* lock))
-                           (t (setf (%package-local-nicknames pkg)
-                                    (%publish (list-remove-if (lambda (other) (eq other entry))
-                                                              (%package-local-nicknames pkg))))
-                              t))))))))))
+                (t (%with-unlocked-step (pkg checked "Removing the local nickname" (car entry))
+                     (setf (%package-local-nicknames pkg)
+                           (%publish (%remove-eq entry (%package-local-nicknames pkg))))
+                     t))))))))
 
 (defun package-locally-nicknamed-by-list (package)
   "Return the packages that have a local nickname for PACKAGE."
@@ -728,20 +741,24 @@ Packages made afterwards, such as a program's, stay unlocked."
   (setf (%package-external-symbols package)
         (%table-add (%package-external-symbols package) symbol)))
 
+(defun %make-interned-symbol (name package)
+  "Under *PACKAGE-LOCK*, make a new symbol with fresh simple string NAME in
+PACKAGE (external and self-evaluating for KEYWORD, internal otherwise)."
+  (let ((symbol (make-symbol name)))
+    (%object-set symbol ':symbol ':package package)
+    (cond ((eq package (%keyword-package))
+           (%object-set symbol ':symbol ':value symbol)
+           (%add-external package symbol))
+          (t (%add-internal package symbol)))
+    symbol))
+
 (defun %intern-miss (string package hash)
   (%call-with-live-package package
     (lambda (pkg checked)
       (multiple-value-bind (symbol status) (%find-symbol-locked string pkg hash)
         (cond (status (cons symbol status))
-              (t (let ((lock (%check-lock-step pkg checked "Interning" string)))
-                   (cond (lock (values *retry-tag* lock))
-                         (t (let ((symbol (make-symbol (%copy-string string))))
-                              (%object-set symbol ':symbol ':package pkg)
-                              (cond ((eq pkg (%keyword-package))
-                                     (%object-set symbol ':symbol ':value symbol)
-                                     (%add-external pkg symbol))
-                                    (t (%add-internal pkg symbol)))
-                              (cons symbol nil)))))))))))
+              (t (%with-unlocked-step (pkg checked "Interning" string)
+                   (cons (%make-interned-symbol (%copy-string string) pkg) nil))))))))
 
 (defun intern (string &optional (package *package*))
   "Return the symbol named STRING in PACKAGE, making it if there is none, and
@@ -778,12 +795,19 @@ which an operation would make accessible, and OTHER, which is accessible."
           'simple-package-error
           :package package
           :format-control "~S conflicts with ~S, which is accessible in ~A."
-          :format-arguments (list symbol other (package-name package))))
+          :format-arguments (list symbol other
+                                  (cond ((packagep package) (package-name package))
+                                        (t package)))))
 
 (defun %shadow-symbol (symbol package)
   (unless (member symbol (%package-shadowing-symbols package))
     (setf (%package-shadowing-symbols package)
           (%publish (cons symbol (%package-shadowing-symbols package))))))
+
+(defun %ensure-shadowing-symbol (symbol package)
+  (unless (%present-p-locked symbol package)
+    (%add-internal package symbol))
+  (%shadow-symbol symbol package))
 
 (defun %resolve-conflict-step (package symbol resolved-box locked-box skip-lock-p)
   "Under *PACKAGE-LOCK*, check whether inheriting SYMBOL into PACKAGE conflicts
@@ -793,159 +817,136 @@ previously approved conflict is shadowed, or a thunk to run outside the lock."
     (multiple-value-bind (other status)
         (%find-symbol-locked sname package (%symbol-hash symbol))
       (when (and status
-                   (not (eq other symbol))
-                   (not (member other (%package-shadowing-symbols package))))
+                 (not (eq other symbol))
+                 (not (member other (%package-shadowing-symbols package))))
         (let ((approved (find-if (lambda (entry)
-                                     (and (eq (car entry) package)
-                                          (string= (cdr entry) sname)))
-                                   (car resolved-box))))
+                                   (and (eq (car entry) package)
+                                        (string= (cdr entry) sname)))
+                                 (car resolved-box))))
           (cond ((not approved)
-                   (lambda ()
-                     (%name-conflict package symbol other)
-                     (push (cons package sname) (car resolved-box))))
-                  ((and (not skip-lock-p)
-                        (not (member package (car locked-box)))
-                        (%locked-violation-p package))
-                   (push package (car locked-box))
-                   (lambda ()
-                     (%signal-package-locked package "Shadowing-importing" other)))
-                  (t (with-package-transition
-                       (unless (%present-p-locked other package)
-                         (%add-internal package other))
-                       (%shadow-symbol other package))
-                     nil)))))))
+                 (lambda ()
+                   (%name-conflict package symbol other)
+                   (push (cons package sname) (car resolved-box))))
+                ((and (not skip-lock-p)
+                      (not (member package (car locked-box)))
+                      (%locked-violation-p package))
+                 (push package (car locked-box))
+                 (lambda ()
+                   (%signal-package-locked package "Shadowing-importing" other)))
+                (t (with-package-transition
+                     (%ensure-shadowing-symbol other package))
+                   nil)))))))
 
-(defun export (symbols &optional (package *package*))
-  "Make SYMBOLS external in PACKAGE, importing those that are inherited."
-  (let ((target nil))
-    (dolist (symbol (%symbols symbols) t)
-      (check-type symbol symbol)
-      (let ((done nil)
-            (resolved-box (list '()))
-            (locked-box (list '())))
-        (%call-with-live-package (or target package)
-          (lambda (pkg checked)
-            (setq target pkg)
-            (cond (done nil)
-                    (t (multiple-value-bind (found status)
-                           (%find-symbol-locked (symbol-name symbol) pkg (%symbol-hash symbol))
-                         (cond ((not (eq found symbol))
-                                (values *retry-tag*
-                                        (lambda ()
-                                          (cerror "Import the symbol, and export it."
-                                                  'simple-package-error
-                                                  :package pkg
-                                                  :format-control "~S is not accessible in ~A."
-                                                  :format-arguments (list symbol (package-name pkg)))
-                                          (import (list symbol) pkg)
-                                          (unless (eq (find-symbol (symbol-name symbol) pkg) symbol)
-                                            (setq done t)))))
-                               ((eq status ':external) nil)
-                               (t (let ((lock (%check-lock-step pkg checked "Exporting" symbol)))
-                                    (cond (lock (values *retry-tag* lock))
-                                          (t (let ((conflict
-                                                     (dolist (user (%package-used-by-list pkg) nil)
-                                                       (let ((thunk (%resolve-conflict-step
-                                                                     user symbol resolved-box
-                                                                     locked-box nil)))
-                                                         (when thunk (return thunk))))))
-                                               (cond (conflict (values *retry-tag* conflict))
-                                                     (t (with-package-transition
-                                                          (%add-external pkg symbol)
-                                                          (when (eq status ':internal)
-                                                            (setf (%package-internal-symbols pkg)
-                                                                  (%table-remove
-                                                                   (%package-internal-symbols pkg)
-                                                                   symbol))))
-                                                        nil)))))))))))))))))
-
-(defun unexport (symbols &optional (package *package*))
-  "Make the external SYMBOLS of PACKAGE internal."
-  (let ((target nil))
-    (dolist (symbol (%symbols symbols) t)
-      (check-type symbol symbol)
-      (%call-with-live-package (or target package)
-        (lambda (pkg checked)
-          (setq target pkg)
-          (multiple-value-bind (found status)
-              (%find-symbol-locked (symbol-name symbol) pkg (%symbol-hash symbol))
-            (cond ((not (and status (eq found symbol)))
-                     (values *retry-tag*
-                             (lambda ()
-                               (error 'simple-package-error
-                                      :package pkg
-                                      :format-control "~S is not accessible in ~A."
-                                      :format-arguments (list symbol (package-name pkg))))))
-                    ((not (eq status ':external)) nil)
-                    (t (let ((lock (%check-lock-step pkg checked "Unexporting" symbol)))
-                         (cond (lock (values *retry-tag* lock))
-                               (t (with-package-transition
-                                    (%add-internal pkg symbol)
-                                    (setf (%package-external-symbols pkg)
-                                          (%table-remove (%package-external-symbols pkg) symbol)))
-                                  nil)))))))))))
-
-(defun import (symbols &optional (package *package*))
-  "Make SYMBOLS present in PACKAGE."
-  (let ((target nil))
-    (dolist (symbol (%symbols symbols) t)
-      (check-type symbol symbol)
-      (let ((kept-existing nil))
-        (%call-with-live-package (or target package)
-          (lambda (pkg checked)
-            (setq target pkg)
-            (cond (kept-existing nil)
-                    (t (multiple-value-bind (found status)
-                           (%find-symbol-locked (symbol-name symbol) pkg (%symbol-hash symbol))
-                         (cond ((and (eq found symbol) (member status '(:internal :external))) nil)
-                               ((and status (not (eq found symbol)))
-                                (values *retry-tag*
-                                        (lambda ()
-                                          (%name-conflict pkg symbol found)
-                                          (setq kept-existing t))))
-                               (t (let ((lock (%check-lock-step pkg checked "Importing" symbol)))
-                                    (cond (lock (values *retry-tag* lock))
-                                          (t (unless (symbol-package symbol)
-                                               (%object-set symbol ':symbol ':package pkg))
-                                             (%add-internal pkg symbol)
-                                             nil))))))))))))))
-
-(defun %unintern-present (symbol package)
+(defun %remove-symbol-locked (package symbol)
+  "Under *PACKAGE-LOCK* and a package transition, remove SYMBOL from PACKAGE's
+tables and shadowing list, and clear its home package if PACKAGE was its home."
   (setf (%package-internal-symbols package)
         (%table-remove (%package-internal-symbols package) symbol)
         (%package-external-symbols package)
-        (%table-remove (%package-external-symbols package) symbol)))
+        (%table-remove (%package-external-symbols package) symbol)
+        (%package-shadowing-symbols package)
+        (%publish (%remove-eq symbol (%package-shadowing-symbols package))))
+  (when (eq (symbol-package symbol) package)
+    (%object-set symbol ':symbol ':package nil)))
 
-(defun shadowing-import (symbols &optional (package *package*))
-  "Import SYMBOLS into PACKAGE, replacing any symbols of the same names, and make
+(macrolet ((do-package-symbols ((symbol pkg checked found status)
+                                (symbols package &rest bindings)
+                                &body body)
+             (let* ((target (gensym "TARGET"))
+                    (pkg-arg (gensym "PACKAGE"))
+                    (call `(%call-with-live-package (or ,target ,pkg-arg)
+                             (lambda (,pkg ,checked)
+                               (setq ,target ,pkg)
+                               (multiple-value-bind (,found ,status)
+                                   (%find-symbol-locked (symbol-name ,symbol) ,pkg (%symbol-hash ,symbol))
+                                 ,@body)))))
+               `(let ((,pkg-arg ,package)
+                      (,target nil))
+                  (dolist (,symbol (%symbols ,symbols) t)
+                    (check-type ,symbol symbol)
+                    ,(cond (bindings `(let ,bindings ,call))
+                           (t call)))))))
+  (defun export (symbols &optional (package *package*))
+    "Make SYMBOLS external in PACKAGE, importing those that are inherited."
+    (do-package-symbols (symbol pkg checked found status)
+        (symbols package (done nil) (resolved-box (list '())) (locked-box (list '())))
+      (cond (done nil)
+            ((not (eq found symbol))
+             (values *retry-tag*
+                     (lambda ()
+                       (cerror "Import the symbol, and export it."
+                               'simple-package-error
+                               :package pkg
+                               :format-control "~S is not accessible in ~A."
+                               :format-arguments (list symbol (package-name pkg)))
+                       (import (list symbol) pkg)
+                       (unless (eq (find-symbol (symbol-name symbol) pkg) symbol)
+                         (setq done t)))))
+            ((eq status ':external) nil)
+            (t (%with-unlocked-step (pkg checked "Exporting" symbol)
+                 (let ((conflict
+                         (dolist (user (%package-used-by-list pkg) nil)
+                           (let ((thunk (%resolve-conflict-step
+                                         user symbol resolved-box locked-box nil)))
+                             (when thunk (return thunk))))))
+                   (cond (conflict (values *retry-tag* conflict))
+                         (t (with-package-transition
+                              (%add-external pkg symbol)
+                              (when (eq status ':internal)
+                                (setf (%package-internal-symbols pkg)
+                                      (%table-remove (%package-internal-symbols pkg) symbol))))
+                            nil))))))))
+
+  (defun unexport (symbols &optional (package *package*))
+    "Make the external SYMBOLS of PACKAGE internal."
+    (do-package-symbols (symbol pkg checked found status) (symbols package)
+      (cond ((not (and status (eq found symbol)))
+             (values *retry-tag*
+                     (lambda ()
+                       (error 'simple-package-error
+                              :package pkg
+                              :format-control "~S is not accessible in ~A."
+                              :format-arguments (list symbol (package-name pkg))))))
+            ((not (eq status ':external)) nil)
+            (t (%with-unlocked-step (pkg checked "Unexporting" symbol)
+                 (with-package-transition
+                   (%add-internal pkg symbol)
+                   (setf (%package-external-symbols pkg)
+                         (%table-remove (%package-external-symbols pkg) symbol)))
+                 nil)))))
+
+  (defun import (symbols &optional (package *package*))
+    "Make SYMBOLS present in PACKAGE."
+    (do-package-symbols (symbol pkg checked found status)
+        (symbols package (kept-existing nil))
+      (cond (kept-existing nil)
+            ((and (eq found symbol) (member status '(:internal :external))) nil)
+            ((and status (not (eq found symbol)))
+             (values *retry-tag*
+                     (lambda ()
+                       (%name-conflict pkg symbol found)
+                       (setq kept-existing t))))
+            (t (%with-unlocked-step (pkg checked "Importing" symbol)
+                 (unless (symbol-package symbol)
+                   (%object-set symbol ':symbol ':package pkg))
+                 (%add-internal pkg symbol)
+                 nil)))))
+
+  (defun shadowing-import (symbols &optional (package *package*))
+    "Import SYMBOLS into PACKAGE, replacing any symbols of the same names, and make
 them shadowing symbols."
-  (let ((target nil))
-    (dolist (symbol (%symbols symbols) t)
-      (check-type symbol symbol)
-      (%call-with-live-package (or target package)
-        (lambda (pkg checked)
-          (setq target pkg)
-          (multiple-value-bind (found status)
-              (%find-symbol-locked (symbol-name symbol) pkg (%symbol-hash symbol))
-            (cond ((and (eq found symbol)
-                          (member status '(:internal :external))
-                          (member symbol (%package-shadowing-symbols pkg)))
-                     nil)
-                    (t (let ((lock (%check-lock-step pkg checked "Shadowing-importing" symbol)))
-                         (cond (lock (values *retry-tag* lock))
-                               (t (with-package-transition
-                                    (when (and (member status '(:internal :external))
-                                               (not (eq found symbol)))
-                                      (%unintern-present found pkg)
-                                      (setf (%package-shadowing-symbols pkg)
-                                            (%publish (list-remove-if (lambda (other) (eq other found))
-                                                                      (%package-shadowing-symbols pkg))))
-                                      (when (eq (symbol-package found) pkg)
-                                        (%object-set found ':symbol ':package nil)))
-                                    (unless (%present-p-locked symbol pkg)
-                                      (%add-internal pkg symbol))
-                                    (%shadow-symbol symbol pkg))
-                                  nil)))))))))))
+    (do-package-symbols (symbol pkg checked found status) (symbols package)
+      (cond ((and (eq found symbol)
+                  (member status '(:internal :external))
+                  (member symbol (%package-shadowing-symbols pkg)))
+             nil)
+            (t (%with-unlocked-step (pkg checked "Shadowing-importing" symbol)
+                 (with-package-transition
+                   (when (and (member status '(:internal :external))
+                              (not (eq found symbol)))
+                     (%remove-symbol-locked pkg found))
+                   (%ensure-shadowing-symbol symbol pkg))
+                 nil))))))
 
 (defun shadow (names &optional (package *package*))
   "Make symbols named NAMES present in PACKAGE as shadowing symbols."
@@ -958,17 +959,16 @@ them shadowing symbols."
           (multiple-value-bind (found status)
               (%find-symbol-locked name pkg (name-hash name))
             (cond ((and (member status '(:internal :external))
-                          (member found (%package-shadowing-symbols pkg)))
-                     nil)
-                    (t (let ((lock (%check-lock-step pkg checked "Shadowing" name)))
-                         (cond (lock (values *retry-tag* lock))
-                               (t (let ((symbol (cond ((member status '(:internal :external)) found)
-                                                      (t (let ((symbol (make-symbol (%copy-string name))))
-                                                           (%object-set symbol ':symbol ':package pkg)
-                                                           (%add-internal pkg symbol)
-                                                           symbol)))))
-                                    (%shadow-symbol symbol pkg))
-                                  nil)))))))))))
+                        (member found (%package-shadowing-symbols pkg)))
+                   nil)
+                  (t (%with-unlocked-step (pkg checked "Shadowing" name)
+                       (let ((symbol (cond ((member status '(:internal :external)) found)
+                                           (t (let ((symbol (make-symbol (%copy-string name))))
+                                                (%object-set symbol ':symbol ':package pkg)
+                                                (%add-internal pkg symbol)
+                                                symbol)))))
+                         (%shadow-symbol symbol pkg))
+                       nil)))))))))
 
 (defun unintern (symbol &optional (package *package*))
   "Remove SYMBOL from PACKAGE, and return true if it was present."
@@ -977,104 +977,69 @@ them shadowing symbols."
     (%call-with-live-package package
       (lambda (pkg checked)
         (cond ((not (%present-p-locked symbol pkg)) nil)
-              (t (let ((lock (%check-lock-step pkg checked "Uninterning" symbol)))
-                     (cond (lock (values *retry-tag* lock))
-                           (t (let ((exposed '()))
-                                (when (member symbol (%package-shadowing-symbols pkg))
-                                  (dolist (used (%package-use-list pkg))
-                                    (multiple-value-bind (other found)
-                                        (%table-find (%package-external-symbols used)
-                                                     (symbol-name symbol) (%symbol-hash symbol))
-                                      (when found
-                                        (pushnew other exposed)))))
-                                (cond ((and (cdr exposed) (not keep-exposed))
-                                       (let ((first-exp (car exposed))
-                                             (second-exp (car (cdr exposed))))
-                                         (values *retry-tag*
-                                                 (lambda ()
-                                                   (%name-conflict pkg first-exp second-exp)
-                                                   (setq keep-exposed t)))))
-                                      (t (with-package-transition
-                                           (%unintern-present symbol pkg)
-                                           (setf (%package-shadowing-symbols pkg)
-                                                 (%publish (list-remove-if
-                                                            (lambda (other) (eq other symbol))
-                                                            (%package-shadowing-symbols pkg))))
-                                           (when (eq (symbol-package symbol) pkg)
-                                             (%object-set symbol ':symbol ':package nil))
-                                           (when (cdr exposed)
-                                             (let ((chosen (car (last exposed))))
-                                               (unless (%present-p-locked chosen pkg)
-                                                 (%add-internal pkg chosen))
-                                               (%shadow-symbol chosen pkg))))
-                                         t))))))))))))
+              (t (%with-unlocked-step (pkg checked "Uninterning" symbol)
+                   (let ((exposed '()))
+                     (when (member symbol (%package-shadowing-symbols pkg))
+                       (dolist (used (%package-use-list pkg))
+                         (multiple-value-bind (other found)
+                             (%table-find (%package-external-symbols used)
+                                          (symbol-name symbol) (%symbol-hash symbol))
+                           (when found
+                             (pushnew other exposed)))))
+                     (cond ((and (cdr exposed) (not keep-exposed))
+                            (let ((first-exp (car exposed))
+                                  (second-exp (car (cdr exposed))))
+                              (values *retry-tag*
+                                      (lambda ()
+                                        (%name-conflict pkg first-exp second-exp)
+                                        (setq keep-exposed t)))))
+                           (t (with-package-transition
+                                (%remove-symbol-locked pkg symbol)
+                                (when (cdr exposed)
+                                  (%ensure-shadowing-symbol (car (last exposed)) pkg)))
+                              t))))))))))
 
 (defun use-package (packages &optional (package *package*))
   "Make PACKAGE use PACKAGES."
-  (let ((used-list (%symbols packages))
-        (target nil))
-    (dolist (used-item used-list t)
-      (let ((used-designator (%designator used-item))
-            (used-target nil)
-            (resolved-box (list '()))
+  (let ((target nil))
+    (dolist (used-item (%symbols packages) t)
+      (let ((resolved-box (list '()))
             (locked-box (list '())))
-        (%call-with-live-package (or target package)
-          (lambda (pkg checked)
+        (%call-with-two-live-packages (or target package) used-item
+          (lambda (pkg used checked)
             (setq target pkg)
-            (multiple-value-bind (used used-problem)
-                  (%resolve-live-package (or used-target used-designator) used-item)
-              (cond (used-problem (values *retry-tag* used-problem))
-                      (t (setq used-target used)
-                         (cond ((or (eq used pkg) (member used (%package-use-list pkg))) nil)
-                               (t (let ((lock (%check-lock-step pkg checked "Using" used)))
-                                    (cond (lock (values *retry-tag* lock))
-                                          (t (let ((conflict nil))
-                                               (%map-table
-                                                (lambda (symbol)
-                                                  (unless conflict
-                                                    (setq conflict
-                                                          (%resolve-conflict-step
-                                                           pkg symbol resolved-box locked-box
-                                                           (car checked)))))
-                                                (%package-external-symbols used))
-                                               (cond (conflict (values *retry-tag* conflict))
-                                                     (t (with-package-transition
-                                                          (setf (%package-use-list pkg)
-                                                                (%publish
-                                                                 (append (%package-use-list pkg)
-                                                                         (list used)))
-                                                                (%package-used-by-list used)
-                                                                (%publish
-                                                                 (cons pkg
-                                                                       (%package-used-by-list used)))))
-                                                        nil)))))))))))))))))
+            (cond ((or (eq used pkg) (member used (%package-use-list pkg))) nil)
+                  (t (%with-unlocked-step (pkg checked "Using" used)
+                       (let ((conflict nil))
+                         (%map-table
+                          (lambda (symbol)
+                            (unless conflict
+                              (setq conflict
+                                    (%resolve-conflict-step
+                                     pkg symbol resolved-box locked-box (car checked)))))
+                          (%package-external-symbols used))
+                         (cond (conflict (values *retry-tag* conflict))
+                               (t (with-package-transition
+                                    (setf (%package-use-list pkg)
+                                          (%publish (append (%package-use-list pkg) (list used)))
+                                          (%package-used-by-list used)
+                                          (%publish (cons pkg (%package-used-by-list used)))))
+                                  nil))))))))))))
 
 (defun unuse-package (packages &optional (package *package*))
   "Make PACKAGE no longer use PACKAGES."
-  (let ((used-list (%symbols packages))
-        (target nil))
-    (dolist (used-item used-list t)
-      (let ((used-designator (%designator used-item))
-            (used-target nil))
-        (%call-with-live-package (or target package)
-          (lambda (pkg checked)
-            (setq target pkg)
-            (multiple-value-bind (used used-problem)
-                  (%resolve-live-package (or used-target used-designator) used-item)
-              (cond (used-problem (values *retry-tag* used-problem))
-                      (t (setq used-target used)
-                         (let ((lock (%check-lock-step pkg checked "Unusing" used)))
-                           (cond (lock (values *retry-tag* lock))
-                                 (t (with-package-transition
-                                      (setf (%package-use-list pkg)
-                                            (%publish
-                                             (list-remove-if (lambda (other) (eq other used))
-                                                             (%package-use-list pkg)))
-                                            (%package-used-by-list used)
-                                            (%publish
-                                             (list-remove-if (lambda (other) (eq other pkg))
-                                                             (%package-used-by-list used)))))
-                                    nil))))))))))))
+  (let ((target nil))
+    (dolist (used-item (%symbols packages) t)
+      (%call-with-two-live-packages (or target package) used-item
+        (lambda (pkg used checked)
+          (setq target pkg)
+          (%with-unlocked-step (pkg checked "Unusing" used)
+            (with-package-transition
+              (setf (%package-use-list pkg)
+                    (%publish (%remove-eq used (%package-use-list pkg)))
+                    (%package-used-by-list used)
+                    (%publish (%remove-eq pkg (%package-used-by-list used)))))
+            nil))))))
 
 
 (defun %check-nicknames (nickname-strings package skipped-box)
@@ -1129,11 +1094,7 @@ symbols. Return shadowing symbols to install, or NIL and a CERROR thunk."
                           (pushnew prior shadows))
                          (t (setq conflict
                                   (lambda ()
-                                    (cerror "Keep the symbol that is accessible now."
-                                            'simple-package-error
-                                            :package package-name
-                                            :format-control "~S conflicts with ~S, which is accessible in ~A."
-                                            :format-arguments (list symbol prior package-name))
+                                    (%name-conflict package-name symbol prior)
                                     (push sname (car shadowed-box))))))))))
          (%package-external-symbols used))
         (when conflict
@@ -1201,26 +1162,25 @@ that package."
         (skipped-box (list '())))
     (%call-with-live-package package
       (lambda (pkg checked)
-        (let ((lock (%check-lock-step pkg checked "Renaming")))
-          (cond (lock (values *retry-tag* lock))
-                  (t (let ((other (%named-package-locked new-name)))
-                       (cond ((and other (not (eq other pkg)))
-                              (values *retry-tag*
-                                      (lambda ()
-                                        (error 'simple-package-error
-                                               :package other
-                                               :format-control "A package named ~S already exists."
-                                               :format-arguments (list new-name)))))
-                             (t (multiple-value-bind (clean-nicknames nick-problem)
-                                    (%check-nicknames nickname-strings pkg skipped-box)
-                                  (cond (nick-problem (values *retry-tag* nick-problem))
-                                        (t (let ((copied (%copy-string new-name))
-                                                 (copied-nicks (mapcar '%copy-string clean-nicknames)))
-                                             (with-package-transition
-                                               (%publish copied-nicks)
-                                               (setf (%package-name pkg) copied
-                                                     (%package-nicknames pkg) copied-nicks)))
-                                           pkg)))))))))))))
+        (%with-unlocked-step (pkg checked "Renaming")
+          (let ((other (%named-package-locked new-name)))
+            (cond ((and other (not (eq other pkg)))
+                   (values *retry-tag*
+                           (lambda ()
+                             (error 'simple-package-error
+                                    :package other
+                                    :format-control "A package named ~S already exists."
+                                    :format-arguments (list new-name)))))
+                  (t (multiple-value-bind (clean-nicknames nick-problem)
+                         (%check-nicknames nickname-strings pkg skipped-box)
+                       (cond (nick-problem (values *retry-tag* nick-problem))
+                             (t (let ((copied (%copy-string new-name))
+                                      (copied-nicks (mapcar '%copy-string clean-nicknames)))
+                                  (with-package-transition
+                                    (%publish copied-nicks)
+                                    (setf (%package-name pkg) copied
+                                          (%package-nicknames pkg) copied-nicks)))
+                                pkg)))))))))))
 
 (defun delete-package (package)
   "Delete PACKAGE, and return true if it existed. Its symbols whose home it was
@@ -1235,44 +1195,43 @@ continuing returns NIL, or makes them stop using it."
         (unlocked-users '()))
     (with-package-operation
       (let ((found (cond (target target)
-                           (t (%find-package-locked designator)))))
+                         (t (%find-package-locked designator)))))
         (cond ((null found)
-                 (cond (missing-continued nil)
-                       (t (values *retry-tag*
-                                  (lambda ()
-                                    (cerror "Return NIL."
-                                            'simple-package-error
-                                            :package package
-                                            :format-control "There is no package named ~S."
-                                            :format-arguments (list designator))
-                                    (setq missing-continued t))))))
+               (cond (missing-continued nil)
+                     (t (values *retry-tag*
+                                (lambda ()
+                                  (cerror "Return NIL."
+                                          'simple-package-error
+                                          :package package
+                                          :format-control "There is no package named ~S."
+                                          :format-arguments (list designator))
+                                  (setq missing-continued t))))))
               ((null (%package-name found)) nil)
               (t (setq target found)
-                   (let ((lock (%check-lock-step found checked "Deleting")))
-                     (cond (lock (values *retry-tag* lock))
-                           ((and (%package-used-by-list found) (not unuse-users))
-                            (let ((found-name (%package-name found))
-                                  (user-names (mapcar '%package-name (%package-used-by-list found))))
-                              (values *retry-tag*
-                                      (lambda ()
-                                        (cerror "Make them stop using it."
-                                                'simple-package-error
-                                                :package found
-                                                :format-control "~A is used by ~S."
-                                                :format-arguments (list found-name user-names))
-                                        (setq unuse-users t)))))
-                           (t (let ((locked-user
-                                      (dolist (user (%package-used-by-list found) nil)
-                                        (when (and (not (member user unlocked-users))
-                                                   (%locked-violation-p user))
-                                          (push user unlocked-users)
-                                          (return user)))))
-                                (cond (locked-user
-                                       (values *retry-tag*
-                                               (lambda ()
-                                                 (%signal-package-locked locked-user "Unusing" found))))
-                                      (t (%delete-package found)
-                                         t))))))))))))
+                 (%with-unlocked-step (found checked "Deleting")
+                   (cond ((and (%package-used-by-list found) (not unuse-users))
+                          (let ((found-name (%package-name found))
+                                (user-names (mapcar '%package-name (%package-used-by-list found))))
+                            (values *retry-tag*
+                                    (lambda ()
+                                      (cerror "Make them stop using it."
+                                              'simple-package-error
+                                              :package found
+                                              :format-control "~A is used by ~S."
+                                              :format-arguments (list found-name user-names))
+                                      (setq unuse-users t)))))
+                         (t (let ((locked-user
+                                    (dolist (user (%package-used-by-list found) nil)
+                                      (when (and (not (member user unlocked-users))
+                                                 (%locked-violation-p user))
+                                        (push user unlocked-users)
+                                        (return user)))))
+                              (cond (locked-user
+                                     (values *retry-tag*
+                                             (lambda ()
+                                               (%signal-package-locked locked-user "Unusing" found))))
+                                    (t (%delete-package found)
+                                       t))))))))))))
 
 (defun %delete-package (package)
   "Under *PACKAGE-LOCK*, delete PACKAGE, detaching all use and local-nickname
@@ -1284,18 +1243,16 @@ relationships and clearing its symbols' home package before clearing its name."
     (with-package-transition
       (dolist (user (%package-used-by-list package))
         (setf (%package-use-list user)
-              (%publish (list-remove-if (lambda (other) (eq other package))
-                                          (%package-use-list user)))))
+              (%publish (%remove-eq package (%package-use-list user)))))
       (dolist (used (%package-use-list package))
         (setf (%package-used-by-list used)
-              (%publish (list-remove-if (lambda (other) (eq other package))
-                                          (%package-used-by-list used)))))
+              (%publish (%remove-eq package (%package-used-by-list used)))))
       (dolist (other (%all-packages))
         (when (rassoc package (%package-local-nicknames other))
           (setf (%package-local-nicknames other)
-                  (%publish (list-remove-if (lambda (entry) (eq (cdr entry) package))
-                                            (%package-local-nicknames other))))))
-      (%set-all-packages (list-remove-if (lambda (other) (eq other package)) (%all-packages)))
+                (%publish (list-remove-if (lambda (entry) (eq (cdr entry) package))
+                                          (%package-local-nicknames other))))))
+      (%set-all-packages (%remove-eq package (%all-packages)))
       (remhash package *locked-packages*)
       (when (boundp '*package-cache*)
         (dotimes (i (length *package-cache*))
@@ -1425,22 +1382,14 @@ list of their statuses, and a weak vector of its shadowing symbols."
                              (push status statuses))))
                   (cond ((eq status ':internal) (%package-internal-symbols package))
                         (t (%package-external-symbols package)))))
-    (let ((weak (make-weak-vector (list-length others)))
-          (shadowing (make-weak-vector (list-length (%package-shadowing-symbols package))))
-          (index 0))
-      (dolist (symbol others)
-        (setf (weak-vector-ref weak index) symbol)
-        (setq index (+ index 1)))
-      (setq index 0)
-      (dolist (symbol (%package-shadowing-symbols package))
-        (setf (weak-vector-ref shadowing index) symbol)
-        (setq index (+ index 1)))
-      (let ((internal (%make-table 2))
-            (external (%make-table 2)))
-        (%publish nil)
-        (setf (%package-internal-symbols package) internal
-              (%package-external-symbols package) external
-              (%package-shadowing-symbols package) '()))
+    (let ((weak (weak-vector-from-list others))
+          (shadowing (weak-vector-from-list (%package-shadowing-symbols package)))
+          (internal (%make-table 2))
+          (external (%make-table 2)))
+      (%publish nil)
+      (setf (%package-internal-symbols package) internal
+            (%package-external-symbols package) external
+            (%package-shadowing-symbols package) '())
       (list package kept weak statuses shadowing))))
 
 (defun %table-of (symbols)
@@ -1570,15 +1519,9 @@ number."
           (let* ((name (ensure-simple-string (builder-string builder)))
                  (hash (name-hash name)))
             (unless (%find-symbol-locked name pkg hash)
-              (let ((lock (%check-lock-step pkg checked "Interning" name)))
-                (cond (lock (return (values *retry-tag* lock)))
-                      (t (let ((symbol (make-symbol name)))
-                           (%object-set symbol ':symbol ':package pkg)
-                           (cond ((eq pkg (%keyword-package))
-                                  (%object-set symbol ':symbol ':value symbol)
-                                  (%add-external pkg symbol))
-                                 (t (%add-internal pkg symbol)))
-                           (return symbol))))))))))))
+              (return
+                (%with-unlocked-step (pkg checked "Interning" name)
+                  (%make-interned-symbol name pkg))))))))))
 
 ;;;; Definitions
 
@@ -1654,12 +1597,11 @@ and :SHADOWING-IMPORT-FROM, or in both :EXPORT and :INTERN."
             (%check-nicknames nickname-strings pkg skipped-box)
           (cond (conflict (values *retry-tag* conflict))
                 ((%same-strings-p clean (%package-nicknames pkg)) pkg)
-                (t (let ((lock (%check-lock-step pkg checked "Renaming")))
-                     (cond (lock (values *retry-tag* lock))
-                           (t (with-package-transition
-                                (setf (%package-nicknames pkg)
-                                      (%publish (mapcar '%copy-string clean))))
-                              pkg))))))))))
+                (t (%with-unlocked-step (pkg checked "Renaming")
+                     (with-package-transition
+                       (setf (%package-nicknames pkg)
+                             (%publish (mapcar '%copy-string clean))))
+                     pkg))))))))
 
 (defun %defpackage (name options &optional source-file source-position)
   "Define or update the package NAME from OPTIONS, a property list of normalized
