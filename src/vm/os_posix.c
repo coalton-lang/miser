@@ -1535,27 +1535,6 @@ long os_connect_timeout(long fd, const struct os_address *a, int64_t microsecond
     return code;
 }
 
-long os_accept(long fd)
-{
-    int s;
-
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
-    s = accept4((int)fd, 0, 0, SOCK_CLOEXEC);
-    if (s < 0) {
-        return fail();
-    }
-#else
-    s = accept((int)fd, 0, 0);
-    if (s < 0) {
-        return fail();
-    }
-    close_on_exec(s);
-#endif
-    bump_fd_generation(s);
-    note_fd_kind(s, FD_CACHE_SOCKET);
-    return s;
-}
-
 long os_accept_nonblocking(long fd)
 {
     int flags = fcntl((int)fd, F_GETFL, 0);

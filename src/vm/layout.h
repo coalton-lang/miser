@@ -15,8 +15,6 @@
 #define MISER_FIXNUM_TAG 0
 /* Low two bits of a flonum, an immediate double-float. */
 #define MISER_FLONUM_TAG 2
-/* Low bits of a word that tag a pointer or immediate. */
-#define MISER_LOWTAG_BITS 3
 /* Mask selecting the low three tag bits. */
 #define MISER_LOWTAG_MASK 7
 /* Low three bits of a pointer to a cons. */
@@ -81,8 +79,6 @@
 #define MISER_WEAKNESS_KEY_AND_VALUE 4
 /* Weakness kind: pairs that need either key or value live. */
 #define MISER_WEAKNESS_KEY_OR_VALUE 5
-/* Characters between entries of a non-ASCII string's index, which is not built yet. */
-#define MISER_STRING_INDEX_STRIDE 32
 /* Words of frame header below a frame's first register. */
 #define MISER_FRAME_HEADER_WORDS 3
 /* Register offset of the caller's function in a frame header. */
@@ -358,8 +354,7 @@
 /* Kinds of object words. */
 #define MISER_SLOT_TAGGED 1
 #define MISER_SLOT_RAW 2
-#define MISER_SLOT_UNTRACED 3
-#define MISER_SLOT_WEAK 4
+#define MISER_SLOT_WEAK 3
 
 /* symbol: info is the name hash (bits 0-31) and thread-local index (bits 32-47). */
 /* tagged word */
@@ -376,7 +371,6 @@
 
 /* simple-vector: info is the length. */
 #define MISER_SIMPLE_VECTOR_FIXED_WORDS 1
-#define MISER_SIMPLE_VECTOR_TAIL_KIND MISER_SLOT_TAGGED
 
 /* string: info is the length in characters. */
 /* ASCII: bytes then a zero byte. Non-ASCII: byte length (fixnum), index (tagged), bytes, zero byte. Indirect: a string buffer (tagged), then unused space. */
@@ -388,63 +382,39 @@
 /* tagged word */
 #define MISER_STRING_BUFFER_INDEX 2
 #define MISER_STRING_BUFFER_FIXED_WORDS 3
-#define MISER_STRING_BUFFER_TAIL_KIND MISER_SLOT_RAW
-#define MISER_STRING_BUFFER_ELEMENT_BITS 8
 
 /* bit-vector: info is the length. */
 #define MISER_BIT_VECTOR_FIXED_WORDS 1
-#define MISER_BIT_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_BIT_VECTOR_ELEMENT_BITS 1
 
 /* u8-vector: info is the length. */
 #define MISER_U8_VECTOR_FIXED_WORDS 1
-#define MISER_U8_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_U8_VECTOR_ELEMENT_BITS 8
 
 /* s8-vector: info is the length. */
 #define MISER_S8_VECTOR_FIXED_WORDS 1
-#define MISER_S8_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_S8_VECTOR_ELEMENT_BITS 8
 
 /* u16-vector: info is the length. */
 #define MISER_U16_VECTOR_FIXED_WORDS 1
-#define MISER_U16_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_U16_VECTOR_ELEMENT_BITS 16
 
 /* s16-vector: info is the length. */
 #define MISER_S16_VECTOR_FIXED_WORDS 1
-#define MISER_S16_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_S16_VECTOR_ELEMENT_BITS 16
 
 /* u32-vector: info is the length. */
 #define MISER_U32_VECTOR_FIXED_WORDS 1
-#define MISER_U32_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_U32_VECTOR_ELEMENT_BITS 32
 
 /* s32-vector: info is the length. */
 #define MISER_S32_VECTOR_FIXED_WORDS 1
-#define MISER_S32_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_S32_VECTOR_ELEMENT_BITS 32
 
 /* u64-vector: info is the length. */
 #define MISER_U64_VECTOR_FIXED_WORDS 1
-#define MISER_U64_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_U64_VECTOR_ELEMENT_BITS 64
 
 /* s64-vector: info is the length. */
 #define MISER_S64_VECTOR_FIXED_WORDS 1
-#define MISER_S64_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_S64_VECTOR_ELEMENT_BITS 64
 
 /* single-float-vector: info is the length. */
 #define MISER_SINGLE_FLOAT_VECTOR_FIXED_WORDS 1
-#define MISER_SINGLE_FLOAT_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_SINGLE_FLOAT_VECTOR_ELEMENT_BITS 32
 
 /* double-float-vector: info is the length. */
 #define MISER_DOUBLE_FLOAT_VECTOR_FIXED_WORDS 1
-#define MISER_DOUBLE_FLOAT_VECTOR_TAIL_KIND MISER_SLOT_RAW
-#define MISER_DOUBLE_FLOAT_VECTOR_ELEMENT_BITS 64
 
 /* array-header: info is the rank. */
 /* tagged word */
@@ -454,7 +424,6 @@
 /* tagged word */
 #define MISER_ARRAY_HEADER_DISPLACEMENT 3
 #define MISER_ARRAY_HEADER_FIXED_WORDS 4
-#define MISER_ARRAY_HEADER_TAIL_KIND MISER_SLOT_TAGGED
 
 /* double-float. */
 /* raw word */
@@ -463,8 +432,6 @@
 
 /* bignum: info is the number of 64-bit digits. */
 #define MISER_BIGNUM_FIXED_WORDS 1
-#define MISER_BIGNUM_TAIL_KIND MISER_SLOT_RAW
-#define MISER_BIGNUM_ELEMENT_BITS 64
 
 /* ratio. */
 /* tagged word */
@@ -505,13 +472,11 @@
 /* tagged word */
 #define MISER_TEMPLATE_FLAGS 5
 #define MISER_TEMPLATE_FIXED_WORDS 6
-#define MISER_TEMPLATE_TAIL_KIND MISER_SLOT_TAGGED
 
 /* closure: info is the number of closed-over values. */
 /* tagged word */
 #define MISER_CLOSURE_TEMPLATE 1
 #define MISER_CLOSURE_FIXED_WORDS 2
-#define MISER_CLOSURE_TAIL_KIND MISER_SLOT_TAGGED
 
 /* funcallable-instance. */
 /* tagged word */
@@ -531,7 +496,6 @@
 /* tagged word */
 #define MISER_STRUCTURE_INSTANCE_LAYOUT 1
 #define MISER_STRUCTURE_INSTANCE_FIXED_WORDS 2
-#define MISER_STRUCTURE_INSTANCE_TAIL_KIND MISER_SLOT_TAGGED
 
 /* standard-instance. */
 /* tagged word */
@@ -553,7 +517,6 @@
 /* tagged word */
 #define MISER_WEAK_VECTOR_DEAD_COUNT 2
 #define MISER_WEAK_VECTOR_FIXED_WORDS 3
-#define MISER_WEAK_VECTOR_TAIL_KIND MISER_SLOT_WEAK
 
 /* foreign-pointer. */
 /* raw word */
@@ -605,7 +568,7 @@
     X(STRUCTURE_INSTANCE, 2, 0x2, 0x0, 1, 64) \
     X(STANDARD_INSTANCE, 3, 0x6, 0x0, 0, 0) \
     X(WEAK_POINTER, 3, 0x0, 0x4, 0, 0) \
-    X(WEAK_VECTOR, 3, 0x4, 0x0, 4, 64) \
+    X(WEAK_VECTOR, 3, 0x4, 0x0, 3, 64) \
     X(FOREIGN_POINTER, 2, 0x0, 0x0, 0, 0) \
     X(EXIT_POINT, 3, 0x6, 0x0, 0, 0) \
     X(FUNCTION_CELL, 3, 0x6, 0x0, 0, 0)
@@ -735,40 +698,6 @@
 /* Slow path for NEGATE. */
 #define MISER_TRAP_GENERIC_NEGATE 33
 #define MISER_TRAP_COUNT 34
-#define MISER_TRAP_TYPE_ERROR_ARGS 2
-#define MISER_TRAP_WRONG_ARGUMENT_COUNT_ARGS 2
-#define MISER_TRAP_UNDEFINED_FUNCTION_ARGS 1
-#define MISER_TRAP_UNBOUND_VARIABLE_ARGS 1
-#define MISER_TRAP_ODD_KEYWORD_ARGUMENTS_ARGS 1
-#define MISER_TRAP_UNKNOWN_KEYWORD_ARGUMENT_ARGS 2
-#define MISER_TRAP_INVALID_EXIT_ARGS 1
-#define MISER_TRAP_CONTROL_STACK_EXHAUSTED_ARGS 0
-#define MISER_TRAP_HEAP_EXHAUSTED_ARGS 1
-#define MISER_TRAP_NOT_A_FUNCTION_ARGS 1
-#define MISER_TRAP_INDEX_OUT_OF_BOUNDS_ARGS 3
-#define MISER_TRAP_DIVISION_BY_ZERO_ARGS 3
-#define MISER_TRAP_FLOATING_POINT_OVERFLOW_ARGS 3
-#define MISER_TRAP_FLOATING_POINT_INVALID_OPERATION_ARGS 3
-#define MISER_TRAP_GENERIC_ADD_ARGS 2
-#define MISER_TRAP_GENERIC_SUB_ARGS 2
-#define MISER_TRAP_GENERIC_MUL_ARGS 2
-#define MISER_TRAP_GENERIC_LESS_ARGS 2
-#define MISER_TRAP_GENERIC_GREATER_ARGS 2
-#define MISER_TRAP_GENERIC_LESS_EQ_ARGS 2
-#define MISER_TRAP_GENERIC_GREATER_EQ_ARGS 2
-#define MISER_TRAP_GENERIC_NUM_EQ_ARGS 2
-#define MISER_TRAP_INTERRUPT_ARGS 1
-#define MISER_TRAP_FINALIZERS_PENDING_ARGS 0
-#define MISER_TRAP_GENERIC_ARITHMETIC_ARGS 3
-#define MISER_TRAP_ELEMENT_TYPE_ERROR_ARGS 2
-#define MISER_TRAP_SPECIAL_VARIABLES_EXHAUSTED_ARGS 1
-#define MISER_TRAP_FOREIGN_VALUE_ERROR_ARGS 2
-#define MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE_ARGS 1
-#define MISER_TRAP_TOO_MANY_VALUES_ARGS 1
-#define MISER_TRAP_STRUCTURE_TYPE_ERROR_ARGS 2
-#define MISER_TRAP_TOO_MANY_ARGUMENTS_ARGS 2
-#define MISER_TRAP_BIND_GLOBAL_VARIABLE_ARGS 1
-#define MISER_TRAP_GENERIC_NEGATE_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_TRAP_LIST(X) \
@@ -910,451 +839,263 @@
 #define MISER_PRIM_FLOAT_TO_SINGLE 49
 /* Return a fixnum category: 0 zero, 1 subnormal, 2 normal, 3 infinity, 4 NaN; add 8 if the sign bit is set. Classification does not signal float exceptions. */
 #define MISER_PRIM_FLOAT_CLASSIFY 50
-/* Write the objects reachable from the roots to an image file named by the string PATH, with FUNCTION as its initial function, and exit with status 0. Return -1 if the image cannot be written. */
-#define MISER_PRIM_SAVE_IMAGE 51
 /* Return the relocation counter, a fixnum that changes when objects move. */
-#define MISER_PRIM_RELOCATION_COUNTER 52
+#define MISER_PRIM_RELOCATION_COUNTER 51
 /* A new template with the constants of the simple vector and the bytes of the u8-vector. */
-#define MISER_PRIM_MAKE_TEMPLATE 53
+#define MISER_PRIM_MAKE_TEMPLATE 52
 /* Return image root number INDEX. */
-#define MISER_PRIM_ROOT 54
+#define MISER_PRIM_ROOT 53
 /* Set image root number INDEX to VALUE and return VALUE. */
-#define MISER_PRIM_SET_ROOT 55
+#define MISER_PRIM_SET_ROOT 54
 /* Return the word of OBJECT shifted right by 3, a fixnum that identifies a pointer by its address, which is stable until the image is saved or relocated. */
-#define MISER_PRIM_ADDRESS 56
+#define MISER_PRIM_ADDRESS 55
 /* Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or string OBJECT, which must be valid WTF-8. */
-#define MISER_PRIM_STRING_FROM_BYTES 57
+#define MISER_PRIM_STRING_FROM_BYTES 56
 /* Return a new weak vector of LENGTH elements, all NIL, of the weakness kind WEAKNESS, one of the WEAKNESS- constants. */
-#define MISER_PRIM_MAKE_WEAK_VECTOR 58
+#define MISER_PRIM_MAKE_WEAK_VECTOR 57
 /* Open the file named by the string PATH as the OPEN- FLAGS say, and return its descriptor. The OS- primitives return a negative fixnum error code if they fail. */
-#define MISER_PRIM_OS_OPEN 59
+#define MISER_PRIM_OS_OPEN 58
 /* Close the descriptor FD and return 0. */
-#define MISER_PRIM_OS_CLOSE 60
+#define MISER_PRIM_OS_CLOSE 59
 /* Move FD's position to OFFSET from the start (WHENCE 0), the current position (1), or the end (2), and return the new position. */
-#define MISER_PRIM_OS_SEEK 61
+#define MISER_PRIM_OS_SEEK 60
 /* Return the size in bytes of the file open as FD. */
-#define MISER_PRIM_OS_FILE_SIZE 62
+#define MISER_PRIM_OS_FILE_SIZE 61
 /* Return T if FD is a terminal, else NIL. */
-#define MISER_PRIM_OS_TERMINAL_P 63
+#define MISER_PRIM_OS_TERMINAL_P 62
 /* Return #(kind size write-date) for the file PATH, where kind is 0 for a file, 1 for a directory, and 2 otherwise, and the write date is a universal time; NIL if there is none. */
-#define MISER_PRIM_OS_STAT 64
+#define MISER_PRIM_OS_STAT 63
 /* Delete the file PATH and return 0. */
-#define MISER_PRIM_OS_DELETE_FILE 65
+#define MISER_PRIM_OS_DELETE_FILE 64
 /* Rename the file FROM to TO, replacing any file TO, and return 0. */
-#define MISER_PRIM_OS_RENAME_FILE 66
+#define MISER_PRIM_OS_RENAME_FILE 65
 /* Make the directory PATH and return 0. */
-#define MISER_PRIM_OS_MAKE_DIRECTORY 67
+#define MISER_PRIM_OS_MAKE_DIRECTORY 66
 /* Delete the empty directory PATH and return 0. */
-#define MISER_PRIM_OS_DELETE_DIRECTORY 68
+#define MISER_PRIM_OS_DELETE_DIRECTORY 67
 /* Delete the directory PATH and everything in it, and return 0. A symbolic link, or on Windows a junction or other reparse point, in the tree is deleted, never what it points to; PATH itself must be a directory, not a link to one. */
-#define MISER_PRIM_OS_DELETE_TREE 69
+#define MISER_PRIM_OS_DELETE_TREE 68
 /* Return a simple vector of the names in the directory PATH, other than . and ..; NIL if there is no such directory. */
-#define MISER_PRIM_OS_LIST_DIRECTORY 70
+#define MISER_PRIM_OS_LIST_DIRECTORY 69
 /* With PATH NIL, return the current directory; else make PATH current and return 0. */
-#define MISER_PRIM_OS_CURRENT_DIRECTORY 71
+#define MISER_PRIM_OS_CURRENT_DIRECTORY 70
 /* Return the absolute name of the existing file PATH, with links resolved. */
-#define MISER_PRIM_OS_TRUENAME 72
+#define MISER_PRIM_OS_TRUENAME 71
 /* Return the current time as a universal time. */
-#define MISER_PRIM_OS_UNIVERSAL_TIME 73
+#define MISER_PRIM_OS_UNIVERSAL_TIME 72
 /* Return the time in microseconds from an arbitrary start, never decreasing. */
-#define MISER_PRIM_OS_REAL_TIME 74
+#define MISER_PRIM_OS_REAL_TIME 73
 /* Return the processor time used by the process, in microseconds. */
-#define MISER_PRIM_OS_RUN_TIME 75
+#define MISER_PRIM_OS_RUN_TIME 74
 /* Sleep for MICROSECONDS, or until an interrupt, and return 0. */
-#define MISER_PRIM_OS_SLEEP 76
+#define MISER_PRIM_OS_SLEEP 75
 /* Return the value of the environment variable NAME, or NIL. */
-#define MISER_PRIM_OS_GETENV 77
+#define MISER_PRIM_OS_GETENV 76
 /* Set the environment variable NAME to the string VALUE, or remove it if VALUE is NIL, and return 0. */
-#define MISER_PRIM_OS_SETENV 78
+#define MISER_PRIM_OS_SETENV 77
 /* Return the command-line arguments as a simple vector of strings. */
-#define MISER_PRIM_OS_COMMAND_LINE 79
+#define MISER_PRIM_OS_COMMAND_LINE 78
 /* Return #(os architecture host-name) as strings, such as #("linux" "x86-64" "box"). */
-#define MISER_PRIM_OS_MACHINE_INFO 80
+#define MISER_PRIM_OS_MACHINE_INFO 79
 /* Return a string describing the error CODE. */
-#define MISER_PRIM_OS_ERROR_MESSAGE 81
+#define MISER_PRIM_OS_ERROR_MESSAGE 80
 /* Store ITEM in elements START to END of a simple vector, string, or specialized vector, and return the vector. */
-#define MISER_PRIM_FILL_VECTOR 82
+#define MISER_PRIM_FILL_VECTOR 81
 /* Copy elements SOURCE-START to SOURCE-END of SOURCE to TARGET from TARGET-START, as if through a temporary vector, and return TARGET. Each is a simple vector, string, or specialized vector, of any kind. */
-#define MISER_PRIM_REPLACE_VECTOR 83
+#define MISER_PRIM_REPLACE_VECTOR 82
 /* Make a complex with raw float components. Both arguments must be floats; the result has single components if both are single, otherwise double. */
-#define MISER_PRIM_FLOAT_COMPLEX 84
+#define MISER_PRIM_FLOAT_COMPLEX 83
 /* Return component INDEX (0 real, 1 imaginary) of any complex representation as a tagged Lisp value, preserving the component's exact float bits. */
-#define MISER_PRIM_COMPLEX_PART 85
+#define MISER_PRIM_COMPLEX_PART 84
 /* Start a process running PROGRAM, a simple vector of strings whose first names the program, which is looked for in PATH if SEARCH is true, or a string, a command for the system's shell, in the directory DIRECTORY, or the current one if it is NIL. ENVIRONMENT is a simple vector of NAME=VALUE strings, the whole environment of the process, or NIL for the VM's own. Each of INPUT, OUTPUT, and ERROR is NIL to share the VM's stream, T for a new pipe, a descriptor, or SPAWN-NULL; ERROR may also be SPAWN-OUTPUT. Return #(pid input output error), with the VM's descriptor for each pipe and NIL for the rest, or NIL if there is no such program. */
-#define MISER_PRIM_OS_SPAWN 86
+#define MISER_PRIM_OS_SPAWN 85
 /* Return the exit status of process PID, which OS-SPAWN started, waiting for it to exit if BLOCK is true: its exit code, or 256 plus the signal that ended it. Return NIL if it has not exited, or if an interrupt came first. */
-#define MISER_PRIM_OS_WAIT 87
+#define MISER_PRIM_OS_WAIT 86
 /* Send the signal numbered SIGNAL to process PID and return 0. On Windows, any signal ends the process, with exit status 256 plus SIGNAL. */
-#define MISER_PRIM_OS_KILL 88
+#define MISER_PRIM_OS_KILL 87
 /* Return the descriptor of a new TCP socket, or with DATAGRAM true a UDP socket, for IPv4 if FAMILY is 4 or IPv6 if it is 6. A socket's address is a u8-vector of 4 or 16 bytes and a port. */
-#define MISER_PRIM_OS_SOCKET 89
+#define MISER_PRIM_OS_SOCKET 88
 /* Give socket FD the ADDRESS and PORT, where port 0 picks a free one, and return 0. */
-#define MISER_PRIM_OS_BIND 90
+#define MISER_PRIM_OS_BIND 89
 /* Make socket FD accept connections, BACKLOG of them waiting, and return 0. */
-#define MISER_PRIM_OS_LISTEN 91
-/* Connect socket FD to ADDRESS and PORT, and return 0. */
-#define MISER_PRIM_OS_CONNECT 92
-/* Return the descriptor of a new socket for the next connection to socket FD, or NIL if an interrupt came first. */
-#define MISER_PRIM_OS_ACCEPT 93
+#define MISER_PRIM_OS_LISTEN 90
 /* Return #(address port) of socket FD, or with PEER true, of the socket connected to it. */
-#define MISER_PRIM_OS_SOCKET_ADDRESS 94
+#define MISER_PRIM_OS_SOCKET_ADDRESS 91
 /* Send bytes START to END of a string or u8-vector from socket FD as a datagram to ADDRESS and PORT, or on a connected socket if ADDRESS and PORT are both NIL, and return the number sent. */
-#define MISER_PRIM_OS_SEND_TO 95
+#define MISER_PRIM_OS_SEND_TO 92
 /* Receive a datagram on socket FD into bytes START to END of a u8-vector. Return #(count address port) with the sender's address, or NIL if an interrupt came first. */
-#define MISER_PRIM_OS_RECEIVE_FROM 96
+#define MISER_PRIM_OS_RECEIVE_FROM 93
 /* Return a simple vector of the addresses of the host named by the string HOST, NIL if there are none, or a negative error code. */
-#define MISER_PRIM_OS_LOOKUP 97
+#define MISER_PRIM_OS_LOOKUP 94
 /* Wait until a descriptor in the simple vector FDS can be read without blocking, or for TIMEOUT microseconds unless it is NIL. Return a simple vector of T for each one that can and NIL for the others, or NIL if an interrupt came first. On Windows, the descriptors must be sockets. */
-#define MISER_PRIM_OS_POLL 98
+#define MISER_PRIM_OS_POLL 95
 /* Set the SOCKET- OPTION of socket FD to VALUE (boolean for flag options, nonnegative fixnum or NIL for timeout/buffer options), and return 0. */
-#define MISER_PRIM_OS_SOCKET_OPTION 99
+#define MISER_PRIM_OS_SOCKET_OPTION 96
 /* Stop receiving (DIRECTION 0), sending (1), or both (2) on socket FD, and return 0. */
-#define MISER_PRIM_OS_SHUTDOWN 100
+#define MISER_PRIM_OS_SHUTDOWN 97
 /* Return #(seconds-west dst-p) for the local time zone at UNIVERSAL-TIME: how many seconds local time was behind UTC then, counting daylight saving time, and whether daylight saving time was in effect. */
-#define MISER_PRIM_OS_LOCAL_TIME_ZONE 101
+#define MISER_PRIM_OS_LOCAL_TIME_ZONE 98
 /* Return SYMBOL's value in the current thread: its innermost binding there, or else its global value. Return the unbound marker if it has none. */
-#define MISER_PRIM_SYMBOL_VALUE 102
+#define MISER_PRIM_SYMBOL_VALUE 99
 /* Set SYMBOL's value in the current thread, its innermost binding there or else its global value, to VALUE, and return VALUE. */
-#define MISER_PRIM_SET_SYMBOL_VALUE 103
+#define MISER_PRIM_SET_SYMBOL_VALUE 100
 /* Return a new u8-vector of the COUNT bytes of the image's cold section from OFFSET, or as many as there are, or NIL if OFFSET is not before its end. */
-#define MISER_PRIM_COLD_BYTES 104
+#define MISER_PRIM_COLD_BYTES 101
 /* Return a simple vector of up to COUNT frames of the register stack, outward from frame START, where frame 0 is the one that calls this primitive and the VM's base frame is not one: for each, its function and the fixnum byte offset in that function's code of the instruction after the one it is running. */
-#define MISER_PRIM_FRAMES 105
+#define MISER_PRIM_FRAMES 102
 /* Start a thread that calls FUNCTION with no arguments, and return its id, a fixnum, or a negative error code. JOIN-THREAD releases the thread once it is done. */
-#define MISER_PRIM_MAKE_THREAD 106
+#define MISER_PRIM_MAKE_THREAD 103
 /* Wait for thread ID to finish, release it, and return T; NIL if there is no such thread to join. */
-#define MISER_PRIM_JOIN_THREAD 107
+#define MISER_PRIM_JOIN_THREAD 104
 /* Return the id of the current thread. */
-#define MISER_PRIM_CURRENT_THREAD 108
+#define MISER_PRIM_CURRENT_THREAD 105
 /* Let other threads run, and return NIL. */
-#define MISER_PRIM_THREAD_YIELD 109
+#define MISER_PRIM_THREAD_YIELD 106
 /* Make thread ID take an INTERRUPT trap at its next safepoint at cleanup depth 0, ending a PARK that it waits in at that depth, and return T; NIL if there is no such thread. */
-#define MISER_PRIM_INTERRUPT_THREAD 110
+#define MISER_PRIM_INTERRUPT_THREAD 107
 /* Wait while word INDEX of OBJECT, numbered as OBJECT-REF numbers them, is EQ to EXPECTED, until UNPARK of that word, an interrupt at cleanup depth 0, or TIMEOUT microseconds unless it is NIL. Return NIL if the time ran out, else T, which can also happen for no reason. */
-#define MISER_PRIM_PARK 111
+#define MISER_PRIM_PARK 108
 /* Wake the threads that PARK waits in for word INDEX of OBJECT, and return NIL. */
-#define MISER_PRIM_UNPARK 112
+#define MISER_PRIM_UNPARK 109
 /* If word INDEX of OBJECT, numbered as OBJECT-REF numbers them, is EQ to OLD, set it to NEW, atomically. Return the word's previous value, which is OLD if the word was set. */
-#define MISER_PRIM_COMPARE_AND_SWAP 113
+#define MISER_PRIM_COMPARE_AND_SWAP 110
 /* Compare and swap SYMBOL's value in the current thread, its innermost binding there or else its global value, as COMPARE-AND-SWAP does. */
-#define MISER_PRIM_CAS_SYMBOL_VALUE 114
+#define MISER_PRIM_CAS_SYMBOL_VALUE 111
 /* Add the fixnum DELTA to the fixnum in word INDEX of OBJECT atomically, wrapping around if the sum is not a fixnum, and return the sum. */
-#define MISER_PRIM_ATOMIC_ADD 115
+#define MISER_PRIM_ATOMIC_ADD 112
 /* Make every memory access before it come before every one after it, for every thread, and return NIL. */
-#define MISER_PRIM_MEMORY_BARRIER 116
-/* Write an image as SAVE-IMAGE does, with FLAGS a sum of IMAGE- flags, whose main thread gets a control stack of the fixnum CONTROL-STACK-SIZE megabytes, or the VM's default if it is 0, and return 0, or a negative error code, instead of exiting. */
-#define MISER_PRIM_WRITE_IMAGE 117
+#define MISER_PRIM_MEMORY_BARRIER 113
+/* Write the objects reachable from the roots to an image file named by the string PATH, with FUNCTION as its initial function, FLAGS a sum of IMAGE- flags, and a main thread control stack of the fixnum CONTROL-STACK-SIZE megabytes, or the VM's default if it is 0. Return 0, or a negative error code. */
+#define MISER_PRIM_WRITE_IMAGE 114
 /* Return the absolute name of the running VM's file, or a negative error code. */
-#define MISER_PRIM_OS_EXECUTABLE_PATH 118
+#define MISER_PRIM_OS_EXECUTABLE_PATH 115
 /* Return the id of the VM's process. */
-#define MISER_PRIM_OS_PROCESS_ID 119
+#define MISER_PRIM_OS_PROCESS_ID 116
 /* Return a simple vector of the program's command-line arguments: those after the VM's options and the world's name, if one is given, or all of them after the VM's name if the image is an application's in the VM's file. */
-#define MISER_PRIM_IMAGE_ARGUMENTS 120
+#define MISER_PRIM_IMAGE_ARGUMENTS 117
 /* Let the file named by PATH run as a program, and return 0, or a negative error code. */
-#define MISER_PRIM_OS_MAKE_EXECUTABLE 121
+#define MISER_PRIM_OS_MAKE_EXECUTABLE 118
 /* Return a new simple vector of the bytes allocated since the last collection, the bytes allocated in all, the bytes that the last collection found live, the number of collections, the microseconds spent collecting in all, and the bytes of memory the heap holds. */
-#define MISER_PRIM_HEAP_STATISTICS 122
+#define MISER_PRIM_HEAP_STATISTICS 119
 /* Copy bytes SOURCE-START to SOURCE-END of SOURCE, the UTF-8 encoding of a string or a u8-vector, to the u8-vector TARGET from TARGET-START, as memmove does, and return TARGET. */
-#define MISER_PRIM_REPLACE_BYTES 123
+#define MISER_PRIM_REPLACE_BYTES 120
 /* Open the shared library named by the string PATH, or the program itself if PATH is NIL, and return a foreign pointer to it, or a string that says why it cannot be opened. */
-#define MISER_PRIM_FOREIGN_LIBRARY_OPEN 124
+#define MISER_PRIM_FOREIGN_LIBRARY_OPEN 121
 /* Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL. If LIBRARY is NIL, search only the VM's built-in symbols. */
-#define MISER_PRIM_FOREIGN_LIBRARY_SYMBOL 125
+#define MISER_PRIM_FOREIGN_LIBRARY_SYMBOL 122
 /* Close LIBRARY, and return T, or NIL if it cannot be closed. */
-#define MISER_PRIM_FOREIGN_LIBRARY_CLOSE 126
+#define MISER_PRIM_FOREIGN_LIBRARY_CLOSE 123
 /* Return a new foreign pointer to the integer ADDRESS. */
-#define MISER_PRIM_MAKE_FOREIGN_POINTER 127
+#define MISER_PRIM_MAKE_FOREIGN_POINTER 124
 /* Return the address of the foreign POINTER, an integer. */
-#define MISER_PRIM_FOREIGN_POINTER_ADDRESS 128
+#define MISER_PRIM_FOREIGN_POINTER_ADDRESS 125
 /* Return the value of the FOREIGN-TYPE- TYPE at OFFSET bytes from the foreign POINTER. */
-#define MISER_PRIM_FOREIGN_REF 129
+#define MISER_PRIM_FOREIGN_REF 126
 /* Store VALUE as the FOREIGN-TYPE- TYPE at OFFSET bytes from the foreign POINTER, and return VALUE. */
-#define MISER_PRIM_FOREIGN_SET 130
+#define MISER_PRIM_FOREIGN_SET 127
 /* Return a foreign pointer to BYTES bytes of new foreign memory, or NIL if there is none. */
-#define MISER_PRIM_FOREIGN_ALLOC 131
+#define MISER_PRIM_FOREIGN_ALLOC 128
 /* Free the foreign memory that FOREIGN-ALLOC gave, and return NIL. */
-#define MISER_PRIM_FOREIGN_FREE 132
+#define MISER_PRIM_FOREIGN_FREE 129
 /* Return a foreign pointer to the data of a simple specialized vector or the NUL-terminated UTF-8 bytes of a simple string. The pointer does not keep VECTOR alive. */
-#define MISER_PRIM_VECTOR_DATA_POINTER 133
+#define MISER_PRIM_VECTOR_DATA_POINTER 130
 /* Call the foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a u8-vector of the FOREIGN-TYPE- result type and argument types, says, and return its result, NIL for VOID. */
-#define MISER_PRIM_FOREIGN_CALL 134
+#define MISER_PRIM_FOREIGN_CALL 131
 /* Return a foreign pointer to a foreign function, with SIGNATURE as FOREIGN-CALL takes it, that calls FUNCTION, or NIL if the VM has no libffi. */
-#define MISER_PRIM_FOREIGN_CALLBACK 135
+#define MISER_PRIM_FOREIGN_CALLBACK 132
 /* Return the current thread's mask of the float traps that are enabled, of the FLOAT-TRAP- bits, and make MASK the mask, unless MASK is NIL. */
-#define MISER_PRIM_FLOAT_TRAPS 136
+#define MISER_PRIM_FLOAT_TRAPS 133
 /* Return the current thread's cleanup depth. */
-#define MISER_PRIM_CLEANUP_DEPTH 137
+#define MISER_PRIM_CLEANUP_DEPTH 134
 /* Make the fixnum DEPTH, at least 0, the current thread's cleanup depth, and return DEPTH. */
-#define MISER_PRIM_SET_CLEANUP_DEPTH 138
+#define MISER_PRIM_SET_CLEANUP_DEPTH 135
 /* Check the world file open on FD, or if FD is NIL, the file named by the string PATH or PATH with .mir added. Return NIL if this VM can run it, or a string that says why not, leaving FD open at its original position. If START is true and the world can run, instead of returning, take ownership of the file, use PATH for its name on the command line, unload the image, and call the initial function of the new world, whose program arguments are the strings of the simple vector ARGUMENTS, with a control stack of the fixnum CONTROL-STACK-SIZE megabytes, or the world's own if it is NIL. Only the main thread, with no other thread running, can do this. */
-#define MISER_PRIM_RUN_WORLD 139
+#define MISER_PRIM_RUN_WORLD 136
 /* Return a new u8-vector of the 32 bytes of the SHA-256 digest of bytes START to END of a u8-vector or of the UTF-8 encoding of a string. */
-#define MISER_PRIM_SHA256 140
+#define MISER_PRIM_SHA256 137
 /* Clear the entries of weak vectors for the objects that the image's roots, with OBJECT in place of root INITIAL-FUNCTION, do not reach, as a full collection would if the threads were not roots, but leave weak pointers alone; then collect garbage as GC does with FULL true. Return T, or NIL, having done nothing, if memory ran out. Stripping calls it, so that a saved program keeps no symbol that only the program that saves it refers to. */
-#define MISER_PRIM_WEAKEN_FROM_ROOTS 141
+#define MISER_PRIM_WEAKEN_FROM_ROOTS 138
 /* Rename the file FROM to TO, replacing the file TO, and give FROM the permissions of TO, and its owner where the process can; and return 0. */
-#define MISER_PRIM_OS_REPLACE_FILE 142
+#define MISER_PRIM_OS_REPLACE_FILE 139
 /* Store in the first COUNT bits of the bit vector RESULT the bits that the fixnum TABLE makes of those of the bit vectors A and B: bit 2a+b of TABLE for bits a and b. Return RESULT. */
-#define MISER_PRIM_BIT_BOOLE 143
+#define MISER_PRIM_BIT_BOOLE 140
 /* Return a simple vector of four fixnums describing this VM's FFI: capability bits (FFI-CAP-LIBFFI, FFI-CAP-DYNAMIC-LOADING), sizeof(long), sizeof(wchar_t), and 1 if C char is signed or 0 otherwise. */
-#define MISER_PRIM_FFI_INFO 144
+#define MISER_PRIM_FFI_INFO 141
 /* Call the variadic foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a u8-vector of the FOREIGN-TYPE- result type and argument types, says, with FIXED-COUNT fixed arguments and the rest variadic, and return its result, NIL for VOID. */
-#define MISER_PRIM_FOREIGN_CALL_VAR 145
+#define MISER_PRIM_FOREIGN_CALL_VAR 142
 /* Return the current thread's OS error code (errno on POSIX, GetLastError on Windows) saved by the most recent FOREIGN-CALL or FOREIGN-CALL-VAR. If VALUE is not NIL, set both the saved code and the thread's OS error code to the fixnum VALUE first. */
-#define MISER_PRIM_FOREIGN_LAST_ERROR 146
+#define MISER_PRIM_FOREIGN_LAST_ERROR 143
 /* Call the foreign FUNCTION using a SIGNATURE simple vector of foreign type descriptors (each a FOREIGN-TYPE- fixnum or a non-empty simple vector of field descriptors for a C struct), optional FIXED-COUNT fixnum for variadic calls or NIL, simple vector ARGUMENTS (Lisp values for scalars, non-null foreign pointers for structs), and RESULT-BUFFER (a non-null foreign pointer if the return type is a struct, or NIL otherwise). Return the result, NIL for VOID, or RESULT-BUFFER for a struct return. Requires libffi. */
-#define MISER_PRIM_FOREIGN_CALL_STRUCT 147
+#define MISER_PRIM_FOREIGN_CALL_STRUCT 144
 /* Connect socket FD to ADDRESS and PORT, waiting at most TIMEOUT microseconds unless it is NIL, and return 0, NIL if interrupted, or a negative error code. When ADDRESS is NIL, resume waiting on an already-initiated connect on FD. */
-#define MISER_PRIM_OS_CONNECT_TIMEOUT 148
+#define MISER_PRIM_OS_CONNECT_TIMEOUT 145
 /* Return the value of the SOCKET- OPTION of socket FD (0 or 1 for flag options, microseconds for timeouts, bytes for buffer sizes), or a negative error code. */
-#define MISER_PRIM_OS_GET_SOCKET_OPTION 149
+#define MISER_PRIM_OS_GET_SOCKET_OPTION 146
 /* Return the host name for the 4- or 16-byte u8-vector ADDRESS, or a negative error code. */
-#define MISER_PRIM_OS_REVERSE_LOOKUP 150
+#define MISER_PRIM_OS_REVERSE_LOOKUP 147
 /* Return the SOCKET-ERROR- kind of the negative OS error CODE. */
-#define MISER_PRIM_OS_SOCKET_ERROR_KIND 151
+#define MISER_PRIM_OS_SOCKET_ERROR_KIND 148
 /* Accept the next connection on listening socket FD without blocking, returning its descriptor, NIL if interrupted, or a negative error code (such as EAGAIN/WSAEWOULDBLOCK if none is waiting). */
-#define MISER_PRIM_OS_ACCEPT_NONBLOCKING 152
+#define MISER_PRIM_OS_ACCEPT_NONBLOCKING 149
 /* Stop the world and write into the simple vector BUFFER, for each other thread with a Lisp stack, its id, T if in the system or NIL otherwise, a frame count, the template last saved at the time of the request (possibly stale), the microseconds from request to poll, and one template and byte offset pair per frame as in FRAMES, innermost first. A thread that did not stop at a poll gives NIL and 0 for the request. Negate the count if the positive fixnum DEPTH cut the stack short. Return the number of words written, or NIL if the buffer was too small, in which case discard its contents. */
-#define MISER_PRIM_THREAD_FRAMES 153
+#define MISER_PRIM_THREAD_FRAMES 150
 /* Like PARK, but use a high-resolution timer for finite waits. Return a negative OS error code if the timer cannot be used. UNPARK wakes both kinds of waiters. */
-#define MISER_PRIM_PARK_PRECISE 154
+#define MISER_PRIM_PARK_PRECISE 151
 /* Return pairs of caller-relative frame index and active catch tag, innermost first, as a simple vector. Exclude catches beyond a foreign callback boundary. */
-#define MISER_PRIM_FRAME_CATCHES 155
+#define MISER_PRIM_FRAME_CATCHES 152
 /* Return T if SYMBOL has the global flag set, else NIL. */
-#define MISER_PRIM_SYMBOL_GLOBAL_P 156
+#define MISER_PRIM_SYMBOL_GLOBAL_P 153
 /* Set SYMBOL's global flag if FLAG is true and SYMBOL has no thread-local index, returning T if set or NIL if SYMBOL already has a thread-local index; or clear the global flag and return NIL if FLAG is NIL. */
-#define MISER_PRIM_SET_SYMBOL_GLOBAL 157
+#define MISER_PRIM_SET_SYMBOL_GLOBAL 154
 /* Fill bytes START to END of the u8-vector OBJECT with cryptographically strong random bytes from the operating system, and return 0, or a negative error code. */
-#define MISER_PRIM_OS_RANDOM_BYTES 158
+#define MISER_PRIM_OS_RANDOM_BYTES 155
 /* Return a simple vector of NAME=VALUE strings of the process environment, or a negative error code. */
-#define MISER_PRIM_OS_ENVIRON 159
+#define MISER_PRIM_OS_ENVIRON 156
 /* Return the current Unix time in microseconds since 1970 began, GMT. */
-#define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS 160
+#define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS 157
 /* Save the current terminal mode and enable raw virtual-terminal mode on standard input and output, installing a SIGWINCH resize watcher on POSIX. Return 0, or a negative error code. */
-#define MISER_PRIM_OS_TERM_ENABLE_RAW 161
+#define MISER_PRIM_OS_TERM_ENABLE_RAW 158
 /* Restore the terminal mode saved by OS-TERM-ENABLE-RAW and clean up its resize watcher. Return 0, or a negative error code. */
-#define MISER_PRIM_OS_TERM_DISABLE_RAW 162
+#define MISER_PRIM_OS_TERM_DISABLE_RAW 159
 /* Return #(rows cols) for the current terminal size in character cells, or NIL if not a terminal. */
-#define MISER_PRIM_OS_TERM_SIZE 163
+#define MISER_PRIM_OS_TERM_SIZE 160
 /* Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF, NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code. */
-#define MISER_PRIM_OS_TERM_READ 164
+#define MISER_PRIM_OS_TERM_READ 161
 /* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. */
-#define MISER_PRIM_COMPARE_BYTES 165
+#define MISER_PRIM_COMPARE_BYTES 162
 /* Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT. */
-#define MISER_PRIM_FNV1A_BYTES 166
+#define MISER_PRIM_FNV1A_BYTES 163
 /* Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL. */
-#define MISER_PRIM_CLOS_LOOKUP_1 167
+#define MISER_PRIM_CLOS_LOOKUP_1 164
 /* Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL. */
-#define MISER_PRIM_CLOS_LOOKUP_2 168
+#define MISER_PRIM_CLOS_LOOKUP_2 165
 /* Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0. */
-#define MISER_PRIM_OS_INSTALL_FILE 169
+#define MISER_PRIM_OS_INSTALL_FILE 166
 /* Return a new temporary file descriptor open for reading and writing, or a negative error code. The system removes the file when its last handle and mapping are gone. */
-#define MISER_PRIM_OS_OPEN_TEMPORARY_FILE 170
+#define MISER_PRIM_OS_OPEN_TEMPORARY_FILE 167
 /* Return true if the running VM includes the JIT. */
-#define MISER_PRIM_JIT_AVAILABLE_P 171
+#define MISER_PRIM_JIT_AVAILABLE_P 168
 /* Return true if this thread may enter native code. */
-#define MISER_PRIM_JIT_ENABLED_P 172
+#define MISER_PRIM_JIT_ENABLED_P 169
 /* Enable or disable native execution in this VM. Return NIL. */
-#define MISER_PRIM_SET_JIT_ENABLED 173
+#define MISER_PRIM_SET_JIT_ENABLED 170
 /* Set the thread's local JIT inhibition and return the old setting. */
-#define MISER_PRIM_SET_JIT_INHIBITED 174
+#define MISER_PRIM_SET_JIT_INHIBITED 171
 /* Discard the shared native code and all threads' cached entries. Return NIL. */
-#define MISER_PRIM_JIT_CLEAR_CACHE 175
+#define MISER_PRIM_JIT_CLEAR_CACHE 172
 /* Return true if a body or loop of FUNCTION has native code. */
-#define MISER_PRIM_JIT_COMPILED_P 176
+#define MISER_PRIM_JIT_COMPILED_P 173
 /* For NIL return #(blocks bytes compilations evictions thread-entries); for a function, return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp. */
-#define MISER_PRIM_JIT_DEBUG_INFO 177
+#define MISER_PRIM_JIT_DEBUG_INFO 174
 /* Return the nonnegative greatest common divisor of two integers, zero if both are zero. */
-#define MISER_PRIM_INTEGER_GCD 178
+#define MISER_PRIM_INTEGER_GCD 175
 /* Return the operating system's own descriptor of the socket FD, a non-negative integer: FD itself on POSIX, the SOCKET on Windows; or a negative error code if FD is not an open socket. */
-#define MISER_PRIM_OS_SOCKET_DESCRIPTOR 179
+#define MISER_PRIM_OS_SOCKET_DESCRIPTOR 176
 /* Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an open socket. */
-#define MISER_PRIM_OS_DETACH_SOCKET 180
+#define MISER_PRIM_OS_DETACH_SOCKET 177
 /* Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be rebased. */
-#define MISER_PRIM_REBASE_IMAGE 181
-#define MISER_PRIM_COUNT 182
-#define MISER_PRIM_WRITE_BYTES_ARGS 4
-#define MISER_PRIM_READ_BYTES_ARGS 4
-#define MISER_PRIM_EXIT_ARGS 1
-#define MISER_PRIM_GC_ARGS 1
-#define MISER_PRIM_INTEGER_ADD_ARGS 2
-#define MISER_PRIM_INTEGER_SUBTRACT_ARGS 2
-#define MISER_PRIM_INTEGER_MULTIPLY_ARGS 2
-#define MISER_PRIM_INTEGER_TRUNCATE_ARGS 2
-#define MISER_PRIM_INTEGER_NEGATE_ARGS 1
-#define MISER_PRIM_INTEGER_COMPARE_ARGS 2
-#define MISER_PRIM_INTEGER_LOGAND_ARGS 2
-#define MISER_PRIM_INTEGER_LOGIOR_ARGS 2
-#define MISER_PRIM_INTEGER_LOGXOR_ARGS 2
-#define MISER_PRIM_INTEGER_LOGNOT_ARGS 1
-#define MISER_PRIM_INTEGER_ASH_ARGS 2
-#define MISER_PRIM_INTEGER_LENGTH_ARGS 1
-#define MISER_PRIM_INTEGER_LOGCOUNT_ARGS 1
-#define MISER_PRIM_INTEGER_TO_DOUBLE_ARGS 1
-#define MISER_PRIM_INTEGER_TO_SINGLE_ARGS 1
-#define MISER_PRIM_FLOAT_TO_INTEGER_ARGS 1
-#define MISER_PRIM_DOUBLE_BITS_ARGS 1
-#define MISER_PRIM_BITS_DOUBLE_ARGS 1
-#define MISER_PRIM_SINGLE_BITS_ARGS 1
-#define MISER_PRIM_BITS_SINGLE_ARGS 1
-#define MISER_PRIM_FLOAT_DECODE_ARGS 1
-#define MISER_PRIM_FLOAT_ADD_ARGS 2
-#define MISER_PRIM_FLOAT_SUBTRACT_ARGS 2
-#define MISER_PRIM_FLOAT_MULTIPLY_ARGS 2
-#define MISER_PRIM_FLOAT_DIVIDE_ARGS 2
-#define MISER_PRIM_FLOAT_SQRT_ARGS 1
-#define MISER_PRIM_FLOAT_EXP_ARGS 1
-#define MISER_PRIM_FLOAT_LOG_ARGS 1
-#define MISER_PRIM_FLOAT_SIN_ARGS 1
-#define MISER_PRIM_FLOAT_COS_ARGS 1
-#define MISER_PRIM_FLOAT_TAN_ARGS 1
-#define MISER_PRIM_FLOAT_ASIN_ARGS 1
-#define MISER_PRIM_FLOAT_ACOS_ARGS 1
-#define MISER_PRIM_FLOAT_ATAN2_ARGS 2
-#define MISER_PRIM_FLOAT_SINH_ARGS 1
-#define MISER_PRIM_FLOAT_COSH_ARGS 1
-#define MISER_PRIM_FLOAT_TANH_ARGS 1
-#define MISER_PRIM_FLOAT_ASINH_ARGS 1
-#define MISER_PRIM_FLOAT_ACOSH_ARGS 1
-#define MISER_PRIM_FLOAT_ATANH_ARGS 1
-#define MISER_PRIM_FLOAT_POW_ARGS 2
-#define MISER_PRIM_FLOAT_FLOOR_ARGS 1
-#define MISER_PRIM_FLOAT_CEILING_ARGS 1
-#define MISER_PRIM_FLOAT_SCALE_ARGS 2
-#define MISER_PRIM_FLOAT_TO_DOUBLE_ARGS 1
-#define MISER_PRIM_FLOAT_TO_SINGLE_ARGS 1
-#define MISER_PRIM_FLOAT_CLASSIFY_ARGS 1
-#define MISER_PRIM_SAVE_IMAGE_ARGS 2
-#define MISER_PRIM_RELOCATION_COUNTER_ARGS 0
-#define MISER_PRIM_MAKE_TEMPLATE_ARGS 4
-#define MISER_PRIM_ROOT_ARGS 1
-#define MISER_PRIM_SET_ROOT_ARGS 2
-#define MISER_PRIM_ADDRESS_ARGS 1
-#define MISER_PRIM_STRING_FROM_BYTES_ARGS 3
-#define MISER_PRIM_MAKE_WEAK_VECTOR_ARGS 2
-#define MISER_PRIM_OS_OPEN_ARGS 2
-#define MISER_PRIM_OS_CLOSE_ARGS 1
-#define MISER_PRIM_OS_SEEK_ARGS 3
-#define MISER_PRIM_OS_FILE_SIZE_ARGS 1
-#define MISER_PRIM_OS_TERMINAL_P_ARGS 1
-#define MISER_PRIM_OS_STAT_ARGS 1
-#define MISER_PRIM_OS_DELETE_FILE_ARGS 1
-#define MISER_PRIM_OS_RENAME_FILE_ARGS 2
-#define MISER_PRIM_OS_MAKE_DIRECTORY_ARGS 1
-#define MISER_PRIM_OS_DELETE_DIRECTORY_ARGS 1
-#define MISER_PRIM_OS_DELETE_TREE_ARGS 1
-#define MISER_PRIM_OS_LIST_DIRECTORY_ARGS 1
-#define MISER_PRIM_OS_CURRENT_DIRECTORY_ARGS 1
-#define MISER_PRIM_OS_TRUENAME_ARGS 1
-#define MISER_PRIM_OS_UNIVERSAL_TIME_ARGS 0
-#define MISER_PRIM_OS_REAL_TIME_ARGS 0
-#define MISER_PRIM_OS_RUN_TIME_ARGS 0
-#define MISER_PRIM_OS_SLEEP_ARGS 1
-#define MISER_PRIM_OS_GETENV_ARGS 1
-#define MISER_PRIM_OS_SETENV_ARGS 2
-#define MISER_PRIM_OS_COMMAND_LINE_ARGS 0
-#define MISER_PRIM_OS_MACHINE_INFO_ARGS 0
-#define MISER_PRIM_OS_ERROR_MESSAGE_ARGS 1
-#define MISER_PRIM_FILL_VECTOR_ARGS 4
-#define MISER_PRIM_REPLACE_VECTOR_ARGS 5
-#define MISER_PRIM_FLOAT_COMPLEX_ARGS 2
-#define MISER_PRIM_COMPLEX_PART_ARGS 2
-#define MISER_PRIM_OS_SPAWN_ARGS 7
-#define MISER_PRIM_OS_WAIT_ARGS 2
-#define MISER_PRIM_OS_KILL_ARGS 2
-#define MISER_PRIM_OS_SOCKET_ARGS 2
-#define MISER_PRIM_OS_BIND_ARGS 3
-#define MISER_PRIM_OS_LISTEN_ARGS 2
-#define MISER_PRIM_OS_CONNECT_ARGS 3
-#define MISER_PRIM_OS_ACCEPT_ARGS 1
-#define MISER_PRIM_OS_SOCKET_ADDRESS_ARGS 2
-#define MISER_PRIM_OS_SEND_TO_ARGS 6
-#define MISER_PRIM_OS_RECEIVE_FROM_ARGS 4
-#define MISER_PRIM_OS_LOOKUP_ARGS 1
-#define MISER_PRIM_OS_POLL_ARGS 2
-#define MISER_PRIM_OS_SOCKET_OPTION_ARGS 3
-#define MISER_PRIM_OS_SHUTDOWN_ARGS 2
-#define MISER_PRIM_OS_LOCAL_TIME_ZONE_ARGS 1
-#define MISER_PRIM_SYMBOL_VALUE_ARGS 1
-#define MISER_PRIM_SET_SYMBOL_VALUE_ARGS 2
-#define MISER_PRIM_COLD_BYTES_ARGS 2
-#define MISER_PRIM_FRAMES_ARGS 2
-#define MISER_PRIM_MAKE_THREAD_ARGS 1
-#define MISER_PRIM_JOIN_THREAD_ARGS 1
-#define MISER_PRIM_CURRENT_THREAD_ARGS 0
-#define MISER_PRIM_THREAD_YIELD_ARGS 0
-#define MISER_PRIM_INTERRUPT_THREAD_ARGS 1
-#define MISER_PRIM_PARK_ARGS 4
-#define MISER_PRIM_UNPARK_ARGS 2
-#define MISER_PRIM_COMPARE_AND_SWAP_ARGS 4
-#define MISER_PRIM_CAS_SYMBOL_VALUE_ARGS 3
-#define MISER_PRIM_ATOMIC_ADD_ARGS 3
-#define MISER_PRIM_MEMORY_BARRIER_ARGS 0
-#define MISER_PRIM_WRITE_IMAGE_ARGS 4
-#define MISER_PRIM_OS_EXECUTABLE_PATH_ARGS 0
-#define MISER_PRIM_OS_PROCESS_ID_ARGS 0
-#define MISER_PRIM_IMAGE_ARGUMENTS_ARGS 0
-#define MISER_PRIM_OS_MAKE_EXECUTABLE_ARGS 1
-#define MISER_PRIM_HEAP_STATISTICS_ARGS 0
-#define MISER_PRIM_REPLACE_BYTES_ARGS 5
-#define MISER_PRIM_FOREIGN_LIBRARY_OPEN_ARGS 1
-#define MISER_PRIM_FOREIGN_LIBRARY_SYMBOL_ARGS 2
-#define MISER_PRIM_FOREIGN_LIBRARY_CLOSE_ARGS 1
-#define MISER_PRIM_MAKE_FOREIGN_POINTER_ARGS 1
-#define MISER_PRIM_FOREIGN_POINTER_ADDRESS_ARGS 1
-#define MISER_PRIM_FOREIGN_REF_ARGS 3
-#define MISER_PRIM_FOREIGN_SET_ARGS 4
-#define MISER_PRIM_FOREIGN_ALLOC_ARGS 1
-#define MISER_PRIM_FOREIGN_FREE_ARGS 1
-#define MISER_PRIM_VECTOR_DATA_POINTER_ARGS 1
-#define MISER_PRIM_FOREIGN_CALL_ARGS 3
-#define MISER_PRIM_FOREIGN_CALLBACK_ARGS 2
-#define MISER_PRIM_FLOAT_TRAPS_ARGS 1
-#define MISER_PRIM_CLEANUP_DEPTH_ARGS 0
-#define MISER_PRIM_SET_CLEANUP_DEPTH_ARGS 1
-#define MISER_PRIM_RUN_WORLD_ARGS 5
-#define MISER_PRIM_SHA256_ARGS 3
-#define MISER_PRIM_WEAKEN_FROM_ROOTS_ARGS 1
-#define MISER_PRIM_OS_REPLACE_FILE_ARGS 2
-#define MISER_PRIM_BIT_BOOLE_ARGS 5
-#define MISER_PRIM_FFI_INFO_ARGS 0
-#define MISER_PRIM_FOREIGN_CALL_VAR_ARGS 4
-#define MISER_PRIM_FOREIGN_LAST_ERROR_ARGS 1
-#define MISER_PRIM_FOREIGN_CALL_STRUCT_ARGS 5
-#define MISER_PRIM_OS_CONNECT_TIMEOUT_ARGS 4
-#define MISER_PRIM_OS_GET_SOCKET_OPTION_ARGS 2
-#define MISER_PRIM_OS_REVERSE_LOOKUP_ARGS 1
-#define MISER_PRIM_OS_SOCKET_ERROR_KIND_ARGS 1
-#define MISER_PRIM_OS_ACCEPT_NONBLOCKING_ARGS 1
-#define MISER_PRIM_THREAD_FRAMES_ARGS 2
-#define MISER_PRIM_PARK_PRECISE_ARGS 4
-#define MISER_PRIM_FRAME_CATCHES_ARGS 0
-#define MISER_PRIM_SYMBOL_GLOBAL_P_ARGS 1
-#define MISER_PRIM_SET_SYMBOL_GLOBAL_ARGS 2
-#define MISER_PRIM_OS_RANDOM_BYTES_ARGS 3
-#define MISER_PRIM_OS_ENVIRON_ARGS 0
-#define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS_ARGS 0
-#define MISER_PRIM_OS_TERM_ENABLE_RAW_ARGS 0
-#define MISER_PRIM_OS_TERM_DISABLE_RAW_ARGS 0
-#define MISER_PRIM_OS_TERM_SIZE_ARGS 0
-#define MISER_PRIM_OS_TERM_READ_ARGS 4
-#define MISER_PRIM_COMPARE_BYTES_ARGS 6
-#define MISER_PRIM_FNV1A_BYTES_ARGS 3
-#define MISER_PRIM_CLOS_LOOKUP_1_ARGS 3
-#define MISER_PRIM_CLOS_LOOKUP_2_ARGS 4
-#define MISER_PRIM_OS_INSTALL_FILE_ARGS 2
-#define MISER_PRIM_OS_OPEN_TEMPORARY_FILE_ARGS 0
-#define MISER_PRIM_JIT_AVAILABLE_P_ARGS 0
-#define MISER_PRIM_JIT_ENABLED_P_ARGS 0
-#define MISER_PRIM_SET_JIT_ENABLED_ARGS 1
-#define MISER_PRIM_SET_JIT_INHIBITED_ARGS 1
-#define MISER_PRIM_JIT_CLEAR_CACHE_ARGS 0
-#define MISER_PRIM_JIT_COMPILED_P_ARGS 1
-#define MISER_PRIM_JIT_DEBUG_INFO_ARGS 1
-#define MISER_PRIM_INTEGER_GCD_ARGS 2
-#define MISER_PRIM_OS_SOCKET_DESCRIPTOR_ARGS 1
-#define MISER_PRIM_OS_DETACH_SOCKET_ARGS 1
-#define MISER_PRIM_REBASE_IMAGE_ARGS 2
+#define MISER_PRIM_REBASE_IMAGE 178
+#define MISER_PRIM_COUNT 179
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1409,7 +1150,6 @@
     X(FLOAT_TO_DOUBLE, "float-to-double", 1) \
     X(FLOAT_TO_SINGLE, "float-to-single", 1) \
     X(FLOAT_CLASSIFY, "float-classify", 1) \
-    X(SAVE_IMAGE, "save-image", 2) \
     X(RELOCATION_COUNTER, "relocation-counter", 0) \
     X(MAKE_TEMPLATE, "make-template", 4) \
     X(ROOT, "root", 1) \
@@ -1450,8 +1190,6 @@
     X(OS_SOCKET, "os-socket", 2) \
     X(OS_BIND, "os-bind", 3) \
     X(OS_LISTEN, "os-listen", 2) \
-    X(OS_CONNECT, "os-connect", 3) \
-    X(OS_ACCEPT, "os-accept", 1) \
     X(OS_SOCKET_ADDRESS, "os-socket-address", 2) \
     X(OS_SEND_TO, "os-send-to", 6) \
     X(OS_RECEIVE_FROM, "os-receive-from", 4) \

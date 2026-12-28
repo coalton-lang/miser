@@ -920,7 +920,10 @@ RECEIVE-TIMEOUT and SEND-TIMEOUT set SO_RCVTIMEO and SO_SNDTIMEO."
                  (when (< code 0)
                    (signal-os-socket-error code :operation "bind"))))
              (when (and remote-addr port)
-               (let ((code (%primitive 'os-connect fd remote-addr port)))
+               (let ((code (loop
+                             (let ((r (%primitive 'os-connect-timeout fd remote-addr port nil)))
+                               (when r
+                                 (return r))))))
                  (when (< code 0)
                    (signal-os-socket-error code :operation "connect"))))
              (setq handle (%new-handle fd)
@@ -934,7 +937,7 @@ RECEIVE-TIMEOUT and SEND-TIMEOUT set SO_RCVTIMEO and SO_SNDTIMEO."
 
 (defun %send-bytes (buffer start end)
   "Return (values bytes-object byte-start byte-end) suitable for OS-SEND-TO or
-%WRITE-BYTES from BUFFER[START..END)."
+WRITE-BYTES from BUFFER[START..END)."
   (cond ((%u8-vector-p buffer)
          (multiple-value-bind (s e) (%check-bounds (length buffer) start end)
            (values buffer s e)))
@@ -992,7 +995,7 @@ Raw TCP sends require a TCP-SOCKET opened without an attached stream."
                         (loop
                           (unless (%handle-live-p handle)
                             (%closed-socket-error socket "send"))
-                          (let ((n (%write-bytes fd bytes s e)))
+                          (let ((n (%primitive 'write-bytes fd bytes s e)))
                             (when n
                               (return n))))))))
           (when (< sent 0)
@@ -1067,7 +1070,7 @@ For a TCP-SOCKET (opened without an attached stream), return (VALUES COUNT NIL N
                       (count (loop
                                (unless (%handle-live-p handle)
                                  (%closed-socket-error socket "receive"))
-                               (let ((n (%read-bytes fd target ts te)))
+                               (let ((n (%primitive 'read-bytes fd target ts te)))
                                  (when n
                                    (return n))))))
                  (unless (%handle-live-p handle)

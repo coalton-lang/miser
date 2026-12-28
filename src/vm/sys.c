@@ -34,7 +34,6 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_GET_SOCKET_OPTION:
         return "ff";
     case MISER_PRIM_OS_BIND:
-    case MISER_PRIM_OS_CONNECT:
         return "faf";
     case MISER_PRIM_OS_CONNECT_TIMEOUT:
         return "f...";
@@ -72,7 +71,6 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_CURRENT_DIRECTORY:
         return "n";
     case MISER_PRIM_OS_CLOSE:
-    case MISER_PRIM_OS_ACCEPT:
     case MISER_PRIM_OS_ACCEPT_NONBLOCKING:
     case MISER_PRIM_OS_FILE_SIZE:
     case MISER_PRIM_OS_TERMINAL_P:
@@ -895,16 +893,8 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
                                                : os_invalid());
         break;
     case MISER_PRIM_OS_BIND:
-    case MISER_PRIM_OS_CONNECT:
-        if (!address_of(args[1], args[2], &address)) {
-            code = os_invalid();
-        } else if (prim == MISER_PRIM_OS_BIND) {
-            code = os_bind(small(args[0]), &address);
-        } else {
-            enter_safe(th);
-            code = os_connect_timeout(small(args[0]), &address, -1);
-            leave_safe(th);
-        }
+        code = address_of(args[1], args[2], &address) ? os_bind(small(args[0]), &address)
+                                                      : os_invalid();
         *result = make_fixnum(code);
         break;
     case MISER_PRIM_OS_CONNECT_TIMEOUT: {
@@ -934,11 +924,9 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         n = fixnum_value(args[1]);
         *result = make_fixnum(os_listen(small(args[0]), n < 0 ? 0 : n > 4096 ? 4096 : (int)n));
         break;
-    case MISER_PRIM_OS_ACCEPT:
     case MISER_PRIM_OS_ACCEPT_NONBLOCKING:
         enter_safe(th);
-        code = prim == MISER_PRIM_OS_ACCEPT ? os_accept(small(args[0]))
-                                            : os_accept_nonblocking(small(args[0]));
+        code = os_accept_nonblocking(small(args[0]));
         leave_safe(th);
         *result = code < 0 && os_error_kind(code) == OS_ERROR_INTERRUPTED ? vm.nil
                                                                           : make_fixnum(code);

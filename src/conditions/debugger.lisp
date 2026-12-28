@@ -79,7 +79,7 @@ and return no values. The format of what is printed may change."
 ;;;; Reporting without the printer
 
 (defun %write-raw (string)
-  (%write-bytes 2 string 0 (%byte-length string)))
+  (%primitive 'write-bytes 2 string 0 (%byte-length string)))
 
 (defun %write-raw-name (name)
   "Write NAME, a symbol or a list such as (SETF FOO), on file descriptor 2 by
@@ -124,7 +124,7 @@ or may not be set up yet."
 (defun %quit (code)
   (finish-output *standard-output*)
   (finish-output *error-output*)
-  (%exit code))
+  (%primitive 'exit code))
 
 (defun %princ-safely (object stream)
   "Write OBJECT to STREAM as PRINC does, or a note if that signals an error."
@@ -257,7 +257,7 @@ printer and exit with status 1."
          (stream (handler-case (%banner condition restarts *debug-io*)
                    (serious-condition ()
                      (%raw-report condition)
-                     (%exit 1)))))
+                     (%primitive 'exit 1)))))
     ;; The commands run outside any cleanup that the error interrupted, where
     ;; the VM would hold Ctrl-C back; leaving the debugger, which is always a
     ;; transfer of control, restores the cleanup depth where it lands.
@@ -288,7 +288,7 @@ status 1."
                   (finish-output stream))
     (serious-condition ()
       (%raw-report condition)))
-  (%exit 1))
+  (%primitive 'exit 1))
 
 (defun disable-debugger ()
   "Make INVOKE-DEBUGGER report the condition and a backtrace on *ERROR-OUTPUT*
@@ -311,7 +311,7 @@ fails, and exit with status 70."
   (%write-raw " and the last of type ")
   (%write-raw-condition condition)
   (%write-raw #.(string #\Newline))
-  (%exit 70))
+  (%primitive 'exit 70))
 
 (defun invoke-debugger (condition)
   "Call *INVOKE-DEBUGGER-HOOK* and then *DEBUGGER-HOOK* with CONDITION and the
