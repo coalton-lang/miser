@@ -141,7 +141,7 @@ leave the program. Within another %RUN, just call FUNCTION."
                (finish-output *standard-output*)
                (finish-output *error-output*)
                (flush-standard-streams)
-               (%exit code))))))
+               (%primitive 'exit code))))))
 
 (defun %startup-error (control &rest arguments)
   "Report a mistake on the command line, and exit with status 1."

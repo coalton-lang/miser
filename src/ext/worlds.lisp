@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/ext/worlds
   (:use #:cl)
-  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%exit)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive)
   (:import-from #:miser-internal/pathnames/pathnames #:native-namestring)
   (:import-from #:miser-internal/streams/composite #:synonym-stream-p)
   (:import-from #:miser-internal/streams/streams #:flush-standard-streams)
@@ -154,7 +154,7 @@ SAVE-THE-WORLD does, stripped as PLAN says."
         (terpri))
       (cond (exit (finish-output *standard-output*)
                   (flush-standard-streams)
-                  (%exit 0))
+                  (%primitive 'exit 0))
             (t truename)))))
 
 (defun save-the-world (file-path &rest options

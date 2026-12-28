@@ -4945,7 +4945,7 @@ static value text(const char *s)
  * initial function returns (* (sum-list '(1 2 3 4 5)) *scale*) and has a
  * debug-info record made at run time, and lisp-roots #(vector
  * weak-vector weak-pointer) for check_cards. Return
- * (lambda (path) (let ((*scale* 99)) (save-image path #'main))), which
+ * (lambda (path) (let ((*scale* 99)) (write-image path #'main 0 0))), which
  * saves *scale* with its global value, 10. Saving moves the record to
  * the cold section, keeps the weak vector's first pair, whose key T
  * lives, and clears its second pair and the weak pointer, whose objects
@@ -5005,9 +5005,10 @@ static value build(int garbage)
     I(ENTRY_EXACT, 1);
     I(LDA_FIXNUM, 99); I(BIND, K(scale));
     I(LDA_CONST, K(main)); I(STA, 1);
-    I(CALL_PRIM, MISER_PRIM_SAVE_IMAGE, 0, 2);
+    I(LDA_FIXNUM, 0); I(STA, 2); I(STA, 3);
+    I(CALL_PRIM, MISER_PRIM_WRITE_IMAGE, 0, 4);
     I(UNBIND, 1); I(RETURN);
-    return asm_end(&a, 2);
+    return asm_end(&a, 4);
 }
 
 /* The bytes of the file, and their number in *size, or 0. */
@@ -5381,12 +5382,14 @@ static int image_checks(void)
     CHECK(place);
     save = build(0);
     vm.image.preferred_base = (uint64_t)(uintptr_t)place;
-    CHECK_RESULT(call(save, 1, text("no-such-directory/" IMAGE_FILE)), FIX(-1));
-    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    CHECK(call(save, 1, text("no-such-directory/" IMAGE_FILE)) == VM_RETURNED &&
+          is_fixnum(th->acc) && fixnum_value(th->acc) < 0 &&
+          os_error_kind((long)fixnum_value(th->acc)) == OS_ERROR_MISSING);
+    CHECK_RESULT(call(save, 1, text(IMAGE_FILE)), FIX(0));
     saved = slurp(IMAGE_FILE, &n);
     save = build(100);
     vm.image.preferred_base = (uint64_t)(uintptr_t)place;
-    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    CHECK_RESULT(call(save, 1, text(IMAGE_FILE)), FIX(0));
     again = slurp(IMAGE_FILE, &m);
     CHECK(saved && again && m == n && memcmp(saved, again, n) == 0);
     free(again);
@@ -5784,7 +5787,7 @@ static int relayout_checks(void)
     uint64_t h[MISER_IMAGE_HEADER_WORDS];
 
     save = build(0);
-    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    CHECK_RESULT(call(save, 1, text(IMAGE_FILE)), FIX(0));
     saved = slurp(IMAGE_FILE, &n);
     end();
     vm_init();
@@ -5862,9 +5865,10 @@ static int jit_image_barrier_checks(void)
     main_fn = asm_end(&a, 1);
     asm_begin(&a);
     I(ENTRY_EXACT, 1); I(LDA_CONST, K(main_fn)); I(STA_1);
-    I(CALL_PRIM, MISER_PRIM_SAVE_IMAGE, 0, 2); I(RETURN);
-    save_fn = asm_end(&a, 2);
-    CHECK(call(save_fn, 1, text(IMAGE_FILE)) == 0);
+    I(LDA_FIXNUM, 0); I(STA_2); I(STA_3);
+    I(CALL_PRIM, MISER_PRIM_WRITE_IMAGE, 0, 4); I(RETURN);
+    save_fn = asm_end(&a, 4);
+    CHECK_RESULT(call(save_fn, 1, text(IMAGE_FILE)), FIX(0));
     end();
 
     for (verify_mode = 0; verify_mode <= 1; verify_mode++) {
@@ -6357,7 +6361,7 @@ int test_blocked_write(void)
     char *text = malloc(n);
     unsigned char *got = malloc(n + 2);
     struct assembler a;
-    value here, server, client, peer, s, id;
+    value here, server, client, peer, s, id, fds, v;
     size_t total = 0, i;
     int ok, tries;
     long r;
@@ -6377,8 +6381,12 @@ int test_blocked_write(void)
     client = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
     id = primitive(MISER_PRIM_OS_SOCKET_ADDRESS, server, vm.nil, 0, 0);
     CHECK(is_type(id, MISER_WIDETAG_SIMPLE_VECTOR));
-    CHECK(primitive(MISER_PRIM_OS_CONNECT, client, here, obj(id)[2], 0) == FIX(0));
-    peer = primitive(MISER_PRIM_OS_ACCEPT, server, 0, 0, 0);
+    CHECK(primitive(MISER_PRIM_OS_CONNECT_TIMEOUT, client, here, obj(id)[2], vm.nil) == FIX(0));
+    fds = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1));
+    obj(fds)[1] = server;
+    v = primitive(MISER_PRIM_OS_POLL, fds, FIX(5000000), 0, 0);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == vm.t);
+    peer = primitive(MISER_PRIM_OS_ACCEPT_NONBLOCKING, server, 0, 0, 0);
     CHECK(is_fixnum(peer) && fixnum_value(peer) >= 0);
     asm_begin(&a);
     I(ENTRY_EXACT, 0);

@@ -206,7 +206,6 @@ long os_listen(long fd, int backlog);
 /* Connect fd to a, waiting at most microseconds unless negative; when a is
  * 0, resume waiting for an already-initiated connect to finish. */
 long os_connect_timeout(long fd, const struct os_address *a, int64_t microseconds);
-long os_accept(long fd);
 long os_accept_nonblocking(long fd);
 /* The address of the socket, or of its peer. */
 long os_socket_address(long fd, int peer, struct os_address *a);

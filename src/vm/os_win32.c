@@ -2139,21 +2139,6 @@ long os_connect_timeout(long fd, const struct os_address *a, int64_t microsecond
     return code;
 }
 
-long os_accept(long fd)
-{
-    SOCKET s = socket_of(fd), c;
-
-    if (s == INVALID_SOCKET) {
-        return NOT_SOCKET;
-    }
-    c = accept(s, 0, 0);
-    if (c == INVALID_SOCKET) {
-        return net_fail();
-    }
-    SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
-    return new_descriptor((HANDLE)c, 1, 0);
-}
-
 long os_accept_nonblocking(long fd)
 {
     SOCKET s = socket_of(fd), c;

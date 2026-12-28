@@ -4,10 +4,6 @@
    ;; A special operator beyond the standard ones.
    #:named-lambda
    ;; Primitive operators, which the compiler open-codes.
-   #:%write-bytes
-   #:%read-bytes
-   #:%exit
-   #:%gc
    #:%object-ref
    #:%object-set
    #:%header-info
@@ -91,8 +87,6 @@ NAMED-LAMBDA is a special operator: (named-lambda name lambda-list . body)
 is a function like (lambda lambda-list . body) whose template is named NAME.
 
 The primitive operators compile to single instructions:
-(%write-bytes fd object start end), (%read-bytes fd object start end),
-(%exit code), and (%gc full) call the C primitives of the same names;
 (%object-ref object 'type 'slot) and (%object-set object 'type 'slot value)
 access the slot of a headered object named in src/layout.lisp, with TYPE
 and SLOT quoted keywords; (%header-info object), (%type-code object), and
