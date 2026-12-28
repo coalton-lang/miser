@@ -1136,9 +1136,11 @@
 #define MISER_PRIM_SCAN_BYTES 186
 /* Copy the UTF-8 encoding of characters START to END of the simple STRING to the u8-vector TARGET from TARGET-START, and return the index after it; or return minus the number of bytes it takes, if TARGET has no room for them. END can be NIL for the end of STRING. */
 #define MISER_PRIM_ENCODE_STRING 187
-/* Compare characters A-START to A-END of the simple string A with characters B-START to B-END of the simple string B by their codes. Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is greater. An end can be NIL for the end of a string. */
+/* Compare characters A-START to A-END of the simple string A with characters B-START to B-END of the simple string B by their codes, or if FOLD is true, by those of their uppercase counterparts. Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is greater. An end can be NIL for the end of a string. */
 #define MISER_PRIM_COMPARE_STRINGS 188
-#define MISER_PRIM_COUNT 189
+/* Return the index, from B-START, of the first characters of B-START to B-END of the simple string B that are characters A-START to A-END of the simple string A, or of the last if FROM-END is true, or NIL if there are none. An end can be NIL for the end of a string. */
+#define MISER_PRIM_SEARCH_STRING 189
+#define MISER_PRIM_COUNT 190
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1330,7 +1332,8 @@
     X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
     X(SCAN_BYTES, "scan-bytes", 5) \
     X(ENCODE_STRING, "encode-string", 5) \
-    X(COMPARE_STRINGS, "compare-strings", 6)
+    X(COMPARE_STRINGS, "compare-strings", 7) \
+    X(SEARCH_STRING, "search-string", 7)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

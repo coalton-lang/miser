@@ -1310,10 +1310,15 @@ that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none.")
                    "Copy the UTF-8 encoding of characters START to END of the simple STRING to the u8-vector TARGET
 from TARGET-START, and return the index after it; or return minus the number of bytes it takes,
 if TARGET has no room for them. END can be NIL for the end of STRING.")
-    (compare-strings (a a-start a-end b b-start b-end)
+    (compare-strings (a a-start a-end b b-start b-end fold)
                      "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
-the simple string B by their codes. Return 0 if they are the same, -(k + 1) if A is less at
-character k of the range, or k + 1 if it is greater. An end can be NIL for the end of a string."))
+the simple string B by their codes, or if FOLD is true, by those of their uppercase counterparts.
+Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is
+greater. An end can be NIL for the end of a string.")
+    (search-string (a a-start a-end b b-start b-end from-end)
+                   "Return the index, from B-START, of the first characters of B-START to B-END of the simple
+string B that are characters A-START to A-END of the simple string A, or of the last if FROM-END is
+true, or NIL if there are none. An end can be NIL for the end of a string."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
