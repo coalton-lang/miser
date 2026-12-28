@@ -3,6 +3,7 @@
   (:import-from #:miser-mop #:required-args)
   (:import-from #:miser-internal/kernel/early-macros
                 #:section-parameters #:debug-quality #:source-location-arguments)
+  (:import-from #:miser-internal/kernel/setf #:constant-form-p)
   (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
   (:import-from #:miser-ext #:simple-program-error)
   (:local-nicknames (#:mop #:miser-mop))
@@ -158,13 +159,8 @@ CALL-NEXT-METHOD use a native ENTRY parameter list directly."
         ((eq value t) *t-initfunction*)
         (t (lambda () (declare (optimize (debug 0))) value))))
 
-(defun %constant-form-p (form)
-  (cond ((consp form) (and (eq (car form) 'quote) (consp (cdr form)) (null (cddr form))))
-        ((symbolp form) (or (null form) (eq form t) (keywordp form)))
-        (t t)))
-
 (defun %initfunction-form (form env)
-  (cond ((and (%constant-form-p form) (< (debug-quality env) 2))
+  (cond ((and (constant-form-p form) (< (debug-quality env) 2))
          `(constant-initfunction ,form))
         (t `(lambda () ,form))))
 

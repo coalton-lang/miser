@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/clos/dispatch
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-ext #:defglobal #:make-weak-pointer #:weak-pointer-value #:simple-program-error
-                #:make-weak-vector #:weak-vector-ref)
+                #:weak-vector-ref)
+  (:import-from #:miser-internal/kernel/objects #:weak-vector-from-list)
   (:import-from #:miser-internal/kernel/hash-tables #:make-ephemeron #:object-definition-source #:published)
   (:import-from #:miser-internal/kernel/locks #:cas-car)
   (:import-from #:miser-internal/conditions/types #:*condition-class-names* #:find-condition-class)
@@ -39,13 +40,6 @@
 
 ;;;; Stripping
 
-(defun %weak-list (list)
-  (let ((vector (make-weak-vector (length list)))
-        (index 0))
-    (dolist (item list vector)
-      (setf (weak-vector-ref vector index) item)
-      (setq index (+ index 1)))))
-
 (defun %strong-list (vector)
   (let ((list '()))
     (dotimes (i (prim:%header-info vector) (nreverse list))
@@ -65,7 +59,7 @@ meanwhile."
   (forget-built-in-wrappers)
   (let ((specializers '())
         (classes (make-hash-table :test 'eq :weakness ':key))
-        (conditions (%weak-list *condition-class-names*)))
+        (conditions (weak-vector-from-list *condition-class-names*)))
     (map-classes (lambda (name class)
                    (setf (gethash name classes) class)
                    (push class specializers)))
@@ -79,8 +73,8 @@ meanwhile."
           (mapcar (lambda (specializer)
                     (let* ((class-p (instance-of-p specializer 'class))
                            (holder (vector (make-weak-pointer specializer)
-                                           (%weak-list (direct-methods specializer))
-                                           (and class-p (%weak-list (c-subs specializer))))))
+                                           (weak-vector-from-list (direct-methods specializer))
+                                           (and class-p (weak-vector-from-list (c-subs specializer))))))
                       (setf (direct-methods specializer) '())
                       (when class-p
                         (setf (c-subs specializer) '()))
@@ -216,7 +210,8 @@ without them."
   (let ((holders '())
         (generics '()))
     (map-generics (lambda (gf)
-                    (push (vector (%weak-list (list gf)) (%weak-list (g-methods gf))
+                    (push (vector (weak-vector-from-list (list gf))
+                                  (weak-vector-from-list (g-methods gf))
                                   (%held-methods gf))
                           holders)
                     (push (list gf (g-methods gf) (g-inline-methods gf) (%eql-profile-p gf))
@@ -758,32 +753,36 @@ of those that lost methods or dispatched on EQL specializers."
   (let ((keys (car entry)))
     (and (eq (car keys) k1) (eq (cadr keys) k2) (or (null rest) (equal (cddr keys) rest)))))
 
-(defun %probe (cache k1 k2 rest)
-  ;; The effective method function of the entry of CACHE, a vector, for the keys.
-  (let* ((mask (1- (prim:%header-info cache)))
-         (start (logand mask (%hash k1 k2 rest)))
-         (entry (svref cache start)))
-    (cond ((null entry) nil)
-          ((null rest)
-           (let ((keys (car entry)))
-             (cond ((and (eq (car keys) k1) (eq (cadr keys) k2)) (cdr entry))
-                   (t (let ((i start))
-                        (loop
-                          (setq i (logand mask (1+ i)))
-                          (when (= i start) (return nil))
-                          (setq entry (svref cache i))
-                          (cond ((null entry) (return nil))
-                                (t (let ((keys (car entry)))
-                                     (when (and (eq (car keys) k1) (eq (cadr keys) k2))
-                                       (return (cdr entry))))))))))))
-          ((%match-p entry k1 k2 rest) (cdr entry))
-          (t (let ((i start))
-               (loop
-                 (setq i (logand mask (1+ i)))
-                 (when (= i start) (return nil))
-                 (setq entry (svref cache i))
-                 (cond ((null entry) (return nil))
-                       ((%match-p entry k1 k2 rest) (return (cdr entry))))))))))
+(macrolet ((probe-cache (cache hash-expr entry-var match-expr)
+             (let ((mask (gensym "MASK"))
+                   (start (gensym "START"))
+                   (i (gensym "I")))
+               `(let* ((,mask (1- (prim:%header-info ,cache)))
+                       (,start (logand ,mask ,hash-expr))
+                       (,entry-var (svref ,cache ,start)))
+                  (cond ((null ,entry-var) nil)
+                        (,match-expr (cdr ,entry-var))
+                        (t (let ((,i ,start))
+                             (loop
+                               (setq ,i (logand ,mask (1+ ,i)))
+                               (when (= ,i ,start) (return nil))
+                               (setq ,entry-var (svref ,cache ,i))
+                               (cond ((null ,entry-var) (return nil))
+                                     (,match-expr (return (cdr ,entry-var))))))))))))
+  (defun %probe (cache k1 k2 rest)
+    ;; The effective method function of the entry of CACHE, a vector, for the keys.
+    (cond ((null rest)
+           (probe-cache cache (%hash k1 k2 nil) entry
+                        (let ((keys (car entry)))
+                          (and (eq (car keys) k1) (eq (cadr keys) k2)))))
+          (t
+           (probe-cache cache (%hash k1 k2 rest) entry
+                        (%match-p entry k1 k2 rest)))))
+
+  (defun %probe-single-key (cache key)
+    ;; With only one key, %HASH is just %KEY-HASH. The cache can be full.
+    (probe-cache cache (%key-hash key) entry
+                 (eq key (caar entry)))))
 
 (defun %place (cache entry)
   (let* ((mask (1- (length cache))) (keys (car entry))
@@ -1051,21 +1050,6 @@ Return FUNCTION."
     (when (and (eq k1 (%key a1 nil))
                (eq cell (g-cache gf)))
       (%two-key-hit k1 k2 (published (car cell))))))
-
-(defun %probe-single-key (cache key)
-  ;; With only one key, %HASH is just %KEY-HASH. The cache can be full.
-  (let* ((mask (1- (prim:%header-info cache)))
-         (start (logand mask (%key-hash key)))
-         (entry (svref cache start)))
-    (cond ((null entry) nil)
-          ((eq key (caar entry)) (cdr entry))
-          (t (let ((i start))
-               (loop
-                 (setq i (logand mask (1+ i)))
-                 (when (= i start) (return nil))
-                 (setq entry (svref cache i))
-                 (cond ((null entry) (return nil))
-                       ((eq key (caar entry)) (return (cdr entry))))))))))
 
 (defun %dispatch (gf profile cell args)
   ;; Compute each key once, revalidate earlier keys if multiple arguments were
