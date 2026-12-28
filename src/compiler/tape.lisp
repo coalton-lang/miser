@@ -162,7 +162,7 @@ encodes finite floats."
   "The MARK of each object with identity that the tape refers to, and of each
 object it saves.")
 
-(defstruct (mark (:constructor %make-mark ()))
+(defstruct (mark (:constructor %make-mark ()) (:copier nil) (:predicate nil))
   "References to an object, its index once saved, whether its parts are being
 written, and the node that completes it, if any."
   (count 0)
@@ -206,9 +206,11 @@ then the earliest position for initialization."
   (create-deps '()) (init-deps '())
   group index (time 0))
 
-(defstruct (saved-structure (:constructor %saved-structure (name size slots)))
+(defstruct (saved-structure (:constructor %saved-structure (name size slots)) (:copier nil))
   "A named structure and its saved slots, as (index . value) pairs."
-  name size slots)
+  (name nil :read-only t)
+  (size nil :read-only t)
+  slots)
 
 (defun %reserve (count)
   "Make room in *OUTPUT* for COUNT more octets."

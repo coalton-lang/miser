@@ -34,9 +34,8 @@ place of the group's only call from outside."))
 
 (in-package #:miser-internal/compiler/codegen)
 
-(defstruct (fstate (:constructor %make-fstate (lambda)))
+(defstruct (fstate (:constructor %make-fstate ()))
   "The state of the code generation of one function."
-  lambda
   (code '())
   (vregs 0)
   (labels 0)
@@ -47,7 +46,7 @@ place of the group's only call from outside."))
   ;; var -> (:register . vreg) or (:closed . index)
   (locations (make-hash-table :test 'eq))
   ;; Dynamic state around the current code, innermost first: (:bind . count),
-  ;; (:exit-point info vreg), (:catch), (:protect cleanup-node pending-vreg),
+  ;; (:exit-point . vreg), (:catch), (:protect cleanup-node pending-vreg),
   ;; (:progv count-vreg), or (:cleanup pending-vreg) in the cleanup of an
   ;; unwind-protect.
   (contours '())
@@ -997,7 +996,7 @@ that exit and ends the cleanup with CLEANUP-END too."
     (let ((contour (first tail)))
       (case (first contour)
         ((:bind) (%unbind (rest contour)))
-        ((:exit-point) (%emit ':exit-point-end (third contour)))
+        ((:exit-point) (%emit ':exit-point-end (cdr contour)))
         ((:catch) (%emit ':uncatch))
         ((:progv) (%unbind-dynamic (second contour)))
         ((:cleanup)
@@ -1041,7 +1040,7 @@ current function, or NIL if the exit must go through an exit point."
                  (inner (%inner-context context)))
              (setf (gethash (block-info-token info) (fstate-locations *fs*)) (cons ':register token))
              (%emit ':exit-point token label)
-             (push (list ':exit-point info token) (fstate-contours *fs*))
+             (push (cons ':exit-point token) (fstate-contours *fs*))
              (setf (gethash info (%exits)) (list inner label (fstate-contours *fs*)))
              (%gen (block-node-body node) inner)
              (pop (fstate-contours *fs*))
@@ -1080,7 +1079,7 @@ current function, or NIL if the exit must go through an exit point."
     (when escaping
       (setf (gethash (tagbody-info-token info) (fstate-locations *fs*)) (cons ':register token))
       (%emit ':exit-point token dispatch)
-      (push (list ':exit-point info token) (fstate-contours *fs*)))
+      (push (cons ':exit-point token) (fstate-contours *fs*)))
     (dolist (tag (tagbody-info-tags info))
       (setf (gethash tag (%exits)) (list nil (%label) (fstate-contours *fs*))))
     (dolist (item (tagbody-node-items node))
@@ -1858,7 +1857,7 @@ special bindings made."
 
 (defun %compile-function (node template)
   "Compile the lambda-node NODE into TEMPLATE."
-  (let ((*fs* (%make-fstate node)))
+  (let ((*fs* (%make-fstate)))
     (multiple-value-bind (specials parameter-count activation) (%prologue node)
       (%gen-body-with-bindings specials (lambda-node-body node) (if activation ':mv ':tail))
       (when activation

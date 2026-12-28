@@ -17,13 +17,13 @@
    #:constant-node #:make-constant-node #:constant-node-p #:constant-node-value
    #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var #:simple-operand-p
    #:set-node #:make-set-node #:set-node-p #:set-node-var #:set-node-value
-   #:global-ref-node #:make-global-ref-node #:global-ref-node-p #:global-ref-node-symbol
+   #:global-ref-node #:make-global-ref-node #:global-ref-node-symbol
    #:global-ref-node-global-p
-   #:global-set-node #:make-global-set-node #:global-set-node-p #:global-set-node-symbol
+   #:global-set-node #:make-global-set-node #:global-set-node-symbol
    #:global-set-node-value #:global-set-node-global-p
    #:function-node #:make-function-node #:function-node-p #:function-node-name
    #:if-node #:make-if-node #:if-node-p #:if-node-test #:if-node-then #:if-node-else
-   #:progn-node #:make-progn-node #:progn-node-p #:progn-node-forms
+   #:progn-node #:make-progn-node #:progn-node-forms
    #:let-node #:make-let-node #:let-node-p #:let-node-vars #:let-node-values
    #:let-node-body #:let-node-recursive-p #:let-node-functions-p
    #:lambda-node #:make-lambda-node #:lambda-node-p #:lambda-node-name
@@ -33,34 +33,34 @@
    #:lambda-node-parent #:lambda-node-free-vars #:lambda-node-template
    #:lambda-node-lambda-list #:lambda-node-documentation #:lambda-node-debug
    #:lambda-node-group #:lambda-frame #:lambda-parameters
-   #:local-group #:make-local-group #:local-group-p #:local-group-lambdas #:local-group-mode
+   #:local-group #:make-local-group #:local-group-lambdas #:local-group-mode
    #:local-group-continuation
    #:call-node #:make-call-node #:call-node-p #:call-node-function #:call-node-args
    #:call-node-jump-p
-   #:apply-node #:make-apply-node #:apply-node-p #:apply-node-function #:apply-node-args
-   #:mv-call-node #:make-mv-call-node #:mv-call-node-p #:mv-call-node-function
+   #:apply-node #:make-apply-node #:apply-node-function #:apply-node-args
+   #:mv-call-node #:make-mv-call-node #:mv-call-node-function
    #:mv-call-node-form
    #:mv-prog1-node #:make-mv-prog1-node #:mv-prog1-node-p #:mv-prog1-node-first
    #:mv-prog1-node-forms
-   #:mv-bind-node #:make-mv-bind-node #:mv-bind-node-p #:mv-bind-node-vars
+   #:mv-bind-node #:make-mv-bind-node #:mv-bind-node-vars
    #:mv-bind-node-form #:mv-bind-node-body
-   #:block-node #:make-block-node #:block-node-p #:block-node-block #:block-node-body
-   #:return-node #:make-return-node #:return-node-p #:return-node-block #:return-node-value
-   #:tagbody-node #:make-tagbody-node #:tagbody-node-p #:tagbody-node-info
+   #:block-node #:make-block-node #:block-node-block #:block-node-body
+   #:return-node #:make-return-node #:return-node-block #:return-node-value
+   #:tagbody-node #:make-tagbody-node #:tagbody-node-info
    #:tagbody-node-items
-   #:go-node #:make-go-node #:go-node-p #:go-node-tag
-   #:catch-node #:make-catch-node #:catch-node-p #:catch-node-tag #:catch-node-body
-   #:throw-node #:make-throw-node #:throw-node-p #:throw-node-tag #:throw-node-value
-   #:protect-node #:make-protect-node #:protect-node-p #:protect-node-form
+   #:go-node #:make-go-node #:go-node-tag
+   #:catch-node #:make-catch-node #:catch-node-tag #:catch-node-body
+   #:throw-node #:make-throw-node #:throw-node-tag #:throw-node-value
+   #:protect-node #:make-protect-node #:protect-node-form
    #:protect-node-cleanup
-   #:progv-node #:make-progv-node #:progv-node-p #:progv-node-symbols #:progv-node-values
+   #:progv-node #:make-progv-node #:progv-node-symbols #:progv-node-values
    #:progv-node-body
    #:the-node #:make-the-node #:the-node-p #:the-node-form #:the-node-type #:the-node-check
    #:the-node-binding-p #:the-node-var #:the-node-name #:the-node-contract #:make-argument-assertion
-   #:ltv-node #:make-ltv-node #:ltv-node-p #:ltv-node-cell
+   #:ltv-node #:make-ltv-node #:ltv-node-cell
    #:block-info #:make-block-info #:block-info-lambda
    #:block-info-escapes-p #:block-info-token
-   #:tagbody-info #:make-tagbody-info #:tagbody-info-lambda #:tagbody-info-escapes-p
+   #:make-tagbody-info #:tagbody-info-lambda #:tagbody-info-escapes-p
    #:tagbody-info-token #:tagbody-info-tags
    #:tag-info #:make-tag-info #:tag-info-p #:tag-info-name #:tag-info-tagbody
    #:tag-info-index #:tag-info-escapes-p
@@ -69,11 +69,10 @@
    #:cold-string #:make-cold-string #:cold-string-p #:cold-string-text
    #:map-children #:copy-inline-lambda
    #:simple-style-warning
-   #:ftype-arity-warning #:ftype-arity-warning-function #:ftype-arity-warning-expected
-   #:ftype-arity-warning-actual #:ftype-arity-warning-context
+   #:ftype-arity-warning #:ftype-arity-warning-context
    #:recursive-inlining-warning #:recursive-inlining-warning-names
    #:undefined-function-warning #:undefined-function-warning-name
-   #:undefined-function-warning-user #:undefined-function-warning-file)
+   #:undefined-function-warning-file)
   (:documentation
    "The compiler's intermediate representation.
 
@@ -242,13 +241,13 @@ be assigned between two reads."
   "An assignment of a lexical variable."
   var value)
 
-(defstruct (global-ref-node (:include node)
+(defstruct (global-ref-node (:include node) (:predicate nil)
                             (:constructor make-global-ref-node (symbol &optional global-p)))
   "A reference to a special variable, or to a global variable if GLOBAL-P."
   symbol
   (global-p nil))
 
-(defstruct (global-set-node (:include node)
+(defstruct (global-set-node (:include node) (:predicate nil)
                             (:constructor make-global-set-node (symbol value &optional global-p)))
   "An assignment of a special variable, or of a global variable if GLOBAL-P."
   symbol value
@@ -262,7 +261,7 @@ be assigned between two reads."
   "A conditional."
   test then else)
 
-(defstruct (progn-node (:include node) (:constructor make-progn-node (forms)))
+(defstruct (progn-node (:include node) (:predicate nil) (:constructor make-progn-node (forms)))
   "A sequence."
   forms)
 
@@ -320,7 +319,7 @@ or the frame of its parent if it is a local function compiled as code there."
           (and (lambda-node-rest node) (list (lambda-node-rest node)))
           (mapcan '%key-vars (lambda-node-keys node))))
 
-(defstruct (local-group (:constructor make-local-group (lambdas mode continuation)))
+(defstruct (local-group (:predicate nil) (:constructor make-local-group (lambdas mode continuation)))
   "Local functions that call one another and are compiled as code in their
 parent function, entered by jumps, rather than as closures. In MODE :return,
 they return from the frame of CONTINUATION, a lambda-node; in MODE :site,
@@ -334,11 +333,11 @@ JUMP-P says that it calls a local function compiled as code in the frame of
 the call, so that it is a jump."
   function args (jump-p nil))
 
-(defstruct (apply-node (:include node) (:constructor make-apply-node (function args)))
+(defstruct (apply-node (:include node) (:predicate nil) (:constructor make-apply-node (function args)))
   "A call that spreads its last argument."
   function args)
 
-(defstruct (mv-call-node (:include node) (:constructor make-mv-call-node (function form)))
+(defstruct (mv-call-node (:include node) (:predicate nil) (:constructor make-mv-call-node (function form)))
   "A call with the values of FORM as arguments."
   function form)
 
@@ -346,39 +345,39 @@ the call, so that it is a jump."
   "MULTIPLE-VALUE-PROG1."
   first forms)
 
-(defstruct (mv-bind-node (:include node) (:constructor make-mv-bind-node (vars form body)))
+(defstruct (mv-bind-node (:include node) (:predicate nil) (:constructor make-mv-bind-node (vars form body)))
   "A binding of VARS to the values of FORM around BODY."
   vars form body)
 
-(defstruct (block-node (:include node) (:constructor make-block-node (block body)))
+(defstruct (block-node (:include node) (:predicate nil) (:constructor make-block-node (block body)))
   "A block."
   block body)
 
-(defstruct (return-node (:include node) (:constructor make-return-node (block value)))
+(defstruct (return-node (:include node) (:predicate nil) (:constructor make-return-node (block value)))
   "A return from a block."
   block value)
 
-(defstruct (tagbody-node (:include node) (:constructor make-tagbody-node (info items)))
+(defstruct (tagbody-node (:include node) (:predicate nil) (:constructor make-tagbody-node (info items)))
   "A tagbody. ITEMS are TAG-INFOs and nodes."
   info items)
 
-(defstruct (go-node (:include node) (:constructor make-go-node (tag)))
+(defstruct (go-node (:include node) (:predicate nil) (:constructor make-go-node (tag)))
   "A transfer to a tag."
   tag)
 
-(defstruct (catch-node (:include node) (:constructor make-catch-node (tag body)))
+(defstruct (catch-node (:include node) (:predicate nil) (:constructor make-catch-node (tag body)))
   "A catch."
   tag body)
 
-(defstruct (throw-node (:include node) (:constructor make-throw-node (tag value)))
+(defstruct (throw-node (:include node) (:predicate nil) (:constructor make-throw-node (tag value)))
   "A throw."
   tag value)
 
-(defstruct (protect-node (:include node) (:constructor make-protect-node (form cleanup)))
+(defstruct (protect-node (:include node) (:predicate nil) (:constructor make-protect-node (form cleanup)))
   "An unwind-protect."
   form cleanup)
 
-(defstruct (progv-node (:include node) (:constructor make-progv-node (symbols values body)))
+(defstruct (progv-node (:include node) (:predicate nil) (:constructor make-progv-node (symbols values body)))
   "Dynamic bindings of the symbols in the list SYMBOLS to the values in the list
 VALUES around BODY."
   symbols values body)
@@ -394,7 +393,7 @@ the function named by an FTYPE. In the latter case CONTRACT is a one-based
 argument number or :RESULT for a check on the return values."
   form type check binding-p var name contract)
 
-(defstruct (ltv-node (:include node) (:constructor make-ltv-node (cell)))
+(defstruct (ltv-node (:include node) (:predicate nil) (:constructor make-ltv-node (cell)))
   "The value of a load-time value, held in CELL."
   cell)
 
