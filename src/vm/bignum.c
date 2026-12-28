@@ -101,13 +101,6 @@ static int signed_result(struct thread *th, const uint64_t *d, size_t n, value *
     return PRIM_OK;
 }
 
-static int unsigned_result(struct thread *th, uint64_t x, value *result)
-{
-    uint64_t d[2] = {x, 0};
-
-    return signed_result(th, d, 2, result);
-}
-
 int integer_from_s64(struct thread *th, int64_t x, value *result)
 {
     uint64_t d = (uint64_t)x;
@@ -117,7 +110,9 @@ int integer_from_s64(struct thread *th, int64_t x, value *result)
 
 int integer_from_u64(struct thread *th, uint64_t x, value *result)
 {
-    return unsigned_result(th, x, result);
+    uint64_t d[2] = {x, 0};
+
+    return signed_result(th, d, 2, result);
 }
 
 static int compare(const struct integer *a, const struct integer *b)
@@ -887,7 +882,7 @@ static int integer_gcd(struct thread *th, const struct integer *a,
         uint64_t x = a->sign ? 0 - a->d[0] : a->d[0];
         uint64_t y = b->sign ? 0 - b->d[0] : b->d[0];
 
-        return unsigned_result(th, word_gcd(x, y), result);
+        return integer_from_u64(th, word_gcd(x, y), result);
     }
     if (space > SIZE_MAX / sizeof *work) {
         return prim_heap_error(th, space * sizeof *work);
@@ -929,7 +924,7 @@ static int integer_gcd(struct thread *th, const struct integer *a,
     if (nu && nv) {
         uint64_t g = word_gcd(packed_word(u, nu, 0), packed_word(v, nv, 0));
 
-        status = unsigned_result(th, g, result);
+        status = integer_from_u64(th, g, result);
     } else {
         status = magnitude_result(th, nu ? u : v, nu ? nu : nv, 0, result);
     }
@@ -1103,7 +1098,7 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
             return prim_type_error(th, av, MISER_CLASS_DOUBLE_FLOAT);
         }
         bits = is_flonum(av) ? double_bits(flonum_value(av)) : obj(av)[MISER_DOUBLE_FLOAT_BITS];
-        return unsigned_result(th, bits, result);
+        return integer_from_u64(th, bits, result);
     }
     if (!integer_view(av, &a)) {
         return prim_type_error(th, av, MISER_CLASS_INTEGER);

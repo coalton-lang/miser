@@ -191,7 +191,6 @@ struct os_address {
 long os_socket(int ipv6, int datagram);
 long os_bind(long fd, const struct os_address *a);
 long os_listen(long fd, int backlog);
-long os_connect(long fd, const struct os_address *a);
 /* Connect fd to a, waiting at most microseconds unless negative; when a is
  * 0, resume waiting for an already-initiated connect to finish. */
 long os_connect_timeout(long fd, const struct os_address *a, int64_t microseconds);

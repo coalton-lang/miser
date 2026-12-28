@@ -99,6 +99,8 @@ int main(int argc, char **argv)
         self = 0;
     } else {
         for (; i < argc && strncmp(argv[i], "--", 2) == 0; i++) {
+            size_t mb;
+
             if (strcmp(argv[i], "--version") == 0) {
                 puts("miser " MISER_VERSION);
                 return 0;
@@ -109,11 +111,11 @@ int main(int argc, char **argv)
                 continue;
             }
             if (strcmp(argv[i], "--control-stack-size") != 0 || i + 1 == argc ||
-                megabytes(argv[i + 1]) == 0) {
+                (mb = megabytes(argv[++i])) == 0) {
                 fputs(USAGE, stderr);
                 return 1;
             }
-            stack_bytes = megabytes(argv[++i]) * 1024 * 1024;
+            stack_bytes = mb * 1024 * 1024;
         }
         if (i == argc) {
             fputs(USAGE, stderr);
@@ -170,7 +172,6 @@ int main(int argc, char **argv)
             stack_bytes = vm.image.control_stack_bytes ? vm.image.control_stack_bytes
                                                        : DEFAULT_STACK_BYTES;
         }
-        memset(&main_thread, 0, sizeof main_thread);
         if (thread_init(&main_thread, stack_bytes) != 0) {
             fputs("miser: cannot reserve the stacks\n", stderr);
             return 1;

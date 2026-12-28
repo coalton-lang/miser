@@ -134,6 +134,9 @@ void vm_free(void)
     memset(&vm, 0, sizeof vm);
 }
 
+/* Exit status after a trap that has no handler. */
+#define VM_TRAP_EXIT 70
+
 _Noreturn void vm_fatal(const char *message)
 {
     static const char prefix[] = "miser: fatal error: ";
@@ -181,7 +184,12 @@ static void stack_free(struct stack *s)
     memset(s, 0, sizeof *s);
 }
 
-int stack_reach(struct stack *s, value *from, size_t count)
+enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
+
+/* Make the count words of s from from usable, committing them. Return
+ * STACK_OVERFLOW if they pass the limit, which opens the reserve
+ * zone, or STACK_EXHAUSTED if they cannot be reached at all. */
+static int stack_reach(struct stack *s, value *from, size_t count)
 {
     size_t need = (size_t)(from - s->base) + count;
     int status = STACK_OK;
@@ -229,6 +237,17 @@ static void stack_rearm(struct stack *s, value *top)
     }
 }
 
+/* A return can expose slots above a smaller callee's sp. Nothing live
+ * across a call is above its header, and a collection may have freed the
+ * objects in these unscanned slots. */
+static inline void raise_sp(struct thread *th, value *top, value nil)
+{
+    while (th->sp < top) {
+        *th->sp++ = nil;
+    }
+    th->sp = top;
+}
+
 /* Threads. */
 
 /* Commit and fill the first words of th's tls, which it reserves for
@@ -250,9 +269,6 @@ static int tls_commit(struct thread *th, size_t words)
     return 0;
 }
 
-/* Give symbol a thread-local index, with room for it in every thread;
- * return it, or 0 if none is left or memory runs out. The world stops,
- * since other threads read the symbol's header. */
 /* Give symbol a thread-local index if it has none. Return the index (> 0),
  * 0 if special variables are exhausted or memory ran out, or -1 if symbol
  * is a global variable (MISER_FLAG_GLOBAL) and cannot be dynamically bound. */
@@ -412,7 +428,7 @@ void thread_reset(struct thread *th)
 
 /* Diagnostics. */
 
-void print_value(int fd, value v)
+static void print_value(value v)
 {
     char text[80];
     size_t length;
@@ -431,13 +447,13 @@ void print_value(int fd, value v)
     } else if (is_type(v, MISER_WIDETAG_SYMBOL) &&
                is_type(obj(v)[MISER_SYMBOL_NAME], MISER_WIDETAG_STRING)) {
         bytes = string_bytes(obj(v)[MISER_SYMBOL_NAME], &length);
-        os_write(fd, bytes, length);
+        os_write(2, bytes, length);
         return;
     } else if (is_type(v, MISER_WIDETAG_STRING)) {
         bytes = string_bytes(v, &length);
-        os_write(fd, "\"", 1);
-        os_write(fd, bytes, length);
-        os_write(fd, "\"", 1);
+        os_write(2, "\"", 1);
+        os_write(2, bytes, length);
+        os_write(2, "\"", 1);
         return;
     } else if (is_cons(v)) {
         snprintf(text, sizeof text, "#<cons %p>", (void *)obj(v));
@@ -446,7 +462,7 @@ void print_value(int fd, value v)
     } else {
         snprintf(text, sizeof text, "#<0x%llx>", (unsigned long long)v);
     }
-    os_write(fd, text, strlen(text));
+    os_write(2, text, strlen(text));
 }
 
 /* Print a trap that has no handler. */
@@ -458,7 +474,7 @@ static void report_trap(int trap, const value *args)
     os_write(2, trap_names[trap], strlen(trap_names[trap]));
     for (i = 0; i < trap_arg_counts[trap]; i++) {
         os_write(2, " ", 1);
-        print_value(2, args[i]);
+        print_value(args[i]);
     }
     os_write(2, "\n", 1);
 }
@@ -1030,6 +1046,8 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
     } while (0)
 
 #ifdef MISER_JIT
+#define JIT_REUSE_BYTES 128
+
 /* Count short loops across invocations, even when they call other loops.
  * A zero count with no code means compilation was declined. */
 static inline int hot_site(struct thread *th, const unsigned char *pc)
@@ -1411,9 +1429,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     /* An arithmetic handler needs to know where the live stack ends. */
     th->sp = th->fp + template_frame_size(tp);
     switch (*pc) {
-    case MISER_OP_BIND_X:
-        name = th->fp[pc[1]];
-        goto bind;
     case MISER_OP_BIND_W:
         name = k[U16(1)];
         goto bind;
@@ -1431,23 +1446,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             return 0;
         }
         unbind_to(th, th->bsp - 2 * pc[1]);
-        break;
-    case MISER_OP_STA_SPECIAL:
-        store(special_cell(th, k[pc[1]]), acc);
-        break;
-    case MISER_OP_STA_SPECIAL_W:
-        store(special_cell(th, k[U16(1)]), acc);
-        break;
-    case MISER_OP_LDA_SPECIAL_W:
-        name = k[U16(1)];
-        goto lda_special;
-    case MISER_OP_LDA_SPECIAL:
-        name = k[pc[1]];
-    lda_special:
-        v = word_load(special_cell(th, name));
-        if (v == MISER_UNBOUND_MARKER) {
-            return 0;
-        }
         break;
     case MISER_OP_LDA_FUNCTION_W:
         name = k[U16(1)];

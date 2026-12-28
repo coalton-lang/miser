@@ -15,6 +15,10 @@
 
 #ifdef MISER_JIT
 
+#ifdef MISER_PROFILE_IMAGE
+#error "MISER_JIT and MISER_PROFILE_IMAGE cannot be combined"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <sljitLir.h>
@@ -34,6 +38,11 @@ _Static_assert(offsetof(struct thread, pending) % 8 == 0 &&
 _Static_assert((JIT_DEPTH & (JIT_DEPTH - 1)) == 0 && sizeof(struct jit_return) == 32,
                "the offset of a return wraps with a mask");
 
+/* Neither is a Lisp value: tagged pointers at address zero. */
+#define NO_CALLEE ((value)MISER_CONS_LOWTAG)
+#define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
+
+#define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
 #define LOOP_BYTES 4096
 #define FUNCTION_BYTES 16384
 #define JIT_RESERVE_BYTES ((size_t)16 * 1024)
@@ -2004,22 +2013,9 @@ static void vector_read(struct builder *b, unsigned reg, int simple_only)
     }
 }
 
-#ifdef MISER_PROFILE_IMAGE
-static void SLJIT_FUNC jit_mark_card(const value *slot)
-{
-    mark_card(slot);
-}
-#endif
-
 /* ADDR holds the exact word address just written. */
 static void emit_card_mark(struct sljit_compiler *c, int addr)
 {
-#ifdef MISER_PROFILE_IMAGE
-    if (addr != A) {
-        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, addr, 0);
-    }
-    CALL(c, SLJIT_ARGS1V(P), jit_mark_card);
-#else
     struct sljit_jump *outside;
 
     if (!vm.image.span) {
@@ -2034,7 +2030,6 @@ static void emit_card_mark(struct sljit_compiler *c, int addr)
                    SLJIT_IMM, to_signed((uintptr_t)vm.image.cards));
     sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM2(HEADER, TMP), 0, SLJIT_IMM, 1);
     sljit_set_label(outside, sljit_emit_label(c));
-#endif
 }
 
 static void emit_slot_store(struct sljit_compiler *c, int addr)
@@ -2059,11 +2054,6 @@ static void emit_step(struct builder *b)
 
 static int emit_lda_special(struct builder *b, value sym)
 {
-#ifdef MISER_PROFILE_IMAGE
-    (void)b;
-    (void)sym;
-    return 0;
-#else
     struct sljit_compiler *c = b->c;
     struct sljit_jump *global = NULL, *bound;
     unsigned idx;
@@ -2092,16 +2082,10 @@ static int emit_lda_special(struct builder *b, value sym)
     guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, MISER_UNBOUND_MARKER));
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
     return 1;
-#endif
 }
 
 static int emit_sta_special(struct builder *b, value sym)
 {
-#ifdef MISER_PROFILE_IMAGE
-    (void)b;
-    (void)sym;
-    return 0;
-#else
     struct sljit_compiler *c = b->c;
     struct sljit_jump *global = NULL, *absent, *done;
     struct sljit_label *slow;
@@ -2136,16 +2120,10 @@ static int emit_sta_special(struct builder *b, value sym)
     emit_slot_store(c, A);
     sljit_set_label(done, sljit_emit_label(c));
     return 1;
-#endif
 }
 
 static int emit_bind(struct builder *b, value sym)
 {
-#ifdef MISER_PROFILE_IMAGE
-    (void)b;
-    (void)sym;
-    return 0;
-#else
     struct sljit_compiler *c = b->c;
     unsigned idx;
 
@@ -2162,16 +2140,10 @@ static int emit_bind(struct builder *b, value sym)
     sljit_emit_op2(c, SLJIT_ADD, FIELD(bsp), A, 0, SLJIT_IMM, 2 * WORD_BYTES);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(B), (sljit_sw)idx * WORD_BYTES, ACC, 0);
     return 1;
-#endif
 }
 
-static int emit_bind_x(struct builder *b, unsigned slot)
+static void emit_bind_x(struct builder *b, unsigned slot)
 {
-#ifdef MISER_PROFILE_IMAGE
-    (void)b;
-    (void)slot;
-    return 0;
-#else
     struct sljit_compiler *c = b->c;
 
     sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(slot));
@@ -2189,17 +2161,10 @@ static int emit_bind_x(struct builder *b, unsigned slot)
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(B), WORD_BYTES, A, 0);
     sljit_emit_op2(c, SLJIT_ADD, FIELD(bsp), B, 0, SLJIT_IMM, 2 * WORD_BYTES);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM2(TMP, HEADER), 3, ACC, 0);
-    return 1;
-#endif
 }
 
 static int emit_unbind(struct builder *b, unsigned count)
 {
-#ifdef MISER_PROFILE_IMAGE
-    (void)b;
-    (void)count;
-    return 0;
-#else
     struct sljit_compiler *c = b->c;
     unsigned i;
 
@@ -2224,7 +2189,6 @@ static int emit_unbind(struct builder *b, unsigned count)
     }
     sljit_emit_op1(c, SLJIT_MOV_P, FIELD(bsp), A, 0);
     return 1;
-#endif
 }
 
 static int emit_make_closure(struct builder *b, const unsigned *p, const value *k)
@@ -2320,14 +2284,9 @@ static void emit_byte_op(struct builder *b, unsigned op, const unsigned *p)
 
 static unsigned char small_vector_tag(value v)
 {
-#ifdef MISER_PROFILE_IMAGE
-    (void)v;
-    return 0;
-#else
     unsigned w = is_headered(v) ? widetag_of(v) : 0;
 
     return w >= MISER_WIDETAG_U8_VECTOR && w <= MISER_WIDETAG_S32_VECTOR ? (unsigned char)w : 0;
-#endif
 }
 
 static void multiple_values(struct sljit_compiler *c, unsigned op, unsigned first, unsigned count)
@@ -2522,17 +2481,15 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         emit_step(b);
         break;
     case MISER_OP_LDA_SPECIAL:
-        if (emit_lda_special(b, k[p[0]])) {
-            break;
+        if (!emit_lda_special(b, k[p[0]])) {
+            return 0;
         }
-        emit_step(b);
         break;
     case MISER_OP_STA_SPECIAL:
         next_tag = b->acc_tag;
-        if (emit_sta_special(b, k[p[0]])) {
-            break;
+        if (!emit_sta_special(b, k[p[0]])) {
+            return 0;
         }
-        emit_step(b);
         break;
     case MISER_OP_BIND:
         next_tag = b->acc_tag;
@@ -2543,10 +2500,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         break;
     case MISER_OP_BIND_X:
         next_tag = b->acc_tag;
-        if (emit_bind_x(b, p[0])) {
-            break;
-        }
-        emit_step(b);
+        emit_bind_x(b, p[0]);
         break;
     case MISER_OP_UNBIND:
         next_tag = b->acc_tag;
