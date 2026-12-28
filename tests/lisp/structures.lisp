@@ -509,6 +509,64 @@ order in which its load forms ran."
     (destructuring-bind (registry key) (%compile-literal (list *registry* key))
       (check (eq (gethash key registry) 'found)))))
 
+(defclass probe ()
+  ((early :initarg :early :initform nil :reader probe-early)
+   (form :initarg :form :initform nil :reader probe-form)
+   (value :accessor probe-value)))
+
+(defmethod make-load-form ((probe probe) &optional environment)
+  (declare (ignore environment))
+  (values `(make-instance 'probe :early ',(probe-early probe))
+          (when (probe-form probe)
+            `(setf (probe-value ',probe) ,(probe-form probe)))))
+
+(deftest tape-observe-saved-slots
+  ;; The second point needs an object whose creation needs the observer.
+  (let* ((p (make-point))
+         (q (make-point))
+         (observer (make-instance 'probe :early p :form `(point-x (point-x ',p)))))
+    (setf (point-x p) q (point-y p) observer
+          (point-x q) (make-instance 'probe :early observer) (point-y q) p)
+    (let ((object (point-x (%compile-literal q))))
+      (check (eq object (probe-value (probe-early object))))))
+  ;; A shared vector must not hide a dependency on a slot store.
+  (let* ((point (make-point :y 42))
+         (v (vector point))
+         (observer (make-instance 'probe :early point :form `(point-y (svref ',v 0)))))
+    (setf (point-x point) observer)
+    (dolist (root (list (list v observer) (list observer v)))
+      (let ((copy (%compile-literal root)))
+        (check (eql 42 (probe-value (find-if-not 'vectorp copy))))))))
+
+(deftest tape-nested-table-values
+  ;; The two table keys differ only in their values, themselves tables.
+  (dolist (test '(eq equalp))
+    (let* ((outer (make-hash-table :test 'equalp))
+           (a (make-hash-table :test test))
+           (b (make-hash-table :test test))
+           (u (make-hash-table :test 'equalp))
+           (v (make-hash-table :test 'equalp))
+           (key (make-instance 'probe :form `',outer))
+           (other (make-instance 'probe :form `(list ',u ',v))))
+      (setf (gethash key u) 1 (gethash key v) 2
+            (gethash key a) u (gethash key b) v
+            (gethash a outer) 'a (gethash b outer) 'b (gethash other outer) 'other)
+      (destructuring-bind (table a b) (%compile-literal (list outer a b))
+        (check (= 3 (hash-table-count table)))
+        (check (eq 'a (gethash a table)))
+        (check (eq 'b (gethash b table)))))))
+
+(deftest tape-key-owner-lookup
+  ;; The key needs its owner's identity, not the result of the lookup.
+  (let* ((registry (make-hash-table :test 'equalp))
+         (key (make-node :late 99))
+         (owner (make-instance 'probe :form `(gethash ',key ',registry))))
+    (setf (node-early key) owner
+          (gethash key registry) 'present)
+    (let ((copy (%compile-literal (list registry owner key))))
+      (check (eq 'present (probe-value (second copy))))
+      (check (eq 'present (gethash (third copy) (first copy)))))))
+
 (defstruct loader path)
 
 (defmethod make-load-form ((loader loader) &optional environment)

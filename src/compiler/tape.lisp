@@ -674,9 +674,6 @@ nodes with numeric indices; :DONE marks the ones already off it."
           (t (%write form)
              (%op ':init)))))
 
-(defun %table-keys (node)
-  (loop :for (key) :on (node-initialization node) :by #'cddr :collect key))
-
 (defun %equalp-table-p (node)
   (let ((object (node-object node)))
     (and (hash-table-p object) (eq (hash-table-test object) 'equalp))))
@@ -685,43 +682,49 @@ nodes with numeric indices; :DONE marks the ones already off it."
   (dolist (node nodes time)
     (setf time (max time (node-time node)))))
 
-(defun %order-keyed-tables (tables group)
-  "If one pending table is part of another's key, fill it first. EQUALP
-looks at the key's data, not at references in its initialization code."
-  (unless (rest tables)
-    (return-from %order-keyed-tables tables))
-  (let ((seen (make-hash-table :test 'eq))
-        (ordered '()))
-    (dolist (node tables)
-      (setf (gethash (node-object node) seen) node))
-    (labels ((visit (key)
-               (loop
-                 (let ((entry (gethash key seen))
-                       (mark (%find-mark key)))
-                   (when (or (eq entry t) (null mark)
-                             (and (mark-node mark) (not (eq group (node-group (mark-node mark))))))
-                     (return))
-                   (setf (gethash key seen) t)
-                   (cond ((consp key)
-                          (visit (car key))
-                          (setf key (cdr key)))
-                         (t (parts key entry)
-                            (return))))))
-             (parts (key table)
-               (cond (table
-                      (mapc #'visit (%table-keys table))
-                      (push table ordered))
-                     ((and (arrayp key) (not (stringp key)))
-                      (mapc #'visit (%array-elements key)))
-                     #-miser-xc-host
-                     ((not (hash-table-p key))
-                      (let ((layout (defstruct:layout-of key)))
-                        (when layout
-                          (dotimes (i (defstruct:layout-length layout))
-                            (visit (defstruct:structure-ref key i)))))))))
-      (dolist (node tables)
-        (visit (node-object node))))
-    (nreverse ordered)))
+(defun %key-dependencies (group)
+  "Insertion needs identities for all operands, but stable contents only
+where EQUALP looks. Share a node for those contents, distinct from the
+code that initializes the object. That code can itself refer to the table."
+  (let ((contents (make-hash-table :test 'eq))
+        (times '()))
+    (labels ((parts (node)
+               (let ((object (node-object node)))
+                 (cond ((null object) (views (node-init-deps node)))
+                       ;; EQUALP compares table keys with the table's own
+                       ;; test, but compares the values with EQUALP.
+                       ((hash-table-p object)
+                        (let ((values (loop :for (nil value) :on (node-initialization node)
+                                            :by #'cddr :collect value)))
+                          (cons node (views (%dependencies values)))))
+                       ((saved-structure-p (node-creation node))
+                        (cons node (views (node-init-deps node))))
+                       ;; Standard objects compare by identity. For a
+                       ;; structure a creation argument can be part of the key.
+                       #+miser-xc-host
+                       ((typep object 'structure-object) (list node))
+                       #-miser-xc-host
+                       (t (let ((layout (defstruct:layout-of object)))
+                            (when layout
+                              (let ((slots (loop :for i :below (defstruct:layout-length layout)
+                                                 :collect (defstruct:structure-ref object i))))
+                                (cons node (views (%dependencies slots))))))))))
+             (views (nodes)
+               (loop :for node :in nodes
+                     :when (eq group (node-group node))
+                       :collect (or (gethash node contents)
+                                    (let ((view (%node nil nil nil)))
+                                      (setf (gethash node contents) view
+                                            (node-init-deps view) (parts node))
+                                      view)))))
+      (dolist (node group)
+        (when (%equalp-table-p node)
+          (let ((keys (loop :for (key) :on (node-initialization node) :by #'cddr :collect key)))
+            ;; Read all creation times before replacing any of them.
+            (push (cons node (%ready-time (node-init-deps node) (node-time node))) times)
+            (setf (node-init-deps node) (views (%dependencies keys))))))
+      (dolist (entry times)
+        (setf (node-time (car entry)) (cdr entry))))))
 
 (defun %order-creations (group order)
   "Number the creations in GROUP in dependency order. A cycle of ordinary
@@ -746,7 +749,8 @@ containers can be patched, but a cycle of creation forms is an error."
   (let ((batch (svref order (node-time node))))
     ;; A creation can release several other initializations. Its own,
     ;; if independent, must still be first. Each batch is built in reverse.
-    (cond ((and (eq node (first batch))
+    (cond ((and (assemble:template-p (node-initialization node))
+                (eq node (first batch))
                 (every (lambda (child)
                          (or (eq node child)
                              (not (eq (node-group node) (node-group child)))
@@ -756,45 +760,49 @@ containers can be patched, but a cycle of creation forms is an error."
           (t (push node (cdr batch))))))
 
 (defun %order-initializations (group order)
-  "Place each initialization just after the last creation it needs. Within
-an initialization cycle, literal stores need only identities, so do them
-before user code reads the slots."
-  (let ((tables '()))
-    (flet ((schedule (members)
-             (let ((stores '()) (forms '()))
-               (dolist (node members)
-                 (cond ((assemble:template-p (node-initialization node)) (push node forms))
-                       (t (push node stores))))
-               (dolist (node (nconc stores forms))
+  "Place each initialization after the last creation it needs. In a cycle,
+store literal data before user code reads it, and initialize structural
+keys before inserting them."
+  (labels ((place (node)
+             (when (eq (node-index node) ':pending)
+               (setf (node-index node) ':done)
+               ;; Even in a cycle, key contents must precede insertion.
+               (when (or (null (node-object node)) (%equalp-table-p node))
+                 (mapc #'place (node-init-deps node)))
+               (when (node-initialization node)
                  (setf (node-time node) (%ready-time (node-init-deps node) (node-time node)))
-                 (when (node-initialization node)
-                   (cond ((%equalp-table-p node) (push node tables))
-                         (t (%place-initialization node order))))))))
-      (%map-components #'schedule group ':init))
-    ;; A key can contain another object by way of its creation form. Its
-    ;; hash is stable only when those objects too have been initialized.
-    (let ((time (%ready-time group)))
-      (dolist (node group)
-        (setf time (%ready-time (node-create-deps node) time)))
-      (dolist (node group)
-        (setf (node-time node) time))
-      (dolist (table (%order-keyed-tables tables (node-group (first group))))
-        (push table (cdr (svref order time)))))))
+                 (%place-initialization node order))))
+           (schedule (members)
+             (let ((stores '()) (tables '()) (forms '())
+                   (time (%ready-time members)))
+               (dolist (node members)
+                 (setf time (%ready-time (node-init-deps node) time)
+                       (node-index node) ':pending)
+                 (cond ((assemble:template-p (node-initialization node)) (push node forms))
+                       ((%equalp-table-p node) (push node tables))
+                       (t (push node stores))))
+               ;; A reference through a literal must account for every
+               ;; store in the cycle, regardless of the discovery order.
+               ;; Mutually referring user forms alone can start earlier.
+               (when (or stores tables)
+                 (dolist (node members)
+                   (setf (node-time node) time)))
+               (dolist (node stores)
+                 (when (node-object node) (place node)))
+               (mapc #'place tables)
+               (mapc #'place forms)
+               (dolist (node members)
+                 (setf (node-index node) ':done
+                       (node-time node) time)))))
+    (%map-components #'schedule group ':init)))
 
 (defun %write-cycle (group)
   "Each entry in ORDER is a creation followed by its initializations."
   (let* ((order (make-array (length group)))
          (count (%order-creations group order)))
-    (cond ((some '%equalp-table-p group)
-           ;; A table needs all its values created, but only its keys fully
-           ;; initialized. Drop the value edges once their times are known:
-           ;; a value's initializer may itself need to look up a key.
-           (dolist (node group)
-             (when (%equalp-table-p node)
-               (setf (node-time node) (%ready-time (node-init-deps node) (node-time node))
-                     (node-init-deps node) (%dependencies (%table-keys node)))))
-           (%map-components (lambda (part) (%order-initializations part order)) group ':both))
-          (t (%order-initializations group order)))
+    (when (some '%equalp-table-p group)
+      (%key-dependencies group))
+    (%order-initializations group order)
     ;; Consume the whole plan before writing a single operand. A back
     ;; reference will use the created object, not run its forms again.
     (dolist (node group)
