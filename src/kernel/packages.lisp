@@ -21,6 +21,7 @@
                 #:package-locked-error-operation #:package-locked-error-name)
   (:export
    #:map-symbols
+   #:implementation-package-p
    #:lock-system-packages
    #:call-with-packed-package-tables
    #:weaken-package-tables
@@ -279,7 +280,12 @@ published for concurrent readers."
 ;;;; Packing
 
 (defun %implementation-name-p (name)
-  (and (>= (%header-info name) 15) (string= name "MISER-INTERNAL/" :end1 15)))
+  (and name (>= (%header-info name) 15) (string= name "MISER-INTERNAL/" :end1 15)))
+
+(defun implementation-package-p (package)
+  "True if PACKAGE is one of Miser's implementation packages, whose names start
+with MISER-INTERNAL/."
+  (%implementation-name-p (package-name package)))
 
 (defun %pack-table (table)
   "Pack TABLE half full, with no need to round up to a power of two."

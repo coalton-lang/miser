@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/kernel/printer
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/conditions/frames #:%function-name)
+  (:import-from #:miser-internal/streams/base #:output-designator)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-name #:layout-slots #:layout-print-function
                 #:layout-print-object #:slot-description-name #:slot-description-index)
@@ -67,11 +68,6 @@ maps a shared object to its label when it prints #n= for it.")
   "A function of an object and a stream that pretty-prints the object, which
 OUTPUT-OBJECT calls when *PRINT-PRETTY* is true, or NIL. It prints objects
 that it does not handle itself with *PRINT-PRETTY* false.")
-
-(defun %stream (designator)
-  (cond ((null designator) *standard-output*)
-        ((eq designator t) *terminal-io*)
-        (t designator)))
 
 ;;;; Objects
 
@@ -223,29 +219,26 @@ label, and else prints #n= first if OBJECT is shared."
         (*print-radix* nil))
     (%output-integer integer stream)))
 
-(defun %output-integer (integer stream)
+(defun %output-radix-prefix (stream &optional integer-p)
   (when *print-radix*
     (case *print-base*
       ((2) (write-string "#b" stream))
       ((8) (write-string "#o" stream))
       ((16) (write-string "#x" stream))
-      ((10) nil)
-      (otherwise (write-char #\# stream)
-                 (%output-digits *print-base* 10 stream)
-                 (write-char #\r stream))))
+      (otherwise
+       (unless (and integer-p (= *print-base* 10))
+         (write-char #\# stream)
+         (%output-digits *print-base* 10 stream)
+         (write-char #\r stream))))))
+
+(defun %output-integer (integer stream)
+  (%output-radix-prefix stream t)
   (%output-digits integer *print-base* stream)
   (when (and *print-radix* (= *print-base* 10))
     (write-char #\. stream)))
 
 (defun %output-ratio (ratio stream)
-  (when *print-radix*
-    (case *print-base*
-      ((2) (write-string "#b" stream))
-      ((8) (write-string "#o" stream))
-      ((16) (write-string "#x" stream))
-      (otherwise (write-char #\# stream)
-                 (%output-digits *print-base* 10 stream)
-                 (write-char #\r stream))))
+  (%output-radix-prefix stream)
   (%output-digits (numerator ratio) *print-base* stream)
   (write-char #\/ stream)
   (%output-digits (denominator ratio) *print-base* stream))
@@ -604,7 +597,7 @@ BODY, and a space and its identity if IDENTITY."
   "Print OBJECT on STREAM as PRINT-UNREADABLE-OBJECT does, with FUNCTION, or
 NIL, printing the body. There is one space between the type and the identity
 when there is no body."
-  (let ((stream (%stream stream)))
+  (let ((stream (output-designator stream)))
     (when *print-readably*
       (error 'print-not-readable :object object))
     (write-string "#<" stream)
@@ -638,22 +631,22 @@ return OBJECT."
         (*print-array* array) (*print-readably* readably)
         (*print-right-margin* right-margin) (*print-miser-width* miser-width)
         (*print-lines* lines) (*print-pprint-dispatch* pprint-dispatch))
-    (output-object object (%stream stream))))
+    (output-object object (output-designator stream))))
 
 (defun prin1 (object &optional stream)
   "Print OBJECT readably on STREAM, and return it."
   (let ((*print-escape* t))
-    (output-object object (%stream stream))))
+    (output-object object (output-designator stream))))
 
 (defun princ (object &optional stream)
   "Print OBJECT for people to read on STREAM, and return it."
   (let ((*print-escape* nil)
         (*print-readably* nil))
-    (output-object object (%stream stream))))
+    (output-object object (output-designator stream))))
 
 (defun print (object &optional stream)
   "Print a newline and OBJECT readably, then a space, on STREAM, and return OBJECT."
-  (let ((stream (%stream stream)))
+  (let ((stream (output-designator stream)))
     (terpri stream)
     (prin1 object stream)
     (write-char #\Space stream)
@@ -663,7 +656,7 @@ return OBJECT."
 (defun pprint (object &optional stream)
   "Print a newline and OBJECT readably with the pretty printer on STREAM, and
 return no values."
-  (let ((stream (%stream stream))
+  (let ((stream (output-designator stream))
         (*print-escape* t)
         (*print-pretty* t))
     (terpri stream)

@@ -3,16 +3,15 @@
   (:import-from #:miser-internal/kernel/defstruct #:layout-of #:layout-name #:layout-length #:find-layout)
   (:import-from #:miser-internal/kernel/objects #:pathname-key-length)
   (:import-from #:miser-internal/conditions/types #:conditionp)
-  (:import-from #:miser-internal/kernel/symbols
-                #:name-hash #:*pending-documented-symbols* #:*documented-symbol-recorder*)
+  (:import-from #:miser-internal/kernel/symbols #:name-hash)
   (:import-from #:miser-internal/kernel/environment
                 #:*init-global-hook*
                 #:*pending-definition-sources*
                 #:*definition-source-recorder*
                 #:*pending-source-file-handles*
                 #:*source-file-interner*
-                #:*pending-inline-symbols*
-                #:*inline-symbol-recorder*)
+                #:*pending-documented-symbols*
+                #:*documented-symbol-recorder*)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:lock-owner #:lock-payload #:call-with-lock)
@@ -399,8 +398,22 @@ elements of ARRAY, and return the hash and true if one depends on an address."
                             rehash-size rehash-threshold offset lock))
                        (:predicate hash-table-p) (:copier nil) (:conc-name %table-)
                        (:print-object %print-hash-table))
-  test test-function hash-function kind weakness size rehash-size rehash-threshold
-  (count 0) (fill 0) (vector nil) (index nil) (offset 1) (epoch 0) (address-p nil) (lock nil))
+  (test nil :read-only t)
+  (test-function nil :read-only t)
+  (hash-function nil :read-only t)
+  (kind nil :read-only t)
+  (weakness nil :read-only t)
+  (size nil :read-only t)
+  (rehash-size nil :read-only t)
+  (rehash-threshold nil :read-only t)
+  (count 0 :read-only t)
+  (fill 0 :read-only t)
+  (vector nil :read-only t)
+  (index nil :read-only t)
+  (offset 1 :read-only t)
+  (epoch 0 :read-only t)
+  (address-p nil :read-only t)
+  (lock nil :read-only t))
 
 ;;; SIZE is the number of entries of the index, and FILL the number of pairs in
 ;;; use, holes included. A table's offset is the word of its vector that holds
@@ -442,9 +455,6 @@ its previous value."
 ;;; it holds the lock, rather than only WITH-LOCKED-HASH-TABLE. An operation
 ;;; that must hold the lock calls itself again holding it.
 
-(defun %make-lock (synchronized)
-  (make-lock synchronized))
-
 (declaim (inline %must-lock-p))
 (defun %must-lock-p (table)
   "True if TABLE, a hash table, is synchronized and the current thread does not
@@ -459,7 +469,7 @@ hold its lock."
 return its values."
   (%check-table table)
   (let ((lock (or (%slot table lock)
-                  (let ((new (%make-lock nil)))
+                  (let ((new (make-lock nil)))
                     (or (%cas-slot table lock nil new) new)))))
     (call-with-lock lock function)))
 
@@ -638,7 +648,7 @@ of pairs is made when it gets its first entry."
                             (custom (cdr (cdr custom))))
                       kind weakness (%capacity size) rehash-size rehash-threshold
                       (cond ((%weakness-kind weakness) 3) (t 1))
-                      (and synchronized (%make-lock t)))))
+                      (and synchronized (make-lock t)))))
 
 (defun hash-table-size (table)
   "Return the number of entries TABLE can hold before it grows."
@@ -1235,8 +1245,7 @@ uninterned, copied, and package-deleted symbols.")
 (defun %record-documented-symbol (symbol)
   (let ((table (%global-registry '*documented-symbols*)))
     (when table
-      (with-locked-hash-table (table)
-        (setf (gethash symbol table) t)))))
+      (setf (gethash symbol table) t))))
 
 (defun map-documented-symbols (function)
   "Call FUNCTION on each live symbol tracked in the global *DOCUMENTED-SYMBOLS*."
@@ -1256,22 +1265,17 @@ uninterned, copied, and package-deleted symbols.")
 
 (let ((pending-handles (reverse *pending-source-file-handles*))
       (pending (reverse *pending-definition-sources*))
-      (pending-docs (reverse *pending-documented-symbols*))
-      (pending-inline (reverse *pending-inline-symbols*)))
+      (pending-docs (reverse *pending-documented-symbols*)))
   (setq *pending-source-file-handles* '()
         *source-file-interner* '%intern-handle
         *pending-definition-sources* '()
         *definition-source-recorder* '%record-definition-source
         *pending-documented-symbols* '()
-        *documented-symbol-recorder* '%record-documented-symbol
-        *pending-inline-symbols* '()
-        *inline-symbol-recorder* '%record-documented-symbol)
+        *documented-symbol-recorder* '%record-documented-symbol)
   (dolist (handle pending-handles)
     (when (car handle)
       (setf (gethash (car handle) *source-file-handles*) handle)))
   (dolist (entry pending)
     (apply '%record-definition-source entry))
   (dolist (symbol pending-docs)
-    (%record-documented-symbol symbol))
-  (dolist (symbol pending-inline)
     (%record-documented-symbol symbol)))
