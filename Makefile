@@ -23,8 +23,8 @@ STRICT  += -DMISER_VERSION='"$(MISER_VERSION)"'
 endif
 
 # Emscripten uses neither the native compiler's flags nor the host libffi.
-WASM_FLAGS := $(STRICT) -DMISER_NO_FFI -sENVIRONMENT=node -sNODERAWFS \
-              -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=2MB
+WASM_COMMON := $(STRICT) -DMISER_NO_FFI -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=2MB
+WASM_FLAGS := $(WASM_COMMON) -sENVIRONMENT=node -sNODERAWFS
 
 # GCC 14 and later put a chain of bit tests in front of the interpreter's
 # dispatch switch unless told not to, which costs every instruction.
@@ -182,7 +182,7 @@ endif
 subset: build/miser-vm
 	$(SBCL) --script tools/build-world.lisp --implementation-subset "$(SUBSET)" $(SUBSET_FLAGS) $(SUBSET_LAYOUT)
 
-LISP_SRC := $(wildcard src/*.lisp src/*/*.lisp)
+LISP_SRC := $(filter-out src/jffi/% src/wasm/%,$(wildcard src/*.lisp src/*/*.lisp))
 
 # Run cold initialization once and save the initialized REPL, build/miser.mir,
 # again only if the VM or the Lisp sources changed. Then, on Linux, record
@@ -208,6 +208,8 @@ MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape \
            build/modules/miser-concurrency.tape build/modules/miser-ffi.tape \
            build/modules/miser-socket.tape build/modules/miser-term.tape \
            build/modules/miser-prof.tape build/modules/miser-deflate.tape
+
+include tools/wasm.mk
 
 release: build/miser $(MODULES) $(MODULES:.tape=.asd)
 

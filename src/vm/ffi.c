@@ -24,6 +24,10 @@
 #include <ffi.h>
 #endif
 
+#ifdef MISER_WASM_JFFI
+int jffi_call(struct thread *th, value op, value arguments, value *result);
+#endif
+
 _Static_assert(sizeof(void (*)(void)) == sizeof(void *), "function and data pointer sizes differ");
 
 #define STACK_ARGUMENTS 32
@@ -775,6 +779,7 @@ enum {
     CAP_POINTER_32 = 4,
     CAP_ALIGN_INT64_4 = 8,
     CAP_ALIGN_DOUBLE_4 = 16,
+    CAP_JFFI = 32,
     ABI_CAPS = (sizeof(void *) == 4 ? CAP_POINTER_32 : 0) |
                (offsetof(struct int64_field, x) == 4 ? CAP_ALIGN_INT64_4 : 0) |
                (offsetof(struct double_field, x) == 4 ? CAP_ALIGN_DOUBLE_4 : 0)
@@ -790,6 +795,9 @@ static int ffi_info(struct thread *th, value *result)
     }
 #ifndef MISER_NO_FFI
     caps |= MISER_FFI_CAP_LIBFFI;
+#endif
+#ifdef MISER_WASM_JFFI
+    caps |= CAP_JFFI;
 #endif
     obj(v)[1] = make_fixnum(caps | ABI_CAPS);
     obj(v)[2] = make_fixnum((int64_t)sizeof(long));
@@ -1019,6 +1027,17 @@ int ffi_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_VECTOR_DATA_POINTER:
         return data_pointer(th, args[0], result);
     case MISER_PRIM_FOREIGN_CALL:
+#ifdef MISER_WASM_JFFI
+        if (is_type(args[0], MISER_WIDETAG_STRING)) {
+            static const char name[] = "%JFFI-CALL";
+            size_t n;
+            const unsigned char *bytes = string_bytes(args[0], &n);
+
+            if (n == sizeof name - 1 && memcmp(bytes, name, n) == 0) {
+                return jffi_call(th, args[1], args[2], result);
+            }
+        }
+#endif
         return foreign_call(th, args, result);
     case MISER_PRIM_FOREIGN_CALL_VAR:
         return foreign_call_var(th, args, result);
