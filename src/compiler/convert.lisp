@@ -744,7 +744,7 @@ return NIL."
            (null (rest (second expression)))
            (%simple-lambda-list-p (second expression))
            (%unshadowed-p environment
-                          '(function lambda let tagbody go when if progn setq car cdr cons nreconc))
+                          '(function lambda let tagbody go when if progn setq car cdr cons rplacd))
            expression)))
 
   (defun %list-loop (tail step)
@@ -776,11 +776,13 @@ of one list, without making a closure, binding its parameter afresh for each."
   (let ((expression (%mapping-lambda arguments environment)))
     (cond ((null expression) form)
           (t (let* ((tail (make-symbol "TAIL"))
-                    (result (make-symbol "RESULT"))
+                    (head (make-symbol "HEAD"))
+                    (end (make-symbol "END"))
                     (call `(,expression (car ,tail))))
-               `(let ((,tail ,(second arguments)) (,result nil))
-                  ,(%list-loop tail `(setq ,result (cons ,call ,result)))
-                  (nreconc ,result nil)))))))
+               `(let ((,tail ,(second arguments)) (,head (cons nil nil)))
+                  (let ((,end ,head))
+                    ,(%list-loop tail `(setq ,end (cdr (rplacd ,end (cons ,call nil)))))
+                    (cdr ,head))))))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %sequence-scan-safe-p (environment)

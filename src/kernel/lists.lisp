@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/kernel/lists
   (:use #:cl #:miser-internal/kernel/primitives)
-  (:export #:list-remove-if)
+  (:export #:list-remove-if #:simplest-test)
   (:documentation
    "Conses and lists (chapter 14 of the standard), apart from the sequence
 functions, and property lists.
@@ -131,17 +131,24 @@ definitions here serve FUNCALL and APPLY."))
 
 (defun last (list &optional (n 1))
   "Return the last N conses of LIST."
-  (%check-count n)
-  (let ((tail list))
-    (dotimes (i n)
-      (when (atom tail)
-        (return-from last list))
-      (setq tail (cdr tail)))
-    (loop
-      (when (atom tail)
-        (return list))
-      (setq list (cdr list)
-            tail (cdr tail)))))
+  (cond ((and (eq n 1) (consp list))
+         (let ((tail (cdr list)))
+           (loop
+             (when (atom tail)
+               (return list))
+             (setq list tail
+                   tail (cdr tail)))))
+        (t (%check-count n)
+           (let ((tail list))
+             (dotimes (i n)
+               (when (atom tail)
+                 (return-from last list))
+               (setq tail (cdr tail)))
+             (loop
+               (when (atom tail)
+                 (return list))
+               (setq list (cdr list)
+                     tail (cdr tail)))))))
 
 (defun copy-list (list)
   "Return a copy of the conses of LIST."
@@ -255,7 +262,17 @@ definitions here serve FUNCALL and APPLY."))
 (defun copy-tree (tree)
   "Return a copy of the conses of TREE."
   (cond ((atom tree) tree)
-        (t (cons (copy-tree (car tree)) (copy-tree (cdr tree))))))
+        (t (flet ((copy (part) (cond ((atom part) part) (t (copy-tree part)))))
+             (declare (inline copy))
+             (let* ((result (cons (copy (car tree)) (cdr tree)))
+                    (tail result))
+               (loop
+                 (setq tree (cdr tree))
+                 (when (atom tree)
+                   (return result))
+                 (let ((cons (cons (copy (car tree)) (cdr tree))))
+                   (rplacd tail cons)
+                   (setq tail cons))))))))
 
 (defun list-remove-if (predicate list)
   "Return a list of the elements of the proper LIST that do not satisfy
@@ -284,14 +301,26 @@ satisfy TEST-NOT, or are EQL if both are NIL."
   (cond (key (funcall key element))
         (t element)))
 
+(defun simplest-test (item test)
+  "Return the symbol EQL or EQ if comparing ITEM with it is the same as with the
+:TEST argument TEST, or else TEST. For a symbol or a fixnum, EQUAL is EQ."
+  (cond ((or (null test) (eq test 'eql) (eq test #'eql)) 'eql)
+        ((or (eq test 'eq) (eq test #'eq)
+             (and (or (eq test 'equal) (eq test #'equal))
+                  (or (symbolp item) (%typep item ':fixnum))))
+         'eq)
+        (t test)))
+
 (defmacro %scan-by-test (scan item element key test test-not)
   "Choose once, for a whole list, how to compare ITEM with the form ELEMENT as
 KEY, TEST, and TEST-NOT ask. The local macro SCAN makes the loop of each choice
 from the form that compares, which calls no function for EQL and EQ."
   `(cond ((or ,key ,test-not) (,scan (satisfies-test-p ,item ,element ,key ,test ,test-not)))
-         ((or (null ,test) (eq ,test 'eql) (eq ,test #'eql)) (,scan (eql ,item ,element)))
-         ((or (eq ,test 'eq) (eq ,test #'eq)) (,scan (eq ,item ,element)))
-         (t (,scan (funcall ,test ,item ,element)))))
+         ;; Without a call for the default, a search that ends at once is fast.
+         (t (let ((,test (cond (,test (simplest-test ,item ,test)) (t 'eql))))
+              (cond ((eq ,test 'eql) (,scan (eql ,item ,element)))
+                    ((eq ,test 'eq) (,scan (eq ,item ,element)))
+                    (t (,scan (funcall ,test ,item ,element))))))))
 
 (defun member (item list &key key test test-not)
   "Return the tail of LIST whose first element satisfies the test with ITEM."
@@ -367,10 +396,14 @@ from the form that compares, which calls no function for EQL and EQ."
           data (cdr data))))
 
 (defun %member-p (item list key test test-not)
-  (do ((tail list (cdr tail)))
-      ((endp tail) nil)
-    (when (satisfies-test-p (%key key item) (car tail) key test test-not)
-      (return t))))
+  ;; KEY may not accept ITEM, so do not call it if there is nothing to compare.
+  (let ((item (cond ((and key (consp list)) (funcall key item))
+                    (t item))))
+    (macrolet ((scan (match)
+                 `(do ((tail list (cdr tail)))
+                      ((null tail) nil)
+                    (when ,match (return t)))))
+      (%scan-by-test scan item (car tail) key test test-not))))
 
 (defun adjoin (item list &key key test test-not)
   "Return LIST with ITEM added in front unless it is already a member."
@@ -578,9 +611,12 @@ the values as %ACCUMULATE builds them."
 (defun mapcar (function list &rest lists)
   "Return a list of the results of FUNCTION on successive elements of the lists."
   (cond ((null lists)
-         (let ((result '()))
-           (%dolist (element list (nreconc result nil))
-             (push (funcall function element) result))))
+         (let* ((head (list nil))
+                (end head))
+           (%dolist (element list (cdr head))
+             (let ((cell (list (funcall function element))))
+               (rplacd end cell)
+               (setq end cell)))))
         (t (%map function (cons list lists) ':list))))
 
 (defun mapc (function list &rest lists)

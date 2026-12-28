@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/sequences/common
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags #:miser-internal/arrays/storage)
+  (:import-from #:miser-internal/kernel/lists #:simplest-test)
   (:export
    #:sequence-error
    #:vector-bounds
@@ -97,9 +98,10 @@ and END are bounding indices of SEQUENCE."
 element satisfies the :TEST or :TEST-NOT argument for ITEM."
   (cond ((and test test-not) (error "Both :TEST and :TEST-NOT were given."))
         (test-not (lambda (key) (not (funcall test-not item key))))
-        ((or (null test) (eq test 'eql) (eq test #'eql)) (lambda (key) (eql item key)))
-        ((or (eq test 'eq) (eq test #'eq)) (lambda (key) (eq item key)))
-        (t (lambda (key) (funcall test item key)))))
+        (t (let ((test (simplest-test item test)))
+             (cond ((eq test 'eql) (lambda (key) (eql item key)))
+                   ((eq test 'eq) (lambda (key) (eq item key)))
+                   (t (lambda (key) (funcall test item key))))))))
 
 (defun not-predicate (predicate)
   "Return the complement of the function PREDICATE of one argument."

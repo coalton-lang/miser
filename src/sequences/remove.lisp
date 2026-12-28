@@ -5,10 +5,10 @@
 SUBSTITUTE, and NSUBSTITUTE with their -IF and -IF-NOT forms, REMOVE-DUPLICATES,
 and DELETE-DUPLICATES.
 
-Each first marks the elements to remove or replace, a bit per element of the
-range, calling the test at most once per element, and then makes the result.
-DELETE reuses the conses of a list; for a vector it makes a new one, as REMOVE
-does."))
+REMOVE and DELETE walk a whole list once. Otherwise, each function first marks
+the elements to remove or replace, a bit per element of the range, calling the
+test at most once per element, and then makes the result. DELETE reuses the
+conses of a list; for a vector it makes a new one, as REMOVE does."))
 
 (in-package #:miser-internal/sequences/remove)
 
@@ -131,10 +131,41 @@ MARKS, of which there are MARKED, reusing the conses of a list if DESTRUCTIVE."
              (replace-elements elements next sequence end (- length end))
              (vector-from-elements (array-data-code sequence) elements)))))
 
+(defun %remove-from-list (predicate list count key destructive)
+  "Do what %REMOVE does with the whole LIST, from its start, in one walk. The result
+shares the conses of LIST after the last element removed."
+  (let* ((head (cons nil list))
+         (last head)
+         (kept list)
+         (run 0)
+         (tail list))
+    ;; The RUN elements from KEPT to TAIL stay, but are not copied before one
+    ;; after them goes. Count them: if another thread changes LIST, KEPT may
+    ;; never get to TAIL.
+    (loop
+      (when (or (null tail) (eql count 0))
+        (return (cdr head)))
+      (cond ((funcall predicate (apply-key key (car tail)))
+             (when count
+               (setq count (1- count)))
+             (dotimes (i run)
+               (let ((cons (cond (destructive kept) (t (list (car kept))))))
+                 (setf (cdr last) cons)
+                 (setq last cons
+                       kept (cdr kept))))
+             (setq kept (cdr tail)
+                   run 0)
+             (setf (cdr last) kept))
+            (t (setq run (1+ run))))
+      (setq tail (cdr tail)))))
+
 (defun %remove (predicate sequence from-end start end count key destructive)
-  (multiple-value-bind (marks marked end)
-      (%mark predicate sequence from-end start end (check-count count) key)
-    (%drop sequence start end marks marked destructive)))
+  (let ((count (check-count count)))
+    (cond ((and (listp sequence) (not from-end) (eql start 0) (null end))
+           (%remove-from-list predicate sequence count key destructive))
+          (t (multiple-value-bind (marks marked end)
+                 (%mark predicate sequence from-end start end count key)
+               (%drop sequence start end marks marked destructive))))))
 
 (defun remove (item sequence &key from-end test test-not (start 0) end count key)
   "Return a sequence like SEQUENCE without the elements from START to END whose keys

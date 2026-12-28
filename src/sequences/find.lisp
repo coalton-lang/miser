@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/sequences/find
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage #:miser-internal/sequences/common)
+  (:import-from #:miser-internal/kernel/lists #:simplest-test)
   (:documentation
    "Searching sequences (CLHS 17): FIND, POSITION, and COUNT with their -IF and
 -IF-NOT forms, SEARCH, and MISMATCH."))
@@ -69,9 +70,10 @@ whose key satisfies PREDICATE, and its index; or NIL and NIL."
     (search-list item list key test))
 
   (defun %position-list-item (item list test key)
-    (cond ((or (eq test 'eq) (eq test #'eq)) (search-list item list key :eq t))
-          ((or (null test) (eq test 'eql) (eq test #'eql)) (search-list item list key :eql t))
-          (t (search-list item list key test t)))))
+    (let ((test (simplest-test item test)))
+      (cond ((eq test 'eq) (search-list item list key :eq t))
+            ((eq test 'eql) (search-list item list key :eql t))
+            (t (search-list item list key test t))))))
 
 (defun %find-item (item sequence from-end test test-not start end key)
   "Return the element and index as in %FIND. For a character in a simple string,
@@ -96,10 +98,11 @@ EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
 whose key satisfies the test against ITEM, or NIL."
   (cond ((and (listp sequence) (null from-end) (eql start 0) (null end) (null test-not))
-         (cond ((null sequence) nil)
-               ((or (eq test 'eq) (eq test #'eq)) (%find-list-eq item sequence key))
-               ((or (null test) (eq test 'eql) (eq test #'eql)) (%find-list-eql item sequence key))
-               (t (%find-list-test item sequence key test))))
+         (let ((test (cond (test (simplest-test item test)) (t 'eql))))
+           (cond ((null sequence) nil)
+                 ((eq test 'eq) (%find-list-eq item sequence key))
+                 ((eq test 'eql) (%find-list-eql item sequence key))
+                 (t (%find-list-test item sequence key test)))))
         (t (values (%find-item item sequence from-end test test-not start end key)))))
 
 (defun find-if (predicate sequence &key from-end (start 0) end key)

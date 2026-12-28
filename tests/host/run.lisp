@@ -74,6 +74,14 @@ The exit status is 0 if every test passes and 1 otherwise."))
 (defun miser-internal/numbers/representation:coerce-float (x type)
   (coerce x type))
 
+(defpackage #:miser-internal/kernel/lists
+  (:use)
+  (:export #:simplest-test))
+
+(defun miser-internal/kernel/lists:simplest-test (item test)
+  (declare (ignore item))
+  (or test 'eql))
+
 (defpackage #:miser-internal/kernel/strings
   (:use)
   (:export #:make-builder #:builder-add-bytes #:builder-string))
