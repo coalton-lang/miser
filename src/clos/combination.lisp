@@ -5,7 +5,6 @@
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/clos/syntax #:next-method-call #:define-short
                 #:define-long #:group-methods #:effective-arguments #:effective-option-form)
-  (:local-nicknames (#:mop #:miser-mop))
   (:export #:combination-for #:effective-form #:effective-function #:cached-effective-function #:invoke-method
            #:lowers-without-compiler-p #:method-combination-defined-p
            #:clear-combination-documentation #:call-with-materialized-combination-documentation)
