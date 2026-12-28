@@ -38,24 +38,21 @@ contagion; rational quotients and their rounding are exact."))
   "Return the nearest integer quotient, ties to even, and its remainder."
   (ar:quotient-remainder 'round number divisor))
 
-(defun %floating-quotient (operation number divisor)
-  (ar:quotient-remainder operation number divisor t))
-
 (defun ffloor (number &optional (divisor 1))
   "Return FLOOR's quotient as a float, and its remainder."
-  (%floating-quotient 'floor number divisor))
+  (ar:quotient-remainder 'floor number divisor t))
 
 (defun fceiling (number &optional (divisor 1))
   "Return CEILING's quotient as a float, and its remainder."
-  (%floating-quotient 'ceiling number divisor))
+  (ar:quotient-remainder 'ceiling number divisor t))
 
 (defun ftruncate (number &optional (divisor 1))
   "Return TRUNCATE's quotient as a float, and its remainder."
-  (%floating-quotient 'truncate number divisor))
+  (ar:quotient-remainder 'truncate number divisor t))
 
 (defun fround (number &optional (divisor 1))
   "Return ROUND's quotient as a float, and its remainder."
-  (%floating-quotient 'round number divisor))
+  (ar:quotient-remainder 'round number divisor t))
 
 (defun mod (number divisor)
   "Return FLOOR's remainder, with DIVISOR's sign unless zero."
