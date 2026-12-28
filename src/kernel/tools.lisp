@@ -588,18 +588,33 @@ five slots."
     (cond ((= code +widetag-template+) function)
           ((= code +widetag-closure+) (%object-ref function ':closure ':template)))))
 
-(defun %global-calls (template)
-  "Return the distinct symbols and SETF function cells called directly by TEMPLATE."
+(defun %worker-template (template)
+  "Return the split fixed-arity worker template of a general-entry TEMPLATE, or NIL."
+  (when (and (> (%byte-length template) 0)
+             (= (%byte-ref template 0) #.(target:opcode-encoding ':entry)))
+    (let ((name (%object-ref template ':template ':name)))
+      (when name
+        (dotimes (i (%header-info template))
+          (let ((constant (%constant template i)))
+            (when (and (= (%type-code constant) +widetag-template+)
+                       (not (eq constant template)))
+              (let ((cname (%object-ref constant ':template ':name)))
+                (when (and (consp cname) (eq (car cname) ':worker)
+                           (equal (cdr cname) name))
+                  (return constant))))))))))
+
+(defun %template-calls (template calls)
+  "Accumulate into CALLS the distinct symbols and SETF function cells called
+directly by TEMPLATE."
   ;; Walk the bytecode in place. One byte per opcode suffices to skip other
   ;; instructions, even after stripping the compiler and its disassembler.
   (let ((sizes '#.(coerce (loop :for number :from 0
                                 :for name := (target:opcode-name number)
                                 :while name :collect (target:opcode-size name))
-                          '(vector (unsigned-byte 8))))
-        (calls '()))
+                          '(vector (unsigned-byte 8)))))
     (do ((pc 0)
          (end (%byte-length template)))
-        ((= pc end) (nreverse calls))
+        ((= pc end) calls)
       (let* ((opcode (%byte-ref template pc))
              (index (case opcode
                       ((#.(target:opcode-encoding ':call-global)
@@ -612,6 +627,19 @@ five slots."
           (pushnew (%constant template index) calls))
         (incf pc (%byte-ref sizes opcode))))))
 
+(defun %global-calls (template)
+  "Return the distinct symbols and SETF function cells called directly by TEMPLATE,
+including its split fixed-arity worker if it has one."
+  (let* ((calls (%template-calls template '()))
+         (worker (%worker-template template)))
+    (when worker
+      (setq calls (%template-calls worker calls)))
+    (nreverse calls)))
+
+(defun %template-has-constant-p (template cell)
+  (loop :for i :below (%header-info template)
+        :thereis (eq cell (%constant template i))))
+
 (defun function-callees (function)
   "List the global function names called directly by FUNCTION, each once
 in order of first occurrence in the bytecode. FUNCTION may be a function
@@ -621,8 +649,8 @@ function, gives NIL.
 
 Only global call instructions in this function's own code count, including
 tail calls and calls to undefined names. This excludes mere references,
-indirect calls, calls eliminated by inlining, and calls in separate local
-functions. No source or debug information is needed."
+indirect calls, calls eliminated by inlining or direct self-calls, and calls
+in separate local functions. No source or debug information is needed."
   (let ((template (%named-template function)))
     (when template
       (mapcar (lambda (cell)
@@ -644,8 +672,9 @@ DEFINITION-SOURCE for the location of a definition."
                ;; Skip templates without CELL. A literal or a function
                ;; reference can put it there without a call.
                (when (and template
-                          (loop :for i :below (%header-info template)
-                                :thereis (eq cell (%constant template i)))
+                          (or (%template-has-constant-p template cell)
+                              (let ((worker (%worker-template template)))
+                                (and worker (%template-has-constant-p worker cell))))
                           (member cell (%global-calls template)))
                  (pushnew caller callers :test 'equal)))))
       (do-all-symbols (symbol callers)
@@ -684,7 +713,7 @@ STREAM, with the constants that its operands name."
            (format stream "~&; A funcallable instance that runs:~%")
            (%disassemble (%object-ref function ':funcallable-instance ':function) stream))
           (t (format stream "~&; ~S: a frame of ~D, ~D bytes of bytecode, ~D constants~%"
-                     (%object-ref function ':template ':name)
+                     (%function-name function)
                      (%object-ref function ':template ':frame-size)
                      (%object-ref function ':template ':bytecode-length)
                      (%header-info function))
@@ -693,7 +722,11 @@ STREAM, with the constants that its operands name."
                     (dolist (instruction (disassembler:decode (%bytecode function)))
                       (%print-instruction instruction function stream)))
                    (t (dotimes (i (%header-info function))
-                        (format stream ";   ~D: ~S~%" i (%constant function i)))))))))
+                        (format stream ";   ~D: ~S~%" i (%constant function i)))))
+             (let ((worker (%worker-template function)))
+               (when worker
+                 (format stream "~&; Worker:~%")
+                 (%disassemble worker stream)))))))
 
 (defun disassemble (fn)
   "Print the code of FN, a function, a function name, or a lambda expression,

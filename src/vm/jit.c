@@ -3155,10 +3155,10 @@ static void emit_entries(struct builder *b, unsigned arity)
 }
 
 /* An outer loop must have a native path back to its header. A function
- * starts after argument setup and must have a return or tail call. */
+ * starts after argument setup and must have a return, tail call, or loop. */
 static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
                                      const unsigned char *start, unsigned bytes, int loop,
-                                     const value *sample, struct point *points,
+                                     int direct, const value *sample, struct point *points,
                                      struct jump_table **tables, struct native_code *block)
 {
     struct builder b = {0};
@@ -3195,7 +3195,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     b.frame = template_frame_size(tp);
     b.sample = sample;
     b.sampled = !loop && entry[0] == MISER_OP_ENTRY_EXACT ? entry[1] : b.frame;
-    if (!loop && entry[0] == MISER_OP_ENTRY_EXACT) {
+    if (!loop && direct && entry[0] == MISER_OP_ENTRY_EXACT) {
         b.self = tag_pointer(tp, MISER_FUNCTION_LOWTAG);
     }
     b.points = points;
@@ -3245,7 +3245,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
                 /* Re-execute the jump, including any store, in the
                  * interpreter to poll at exactly the usual PC. */
                 guard(&b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, FIELD(pending), SLJIT_IMM, 0));
-                complete |= loop && target == 0;
+                complete |= target == 0;
             }
             if (op == MISER_OP_STORE_JUMP) {
                 set_reg_tag(&b, p[0], b.acc_tag);
@@ -3383,6 +3383,48 @@ static int compile_shared(void)
     return code != NULL;
 }
 
+/* Extend a loop fragment to the furthest backward jump targeting START,
+ * so multi-arm tail loops don't drop back to the interpreter on later arms. */
+static size_t loop_span(value *tp, const unsigned char *start, size_t bytes,
+                        size_t limit, int *floats)
+{
+    const unsigned char *entry = template_code(tp);
+    size_t length = (size_t)fixnum_value(tp[MISER_TEMPLATE_BYTECODE_LENGTH]);
+    size_t offset = (size_t)(start - entry);
+    size_t end, pc, span = bytes;
+    int seen_float = 0;
+
+    *floats = 0;
+    if (offset > length || bytes > length - offset) {
+        return bytes;
+    }
+    end = length - offset;
+    if (end > limit) {
+        end = limit;
+    }
+    for (pc = 0; pc < end; ) {
+        unsigned op = start[pc], narrow = narrow_form(op), len;
+
+        if (op >= MISER_OP_COUNT || (len = instructions[op].length) > end - pc) {
+            break;
+        }
+        if (op >= MISER_OP_ADD_F64 && op <= MISER_OP_LD_AREF1_F32) {
+            seen_float = 1;
+        }
+        pc += len;
+        if ((narrow >= MISER_OP_JUMP && narrow <= MISER_OP_JUMP_IF_UNBOUND) ||
+            narrow == MISER_OP_STORE_JUMP) {
+            int32_t delta = branch_delta(start + pc, op != narrow);
+
+            if ((int64_t)pc + delta == 0 && pc >= span) {
+                span = pc;
+                *floats = seen_float;
+            }
+        }
+    }
+    return span;
+}
+
 static int compile(value *tp, const unsigned char *pc, size_t bytes, const value *sample,
                    struct native_code *block)
 {
@@ -3391,10 +3433,27 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
     void *code = NULL;
     struct point *points;
     struct jump_table *tables = NULL;
+    const unsigned char *entry = template_code(tp);
     size_t length = (size_t)fixnum_value(tp[MISER_TEMPLATE_BYTECODE_LENGTH]);
+    size_t orig_bytes = bytes;
     int loop = bytes != 0;
+    int at_entry = loop && pc == entry + 2 &&
+                   (entry[0] == MISER_OP_ENTRY_EXACT || entry[0] == MISER_OP_ENTRY);
     unsigned span;
 
+    if (loop) {
+        int floats = 0;
+
+        bytes = loop_span(tp, pc, bytes, at_entry ? FUNCTION_BYTES : LOOP_BYTES, &floats);
+        if (at_entry && (bytes > orig_bytes || bytes > LOOP_BYTES) &&
+            length > 2 && length - 2 <= FUNCTION_BYTES &&
+            (bytes > LOOP_BYTES || !floats)) {
+            loop = 0;
+            bytes = 0;
+        } else if (bytes > LOOP_BYTES) {
+            bytes = orig_bytes;
+        }
+    }
     if ((loop && bytes > LOOP_BYTES) || (!loop && (length <= 2 || length - 2 > FUNCTION_BYTES)) ||
         length > UINT32_MAX >> MISER_FIXNUM_TAG_BITS ||
         template_frame_size(tp) > UINT32_MAX / WORD_BYTES) {
@@ -3411,7 +3470,8 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         free(points);
         return 0;
     }
-    body = emit_code(c, tp, loop ? pc : pc + 2, span, loop, sample, points, &tables, block);
+    body = emit_code(c, tp, pc == entry ? pc + 2 : pc, span, loop, !at_entry,
+                     sample, points, &tables, block);
     if (body && (code = sljit_generate_code(c, 0, NULL))) {
         size_t i;
 
@@ -3422,10 +3482,12 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         block->entry = label_address(block->entry);
         block->tail_entry = label_address(block->tail_entry);
         block->frame = (uint32_t)(template_frame_size(tp) * WORD_BYTES);
-        block->arity = block->entry ? pc[1] : UINT32_MAX;
+        block->arity = block->entry ? entry[1] : UINT32_MAX;
         block->template = tag_pointer(tp, MISER_FUNCTION_LOWTAG);
         block->pc = pc;
-        block->loop_bytes = bytes;
+        /* Keep the original back edge's span so exits past it are not
+         * mistaken for guard misses in retry_later. */
+        block->loop_bytes = orig_bytes;
         block->code_bytes = executable_bytes(sljit_get_generated_code_size(c)) +
                             block->nsites * sizeof *block->sites;
         block->code = code;

@@ -68,12 +68,13 @@ and element type, and integers at the limits of the VM's range checks.")
   (cons ':other (remove-duplicates (loop :for entry :in *kind-types* :append (cddr entry))))
   "The complement of a test on a free input includes unmodeled types.")
 
-(defun inputs (entry constants)
+(defun inputs (entry constants &optional required-inputs)
   "Only the required parameters are unconditional inputs. A rest list,
 an unsupplied parameter and a debugger's argument copy are not."
-  (let ((count (ecase (first entry)
-                 ((:entry-exact) (second entry))
-                 ((:entry :debug-entry) (svref (aref constants (second entry)) 0)))))
+  (let ((count (or required-inputs
+                   (ecase (first entry)
+                     ((:entry-exact) (second entry))
+                     ((:entry :debug-entry) (svref (aref constants (second entry)) 0))))))
     (loop :for r :below count :collect (cons r ':any))))
 
 (defstruct (evidence (:constructor make-evidence (kind parts &optional dependent-p)) (:copier nil))

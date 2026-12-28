@@ -12,6 +12,7 @@
   (:export
    #:convert-lambda
    #:*load-time-value-hook*
+   #:*primitive-function-p*
    #:cold-string-form-p
    #:source-file-form-p
    #:quoted-object
@@ -76,6 +77,20 @@ the expansion is kept, latest first.")
 (defvar *load-time-value-hook* nil
   "A function of a form and an environment that returns the node for
 (load-time-value form), or NIL to evaluate the form where it appears.")
+
+(defvar *primitive-function-p* nil
+  "Predicate of (name count) set by codegen: true if a global call is open-coded.")
+
+(defvar *self-function* nil
+  "The (name . lambda-node) of the enclosing global function definition whose
+apparent recursive calls may bind directly to itself, or NIL.")
+
+(defun %open-coded-p (name count)
+  "True if a global call of NAME with COUNT arguments is open-coded by codegen."
+  (or (null *primitive-function-p*)
+      (funcall *primitive-function-p* name count)
+      (and (eq name 'length) (= count 1))
+      (and (eq name 'char) (= count 2))))
 
 ;;;; Compilation units
 
@@ -1082,7 +1097,18 @@ it: the current definition may predate the proclamation."
                        (make-call-node (make-function-node name) arguments))
                       ((%structure-call name arguments))
                       (t (when referencep (note-function-reference name (length arguments)))
-                         (make-call-node name arguments)))))
+                         (let ((node (make-call-node name arguments)))
+                           (when (and referencep *self-function*
+                                      (equal name (car *self-function*))
+                                      *lambda* (< (lambda-node-debug *lambda*) 2)
+                                      (not (%open-coded-p name (length arguments))))
+                             (let ((self (cdr *self-function*)))
+                               (when (or (lambda-node-optional self)
+                                         (lambda-node-rest self)
+                                         (lambda-node-key-p self)
+                                         (= (length arguments) (length (lambda-node-required self))))
+                                 (setf (call-node-self node) self))))
+                           node)))))
       (cond ((and (cddr type) (plusp (policy environment 'safety)))
              (%check call (third type) environment))
             (t call)))))
@@ -1259,7 +1285,8 @@ before entering the expansion, so (f (f x)) is not recursion."
           (return-from %inline-call nil))
         (let* ((pending (and function (list nil)))
                (node (let ((*inlining* (if function (cons function *inlining*) *inlining*))
-                           (*inline-actions* (or pending *inline-actions*)))
+                           (*inline-actions* (or pending *inline-actions*))
+                           (*self-function* (if function nil *self-function*)))
                        (cond (simple (%binding-node lambda-list arguments (%lambda-body body)
                                                     environment ftype function))
                              (t (%inline-parameter-body inputs bindings
@@ -1871,6 +1898,10 @@ The free declarations apply to the body but not to the &AUX init forms."
                      (or inline-name (lambda-node-name node)) ':result))
             (t body)))))
 
+(defun %plain-constant-p (node)
+  "True if NODE is a constant node without a debug site."
+  (and (constant-node-p node) (not (node-debug-site node))))
+
 (defun %inline-keywords (arguments keys allow-other-keys)
   "Match the keyword argument nodes ARGUMENTS to KEYS. Return an alist in
 call order, so the first occurrence wins, and true. Leave computed names
@@ -1879,7 +1910,7 @@ and calls that may signal an argument error to the ordinary function entry."
         (unknown nil))
     (do ((tail arguments (cddr tail)))
         ((null tail))
-      (unless (and (rest tail) (constant-node-p (first tail))
+      (unless (and (rest tail) (%plain-constant-p (first tail))
                    (symbolp (constant-node-value (first tail))))
         (return-from %inline-keywords (values nil nil)))
       (let ((name (constant-node-value (first tail))))
@@ -1889,7 +1920,7 @@ and calls that may signal an argument error to the ordinary function entry."
     (setf entries (nreverse entries))
     (let ((allow (cdr (assoc ':allow-other-keys entries))))
       (values entries (or (not unknown) allow-other-keys
-                          (and (constant-node-p allow) (constant-node-value allow)))))))
+                          (and (%plain-constant-p allow) (constant-node-value allow)))))))
 
 (defun %match-inline-arguments (lambda-list arguments)
   "Match ARGUMENTS before expanding any code. Return true, the parallel
@@ -1998,10 +2029,288 @@ names the global function being defined, if any."
   (let ((*lambda* nil)
         (*inlining* '())
         (*recursive-inlines* '())
-        (*inline-actions* nil))
+        (*inline-actions* nil)
+        (*self-function* nil))
     (multiple-value-prog1 (%convert-lambda name lambda-list body environment function)
       (dolist (group (reverse *recursive-inlines*))
         (warn 'recursive-inlining-warning :names (mapcar '%inline-name group))))))
+
+;;;; General-entry self-call worker splitting
+
+(defun %match-self-call-args (node arguments)
+  "Validate ARGUMENTS against NODE's lambda list. Return true and any matched
+keyword alist, or NIL."
+  (let* ((count (length arguments))
+         (min (length (lambda-node-required node)))
+         (positional (+ min (length (lambda-node-optional node)))))
+    (when (or (< count min) (>= count call-arguments-limit)
+              (and (not (lambda-node-rest node)) (not (lambda-node-key-p node))
+                   (> count positional)))
+      (return-from %match-self-call-args (values nil nil)))
+    (cond ((lambda-node-key-p node)
+           (multiple-value-bind (entries validp)
+               (%inline-keywords (nthcdr positional arguments) (lambda-node-keys node)
+                                 (lambda-node-allow-other-keys-p node))
+             (values validp entries)))
+          (t (values t nil)))))
+
+(defun %has-matching-self-call-p (root node)
+  "True if ROOT contains at least one statically matchable self-call to NODE
+in NODE's own body (not solely inside a nested lambda)."
+  (labels ((walk (n)
+             (cond ((lambda-node-p n) nil)
+                   ((and (call-node-p n) (eq (call-node-self n) node)
+                         (%match-self-call-args node (call-node-args n)))
+                    (return-from %has-matching-self-call-p t))
+                   (t (map-children #'walk n)))))
+    (walk root)
+    nil))
+
+(defun %clear-self-calls (root node)
+  "Clear CALL-NODE-SELF on any calls to NODE within ROOT."
+  (labels ((walk (n)
+             (when (and (call-node-p n) (eq (call-node-self n) node))
+               (setf (call-node-self n) nil))
+             (map-children #'walk n)))
+    (walk root)))
+
+(defun %references-outer-p (root node)
+  "True if ROOT references any lexical variable, block, or tagbody owned outside NODE."
+  (let ((owned (make-hash-table :test 'eq)))
+    (setf (gethash node owned) t)
+    (labels ((walk (n)
+               (typecase n
+                 (lambda-node
+                  (setf (gethash n owned) t)
+                  (map-children #'walk n))
+                 (ref-node
+                  (unless (gethash (var-lambda (ref-node-var n)) owned)
+                    (return-from %references-outer-p t)))
+                 (set-node
+                  (unless (gethash (var-lambda (set-node-var n)) owned)
+                    (return-from %references-outer-p t))
+                  (walk (set-node-value n)))
+                 (return-node
+                  (unless (gethash (block-info-lambda (return-node-block n)) owned)
+                    (return-from %references-outer-p t))
+                  (walk (return-node-value n)))
+                 (go-node
+                  (unless (gethash (tagbody-info-lambda (tag-info-tagbody (go-node-tag n))) owned)
+                    (return-from %references-outer-p t)))
+                 (t (map-children #'walk n)))))
+      (walk root)
+      nil)))
+
+(defun %vars-referenced-in-defaults (node)
+  "Return the parameter vars of NODE referenced by any of its default initforms."
+  (let ((used '()))
+    (labels ((walk (n)
+               (typecase n
+                 (ref-node (pushnew (ref-node-var n) used :test #'eq))
+                 (set-node (pushnew (set-node-var n) used :test #'eq)
+                           (walk (set-node-value n)))
+                 (t (map-children #'walk n)))))
+      (dolist (entry (lambda-node-optional node))
+        (walk (second entry)))
+      (dolist (entry (lambda-node-keys node))
+        (walk (third entry))))
+    used))
+
+(defun %keywords-direct-p (entries keys)
+  "True if keyword ENTRIES can pass directly in KEYS order without reordering
+non-constant values or discarding non-constant duplicate/unknown ones."
+  (let ((seen '())
+        (last-pos -1))
+    (dolist (entry entries t)
+      (let* ((kw (car entry))
+             (val (cdr entry))
+             (pos (position kw keys :key #'first)))
+        (cond ((and pos (not (member kw seen)))
+               (push kw seen)
+               (unless (%plain-constant-p val)
+                 (when (< pos last-pos)
+                   (return nil))
+                 (setq last-pos pos)))
+              ((not (%plain-constant-p val))
+               (return nil)))))))
+
+(defun %build-worker-call (node worker-var arguments owner)
+  "If ARGUMENTS statically match NODE, return an IR form calling WORKER-VAR
+with parameters expanded in fixed-arity order; otherwise NIL."
+  (multiple-value-bind (validp key-entries) (%match-self-call-args node arguments)
+    (unless validp
+      (return-from %build-worker-call nil))
+    (let* ((required (lambda-node-required node))
+           (optional (lambda-node-optional node))
+           (rest (lambda-node-rest node))
+           (key-p (lambda-node-key-p node))
+           (keys (lambda-node-keys node))
+           (nr (length required))
+           (no (length optional))
+           (positional (+ nr no))
+           (opt-count (min no (- (length arguments) nr)))
+           (tail (nthcdr positional arguments))
+           (complex-default-p
+             (or (some (lambda (entry) (not (%plain-constant-p (second entry))))
+                       (nthcdr opt-count optional))
+                 (and key-p
+                      (some (lambda (entry)
+                              (and (not (assoc (first entry) key-entries))
+                                   (not (%plain-constant-p (third entry)))))
+                            keys))))
+           (need-eval-p
+             (or complex-default-p
+                 (and key-p (or (and rest tail) (not (%keywords-direct-p key-entries keys))))))
+           (eval-bindings '())
+           (evals arguments))
+      (when need-eval-p
+        (let ((out '())
+              (index 0))
+          (dolist (arg arguments)
+            (let ((keyword-name-p (and key-p (>= index positional) (evenp (- index positional)))))
+              (cond ((or keyword-name-p (%plain-constant-p arg))
+                     (push arg out))
+                    (t (let ((tmp (make-var (make-symbol "ARG") nil owner)))
+                         (push (cons tmp arg) eval-bindings)
+                         (push (make-ref-node tmp) out)))))
+            (incf index))
+          (setq evals (nreverse out)
+                tail (nthcdr positional evals))
+          (when key-p
+            (setq key-entries
+                  (loop :for cursor :on tail :by #'cddr
+                        :collect (cons (constant-node-value (first cursor)) (second cursor)))))))
+      (let ((req-evals (subseq evals 0 nr))
+            (opt-evals (subseq evals nr (+ nr opt-count)))
+            (subst '())
+            (seq-bindings '())
+            (worker-args '()))
+        (flet ((bind-param (old-var init)
+                 (cond (complex-default-p
+                        (let ((v (make-var (var-name old-var) nil owner)))
+                          (push (cons v init) seq-bindings)
+                          (push (cons old-var v) subst)
+                          (push (make-ref-node v) worker-args)))
+                       (t (push init worker-args))))
+               (default-node (default)
+                 (cond ((%plain-constant-p default)
+                        (make-constant-node (constant-node-value default)))
+                       (t (copy-ir-node default node owner subst)))))
+          (mapc #'bind-param required req-evals)
+          (dolist (entry optional)
+            (destructuring-bind (var default supplied) entry
+              (cond (opt-evals
+                     (bind-param var (pop opt-evals))
+                     (when supplied (bind-param supplied (make-constant-node t))))
+                    (t (bind-param var (default-node default))
+                       (when supplied (bind-param supplied (make-constant-node nil)))))))
+          (when rest
+            (bind-param rest (cond (tail (make-call-node 'list tail))
+                                   (t (make-constant-node nil)))))
+          (when key-p
+            (dolist (entry keys)
+              (destructuring-bind (kw var default supplied) entry
+                (let ((found (assoc kw key-entries)))
+                  (cond (found
+                         (bind-param var (cdr found))
+                         (when supplied (bind-param supplied (make-constant-node t))))
+                        (t (bind-param var (default-node default))
+                           (when supplied (bind-param supplied (make-constant-node nil))))))))))
+        (let ((body (make-call-node (make-ref-node worker-var) (nreverse worker-args))))
+          (dolist (binding seq-bindings)
+            (setq body (make-let-node (list (car binding)) (list (cdr binding)) body)))
+          (when eval-bindings
+            (setq eval-bindings (nreverse eval-bindings)
+                  body (make-let-node (mapcar #'car eval-bindings)
+                                      (mapcar #'cdr eval-bindings) body)))
+          body)))))
+
+(defun %default-captures-param-p (node params)
+  "True if any default initform of NODE contains a lambda referencing one of PARAMS."
+  (labels ((check-param (n)
+             (typecase n
+               (ref-node (when (member (ref-node-var n) params :test #'eq)
+                           (return-from %default-captures-param-p t)))
+               (set-node (when (member (set-node-var n) params :test #'eq)
+                           (return-from %default-captures-param-p t))
+                         (check-param (set-node-value n)))
+               (t (map-children #'check-param n))))
+           (walk (n)
+             (cond ((lambda-node-p n) (check-param n))
+                   (t (map-children #'walk n)))))
+    (dolist (entry (lambda-node-optional node))
+      (walk (second entry)))
+    (dolist (entry (lambda-node-keys node))
+      (walk (third entry)))
+    nil))
+
+(defun %split-self-worker (node)
+  "If NODE, a general-entry global function, has statically matchable self-calls,
+move its body into a fixed-arity local worker so recursive calls skip ENTRY
+argument parsing. Contification folds purely tail-recursive workers back into
+NODE; non-tail workers compile as fixed-arity templates."
+  (let* ((body (lambda-node-body node))
+         (result-the (and (the-node-p body) (eq (the-node-contract body) ':result) body))
+         (inner (if result-the (the-node-form result-the) body))
+         (params (lambda-parameters node)))
+    (when (or (lambda-node-rest-inputs node)
+              (> (length params) 255)
+              (some #'var-special-p params)
+              (some #'var-entry-check params)
+              (not (%has-matching-self-call-p inner node))
+              (%default-captures-param-p node params)
+              (and (lambda-node-parent node)
+                   (or (%references-outer-p inner node)
+                       (some (lambda (entry) (%references-outer-p (second entry) node))
+                             (lambda-node-optional node))
+                       (some (lambda (entry) (%references-outer-p (third entry) node))
+                             (lambda-node-keys node)))))
+      (%clear-self-calls body node)
+      (return-from %split-self-worker nil))
+    (let* ((worker-var (make-var (lambda-node-name node) nil node))
+           (worker (make-lambda-node (cons ':worker (lambda-node-name node)) node))
+           (used-in-defaults (%vars-referenced-in-defaults node))
+           (param-pairs '())
+           (worker-params '()))
+      (setf (lambda-node-debug worker) (lambda-node-debug node)
+            (lambda-node-lambda-list worker) (mapcar #'var-name params)
+            (lambda-node-required-inputs worker) (length (lambda-node-required node)))
+      (dolist (p params)
+        (let ((wp (copy-var p)))
+          (setf (var-lambda wp) worker
+                (var-uses wp) 0
+                (var-captured-p wp) nil
+                (var-assigned-p wp) nil
+                (var-constant wp) nil
+                (var-type p) nil)
+          (cond ((eq (var-ignore p) 'ignore)
+                 (cond ((member p used-in-defaults :test #'eq)
+                        (setf (var-ignore wp) 'ignorable))
+                       (t (setf (var-ignore p) 'ignorable))))
+                ((null (var-ignore p))
+                 (setf (var-ignore p) 'ignorable)
+                 (when (member p used-in-defaults :test #'eq)
+                   (setf (var-ignore wp) 'ignorable))))
+          (push (cons p wp) param-pairs)
+          (push wp worker-params)))
+      ;; Keep any :RESULT contract inside the worker so nested and safety-0
+      ;; self-calls check return values as external calls do.
+      (setf (lambda-node-required worker) (nreverse worker-params)
+            (lambda-node-body worker)
+            (copy-ir-node body node worker param-pairs
+                          (lambda (orig copy owner)
+                            (cond ((eq (call-node-self orig) node)
+                                   (setf (call-node-self copy) nil)
+                                   (or (%build-worker-call node worker-var
+                                                           (call-node-args copy) owner)
+                                       copy))
+                                  (t copy)))))
+      (setf (lambda-node-body node)
+            (make-let-node (list worker-var) (list worker)
+                           (make-call-node (make-ref-node worker-var)
+                                           (mapcar #'make-ref-node params))
+                           t t))
+      t)))
 
 (defun %convert-lambda (name lambda-list body environment &optional function)
   "Convert a function within the current template. FUNCTION identifies the
@@ -2009,7 +2318,8 @@ definition for recursion through inline calls. The node records LAMBDA-LIST
 for debug info unless BODY has a DEBUG-LAMBDA-LIST declaration."
   (let* ((node (make-lambda-node name *lambda*))
          (*lambda* node)
-         (*inlining* (if function (cons function *inlining*) *inlining*)))
+         (*inlining* (if function (cons function *inlining*) *inlining*))
+         (global-function-p (%function-name-p function)))
     (%check-parameter-count lambda-list)
     (multiple-value-bind (declarations forms documentation) (parse-body body :documentation t)
       (setf (lambda-node-debug node) (policy (add-declarations environment declarations) 'debug))
@@ -2030,7 +2340,8 @@ for debug info unless BODY has a DEBUG-LAMBDA-LIST declaration."
                    (setf environment (augment-environment environment :variables (list entry)))
                    var))
                (default (form)
-                 (convert form environment)))
+                 (let ((*self-function* (if global-function-p nil *self-function*)))
+                   (convert form environment))))
           (dolist (item lambda-list)
             (case item
               ((&optional) (setf state ':optional))
@@ -2060,10 +2371,18 @@ for debug info unless BODY has a DEBUG-LAMBDA-LIST declaration."
                 (lambda-node-optional node) (nreverse (lambda-node-optional node))
                 (lambda-node-keys node) (nreverse (lambda-node-keys node))
                 vars (nreverse vars))
-          (setf (lambda-node-body node)
-                (%parameter-body vars (nreverse aux) declarations forms environment node
-                                 (and (%function-name-p function)
-                                      (proclaimed-function-type function environment)))))))
+          (let ((*self-function* (cond ((and global-function-p (< (lambda-node-debug node) 2))
+                                        (cons function node))
+                                       (global-function-p nil)
+                                       (t *self-function*))))
+            (setf (lambda-node-body node)
+                  (%parameter-body vars (nreverse aux) declarations forms environment node
+                                   (and global-function-p
+                                        (proclaimed-function-type function environment)))))
+          (when (and global-function-p (< (lambda-node-debug node) 2)
+                     (or (lambda-node-optional node) (lambda-node-rest node)
+                         (lambda-node-key-p node)))
+            (%split-self-worker node)))))
     node))
 
 ;;;; Recursive macro expansion

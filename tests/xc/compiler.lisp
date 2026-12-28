@@ -615,6 +615,95 @@ or makes a closure."
                                                      (lp n nil)))")))
          "a cell for a parameter that a closure assigns"))
 
+(deftest direct-self-calls
+  (flet ((defun-template (source)
+           (let ((ops (%compile-source "self-call" source)))
+             (fourth (find 'miser-internal/kernel/primitives:%defun ops :key 'second)))))
+    ;; Fixed-arity tail self-calls become backward jumps.
+    (let ((tpl (defun-template "(defun sc-sum (n acc) (if (zerop n) acc (sc-sum (1- n) (+ acc n))))")))
+      (check (and (null (%calls tpl "SC-SUM"))
+                  (intersection '(:jump :store-jump) (%opcodes tpl)))
+             "tail self-call did not compile to a loop: ~S" (%instructions tpl)))
+    ;; NOTINLINE, DEBUG 2, quoted FUNCALL, special bindings, and wrong arity keep calls.
+    (dolist (source '("(defun sc-ni (n) (declare (notinline sc-ni)) (if (zerop n) 0 (sc-ni (1- n))))"
+                      "(defun sc-dbg (n) (declare (optimize (debug 2))) (if (zerop n) 0 (sc-dbg (1- n))))"
+                      "(defun sc-sym (n) (if (zerop n) 0 (funcall 'sc-sym (1- n))))"
+                      "(defun sc-sp (n) (let ((*s* 1)) (declare (special *s*)) (if (zerop n) 0 (sc-sp (1- n)))))"
+                      "(defun sc-arity (n) (if (zerop n) 0 (sc-arity n 1)))"))
+      (let ((tpl (defun-template source)))
+        (check (intersection '(:call :tail-call :call-global :tail-call-global) (%opcodes tpl))
+               "~A eliminated a call it must keep: ~S" source (%instructions tpl))))
+    ;; Tail self-call with proclaimed FTYPE return type stays a loop while keeping checks.
+    (let ((name (%target-symbol "SC-FTYPE")))
+      (unwind-protect
+           (progn
+             (miser-internal/kernel/primitives:%set-global-ftype
+              name (read-target "(function (fixnum fixnum) fixnum)"))
+             (let ((tpl (defun-template
+                         "(defun sc-ftype (n acc) (if (zerop n) acc (sc-ftype (1- n) (+ acc n))))")))
+               (check (and (null (%calls tpl "SC-FTYPE"))
+                           (intersection '(:jump :store-jump) (%opcodes tpl))
+                           (member ':check-class (%opcodes tpl)))
+                      "FTYPE tail self-call did not compile to a checked loop: ~S"
+                      (%instructions tpl))))
+        (miser-internal/kernel/primitives:%set-global-ftype name nil)))
+    ;; Non-contified LABELS still compiles its tail self-call to a loop.
+    (let* ((outer (%compile "(lambda (tree)
+                               (labels ((walk (x)
+                                          (when (consp x) (walk (car x)) (walk (cdr x)))))
+                                 (walk tree)))"))
+           (walk (second (%templates outer))))
+      (check (and walk
+                  (member ':call (%opcodes walk))
+                  (not (member ':tail-call (%opcodes walk)))
+                  (intersection '(:jump :store-jump) (%opcodes walk)))
+             "non-contified LABELS did not turn its tail self-call into a loop: ~S"
+             (and walk (%instructions walk))))
+    ;; Tail-only &optional defun contifies into one template with a loop.
+    (let ((tpl (defun-template
+                "(defun sc-opt-tail (n &optional (acc 0))
+                   (if (zerop n) acc (sc-opt-tail (1- n) (+ acc n))))")))
+      (check (and (= 1 (length (%templates tpl)))
+                  (null (%calls tpl "SC-OPT-TAIL"))
+                  (intersection '(:jump :store-jump) (%opcodes tpl)))
+             "tail-only &optional self-recursion should stay one template: ~S"
+             (%instructions tpl)))
+    ;; Mixed non-tail + tail &key defun splits into XEP + fixed-arity worker with loop.
+    (let* ((xep (defun-template
+                 "(defun sc-tree (a b &key test)
+                    (if (and (consp a) (consp b))
+                        (and (sc-tree (car a) (car b) :test test)
+                             (sc-tree (cdr a) (cdr b) :test test))
+                        (eql a (or test b))))"))
+           (templates (%templates xep))
+           (worker (second templates)))
+      (check (and (= 2 (length templates))
+                  (eq ':entry (first (%opcodes xep)))
+                  (eq ':entry-exact (first (%opcodes worker)))
+                  (null (%calls worker "SC-TREE"))
+                  (member ':call (%opcodes worker))
+                  (not (member ':tail-call (%opcodes worker)))
+                  (intersection '(:jump :store-jump) (%opcodes worker)))
+             "mixed &key self-recursion did not split cleanly: ~S / ~S"
+             (%instructions xep) (and worker (%instructions worker))))
+    ;; Cold callback lambda inside &optional defun does not trigger XEP splitting.
+    (let ((tpl (defun-template
+                "(defun sc-cb (x &optional y)
+                   (if x (g (lambda () (sc-cb nil y))) y))")))
+      (check (= 2 (length (%templates tpl)))
+             "cold callback self-call should not add a worker template"))
+    ;; Default initform capturing an outer lexical variable avoids splitting a closure worker.
+    (let ((outer (%compile "(lambda (k)
+                              (defun sc-outer-def (x &optional (y k))
+                                (if (consp x)
+                                    (cons (sc-outer-def (car x) y) (sc-outer-def (cdr x) y))
+                                    y)))")))
+      (check (notany (lambda (tpl)
+                       (let ((name (assemble:template-name tpl)))
+                         (and (consp name) (eq (car name) ':worker))))
+                     (%templates outer))
+             "outer-capturing default should not create a worker closure"))))
+
 (defun %source (control &rest arguments)
   (apply 'format nil control arguments))
 
@@ -1200,7 +1289,7 @@ creates stands for itself as (:create template)."
 (deftest tape-templates
   (let* ((template (%compile "(lambda (x &optional (y 2))
                                 (labels ((f (n) (if n (f nil) (list x y)))
-                                         (g (n) (g n)))
+                                         (g (n) (1+ (g n))))
                                   (list (f t) #'g)))"))
          (copy (second (first (%round-trip (list (list ':thunk template))))))
          (g (find-if (lambda (constant)

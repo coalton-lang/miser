@@ -9,7 +9,7 @@
                 #:type-conflict-warning-file #:type-conflict-warning-position)
   (:import-from #:miser-internal/kernel/primitives #:%set-documentation #:%cold-string)
   (:export
-   #:var #:make-var #:var-p #:var-name #:var-special-p #:var-lambda #:var-captured-p
+   #:var #:make-var #:copy-var #:var-p #:var-name #:var-special-p #:var-lambda #:var-captured-p
    #:var-assigned-p #:var-constant #:var-cell-p #:var-type #:var-type-verified-p
    #:var-entry-check #:map-entry-checks
    #:var-ignore #:var-uses #:var-local-function
@@ -32,11 +32,12 @@
    #:lambda-node-keys #:lambda-node-allow-other-keys-p #:lambda-node-body
    #:lambda-node-parent #:lambda-node-free-vars #:lambda-node-template
    #:lambda-node-lambda-list #:lambda-node-documentation #:lambda-node-debug
-   #:lambda-node-group #:lambda-frame #:lambda-parameters
+   #:lambda-node-group #:lambda-node-self-jump-p #:lambda-node-required-inputs
+   #:lambda-frame #:lambda-parameters #:worker-name-p
    #:local-group #:make-local-group #:local-group-lambdas #:local-group-mode
    #:local-group-continuation
    #:call-node #:make-call-node #:call-node-p #:call-node-function #:call-node-args
-   #:call-node-jump-p
+   #:call-node-jump-p #:call-node-self
    #:apply-node #:make-apply-node #:apply-node-function #:apply-node-args
    #:mv-call-node #:make-mv-call-node #:mv-call-node-function
    #:mv-call-node-form
@@ -67,7 +68,7 @@
    #:cell #:make-cell #:cell-p #:cell-value
    #:function-cell #:function-cell-p #:function-cell-name
    #:cold-string #:make-cold-string #:cold-string-p #:cold-string-text
-   #:map-children #:copy-inline-lambda
+   #:map-children #:copy-inline-lambda #:copy-ir-node
    #:simple-style-warning
    #:ftype-arity-warning #:ftype-arity-warning-context
    #:recursive-inlining-warning #:recursive-inlining-warning-names
@@ -298,7 +299,15 @@ of (keyword var default supplied-var)."
   (documentation nil)
   (debug 1)
   ;; The local-group of a local function compiled as code in its parent, or NIL.
-  (group nil))
+  (group nil)
+  ;; True if a tail self-call jumps back to this function's entry.
+  (self-jump-p nil)
+  ;; For a split worker, the required parameter count of its outer XEP, or NIL.
+  (required-inputs nil))
+
+(defun worker-name-p (name)
+  "True if NAME marks a fixed-arity worker template split from a general-entry function."
+  (and (consp name) (eq (car name) ':worker)))
 
 (defun lambda-frame (lambda)
   "Return the lambda-node whose frame the code of LAMBDA runs in: LAMBDA itself,
@@ -329,9 +338,9 @@ takes its place."
 
 (defstruct (call-node (:include node) (:constructor make-call-node (function args)))
   "A call of a global function, named by a symbol, or of the value of a node.
-JUMP-P says that it calls a local function compiled as code in the frame of
-the call, so that it is a jump."
-  function args (jump-p nil))
+JUMP-P says that it jumps directly: either to a local function compiled as code
+in the frame of the call, or back to the entry of SELF, a lambda-node."
+  function args (jump-p nil) (self nil))
 
 (defstruct (apply-node (:include node) (:predicate nil) (:constructor make-apply-node (function args)))
   "A call that spreads its last argument."
@@ -453,11 +462,13 @@ parameter runs either its input check or its default, never both."
   (dolist (entry (lambda-node-keys node))
     (funcall function (third entry))))
 
-(defun copy-inline-lambda (lambda caller)
-  "Copy LAMBDA before analysis for inlining in CALLER. Give every binding
-in the copy a fresh identity, leaving references to enclosing bindings
-and load-time values alone. CALLER owns the outermost bindings."
-  (let ((copies (make-hash-table :test 'eq)))
+(defun %copy-ir (root copies root-lambda caller keep-self-p &optional on-call)
+  "Copy ROOT before analysis using COPIES to remap bindings and owners, keeping
+load-time value cells shared. When ROOT-LAMBDA is non-NIL, it is mapped to
+CALLER; otherwise CALLER is the initial enclosing lambda-node. If ON-CALL is
+given, it is called as (ON-CALL original-call copied-call current-lambda) for
+every CALL-NODE after its children are copied."
+  (let ((owner caller))
     (labels ((resolve (object)
                (gethash object copies object))
              (bind (var)
@@ -471,8 +482,10 @@ and load-time values alone. CALLER owns the outermost bindings."
              (optional (entry)
                (list (bind (first entry)) (walk (second entry)) (bind (third entry))))
              (copy-lambda (node)
-               (let ((copy (copy-lambda-node node)))
-                 (setf (gethash node copies) (if (eq node lambda) caller copy)
+               (let ((copy (copy-lambda-node node))
+                     (previous owner))
+                 (setq owner (if (eq node root-lambda) caller copy))
+                 (setf (gethash node copies) owner
                        (lambda-node-parent copy) (resolve (lambda-node-parent node))
                        (lambda-node-required copy) (mapcar #'bind (lambda-node-required node))
                        (lambda-node-optional copy) (mapcar #'optional (lambda-node-optional node))
@@ -482,6 +495,7 @@ and load-time values alone. CALLER owns the outermost bindings."
                        (mapcar (lambda (entry) (cons (first entry) (optional (rest entry))))
                                (lambda-node-keys node))
                        (lambda-node-body copy) (walk (lambda-node-body node)))
+                 (setq owner previous)
                  copy))
              (copy-block (node)
                (let* ((info (block-node-block node))
@@ -527,9 +541,14 @@ and load-time values alone. CALLER owns the outermost bindings."
                                           (walk (let-node-body node))
                                           (let-node-recursive-p node) (let-node-functions-p node)))
                  (lambda-node (copy-lambda node))
-                 (call-node (let ((function (call-node-function node)))
-                              (make-call-node (if (node-p function) (walk function) function)
-                                              (mapcar #'walk (call-node-args node)))))
+                 (call-node
+                  (let* ((function (call-node-function node))
+                         (copy (make-call-node (if (node-p function) (walk function) function)
+                                               (mapcar #'walk (call-node-args node)))))
+                    (when (and keep-self-p (call-node-self node))
+                      (setf (call-node-self copy) (resolve (call-node-self node))))
+                    (cond (on-call (funcall on-call node copy owner))
+                          (t copy))))
                  (apply-node (make-apply-node (walk (apply-node-function node))
                                               (mapcar #'walk (apply-node-args node))))
                  (mv-call-node (make-mv-call-node (walk (mv-call-node-function node))
@@ -560,7 +579,23 @@ and load-time values alone. CALLER owns the outermost bindings."
                                             (if (node-p check) (walk check) check)
                                             (the-node-binding-p node) var (the-node-name node)
                                             (the-node-contract node)))))))
-      (copy-lambda lambda))))
+      (cond (root-lambda (copy-lambda root))
+            (t (walk root))))))
+
+(defun copy-inline-lambda (lambda caller)
+  "Copy LAMBDA before analysis for inlining in CALLER. Give every binding
+in the copy a fresh identity, leaving references to enclosing bindings
+and load-time values alone. CALLER owns the outermost bindings."
+  (%copy-ir lambda (make-hash-table :test 'eq) lambda caller t))
+
+(defun copy-ir-node (node old-lambda new-lambda substitutions &optional on-call)
+  "Copy NODE before analysis, remapping bindings in SUBSTITUTIONS (an alist of
+(old-var . new-var)) and moving bindings owned by OLD-LAMBDA to NEW-LAMBDA."
+  (let ((copies (make-hash-table :test 'eq)))
+    (setf (gethash old-lambda copies) new-lambda)
+    (dolist (pair substitutions)
+      (setf (gethash (car pair) copies) (cdr pair)))
+    (%copy-ir node copies nil new-lambda (not (null on-call)) on-call)))
 
 (defun map-children (function node)
   "Call FUNCTION on each child node of NODE, in evaluation order. The kinds of
