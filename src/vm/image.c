@@ -1106,10 +1106,14 @@ static void scan_object(value *p)
 {
     unsigned w = header_widetag(p[0]);
     struct shape s;
+    uint32_t mask;
     size_t i;
 
     object_shape(p, &s);
-    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
+    for (mask = s.tagged >> 1, i = 1; mask; i++, mask >>= 1) {
+        if (!(mask & 1)) {
+            continue;
+        }
         if (record_word(p, w, i)) {
             if (!sv.omit_cold && !sv.rebuild_cold) {
                 sv.records_bytes += header_info(obj(p[i])[0]);
@@ -1117,9 +1121,12 @@ static void scan_object(value *p)
                     sv.failed = 1;
                 }
             }
-        } else if (strong_word(p, &s, i)) {
+        } else {
             place(p[i]);
         }
+    }
+    for (i = s.weak_end; i < s.tail_end; i++) {
+        place(p[i]);
     }
     if (w == MISER_WIDETAG_WEAK_VECTOR &&
         add(&sv.weak_vectors, tag_pointer(p, MISER_OBJECT_LOWTAG)) != 0) {

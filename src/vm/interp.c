@@ -228,16 +228,22 @@ int stack_reach(struct stack *s, value *from, size_t count)
 
 value *stack_high_water(const struct stack *regs, value *fp, value *sp)
 {
-    value *high = sp;
+    value *base = regs->base, *high = sp;
 
-    while (fp >= regs->base + MISER_FRAME_HEADER_WORDS && fp <= sp) {
+    if (high == base) {
+        return base;
+    }
+    while (fp >= base + MISER_FRAME_HEADER_WORDS && fp <= sp) {
         value caller = fp[MISER_FRAME_CALLER_FUNCTION];
         value *end;
 
         if (caller == vm.nil) {
-            break;
+            caller = fp[MISER_FRAME_RETURN_PC];
+            if (!is_function(caller)) {
+                break;
+            }
         }
-        fp = regs->base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+        fp = base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
         end = fp + template_frame_size(template_of(caller));
         if (end > high) {
             high = end;
@@ -315,7 +321,8 @@ static int tls_commit(struct thread *th, size_t words)
 
 /* Give symbol a thread-local index if it has none. Return the index (> 0),
  * 0 if special variables are exhausted or memory ran out, or -1 if symbol
- * is a global variable (MISER_FLAG_GLOBAL) and cannot be dynamically bound. */
+ * is a global variable (MISER_FLAG_GLOBAL) and cannot be dynamically bound.
+ * The world stops, since other threads read the symbol's header. */
 static int tls_assign(struct thread *th, value symbol)
 {
     size_t page = os_page_size() / WORD_BYTES;
@@ -3409,6 +3416,11 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
     atomic_store_explicit(&th->fn, saved[0], memory_order_relaxed);
     th->acc = saved[1];
     th->sp = saved;
+#ifdef MISER_JIT
+    if (th->jit_resume.pc && th->jit_resume.fp >= saved) {
+        th->jit_resume.pc = NULL;
+    }
+#endif
     th->fp = fp;
     th->pc = pc;
     th->nargs = n;
@@ -3434,8 +3446,13 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args)
         return VM_TRAP_EXIT;
     }
     frame[0] = vm.nil;
-    frame[1] = make_fixnum(0);
-    frame[2] = make_fixnum(0);
+    if (th->callbacks && th->fp) {
+        frame[1] = atomic_load_explicit(&th->fn, memory_order_relaxed);
+        frame[2] = make_fixnum(th->fp - th->regs.base);
+    } else {
+        frame[1] = make_fixnum(0);
+        frame[2] = make_fixnum(0);
+    }
     if (nargs) {
         memcpy(frame + MISER_FRAME_HEADER_WORDS, args, nargs * sizeof *args);
     }

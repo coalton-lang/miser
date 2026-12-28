@@ -3,10 +3,11 @@
  * The heap is a set of 32 KB blocks of 128-byte lines, obtained from
  * the system in chunks. A thread allocates by bumping a pointer
  * through a hole, a run of free lines.
- * Conses live in cons blocks. An object too big for its hole goes to
- * the medium region, which uses empty blocks, so that holes are not
- * skipped. Objects of LARGE-OBJECT-BYTES and up get their own
- * reservation.
+ * Conses live in cons blocks. An object too big for its small region's
+ * current hole goes to the medium region, which reuses large enough
+ * holes in partially used blocks before taking empty blocks, leaving
+ * skipped smaller-hole blocks for small allocations. Objects of
+ * LARGE-OBJECT-BYTES and up get their own reservation.
  */
 
 #include <stdlib.h>
@@ -41,6 +42,7 @@ void heap_free(void)
         os_release(l, l->bytes);
         l = next;
     }
+    gc_free();
     heap_init();
 }
 
@@ -83,27 +85,37 @@ void heap_reset_regions(struct thread *th)
 }
 
 /* Reserve a chunk as large as the heap, between 256 KB and 2 MB, so
- * that a small heap grows in small steps. */
+ * that a small heap grows in small steps. Fall back to smaller chunks
+ * if address space is fragmented or tight. */
 static struct chunk *new_chunk(void)
 {
     struct chunk *c = malloc(sizeof *c);
+    size_t align = os_page_size();
     size_t bytes = MIN_CHUNK_BYTES;
     size_t heap = 0;
     struct chunk *other;
 
+    if (!c) {
+        return 0;
+    }
+    if (align < BLOCK_BYTES) {
+        align = BLOCK_BYTES;
+    }
     for (other = vm.heap.chunks; other; other = other->next) {
         heap += other->bytes;
     }
     while (bytes < heap && bytes < MAX_CHUNK_BYTES) {
         bytes *= 2;
     }
-    if (!c) {
-        return 0;
-    }
-    c->base = os_reserve(bytes, BLOCK_BYTES);
-    if (!c->base) {
-        free(c);
-        return 0;
+    for (;; bytes /= 2) {
+        c->base = os_reserve(bytes, align);
+        if (c->base) {
+            break;
+        }
+        if (bytes == MIN_CHUNK_BYTES) {
+            free(c);
+            return 0;
+        }
     }
     c->bytes = bytes;
     c->nblocks = (unsigned)(bytes / BLOCK_BYTES);
@@ -114,47 +126,54 @@ static struct chunk *new_chunk(void)
     return c;
 }
 
-/* Take an unused block for kind, committing it; 0 if there is none. */
+/* Take an unused block for kind, preferring already committed warm
+ * blocks; 0 if there is none. */
 static struct block *new_block(int kind)
 {
     size_t page = os_page_size();
-    struct chunk *c;
+    struct chunk *c = 0;
     struct block *b;
+    uint64_t avail;
     unsigned i = 0;
 
-    for (c = vm.heap.chunks; c && !c->free; c = c->next) {
+    if (vm.heap.warm_blocks) {
+        for (c = vm.heap.chunks; c && !c->warm; c = c->next) {
+        }
+    }
+    if (!c) {
+        for (c = vm.heap.chunks; c && !c->free; c = c->next) {
+        }
     }
     if (!c && !(c = new_chunk())) {
         return 0;
     }
-    while (!(c->free >> i & 1)) {
+    avail = c->warm ? c->warm : c->free;
+    while (!(avail >> i & 1)) {
         i++;
     }
     b = (struct block *)(c->base + (size_t)i * BLOCK_BYTES);
     if (c->warm >> i & 1) {
         c->warm &= ~((uint64_t)1 << i);
         vm.heap.warm_blocks--;
-    } else {
-        /* A page larger than a block, such as a 64 KB page, holds the
-         * whole block, so commit the page; blocks are then never
-         * decommitted (gc.c). */
-        char *at = page > BLOCK_BYTES ? (char *)b - (uintptr_t)b % page : (char *)b;
-
-        if (os_commit(at, page > BLOCK_BYTES ? page : BLOCK_BYTES) != 0) {
+    } else if (page <= BLOCK_BYTES) {
+        if (os_commit(b, BLOCK_BYTES) != 0) {
             return 0;
         }
-        if (page > BLOCK_BYTES) {
-            uintptr_t lo = (uintptr_t)at, hi = lo + page;
-            unsigned j;
+    } else {
+        /* A page larger than a block, such as a 64 KB page, commits
+         * neighboring blocks in the same page; mark free ones warm. */
+        unsigned span = (unsigned)(page / BLOCK_BYTES);
+        unsigned first = i - i % span, k;
 
-            for (j = 0; j < c->nblocks; j++) {
-                uintptr_t bj = (uintptr_t)(c->base + (size_t)j * BLOCK_BYTES);
+        if (os_commit(c->base + (size_t)first * BLOCK_BYTES, page) != 0) {
+            return 0;
+        }
+        for (k = first; k < first + span && k < c->nblocks; k++) {
+            uint64_t bit = (uint64_t)1 << k;
 
-                if (j != i && (c->free >> j & 1) && !(c->warm >> j & 1) &&
-                    bj >= lo && bj + BLOCK_BYTES <= hi) {
-                    c->warm |= (uint64_t)1 << j;
-                    vm.heap.warm_blocks++;
-                }
+            if (k != i && (c->free & bit) && !(c->warm & bit)) {
+                c->warm |= bit;
+                vm.heap.warm_blocks++;
             }
         }
     }
@@ -192,38 +211,52 @@ static void collect_if_due(struct thread *th)
     }
 }
 
-/* Point r at the next hole in its block, or in another block of kind
- * with free lines, or in a new block. Return 0, or -1 if the system
- * has no memory. */
-static int next_hole(struct region *r, int kind)
+/* Point r at the next hole of at least min_bytes in its block, in
+ * another partial block of kind, or in a new block. Untouched partial
+ * blocks whose holes are all smaller than a medium request stay on
+ * small_partial for small allocations. Return 0, or -1 on OOM. */
+static int next_hole(struct region *r, int kind, size_t min_bytes)
 {
     for (;;) {
         struct block *b = r->block;
 
         if (b) {
             unsigned from = r->line;
-            unsigned to;
 
-            while (from < LINES_PER_BLOCK && b->lines[from]) {
-                from++;
-            }
-            for (to = from; to < LINES_PER_BLOCK && !b->lines[to]; to++) {
-            }
-            if (from < to) {
-                if (b->released && commit_lines(b, from, to) != 0) {
-                    return -1;
+            while (from < LINES_PER_BLOCK) {
+                unsigned to;
+
+                while (from < LINES_PER_BLOCK && b->lines[from]) {
+                    from++;
                 }
-                r->ptr = (uintptr_t)b + from * LINE_BYTES;
-                r->limit = (uintptr_t)b + to * LINE_BYTES;
-                r->line = to;
-                vm.heap.allocated += (to - from) * LINE_BYTES;
-                return 0;
+                for (to = from; to < LINES_PER_BLOCK && !b->lines[to]; to++) {
+                }
+                if ((size_t)(to - from) * LINE_BYTES >= min_bytes) {
+                    if (b->released && commit_lines(b, from, to) != 0) {
+                        r->block = 0;
+                        return -1;
+                    }
+                    r->ptr = (uintptr_t)b + from * LINE_BYTES;
+                    r->limit = (uintptr_t)b + to * LINE_BYTES;
+                    r->line = to;
+                    vm.heap.allocated += (size_t)(to - from) * LINE_BYTES;
+                    return 0;
+                }
+                from = to;
+            }
+            if (r->line == FIRST_LINE && min_bytes > LINE_BYTES) {
+                b->next = vm.heap.small_partial;
+                vm.heap.small_partial = b;
             }
         }
-        b = vm.heap.partial[kind];
-        if (b) {
+        if (kind == BLOCK_OBJECTS && min_bytes <= LINE_BYTES && vm.heap.small_partial) {
+            b = vm.heap.small_partial;
+            vm.heap.small_partial = b->next;
+        } else if (vm.heap.partial[kind]) {
+            b = vm.heap.partial[kind];
             vm.heap.partial[kind] = b->next;
         } else if (!(b = new_block(kind))) {
+            r->block = 0;
             return -1;
         }
         r->block = b;
@@ -231,30 +264,18 @@ static int next_hole(struct region *r, int kind)
     }
 }
 
-/* Point r at the whole of a new block. */
-static int fresh_block(struct region *r)
-{
-    struct block *b = new_block(BLOCK_OBJECTS);
-
-    if (!b) {
-        return -1;
-    }
-    r->block = b;
-    r->ptr = (uintptr_t)b + FIRST_LINE * LINE_BYTES;
-    r->limit = (uintptr_t)b + BLOCK_BYTES;
-    r->line = LINES_PER_BLOCK;
-    vm.heap.allocated += BLOCK_BYTES - FIRST_LINE * LINE_BYTES;
-    return 0;
-}
-
-static value *alloc_large(struct thread *th, size_t bytes)
+static value *alloc_large(size_t bytes)
 {
     size_t page = os_page_size();
-    size_t total = (sizeof(struct large) + bytes + page - 1) / page * page;
+    size_t total;
     struct large *l;
 
-    collect_if_due(th);
-    if (total < bytes || total > PTRDIFF_MAX || !(l = os_reserve(total, page))) {
+    if (bytes > (size_t)PTRDIFF_MAX - sizeof(struct large) - page) {
+        return 0;
+    }
+    total = (sizeof(struct large) + bytes + page - 1) / page * page;
+    l = os_reserve(total, page);
+    if (!l) {
         return 0;
     }
     if (os_commit(l, total) != 0) {
@@ -270,30 +291,45 @@ static value *alloc_large(struct thread *th, size_t bytes)
 }
 
 /* The slow paths take the world lock, since the heap's blocks are
- * shared, and so stop if another thread is stopping the world. */
-static value *take(struct thread *th, size_t bytes)
+ * shared, and so stop if another thread is stopping the world. If the
+ * OS refuses memory before the GC threshold, collect with trimming and
+ * retry once before reporting exhaustion. */
+static value *take(struct thread *th, size_t bytes, int cons)
 {
-    struct region *r = &th->small;
-    uintptr_t p;
+    int retried = 0;
 
-    if (bytes >= MISER_LARGE_OBJECT_BYTES) {
-        return alloc_large(th, bytes);
-    }
     collect_if_due(th);
-    if (bytes > LINE_BYTES && r->limit - r->ptr < bytes) {
-        r = &th->medium;
-        if (r->limit - r->ptr < bytes && fresh_block(r) != 0) {
+    for (;;) {
+        if (!cons && bytes >= MISER_LARGE_OBJECT_BYTES) {
+            value *p = alloc_large(bytes);
+
+            if (p || bytes > (size_t)PTRDIFF_MAX - sizeof(struct large) - os_page_size()) {
+                return p;
+            }
+        } else {
+            struct region *r = cons ? &th->conses
+                               : bytes > LINE_BYTES && th->small.limit - th->small.ptr < bytes
+                                   ? &th->medium : &th->small;
+            int kind = cons ? BLOCK_CONSES : BLOCK_OBJECTS;
+
+            if (r->limit - r->ptr >= bytes || next_hole(r, kind, bytes) == 0) {
+                uintptr_t p = r->ptr;
+
+                r->ptr = p + bytes;
+                if (vm.heap.stress) {
+                    r->limit = r->ptr;
+                }
+                return (value *)p;
+            }
+        }
+        if (retried) {
             return 0;
         }
-    } else if (r->limit - r->ptr < bytes && next_hole(r, BLOCK_OBJECTS) != 0) {
-        return 0;
+        retried = 1;
+        stop_world(th);
+        gc_collect_trim(th);
+        start_world();
     }
-    p = r->ptr;
-    r->ptr = p + bytes;
-    if (vm.heap.stress) {
-        r->limit = r->ptr;
-    }
-    return (value *)p;
 }
 
 value *alloc_slow(struct thread *th, size_t bytes)
@@ -302,26 +338,9 @@ value *alloc_slow(struct thread *th, size_t bytes)
 
     world_lock();
     world_yield(th);
-    p = take(th, bytes);
+    p = take(th, bytes, 0);
     world_unlock();
     return p;
-}
-
-static value *take_cons(struct thread *th)
-{
-    struct region *r = &th->conses;
-    uintptr_t p;
-
-    collect_if_due(th);
-    if (r->limit - r->ptr < 2 * WORD_BYTES && next_hole(r, BLOCK_CONSES) != 0) {
-        return 0;
-    }
-    p = r->ptr;
-    r->ptr = p + 2 * WORD_BYTES;
-    if (vm.heap.stress) {
-        r->limit = r->ptr;
-    }
-    return (value *)p;
 }
 
 value *alloc_cons_slow(struct thread *th)
@@ -330,7 +349,7 @@ value *alloc_cons_slow(struct thread *th)
 
     world_lock();
     world_yield(th);
-    p = take_cons(th);
+    p = take(th, 2 * WORD_BYTES, 1);
     world_unlock();
     return p;
 }
@@ -373,7 +392,7 @@ value alloc_object(struct thread *th, unsigned widetag, uint64_t info)
     for (i = s.tail_start; i < s.tail_end; i++) {
         p[i] = vm.nil;
     }
-    if (s.tail_end < words) {
+    if (s.tail_end < words && !(p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
         memset(p + s.tail_end, 0, (words - s.tail_end) * WORD_BYTES);
     }
     switch (widetag) {

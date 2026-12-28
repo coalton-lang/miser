@@ -1009,7 +1009,8 @@ join.")
     (thread-yield () "Let other threads run, and return NIL.")
     (interrupt-thread (id)
      "Make thread ID take an INTERRUPT trap at its next safepoint at cleanup depth 0, ending a PARK
-that it waits in at that depth, and return T; NIL if there is no such thread.")
+that it waits in at that depth, and return T (or, when ID is NIL, re-arm FINALIZERS-PENDING on the
+current thread); NIL if there is no such thread.")
     (park (object index expected timeout)
      "Wait while word INDEX of OBJECT, numbered as OBJECT-REF numbers them, is EQ to EXPECTED,
 until UNPARK of that word, an interrupt at cleanup depth 0, or TIMEOUT microseconds unless it is

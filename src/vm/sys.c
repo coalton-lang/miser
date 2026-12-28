@@ -373,10 +373,11 @@ static int datagram(struct thread *th, unsigned prim, value *args, value *result
     int sending = prim == MISER_PRIM_OS_SEND_TO;
     int has_dest = 0;
     struct os_address a;
-    unsigned char *bytes;
+    unsigned char local[SAFE_BYTES_LOCAL], *bytes, *copied = 0;
     size_t length;
     value holder;
-    int status = byte_range(th, args[1], args[2], args[3], !sending, &bytes, &length, &holder);
+    int status = prepare_safe_bytes(th, args[1], args[2], args[3], !sending, SIZE_MAX, local,
+                                    &bytes, &length, &holder, &copied);
     long n;
 
     if (status != PRIM_OK) {
@@ -385,16 +386,19 @@ static int datagram(struct thread *th, unsigned prim, value *args, value *result
     if (sending && (args[4] != vm.nil || args[5] != vm.nil)) {
         status = parse_address(th, args[4], args[5], &a, &has_dest, result);
         if (status != PRIM_OK || !has_dest) {
+            free(copied);
             return status;
         }
     }
     status = enter_safe_holding(th, holder);
     if (status != PRIM_OK) {
+        free(copied);
         return status;
     }
     n = sending ? os_send_to(small(args[0]), bytes, length, has_dest ? &a : 0)
                 : os_receive_from(small(args[0]), bytes, length, &a);
     leave_safe_holding(th);
+    free(copied);
     if (sending || n < 0) {
         *result = n < 0 && os_error_kind(n) == OS_ERROR_INTERRUPTED ? vm.nil : make_fixnum(n);
         return PRIM_OK;

@@ -969,7 +969,7 @@
 #define MISER_PRIM_CURRENT_THREAD 105
 /* Let other threads run, and return NIL. */
 #define MISER_PRIM_THREAD_YIELD 106
-/* Make thread ID take an INTERRUPT trap at its next safepoint at cleanup depth 0, ending a PARK that it waits in at that depth, and return T; NIL if there is no such thread. */
+/* Make thread ID take an INTERRUPT trap at its next safepoint at cleanup depth 0, ending a PARK that it waits in at that depth, and return T (or, when ID is NIL, re-arm FINALIZERS-PENDING on the current thread); NIL if there is no such thread. */
 #define MISER_PRIM_INTERRUPT_THREAD 107
 /* Wait while word INDEX of OBJECT, numbered as OBJECT-REF numbers them, is EQ to EXPECTED, until UNPARK of that word, an interrupt at cleanup depth 0, or TIMEOUT microseconds unless it is NIL. Return NIL if the time ran out, else T, which can also happen for no reason. */
 #define MISER_PRIM_PARK 108
