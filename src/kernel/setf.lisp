@@ -8,7 +8,8 @@
    #:set-vm-root
    #:layout-number
    #:setf-expander
-   #:remove-setf-expander)
+   #:remove-setf-expander
+   #:constant-form-p)
   (:documentation
    "Generalized reference (section 5.1 of the standard): SETF and the macros
 built on it, DEFSETF, DEFINE-SETF-EXPANDER, GET-SETF-EXPANSION, and the
@@ -222,12 +223,12 @@ last place, and return the old value of the first place."
                 ,(%shift expansions (car (cdr (cdr (cdr (cdr (car expansions)))))))
                 nil)))))
 
-(defun %constant-form-p (form)
+(defun constant-form-p (form)
   "True if evaluating FORM has no effect and always gives the same value."
   (or (and (atom form) (not (symbolp form)))
       (keywordp form)
-      (member form '(t nil))
-      (and (consp form) (eq (car form) 'quote))))
+      (or (eq form t) (null form))
+      (and (consp form) (eq (car form) 'quote) (consp (cdr form)) (null (cdr (cdr form))))))
 
 (defun %modify (place environment arguments function)
   "Return a form that evaluates the subforms of PLACE and then the forms
@@ -235,7 +236,7 @@ ARGUMENTS, reads PLACE, stores in it the value of the form that FUNCTION makes
 from the place's access form and forms for the values of ARGUMENTS, and returns
 that value. This is the order of section 5.1.3 of the standard."
   (let* ((variables (mapcar (lambda (argument)
-                              (cond ((%constant-form-p argument) argument)
+                              (cond ((constant-form-p argument) argument)
                                     (t (gensym "ARGUMENT"))))
                             arguments))
          (bindings (mapcan (lambda (variable argument)
@@ -300,16 +301,15 @@ true if it was there."
            ,store-form
            ,removed)))))
 
-(defun %modify-macro-lambda-list (lambda-list)
-  "Return LAMBDA-LIST, that of a modify macro, with the initforms of its
-optional parameters quoted, so that a macro gets each as a form, which is
-evaluated where the macro is used."
-  (let ((optional nil))
+(defun %quote-defaults (lambda-list)
+  "Return LAMBDA-LIST with the default of each optional and key parameter quoted,
+since a modify macro or long-form DEFSETF binds its parameters to forms."
+  (let ((state ':required))
     (mapcar (lambda (item)
               (cond ((member item lambda-list-keywords)
-                     (setq optional (eq item '&optional))
+                     (setq state item)
                      item)
-                    ((and optional (consp item) (cdr item))
+                    ((and (member state '(&optional &key)) (consp item) (cdr item))
                      (list* (car item) (list 'quote (car (cdr item))) (cdr (cdr item))))
                     (t item)))
             lambda-list)))
@@ -328,7 +328,7 @@ place's value and the arguments of LAMBDA-LIST."
              (setq rest (car (cdr tail)))
              (return))
             (t (push (cond ((consp (car tail)) (car (car tail))) (t (car tail))) arguments))))
-    `(defmacro ,name (,place ,@(%modify-macro-lambda-list lambda-list) &environment ,environment)
+    `(defmacro ,name (,place ,@(%quote-defaults lambda-list) &environment ,environment)
        ,@(and documentation (list documentation))
        (%modify ,place ,environment (list* ,@(reverse arguments) ,rest)
                 (lambda (access arguments)
@@ -354,19 +354,6 @@ name keyword parameters, are passed as they are."
     (values (reverse temporaries) (reverse values) stores
             (apply function (append stores parameters))
             (cons (car place) parameters))))
-
-(defun %quote-defaults (lambda-list)
-  "Return LAMBDA-LIST with the default of each optional and key parameter quoted,
-since a long-form DEFSETF binds its parameters to forms."
-  (let ((state ':required))
-    (mapcar (lambda (item)
-              (cond ((member item lambda-list-keywords)
-                     (setq state item)
-                     item)
-                    ((and (member state '(&optional &key)) (consp item) (cdr item))
-                     (list* (car item) (list 'quote (car (cdr item))) (cdr (cdr item))))
-                    (t item)))
-            lambda-list)))
 
 (defun %without-environment (lambda-list)
   "Return LAMBDA-LIST without &environment and its variable, and that variable."

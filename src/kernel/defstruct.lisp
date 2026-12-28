@@ -8,11 +8,8 @@
    #:*structure-class-redefined-hook*
    #:structure-constructor
    #:layout-of
-   #:layout-p
    #:layout-name
    #:layout-parent
-   #:layout-inherits
-   #:layout-depth
    #:layout-length
    #:layout-slots
    #:layout-class
@@ -123,14 +120,6 @@ that #S calls, or NIL if NAME names no structure or it has none."
   "Return the layout of the :INCLUDE parent of LAYOUT's structure, or NIL for
 STRUCTURE-OBJECT."
   (%layout-slot (%check-layout layout) 1))
-
-(defun layout-inherits (layout)
-  "Return a simple vector of the layouts from STRUCTURE-OBJECT down to LAYOUT."
-  (%layout-slot (%check-layout layout) +layout-inherits-slot+))
-
-(defun layout-depth (layout)
-  "Return the position of LAYOUT in its LAYOUT-INHERITS vector."
-  (%layout-slot (%check-layout layout) 3))
 
 (defun layout-length (layout)
   "Return the number of slots of the instances of LAYOUT."

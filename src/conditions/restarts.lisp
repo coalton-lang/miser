@@ -3,8 +3,7 @@
   (:import-from #:miser-internal/conditions/types #:coerce-to-condition)
   (:import-from #:miser-ext #:simple-control-error)
   (:export
-   #:*restart-clusters*
-   #:restartp)
+   #:*restart-clusters*)
   (:documentation
    "Restarts (section 9.1.4.2 of the standard): RESTART-BIND and RESTART-CASE,
 which establish them, the functions that find and invoke them, and the
@@ -19,11 +18,11 @@ condition."))
 (in-package #:miser-internal/conditions/restarts)
 
 (defstruct (restart (:constructor %make-restart (name function report interactive test))
-                    (:copier nil) (:predicate restartp) (:print-object %print-restart))
+                    (:copier nil) (:predicate nil) (:print-object %print-restart))
   "A restart: its NAME, a symbol or NIL; the FUNCTION that INVOKE-RESTART calls;
 and its REPORT, a string or a function of a stream, its INTERACTIVE function,
 which returns the arguments of INVOKE-RESTART-INTERACTIVELY, and its TEST of
-a condition, each NIL if it has none. RESTARTP is true of restarts."
+a condition, each NIL if it has none."
   (name nil :read-only t)
   (function nil :read-only t)
   (report nil :read-only t)

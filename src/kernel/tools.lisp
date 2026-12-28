@@ -2,6 +2,7 @@
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/conditions/frames #:%function-name)
   (:import-from #:miser-internal/streams/base #:output-designator)
+  (:import-from #:miser-internal/kernel/packages #:implementation-package-p)
   (:import-from #:miser-internal/kernel/environment
                 #:%name-symbol #:%special-operator-lambda-list)
   (:import-from #:miser-internal/kernel/symbols
@@ -79,12 +80,6 @@ DESCRIBE-OBJECT, and return no values."
   (describe object)
   (values))
 
-(defun %implementation-package-p (package)
-  "True if PACKAGE is one of Miser's implementation packages, whose names start
-with MISER-INTERNAL/."
-  (let ((name (package-name package)))
-    (and name (> (length name) 15) (string= name "MISER-INTERNAL/" :end1 15))))
-
 (defun %public-properties (plist)
   "Return the properties of PLIST other than those that Miser keeps for itself,
 which are under indicators whose home is an implementation package."
@@ -94,7 +89,7 @@ which are under indicators whose home is an implementation package."
       (let ((indicator (car tail)))
         (unless (and (symbolp indicator)
                      (symbol-package indicator)
-                     (%implementation-package-p (symbol-package indicator)))
+                     (implementation-package-p (symbol-package indicator)))
           (push indicator result)
           (push (cadr tail) result))))))
 
