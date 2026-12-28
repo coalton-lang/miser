@@ -382,8 +382,13 @@ static int string_replace(struct thread *th, value target, size_t target_start, 
  * store in the others meanwhile. */
 static void store_bits(value *p, uint64_t mask, uint64_t x)
 {
-    value old = word_load(p);
+    value old;
 
+    if (mask == ~UINT64_C(0)) {
+        word_store(p, x);
+        return;
+    }
+    old = word_load(p);
     while (!word_cas(p, &old, (old & ~mask) | (x & mask))) {
     }
 }
@@ -405,6 +410,48 @@ static void fill_bits(value v, size_t start, size_t end, int x)
         word_store(p, bits);
     }
     store_bits(last, to, bits);
+}
+
+/* Up to 64 bits from sp starting at bit s, where src_last is the last
+ * word of the range in sp. */
+static uint64_t load_bits(const value *sp, size_t src_last, size_t s)
+{
+    size_t i = s / 64, r = s % 64;
+    uint64_t x = word_load(&sp[i]) >> r;
+
+    return r && i < src_last ? x | (word_load(&sp[i + 1]) << (64 - r)) : x;
+}
+
+/* Copy count bits, at least one, from source at start to target at to. */
+static void copy_bits(value target, size_t to, value source, size_t start, size_t count)
+{
+    value *dp = obj(target) + 1;
+    const value *sp = obj(source) + 1;
+    size_t first = to / 64, last = (to + count - 1) / 64;
+    size_t src_last = (start + count - 1) / 64, d;
+    uint64_t from = ~UINT64_C(0) << to % 64;
+    uint64_t end_mask = ~UINT64_C(0) >> (63 - (to + count - 1) % 64);
+
+    if (target == source && to == start) {
+        return;
+    }
+    if (first == last) {
+        store_bits(&dp[first], from & end_mask, load_bits(sp, src_last, start) << to % 64);
+        return;
+    }
+    if (target == source && to > start) {
+        store_bits(&dp[last], end_mask, load_bits(sp, src_last, start + (64 * last - to)));
+        for (d = last - 1; d > first; d--) {
+            word_store(&dp[d], load_bits(sp, src_last, start + (64 * d - to)));
+        }
+        store_bits(&dp[first], from, load_bits(sp, src_last, start) << to % 64);
+        return;
+    }
+    store_bits(&dp[first], from, load_bits(sp, src_last, start) << to % 64);
+    for (d = first + 1; d < last; d++) {
+        word_store(&dp[d], load_bits(sp, src_last, start + (64 * d - to)));
+    }
+    store_bits(&dp[last], end_mask, load_bits(sp, src_last, start + (64 * last - to)));
 }
 
 /* Store x as the element at index i of the data vector v. */
@@ -607,8 +654,8 @@ static int replacement_range(struct thread *th, const value *args, size_t *to, s
                        to, &limit);
 }
 
-/* Only matching numeric formats and inline ASCII strings can be moved
- * as raw bytes. Tagged elements need a write barrier. */
+/* Bit vectors, matching numeric formats, and inline ASCII strings can be
+ * moved without per-element stores. Tagged elements need a write barrier. */
 static int move_elements(value target, size_t to, value source, size_t start, size_t count)
 {
     unsigned w = widetag_of(target);
@@ -619,6 +666,11 @@ static int move_elements(value target, size_t to, value source, size_t start, si
     }
     if (w >= MISER_WIDETAG_U8_VECTOR) {
         n = element_bytes(w);
+    } else if (w == MISER_WIDETAG_BIT_VECTOR) {
+        if (count) {
+            copy_bits(target, to, source, start, count);
+        }
+        return 1;
     } else if (w == MISER_WIDETAG_STRING) {
         value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
         int ok;
