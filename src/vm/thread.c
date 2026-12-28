@@ -182,6 +182,7 @@ static struct thread *find_thread(value id)
 static void thread_main(void *arg)
 {
     struct thread *th = arg;
+    struct context orphan;
     int status;
 
     leave_safe(th);
@@ -191,10 +192,12 @@ static void thread_main(void *arg)
         os_exit(status);
     }
     world_lock();
+    fiber_thread_detach(th, &orphan);
     th->state = THREAD_EXITED;
     vm.running--;
     os_cond_broadcast(vm.world_changed);
     world_unlock();
+    context_free(&orphan);
     thread_release(th);
 }
 
@@ -202,9 +205,8 @@ static void thread_main(void *arg)
 static int make_thread(struct thread *th, value function, value *result)
 {
     struct thread *t;
-    /* The normal capacity, even if an overflow handler has opened the reserve. */
-    size_t stack_bytes = ((size_t)(th->regs.end - th->regs.base) - th->regs.reserve)
-                         * WORD_BYTES;
+    /* The capacity the thread started with, whatever fiber it runs. */
+    size_t stack_bytes = th->stack_bytes;
     void *handle = 0;
     long code;
     int64_t id;

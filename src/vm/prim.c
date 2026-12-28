@@ -1455,6 +1455,13 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         th->cleanup_depth = (size_t)fixnum_value(args[0]);
         *result = args[0];
         return PRIM_OK;
+    case MISER_PRIM_MAKE_STACK:
+    case MISER_PRIM_SWITCH_STACK:
+    case MISER_PRIM_RELEASE_STACK:
+    case MISER_PRIM_STACK_STATE:
+    case MISER_PRIM_MIGRATE_STACK:
+    case MISER_PRIM_FIBER_CLEANUP_HOLD:
+        return fiber_prim(th, prim, args, result);
     case MISER_PRIM_MAKE_THREAD:
     case MISER_PRIM_JOIN_THREAD:
     case MISER_PRIM_CURRENT_THREAD:

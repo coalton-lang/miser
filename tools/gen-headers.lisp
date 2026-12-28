@@ -136,7 +136,12 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
   (%write-numbered stream "Traps" "MISER_TRAP" layout:*traps*)
   (%write-name-list stream "MISER_TRAP_LIST" layout:*traps*)
   (%write-numbered stream "Primitives" "MISER_PRIM" layout:*primitives*)
-  (%write-name-list stream "MISER_PRIMITIVE_LIST" layout:*primitives*))
+  (%write-name-list stream "MISER_PRIMITIVE_LIST" layout:*primitives*)
+  (format stream "~%/* What SWITCH-STACK returns when it makes no switch. */~%")
+  (let ((number 0))
+    (dolist (entry layout:*switch-failures*)
+      (%define stream (format nil "MISER_SWITCH_~A" (%c-name (first entry)))
+               (format nil "(~D)" (decf number)) (second entry)))))
 
 (defun %write-layout-header (stream)
   (format stream "~A~%~%#ifndef MISER_LAYOUT_H~%#define MISER_LAYOUT_H~%~%" *banner*)

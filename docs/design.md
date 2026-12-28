@@ -109,6 +109,16 @@ imply that the sum is a fixnum. On overflow, the VM calls a
 [Lisp handler](../src/numbers/arithmetic.lisp)
 and resumes at the next instruction with a bignum in the accumulator.
 
+Because Lisp calls do not recurse in C, a thread can swap the three
+stacks and interpreter registers it runs on for another
+[fiber](../src/vm/fiber.c)'s. A `stack` object wraps each fiber's
+suspended context; `SWITCH-STACK` exchanges the active context, swaps
+non-main special bindings in and out of the thread's TLS slots (leaving
+the thread's own bindings in place underneath), and clears the native
+return cache. The collector traces reachable parked stacks and reclaims
+unreachable ones automatically, while `RELEASE-STACK` frees them
+eagerly. `MISER-FIBER` is built on these primitives in Lisp.
+
 ## Tapes and worlds
 
 `compile-file` writes a *tape* of instructions for extending a running

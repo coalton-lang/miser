@@ -21,6 +21,7 @@ _Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
 _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 
 #define REGISTER_RESERVE ((size_t)64 * 1024)
+#define SMALL_RESERVE ((size_t)16 * 1024)
 
 /* Stack sizes are in megabytes; zero in an image selects the default.
  * Byte distances within the stack, including the overflow reserve, must
@@ -65,6 +66,7 @@ struct stack {
     value *limit;
     value *end;
     size_t reserve;   /* words in the reserve zone */
+    size_t step;      /* commit and trim granularity in bytes */
 };
 
 /* A run of memory a thread allocates from by bumping a pointer. */
@@ -173,6 +175,7 @@ struct thread {
      * and finalizers pending. */
     size_t cleanup_depth;
     int exit_code;
+    int interrupt_hold;     /* resumer holds interrupt deferral across a fiber switch */
     /* Per-frame SO_RCVTIMEO deadlines carried across interrupted socket reads
      * that resume without unwinding past their calling frame. */
 #define THREAD_READ_DEADLINES 8
@@ -216,6 +219,66 @@ struct thread {
     /* Scratch for a sampling stop, not GC roots. */
     value sampled_fn;              /* last saved function at the request, or 0 if none */
     int64_t sample_us;             /* request time, then delay to the poll */
+    /* Fibers: the active stack, this thread's own main stack (created lazily),
+     * the unmasked inherited hold and debugger lift depth of the active stack
+     * (interrupt_hold above caches the effective hold for fast checks), and
+     * the usable register stack size this thread started with. */
+    struct fiber *fiber;
+    struct fiber *main_fiber;
+    int raw_hold;
+    unsigned hold_lifted;
+    size_t stack_bytes;
+};
+
+static inline int interrupts_deferred(const struct thread *th)
+{
+    return th->cleanup_depth > 0 || th->interrupt_hold > 0;
+}
+
+/* Suspended execution state of a fiber. Kept separate from struct thread so
+ * thread hot fields and JIT layout assertions stay untouched. */
+struct context {
+    value *fp;
+    value *sp;
+    const unsigned char *pc;
+    value *bsp;
+    value *csp;
+    struct stack regs, binds, ctl;
+    size_t cleanup_depth;
+    unsigned float_traps;
+    int64_t foreign_errno;
+#ifdef MISER_JIT
+    int jit_inhibited;
+#endif
+    int raw_hold;
+    unsigned hold_lifted;
+    unsigned nread_deadlines;
+    struct read_deadline *read_deadlines; /* NULL unless nread_deadlines > 0 */
+};
+
+/* Owning thread id (bits 8..39), active-on-call-chain flag (bit 7), and
+ * MISER_STACK_STATE_* (bits 0..6) share one atomic word. */
+#define FIBER_META_STATE_MASK 0x7Fu
+
+static inline int fiber_meta_state(uint64_t meta)
+{
+    return (int)(meta & FIBER_META_STATE_MASK);
+}
+
+/* A VM fiber backing a MISER_WIDETAG_STACK object. Owned by one OS thread id
+ * at a time. Live fibers sit on vm.fibers so GC can reclaim unreachable parked
+ * fibers and sweep dead ones under stop-the-world. */
+struct fiber {
+    _Atomic uint64_t meta;  /* fiber_meta_pack(owner_id, state, active) */
+    int main;
+    int own_defer;          /* deferral (0/1/2) held by this fiber while parked in a call */
+    struct fiber *caller;   /* active call-stack caller on owning thread, or NULL */
+    size_t stack_bytes;     /* requested register stack size for NEW, or 0 */
+    size_t charged_bytes;   /* off-heap stack bytes counted in vm.heap.parked_stack_bytes */
+    value fn;               /* entry function (NEW) or saved th->fn (SUSPENDED) */
+    value object;           /* MISER_WIDETAG_STACK heap wrapper (weak on sweep) */
+    struct context context;
+    struct fiber *prev, *next;
 };
 
 /* Heap memory. */
@@ -270,6 +333,8 @@ struct heap {
      * 0, and check the write barrier at each collection. */
     size_t fixed_threshold;
     int verify;
+    size_t parked_stack_bytes;
+    size_t parked_stack_threshold;
 };
 
 /* The loaded image. */
@@ -323,6 +388,7 @@ struct vm {
     value *callbacks;             /* the functions that foreign callbacks call */
     size_t callback_count, callback_capacity;
     void *callback_list;          /* the callbacks, which ffi.c frees */
+    struct fiber *fibers;         /* live fibers, guarded by world_lock / STW */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
     struct native_code **jit;
@@ -700,7 +766,8 @@ static inline void jit_forget_returns(struct thread *th)
 void jit_run(struct thread *th, value *tp, size_t bytes);
 void jit_resume(struct thread *th);
 void jit_sweep(int all, size_t live_bytes);
-void jit_clear_stack(struct thread *th);
+void jit_clear_stack(struct thread *th, value *high);
+void jit_clear_context(struct context *c, value *high);
 int jit_prim(struct thread *th, unsigned prim, const value *args, value *result);
 #endif
 
@@ -740,9 +807,41 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
                 value *result);
 /* The thread that last called vm_call on this system thread, or 0. */
 struct thread *vm_current_thread(void);
+/* Reserve a stack of the given bytes, reserve zone, and commit/trim step;
+ * return 0, or -1 if there is no address space. */
+int stack_init_step(struct stack *s, size_t bytes, size_t reserve, size_t step);
+/* Release the memory of s, if it has any, and clear it. */
+void stack_free(struct stack *s);
+/* Unwind special bindings on th back to to. */
+void unbind_to(struct thread *th, value *to);
+/* The template or closure that calling f runs, or 0 if f is not callable
+ * or names an undefined function. */
+value defined_callable(value f);
+enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
+/* Make the count words of s from from usable, committing them. Return
+ * STACK_OVERFLOW if they pass the limit, which opens the reserve
+ * zone, or STACK_EXHAUSTED if they cannot be reached at all. */
+int stack_reach(struct stack *s, value *from, size_t count);
+/* Highest word reachable by returning to any caller frame on regs. */
+value *stack_high_water(const struct stack *regs, value *fp, value *sp);
 /* Return the committed words of s well above top to the system. */
 void stack_trim(struct stack *s, value *top);
 int float_trap(double result, double x, double y, int division, unsigned mask);
+
+/* fiber.c */
+void context_free(struct context *c);
+/* Committed off-heap stack bytes to charge against vm.heap.parked_stack_bytes. */
+size_t fiber_charge_bytes(const struct fiber *f);
+/* Update f->charged_bytes and vm.heap.parked_stack_bytes (0 refunds);
+ * caller holds world_lock or STW. */
+void fiber_update_charge_locked(struct fiber *f, size_t bytes);
+/* Recompute inherited interrupt holds along th's active caller chain. */
+void fiber_recompute_holds(struct thread *th);
+/* Detach th's fibers under world_lock() before th leaves the STW set;
+ * any suspended main stacks are moved to *orphan to free after unlocking. */
+void fiber_thread_detach(struct thread *th, struct context *orphan);
+void fibers_free(void);
+int fiber_prim(struct thread *th, unsigned prim, value *args, value *result);
 
 /* Only these bits may be set in a tagged unsigned byte. Testing the
  * complement checks both the fixnum tag and the range, including sign. */
@@ -859,6 +958,9 @@ static inline unsigned float_operation(unsigned op)
 /* prim.c */
 #define PRIM_OK (-1)
 #define PRIM_EXIT (-2)
+/* SWITCH-STACK changed the thread's stacks and registers: the interpreter
+ * reloads them instead of taking a return value in *result. */
+#define PRIM_SWITCH (-3)
 extern const unsigned char prim_arg_counts[];
 /* Run primitive prim; return PRIM_OK with the result in *result,
  * PRIM_EXIT, or a trap number with its arguments in th->trap_args. */
@@ -1089,7 +1191,7 @@ void leave_safe_holding(struct thread *th);
 /* thread.c */
 static inline int thread_interrupted(const struct thread *th)
 {
-    return th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT) != 0;
+    return !interrupts_deferred(th) && (atomic_load(&th->pending) & PENDING_INTERRUPT) != 0;
 }
 
 /* Compute the next interruptible wait slice (at most 20 ms) before deadline

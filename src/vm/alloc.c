@@ -20,6 +20,7 @@ void heap_init(void)
 {
     memset(&vm.heap, 0, sizeof vm.heap);
     vm.heap.threshold = GC_MIN_THRESHOLD;
+    vm.heap.parked_stack_threshold = GC_MIN_THRESHOLD;
 }
 
 void heap_free(void)

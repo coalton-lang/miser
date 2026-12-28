@@ -127,6 +127,7 @@ void vm_init(void)
 
 void vm_free(void)
 {
+    fibers_free();
     image_unload();
     heap_free();
     threads_free();
@@ -152,31 +153,42 @@ _Noreturn void vm_fatal(const char *message)
 
 #define STACK_STEP ((size_t)64 * 1024)
 #define SMALL_STACK ((size_t)16 * 1024 * 1024)
-#define SMALL_RESERVE ((size_t)16 * 1024)
 
 static void stack_update(struct stack *s)
 {
     s->fast = s->committed < s->limit ? s->committed : s->limit;
 }
 
-static int stack_init(struct stack *s, size_t bytes, size_t reserve)
+int stack_init_step(struct stack *s, size_t bytes, size_t reserve, size_t step)
 {
     size_t page = os_page_size();
-    size_t total = (bytes + reserve + page - 1) / page * page;
-    value *p = total < bytes || total > PTRDIFF_MAX ? 0 : os_reserve(total, page);
+    size_t total;
+    value *p;
 
+    if (bytes > PTRDIFF_MAX - reserve || reserve > PTRDIFF_MAX - page ||
+        bytes + reserve > PTRDIFF_MAX - (page - 1)) {
+        return -1;
+    }
+    total = (bytes + reserve + page - 1) / page * page;
+    p = total < bytes || total > PTRDIFF_MAX ? 0 : os_reserve(total, page);
     if (!p) {
         return -1;
     }
     s->base = s->committed = p;
     s->end = p + total / WORD_BYTES;
     s->reserve = reserve / WORD_BYTES;
+    s->step = step < page ? page : step;
     s->limit = s->end - s->reserve;
     stack_update(s);
     return 0;
 }
 
-static void stack_free(struct stack *s)
+static int stack_init(struct stack *s, size_t bytes, size_t reserve)
+{
+    return stack_init_step(s, bytes, reserve, STACK_STEP);
+}
+
+void stack_free(struct stack *s)
 {
     if (s->base) {
         os_release(s->base, (size_t)(s->end - s->base) * WORD_BYTES);
@@ -184,12 +196,10 @@ static void stack_free(struct stack *s)
     memset(s, 0, sizeof *s);
 }
 
-enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
-
 /* Make the count words of s from from usable, committing them. Return
  * STACK_OVERFLOW if they pass the limit, which opens the reserve
  * zone, or STACK_EXHAUSTED if they cannot be reached at all. */
-static int stack_reach(struct stack *s, value *from, size_t count)
+int stack_reach(struct stack *s, value *from, size_t count)
 {
     size_t need = (size_t)(from - s->base) + count;
     int status = STACK_OK;
@@ -202,7 +212,8 @@ static int stack_reach(struct stack *s, value *from, size_t count)
         status = STACK_OVERFLOW;
     }
     if (need > (size_t)(s->committed - s->base)) {
-        size_t bytes = (need * WORD_BYTES + STACK_STEP - 1) / STACK_STEP * STACK_STEP;
+        size_t step = s->step;
+        size_t bytes = (need * WORD_BYTES + step - 1) / step * step;
         value *to = bytes / WORD_BYTES < (size_t)(s->end - s->base)
                         ? s->base + bytes / WORD_BYTES : s->end;
 
@@ -215,9 +226,30 @@ static int stack_reach(struct stack *s, value *from, size_t count)
     return status;
 }
 
+value *stack_high_water(const struct stack *regs, value *fp, value *sp)
+{
+    value *high = sp;
+
+    while (fp >= regs->base + MISER_FRAME_HEADER_WORDS && fp <= sp) {
+        value caller = fp[MISER_FRAME_CALLER_FUNCTION];
+        value *end;
+
+        if (caller == vm.nil) {
+            break;
+        }
+        fp = regs->base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+        end = fp + template_frame_size(template_of(caller));
+        if (end > high) {
+            high = end;
+        }
+    }
+    return high;
+}
+
 void stack_trim(struct stack *s, value *top)
 {
-    size_t keep = ((size_t)(top - s->base) * WORD_BYTES + 2 * STACK_STEP - 1) / STACK_STEP * STACK_STEP;
+    size_t step = s->step;
+    size_t keep = ((size_t)(top - s->base) * WORD_BYTES + 2 * step - 1) / step * step;
 
     if (keep / WORD_BYTES < (size_t)(s->committed - s->base)) {
         value *from = s->base + keep / WORD_BYTES;
@@ -343,6 +375,7 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
         thread_release(th);
         return -1;
     }
+    th->stack_bytes = stack_bytes;
     th->sp = th->regs.base;
     th->bsp = th->binds.base;
     th->csp = th->ctl.base;
@@ -375,8 +408,10 @@ int thread_init(struct thread *th, size_t stack_bytes)
 void thread_free(struct thread *th)
 {
     struct thread **link = &vm.threads;
+    struct context orphan;
 
     world_lock();
+    fiber_thread_detach(th, &orphan);
     while (*link && *link != th) {
         link = &(*link)->next;
     }
@@ -385,6 +420,7 @@ void thread_free(struct thread *th)
         vm.running -= th->state == THREAD_RUNNING;
     }
     world_unlock();
+    context_free(&orphan);
     thread_release(th);
 }
 
@@ -409,7 +445,7 @@ static void bind_special(struct thread *th, value symbol, unsigned slot, value v
     th->tls[slot] = v;
 }
 
-static void unbind_to(struct thread *th, value *to)
+void unbind_to(struct thread *th, value *to)
 {
     while (th->bsp > to) {
         th->bsp -= 2;
@@ -429,6 +465,9 @@ void thread_reset(struct thread *th)
     th->nhandles = 0;
     th->mv_count = 0;
     th->cleanup_depth = 0;
+    th->interrupt_hold = 0;
+    th->raw_hold = 0;
+    th->hold_lifted = 0;
     th->acc = vm.nil;
     atomic_store_explicit(&th->fn, vm.nil, memory_order_relaxed);
     atomic_store(&th->pending, 0);
@@ -657,13 +696,19 @@ static inline value global_function(value cell, value *name)
     return word_load(&obj(cell)[MISER_SYMBOL_FUNCTION]);
 }
 
+value defined_callable(value f)
+{
+    value name = vm.nil;
+    value callee = callable(f, &name);
+
+    return callee && template_of(callee) != undefined_template() ? callee : 0;
+}
+
 #ifdef MISER_JIT
 /* Leave traps, including the name of an undefined function, to run(). */
 value jit_callee(value f)
 {
-    value name, callee = callable(f, &name);
-
-    return callee && template_of(callee) != undefined_template() ? callee : 0;
+    return defined_callable(f);
 }
 
 value jit_eql(value a, value b)
@@ -1643,6 +1688,8 @@ size_t collect_keywords(const value *args, size_t count, const value *keys, size
     return allow || allow_argument ? count : unknown;
 }
 
+#define VM_SWITCH (-4)
+
 /* Pass fn rather than reloading it next to th->acc. Otherwise GCC can
  * keep the pair in a vector and repack it on every trip to dispatch. */
 static int run(struct thread *th, value fn)
@@ -1657,7 +1704,7 @@ static int run(struct thread *th, value fn)
     value *tp = template_of(fn);
     const value *k = template_constants(tp);
     const unsigned char *code = template_code(tp);
-    const unsigned char *pc = code;
+    const unsigned char *pc = th->pc;
     unsigned nargs = th->nargs;
     unsigned rest_tail = 0;
     /* What an instruction passes to the shared paths after the switch. */
@@ -2010,6 +2057,10 @@ static int run(struct thread *th, value fn)
         return_values:
             f = fp[MISER_FRAME_CALLER_FUNCTION];
             if (f == nil) {
+                /* A callback returns to C from a base frame above this one. */
+                if (th->fiber && !th->fiber->main && fp == base + MISER_FRAME_HEADER_WORDS) {
+                    vm_fatal("the function of a fiber returned");
+                }
                 th->sp = fp - MISER_FRAME_HEADER_WORDS;
                 SAVE();
                 return VM_RETURNED;
@@ -2233,7 +2284,7 @@ static int run(struct thread *th, value fn)
         case MISER_OP_CLEANUP_END:
             f = fp[pc[0]];
             pc += 1;
-            if (th->cleanup_depth > 0 && --th->cleanup_depth == 0 &&
+            if (th->cleanup_depth > 0 && --th->cleanup_depth == 0 && !th->interrupt_hold &&
                 (atomic_load(&th->pending) & (PENDING_INTERRUPT | PENDING_FINALIZERS))) {
                 /* Take what waited for the cleanups to end, and then run
                  * this instruction again, at depth 0. */
@@ -2688,10 +2739,13 @@ static int run(struct thread *th, value fn)
             }
             SAVE();
             status = prim_call(th, prim, fp + first, &b);
-            if (status == PRIM_EXIT) {
-                return th->exit_code;
-            }
             if (status != PRIM_OK) {
+                if (status == PRIM_EXIT) {
+                    return th->exit_code;
+                }
+                if (status == PRIM_SWITCH) {
+                    return VM_SWITCH;
+                }
                 trapno = status;
                 goto trap;
             }
@@ -3202,7 +3256,7 @@ static int run(struct thread *th, value fn)
             /* Another thread is stopping the world. */
             safepoint_stop(th);
         }
-        if (th->cleanup_depth > 0 ||
+        if (interrupts_deferred(th) ||
             !(atomic_load(&th->pending) & (PENDING_INTERRUPT | PENDING_FINALIZERS))) {
             continue;
         }
@@ -3387,7 +3441,15 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args)
     }
     th->fp = frame + MISER_FRAME_HEADER_WORDS;
     th->sp = th->fp + nargs;
+    th->pc = template_code(template_of(callee));
     th->nargs = nargs;
     atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
-    return run(th, callee);
+    for (;;) {
+        int status = run(th, callee);
+
+        if (status != VM_SWITCH) {
+            return status;
+        }
+        callee = atomic_load_explicit(&th->fn, memory_order_relaxed);
+    }
 }

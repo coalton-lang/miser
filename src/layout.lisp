@@ -10,6 +10,7 @@
    #:*opcodes*
    #:*traps*
    #:*primitives*
+   #:*switch-failures*
    #:*roots*
    #:*image-header*
    #:constant-value
@@ -204,6 +205,12 @@ the image to the trailer.")
     (no-binding-marker #x25
      "The word in a thread's slot for a special variable that the thread has not bound.")
 
+    ;; Fiber stack states returned by STACK-STATE.
+    (stack-state-new 0 "STACK-STATE: the stack holds an entry function and has not run yet.")
+    (stack-state-suspended 1 "STACK-STATE: the stack is suspended and can be switched to.")
+    (stack-state-running 2 "STACK-STATE: a thread is running on this stack.")
+    (stack-state-dead 3 "STACK-STATE: the stack has ended, was released, or came from a saved world.")
+
     ;; Images.
     (image-omit-cold 1 "WRITE-IMAGE flag: write an empty cold section.")
     (image-omit-docstrings 2 "WRITE-IMAGE flag: omit docstrings from template debug info and rebuild the cold section.")
@@ -288,7 +295,8 @@ includes, and itself.")
     weak-vector
     foreign-pointer
     exit-point
-    function-cell)
+    function-cell
+    stack)
   "Widetags of headered objects. A widetag's number is its position plus 1,
 so that a zero word is never a header.")
 
@@ -344,7 +352,8 @@ header. Their numbers follow the widetags, starting at 200.")
      (:slots (link :untraced) (dead-count :tagged)) (:tail :weak))
     (foreign-pointer (:slots (address :raw)))
     (exit-point (:slots (entry :tagged) (state :tagged)))
-    (function-cell (:slots (name :tagged) (function :tagged))))
+    (function-cell (:slots (name :tagged) (function :tagged)))
+    (stack (:slots (context :raw))))
   "Object layouts, as (widetag option...). Options:
 
   (:info doc)              What the header's 48-bit info field holds.
@@ -1209,10 +1218,49 @@ rebased.")
      "Snapshot memory statistics without forcing a collection, and return a new simple vector
 of fixnums: 16 summary words when DETAILED is NIL, or heap layout, hole, stack, image, weak,
 finalizer (if DETAILED is a symbol naming the finalizer list), and non-destructive
-reachable-object census entries starting at ROOM-CENSUS-OFFSET when DETAILED is true."))
+reachable-object census entries starting at ROOM-CENSUS-OFFSET when DETAILED is true.")
+    (make-stack (function stack-size)
+     "Return a new STACK object. If FUNCTION is NIL, return the current thread's main stack
+(creating it once lazily). Otherwise create a new fiber stack owned by the current thread that will
+call FUNCTION with one argument when first switched to, with a register stack of STACK-SIZE bytes
+(a positive fixnum) or NIL for the VM default. The function must not return.")
+    (switch-stack (stack value mode)
+     "Switch the current thread from its active stack to STACK, passing VALUE. If STACK is new, its
+stacks are allocated (starting at cleanup depth 1) and its function is called with VALUE; if
+suspended, its SWITCH-STACK returns VALUE. MODE controls suspension and interrupt deferral: NIL
+suspends and restores STACK's saved interrupt hold (yield); fixnum 0 or 1 suspends and sets STACK's
+interrupt hold for a resume (1 if Lisp interrupts are deferred, else inheriting the caller's hold or
+nonzero cleanup depth); T (any other non-NIL value) unwinds the outgoing non-main stack's bindings,
+frees its OS stacks immediately, and restores STACK's saved interrupt hold. Return a negative fixnum
+from *SWITCH-FAILURES*, having changed nothing, if the switch cannot be made.")
+    (release-stack (stack)
+     "Free the OS stacks of a new or suspended non-main STACK immediately, marking it dead, and
+return T. Return NIL, having done nothing, if STACK is a main stack, is running, is already dead,
+or is on another thread's active call chain.")
+    (stack-state (stack)
+     "Return the current state of STACK as one of STACK-STATE-NEW, STACK-STATE-SUSPENDED,
+STACK-STATE-RUNNING, or STACK-STATE-DEAD.")
+    (migrate-stack (stack thread-id)
+     "Change the owning VM thread id of a new or suspended non-main STACK to the positive fixnum
+THREAD-ID and return T, or return NIL if STACK is a main stack, running, dead, or on another
+thread's active call chain.")
+    (fiber-cleanup-hold (restore)
+     "Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment
+the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving
+WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth
+and recompute the effective hold, returning T."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
+
+(defparameter *switch-failures*
+  '((:no-memory "There is no memory for new stacks.")
+    (:in-callback "The thread is inside a foreign callback.")
+    (:dead "The stack has ended or was released.")
+    (:other-thread "The stack belongs to another thread.")
+    (:busy "The stack is already running."))
+  "Why SWITCH-STACK makes no switch, as (name doc). It then returns -1
+minus the position of the reason.")
 
 ;;;; Images
 
