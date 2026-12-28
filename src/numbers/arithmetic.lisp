@@ -5,8 +5,7 @@
   (:local-nicknames (#:rep #:miser-internal/numbers/representation)
                     (#:prim #:miser-internal/kernel/primitives)
                     (#:traps #:miser-internal/kernel/traps))
-  (:export #:add2 #:subtract2 #:multiply2 #:divide2 #:compare2 #:equal2
-           #:quotient-remainder #:generic-arithmetic)
+  (:export #:add2 #:subtract2 #:multiply2 #:quotient-remainder)
   (:documentation
    "Generic arithmetic and VM slow paths. One dispatch selects rational,
 floating, or complex arithmetic; operand pairs do not have a dispatch matrix.
@@ -166,7 +165,7 @@ the result is in lowest terms without the GCD of its large terms."
   (rep:check-number x)
   (case (rep:kind x)
     ((0) (rep:i-negate x))
-    ((1) (rep:make-ratio (rep:i-negate (numerator x)) (denominator x)))
+    ((1) (rep:%make-reduced-ratio (rep:i-negate (numerator x)) (denominator x)))
     ((2 3) (prim:%primitive 'float-multiply x (float -1 x)))
     (otherwise (complex (%negate (realpart x)) (%negate (imagpart x))))))
 
@@ -477,29 +476,21 @@ Convert a float remainder only after computing the exact rational result."
   (let* ((format (rep:float-format (rep:kind number) (rep:kind divisor)))
          (a (rational number))
          (b (rational divisor))
-         (ratio (divide2 a b)))
-    (multiple-value-bind (q r) (rep:i-divide (numerator ratio) (denominator ratio))
-      (case operation
-        ((floor) (when (minusp r) (setq q (rep:i- q 1))))
-        ((ceiling) (when (plusp r) (setq q (rep:i+ q 1))))
-        ((round)
-         (let ((comparison (rep:i-compare (rep:i-ash (rep:i-abs r) 1)
-                                          (denominator ratio))))
-           (when (or (eql comparison 1) (and (eql comparison 0) (oddp q)))
-             (setq q (rep:i+ q (if (minusp r) -1 1)))))))
-      (let ((remainder (subtract2 a (multiply2 q b))))
-        (when floating
-          (let ((result-format (or format 2)))
-            (setq q (rep:to-float q result-format))
-            (when (eql (rep:float-category q) 0)
-              (setq q (float-sign
-                       (%float-op ':multiply (%signed-unit number result-format)
-                                  (%signed-unit divisor result-format) result-format)
-                       q)))))
-        (values q
-                (if format
-                    (rep:to-float (if (zerop number) number remainder) format)
-                    remainder))))))
+         (ratio (divide2 a b))
+         (q (%integer-quotient-remainder operation (numerator ratio) (denominator ratio)))
+         (remainder (subtract2 a (multiply2 q b))))
+    (when floating
+      (let ((result-format (or format 2)))
+        (setq q (rep:to-float q result-format))
+        (when (eql (rep:float-category q) 0)
+          (setq q (float-sign
+                   (%float-op ':multiply (%signed-unit number result-format)
+                              (%signed-unit divisor result-format) result-format)
+                   q)))))
+    (values q
+            (if format
+                (rep:to-float (if (zerop number) number remainder) format)
+                remainder))))
 
 (defun generic-arithmetic (operation a b)
   "Handle the VM's arithmetic opcodes without reexecuting the trapping instruction."
