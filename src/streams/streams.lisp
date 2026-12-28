@@ -9,6 +9,7 @@
                 #:+widetag-funcallable-instance+)
   (:import-from #:miser-internal/reader/reader #:whitespace-char-p)
   (:export
+   #:resolve-stream
    #:stream-column
    #:flush-standard-streams
    #:reset-standard-streams
@@ -59,42 +60,54 @@ is loaded and STREAM is a CLOS instance; signal a TYPE-ERROR otherwise."
 
 ;;;; Streams made of streams
 
+(defun resolve-stream (stream &optional (direction ':input))
+  "Resolve synonym and two-way streams (and echo streams for :OUTPUT) to the
+underlying stream for DIRECTION, which is :INPUT or :OUTPUT."
+  (loop
+    (cond ((synonym-stream-p stream)
+           (setq stream (symbol-value (synonym-stream-symbol stream))))
+          ((two-way-stream-p stream)
+           (setq stream (cond ((eq direction ':output) (two-way-stream-output-stream stream))
+                              (t (two-way-stream-input-stream stream)))))
+          ((and (eq direction ':output) (echo-stream-p stream))
+           (setq stream (echo-stream-output-stream stream)))
+          (t (return stream)))))
+
+(declaim (inline %resolve %resolve-input))
+
 (defun %resolve (stream)
   "Return the stream that output to STREAM goes to, through synonym, two-way, and
 echo streams."
-  (cond ((synonym-stream-p stream) (%resolve (symbol-value (synonym-stream-symbol stream))))
-        ((two-way-stream-p stream) (%resolve (two-way-stream-output-stream stream)))
-        ((echo-stream-p stream) (%resolve (echo-stream-output-stream stream)))
-        (t stream)))
+  (resolve-stream stream ':output))
 
 (defun %resolve-input (stream)
   "Return the stream that input from STREAM comes from, through synonym and
 two-way streams."
-  (cond ((synonym-stream-p stream)
-         (%resolve-input (symbol-value (synonym-stream-symbol stream))))
-        ((two-way-stream-p stream) (%resolve-input (two-way-stream-input-stream stream)))
-        (t stream)))
+  (resolve-stream stream ':input))
 
 (defun %resolve-file (stream)
   "Return the stream that STREAM is a synonym for, if it is a synonym stream."
   (cond ((synonym-stream-p stream) (%resolve-file (symbol-value (synonym-stream-symbol stream))))
         (t stream)))
 
+(defun %last-component (stream function default)
+  "Return the value of FUNCTION on the last component of the broadcast STREAM, or
+DEFAULT if it has none."
+  (let ((streams (broadcast-stream-streams stream)))
+    (cond (streams (funcall function (car (last streams))))
+          (t default))))
+
 (defun stream-column (stream)
   "Return the column of the output STREAM, or NIL if it is not known."
-  (cond ((or (string-output-stream-p stream) (fill-pointer-output-stream-p stream))
-         (string-column stream))
-        ((synonym-stream-p stream) (stream-column (symbol-value (synonym-stream-symbol stream))))
-        ((two-way-stream-p stream) (stream-column (two-way-stream-output-stream stream)))
-        ((echo-stream-p stream) (stream-column (echo-stream-output-stream stream)))
-        ((broadcast-stream-p stream)
-         (let ((streams (broadcast-stream-streams stream)))
+  (let ((stream (%resolve stream)))
+    (cond ((or (string-output-stream-p stream) (fill-pointer-output-stream-p stream))
+           (string-column stream))
+          ((broadcast-stream-p stream)
            ;; Nothing is written to a broadcast stream without components, so
            ;; it is always at the start of a line.
-           (cond (streams (stream-column (car (last streams))))
-                 (t 0))))
-        ((%stream-structure-p stream) (%stream-column stream))
-        (t (%call-gray 0 stream))))
+           (%last-component stream 'stream-column 0))
+          ((%stream-structure-p stream) (%stream-column stream))
+          (t (%call-gray 0 stream)))))
 
 (defun file-stream-pathname (stream)
   "Return the pathname of the file stream that STREAM is or is a synonym for, or
@@ -546,13 +559,6 @@ undo what opening it did to its file."
 (defun interactive-stream-p (stream)
   "True if STREAM reads from a terminal."
   (%interactive-stream-p stream))
-
-(defun %last-component (stream function default)
-  "Return the value of FUNCTION on the last component of the broadcast STREAM, or
-DEFAULT if it has none."
-  (let ((streams (broadcast-stream-streams stream)))
-    (cond (streams (funcall function (car (last streams))))
-          (t default))))
 
 (defun %stream-element-type (stream)
   "Return the element type of the stream structure STREAM."
