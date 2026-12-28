@@ -167,7 +167,7 @@ headers:
 check-headers: headers
 	git diff --exit-code -- src/vm/layout.h src/vm/opcodes.h src/vm/abi.h
 
-.PHONY: world subset release-world release bench-lisp test-xc test-lisp test-stripping test-subsets test-libraries test-host test-loop test-format test-pprint ansi-test self-host
+.PHONY: world subset release-world release bench-lisp test-xc test-lisp test-examples test-stripping test-subsets test-libraries test-host test-loop test-format test-pprint ansi-test self-host
 
 # Build the cold world, build/cold.mir, with the cross-compiler.
 # The cross-compiled tapes go to build/xc/.
@@ -271,6 +271,15 @@ test-pprint:
 test-lisp: build/miser-vm
 	$(SBCL) --script tests/lisp/build.lisp
 	./build/miser-vm --control-stack-size 16 build/test.mir
+
+# Smoke-check every example script with the release executable and modules.
+test-examples: release
+	@set -e; \
+	for f in examples/*.lisp; do \
+		[ -f "$$f" ] || { echo "No examples found." >&2; exit 1; }; \
+		printf 'example %s\n' "$$f"; \
+		./build/miser "$$f"; \
+	done
 
 # Save a program stripped at levels 1 and 2 as worlds, and at level 3 as an
 # executable, and run what was saved.
