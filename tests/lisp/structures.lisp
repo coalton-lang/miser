@@ -567,6 +567,31 @@ order in which its load forms ran."
       (check (eq 'present (probe-value (second copy))))
       (check (eq 'present (gethash (third copy) (first copy)))))))
 
+(defstruct bundle tickets)
+
+(defmethod make-load-form ((bundle bundle) &optional environment)
+  (declare (ignore environment))
+  ;; Rebuild a mutable container rather than saving a literal vector or list.
+  (let* ((tickets (bundle-tickets bundle))
+         (items (map 'list (lambda (ticket) `',ticket) tickets)))
+    (if (vectorp tickets)
+        `(make-bundle :tickets (vector ,@items))
+        (values '(make-bundle) `(setf (bundle-tickets ',bundle) (list ,@items))))))
+
+(deftest tape-rebuilt-key-containers
+  (dolist (constructor '(vector list))
+    (let* ((*registry* (make-hash-table :test 'equalp))
+           (items (funcall constructor (make-ticket :number 1)))
+           (key (make-bundle :tickets items)))
+      (setf (gethash key *registry*) 'found)
+      ;; Whether or not the original container occurs elsewhere in the
+      ;; file, the rebuilt one still needs its ticket initialized.
+      (dolist (prefix (list nil (list items items)))
+        (let ((copy (%compile-literal (append prefix (list *registry* key)))))
+          (destructuring-bind (table key) (last copy 2)
+            (check (eq 'found (gethash key table)))
+            (check (eq 'found (gethash (make-bundle :tickets items) table)))))))))
+
 (defstruct loader path)
 
 (defmethod make-load-form ((loader loader) &optional environment)

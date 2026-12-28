@@ -682,49 +682,87 @@ nodes with numeric indices; :DONE marks the ones already off it."
   (dolist (node nodes time)
     (setf time (max time (node-time node)))))
 
+(defun %map-key-data (function keys)
+  "Visit the parts of KEYS that EQUALP inspects, descending when FUNCTION
+returns true. Walk the data, not the tape operands: a load form can rebuild
+a container without ever mentioning the original as a literal."
+  (labels ((visit (object)
+             (loop
+               (unless (or (consp object) (and (arrayp object) (not (stringp object)))
+                           (hash-table-p object) (typep object 'structure-object))
+                 (return))
+               (let* ((mark (%find-mark object))
+                      (node (and mark (mark-node mark))))
+                 (unless (funcall function object node)
+                   (return))
+                 (cond ((consp object)
+                        (visit (car object))
+                        (setf object (cdr object)))
+                       (t (parts object node)
+                          (return))))))
+           (parts (object node)
+             (cond ((arrayp object)
+                    (let ((size (if (vectorp object) (length object) (array-total-size object))))
+                      (dotimes (i size)
+                        (visit (row-major-aref object i)))))
+                   ((hash-table-p object)
+                    ;; A table compares its keys with its own test, but
+                    ;; its values with EQUALP regardless of that test.
+                    (let ((entries (if node (node-initialization node) (%hash-table-entries object)))
+                          (keys-p (eq (hash-table-test object) 'equalp)))
+                      (loop :for (key value) :on entries :by #'cddr
+                            :do (when keys-p (visit key))
+                                (visit value))))
+                   ((and node (saved-structure-p (node-creation node)))
+                    (dolist (slot (saved-structure-slots (node-creation node)))
+                      (visit (cdr slot))))
+                   #-miser-xc-host
+                   (t (dotimes (i (defstruct:layout-length (defstruct:layout-of object)))
+                        (visit (defstruct:structure-ref object i)))))))
+    (mapc #'visit keys)))
+
 (defun %key-dependencies (group)
   "Insertion needs identities for all operands, but stable contents only
-where EQUALP looks. Share a node for those contents, distinct from the
-code that initializes the object. That code can itself refer to the table."
-  (let ((contents (make-hash-table :test 'eq))
-        (times '()))
-    (labels ((parts (node)
-               (let ((object (node-object node)))
-                 (cond ((null object) (views (node-init-deps node)))
-                       ;; EQUALP compares table keys with the table's own
-                       ;; test, but compares the values with EQUALP.
-                       ((hash-table-p object)
-                        (let ((values (loop :for (nil value) :on (node-initialization node)
-                                            :by #'cddr :collect value)))
-                          (cons node (views (%dependencies values)))))
-                       ((saved-structure-p (node-creation node))
-                        (cons node (views (node-init-deps node))))
-                       ;; Standard objects compare by identity. For a
-                       ;; structure a creation argument can be part of the key.
-                       #+miser-xc-host
-                       ((typep object 'structure-object) (list node))
-                       #-miser-xc-host
-                       (t (let ((layout (defstruct:layout-of object)))
-                            (when layout
-                              (let ((slots (loop :for i :below (defstruct:layout-length layout)
-                                                 :collect (defstruct:structure-ref object i))))
-                                (cons node (views (%dependencies slots))))))))))
-             (views (nodes)
-               (loop :for node :in nodes
-                     :when (eq group (node-group node))
-                       :collect (or (gethash node contents)
-                                    (let ((view (%node nil nil nil)))
-                                      (setf (gethash node contents) view
-                                            (node-init-deps view) (parts node))
-                                      view)))))
+where EQUALP looks. Share a dependency node at each repeated part of a key
+so even overlapping keys take linear space and time."
+  (let ((seen (make-hash-table :test 'eq))
+        (shared '())
+        (tables '()))
+    (labels ((note (object node)
+               (declare (ignore node))
+               (let ((entry (gethash object seen)))
+                 (cond ((null entry) (setf (gethash object seen) t))
+                       ((eq entry t)
+                        (setf (gethash object seen) (%node nil nil nil))
+                        (push object shared)
+                        nil))))
+             (dependencies (keys &optional expand-root-p)
+               ;; Expand a shared part only at the root of its own definition.
+               ;; A second encounter, even in that definition, names its node.
+               (let ((deps '()))
+                 (%map-key-data
+                  (lambda (object node)
+                    (let ((entry (gethash object seen)))
+                      (cond ((and (not expand-root-p) (not (eq entry t)))
+                             (push entry deps)
+                             nil)
+                            (t (setf expand-root-p nil)
+                               (when (and node (node-object node) (eq (node-group node) group))
+                                 (push node deps))
+                               t))))
+                  keys)
+                 deps)))
       (dolist (node group)
         (when (%equalp-table-p node)
           (let ((keys (loop :for (key) :on (node-initialization node) :by #'cddr :collect key)))
-            ;; Read all creation times before replacing any of them.
-            (push (cons node (%ready-time (node-init-deps node) (node-time node))) times)
-            (setf (node-init-deps node) (views (%dependencies keys))))))
-      (dolist (entry times)
-        (setf (node-time (car entry)) (cdr entry))))))
+            (%map-key-data #'note keys)
+            (push (list node keys (%ready-time (node-init-deps node) (node-time node))) tables))))
+      (dolist (object shared)
+        (setf (node-init-deps (gethash object seen)) (dependencies (list object) t)))
+      (dolist (table tables)
+        (destructuring-bind (node keys time) table
+          (setf (node-time node) time
+                (node-init-deps node) (dependencies keys)))))))
 
 (defun %order-creations (group order)
   "Number the creations in GROUP in dependency order. A cycle of ordinary
