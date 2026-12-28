@@ -10,7 +10,7 @@
    #:check-number #:check-real #:check-integer #:check-float
    #:i+ #:i- #:i* #:i-negate #:i-compare #:i-divide #:i-ash
    #:i-abs #:i-gcd #:make-ratio #:%make-reduced-ratio #:to-float #:coerce-float
-   #:float-category #:float-negative-p #:%complex1 #:%complex2)
+   #:float-category #:float-negative-p)
   (:documentation
    "Numeric representation, canonical construction, and the integer C boundary.
 Kinds are integer 0, ratio 1, single 2, double 3, and rational/single/double

@@ -21,6 +21,8 @@
    #:check-result
    #:sequence-from-elements
    #:random-access
+   #:do-list-range
+   #:do-sequence-range
    #:two-argument-test)
   (:documentation
    "What the sequence functions share: checking their arguments, making tests from
@@ -169,6 +171,49 @@ length of SEQUENCE if END is NIL. The elements of a list are copied."
            (multiple-value-bind (data offset) (array-data sequence)
              (values data offset end))))
         (t (sequence-error sequence))))
+
+(defmacro do-list-range ((tail list start end &optional index result) &body body)
+  "Step TAIL over the conses of LIST from START to END, optionally binding INDEX to
+each element's position, checking the bounds and dotted ends, and returning RESULT."
+  (let ((list-var (gensym "LIST"))
+        (start-var (gensym "START"))
+        (end-var (gensym "END"))
+        (index-var (or index (gensym "INDEX"))))
+    `(let ((,list-var ,list)
+           (,start-var ,start)
+           (,end-var ,end))
+       (do ((,tail (list-start ,list-var ,start-var ,end-var) (cdr ,tail))
+            (,index-var ,start-var (1+ ,index-var)))
+           ((or (atom ,tail) (and ,end-var (>= ,index-var ,end-var)))
+            (check-list-end ,tail ,index-var ,end-var)
+            ,result)
+         ,@body))))
+
+(defmacro do-sequence-range ((element sequence from-end start end) &body body)
+  "Evaluate BODY with ELEMENT bound to each element of SEQUENCE from START to END,
+in reverse order if FROM-END is true."
+  (let ((seq-var (gensym "SEQUENCE"))
+        (from-end-var (gensym "FROM-END"))
+        (start-var (gensym "START"))
+        (end-var (gensym "END"))
+        (tail (gensym "TAIL"))
+        (data (gensym "DATA"))
+        (offset (gensym "OFFSET"))
+        (i (gensym "I")))
+    `(let ((,seq-var ,sequence)
+           (,from-end-var ,from-end)
+           (,start-var ,start)
+           (,end-var ,end))
+       (cond ((and (listp ,seq-var) (not ,from-end-var))
+              (do-list-range (,tail ,seq-var ,start-var ,end-var)
+                (let ((,element (car ,tail)))
+                  ,@body)))
+             (t (multiple-value-bind (,data ,offset ,end-var)
+                    (random-access ,seq-var ,start-var ,end-var)
+                  (dotimes (,i (- ,end-var ,start-var))
+                    (let ((,element (%aref1 ,data (+ ,offset (cond (,from-end-var (- ,end-var ,i 1))
+                                                                   (t (+ ,start-var ,i)))))))
+                      ,@body))))))))
 
 (defun two-argument-test (test test-not)
   "Return a function of two arguments for the :TEST and :TEST-NOT arguments."
