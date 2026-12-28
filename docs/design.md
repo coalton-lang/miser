@@ -94,7 +94,9 @@ The VM never saves native code in a tape or world, so a world can move
 between VMs [with and without a JIT](manual.md#just-in-time-compilation).
 
 A tail call moves its arguments down and reuses the header, regardless
-of the callee's identity or arity. The caller must keep its frame if it
+of the callee's identity or arity (at `debug` 0 and 1, direct tail
+self-calls compile to backward jumps instead). The caller must keep its
+frame if it
 has a dynamic binding to restore, a `catch` to honor, or a cleanup to run.
 
 At `debug` 2, for instance, the compiler wraps `scan`'s body in a
@@ -126,7 +128,9 @@ Lisp. A world starts one.
 
 For a global call to `lookup`, the caller's constant pool holds the
 symbol, not its current definition. The VM fetches the definition at
-each call. That definition may predate an `ftype` proclamation, so the
+each call, except for direct self-calls optimized under CLHS 3.2.2.3
+(tail self-calls and statically matched self-calls in general-entry
+functions). That definition may predate an `ftype` proclamation, so the
 caller checks the primary value before relying on its proclaimed type.
 
 A tape identifies the symbol by package and name. The

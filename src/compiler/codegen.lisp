@@ -54,7 +54,9 @@ place of the group's only call from outside."))
   (exits nil)
   ;; The lambda-node of a local function compiled as code in this function ->
   ;; (entry-label . registers of its parameters), made by %ENTRIES
-  (entries nil))
+  (entries nil)
+  ;; The loop header label of a self-jump or contified split worker, if any.
+  (entry-label nil))
 
 (defvar *fs* nil
   "The fstate of the function being compiled.")
@@ -653,7 +655,10 @@ its parameters."
   "Generate the code of LAMBDA, a local function compiled as code in this
 function, in CONTEXT. Each entry gives a parameter that lives in a cell a new
 cell."
-  (%emit ':label (car (gethash lambda (%entries))))
+  (let ((label (car (gethash lambda (%entries)))))
+    (when (worker-name-p (lambda-node-name lambda))
+      (setf (fstate-entry-label *fs*) label))
+    (%emit ':label label))
   (dolist (var (lambda-node-required lambda))
     (when (var-cell-p var)
       (let ((vreg (cdr (%location var))))
@@ -684,7 +689,13 @@ the body jumps over their code when it finishes."
   "True if the node ARGUMENT passes the parameter VAR on unchanged. VAR must never
 be assigned, since a later argument could assign it before the jump, and the
 call must pass the value VAR had when ARGUMENT was evaluated."
-  (and (ref-node-p argument) (eq (ref-node-var argument) var) (not (var-assigned-p var))))
+  (cond ((and (the-node-p argument) (null (the-node-check argument))
+              (not (node-debug-site argument))
+              (var-entry-check var)
+              (equal (the-node-type argument) (the-node-type (var-entry-check var))))
+         (%pass-through-p (the-node-form argument) var))
+        (t (and (ref-node-p argument) (eq (ref-node-var argument) var)
+                (not (var-assigned-p var))))))
 
 (defun %assign-parameters (lambda arguments)
   "Store the values of the nodes ARGUMENTS in the parameter registers of LAMBDA, a
@@ -722,13 +733,18 @@ it."
     (%emit ':label end)))
 
 (defun %gen-jump (node context)
-  "Generate NODE, a call of a local function compiled as code in this function."
-  (let* ((lambda (var-local-function (ref-node-var (call-node-function node))))
-         (group (lambda-node-group lambda)))
-    (cond ((eq (local-group-continuation group) node)
-           (%gen-site group lambda (call-node-args node) context))
-          (t (%assign-parameters lambda (call-node-args node))
-             (%emit ':jump (car (gethash lambda (%entries))))))))
+  "Generate NODE, a jump to a local function compiled as code in this function
+or a tail self-call back to the function's entry."
+  (let ((self (call-node-self node)))
+    (cond (self
+           (%assign-parameters self (call-node-args node))
+           (%emit ':jump (car (gethash self (%entries)))))
+          (t (let* ((lambda (var-local-function (ref-node-var (call-node-function node))))
+                    (group (lambda-node-group lambda)))
+               (cond ((eq (local-group-continuation group) node)
+                      (%gen-site group lambda (call-node-args node) context))
+                     (t (%assign-parameters lambda (call-node-args node))
+                        (%emit ':jump (car (gethash lambda (%entries)))))))))))
 
 (defun %gen-closure (node context)
   (unless (eq context ':effect)
@@ -1726,6 +1742,8 @@ number of arguments, and (n) at least n.")
   "True if a call of NAME with COUNT arguments is open-coded."
   (and (%primitive name count) t))
 
+(setq miser-internal/compiler/convert:*primitive-function-p* 'primitive-function-p)
+
 ;;;; Functions
 
 (defun %constant-default-p (var default supplied)
@@ -1836,6 +1854,13 @@ special bindings made."
                 (<= (length parameters) +count-limit+))
            (%emit ':entry-exact (length parameters)))
           (t (%emit ':entry (%constant (%descriptor node)))))
+    (when (lambda-node-self-jump-p node)
+      (let ((label (%label)))
+        (setf (fstate-entry-label *fs*) label
+              (gethash node (%entries))
+              (cons label (loop :for var :in (lambda-node-required node)
+                                :collect (cdr (gethash var (fstate-locations *fs*))))))
+        (%emit ':label label)))
     (dolist (var (lambda-node-required node))
       (incf specials (%finish-parameter var)))
     ;; Optional and keyword defaults can already assign required parameters.
@@ -1873,7 +1898,9 @@ special bindings made."
       (assemble:assemble template (nreverse (fstate-code *fs*)) parameter-count
                          (subseq (fstate-constants *fs*) 0)
                          :type-flow-p (fstate-type-flow-p *fs*)
-                         :virtual-register-count (fstate-vregs *fs*)))))
+                         :virtual-register-count (fstate-vregs *fs*)
+                         :entry-label (fstate-entry-label *fs*)
+                         :required-inputs (lambda-node-required-inputs node)))))
 
 (defun lambda-template (node)
   "Return the template of the analyzed lambda-node NODE, compiling it first if
@@ -1888,10 +1915,12 @@ only the name and source location, with :UNAVAILABLE for the lambda list."
         (%compile-function node template)
         (let* ((debug (lambda-node-debug node))
                (keep-debug (plusp debug))
-               (keep-source (and *source-file* (source-tracking-for-debug-p debug))))
+               (keep-source (and *source-file* (source-tracking-for-debug-p debug)))
+               (name (lambda-node-name node)))
           (when (or keep-debug keep-source)
             (setf (assemble:template-debug-info template)
-                  (tape:encode-debug-info (lambda-node-name node)
+                  (tape:encode-debug-info (cond ((worker-name-p name) (cdr name))
+                                                (t name))
                                           (and keep-source *source-file*)
                                           (and keep-source *source-position*)
                                           (cond (keep-debug (lambda-node-lambda-list node))

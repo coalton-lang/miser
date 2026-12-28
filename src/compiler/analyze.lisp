@@ -59,7 +59,11 @@ variable TOKEN, comes from code in another frame, which then refers to TOKEN."
   (typecase node
     (ref-node (%note-reference (ref-node-var node)))
     (constant-node nil)
-    (call-node (map-children '%walk node))
+    (call-node
+     (cond ((and (call-node-jump-p node) (call-node-self node))
+            (dolist (arg (call-node-args node))
+              (%walk arg)))
+           (t (map-children '%walk node))))
     (the-node
      (cond ((and (the-node-binding-p node) (ref-node-p (the-node-form node)))
             ;; Checking the declared type of a binding does not use the variable.

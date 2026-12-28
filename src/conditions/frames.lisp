@@ -52,8 +52,10 @@ as the debugger asks for it, so even a deep stack needs few frame objects."))
   (let ((template (cond ((= (%type-code function) +widetag-closure+)
                          (%object-ref function ':closure ':template))
                         (t function))))
-    (cond ((= (%type-code template) +widetag-template+) (%object-ref template ':template ':name))
-          (t nil))))
+    (when (= (%type-code template) +widetag-template+)
+      (let ((name (%object-ref template ':template ':name)))
+        (cond ((and (consp name) (eq (car name) ':worker)) (cdr name))
+              (t name))))))
 
 (defun frame-name (frame)
   "Return the name of FRAME's function, or NIL for an anonymous function."
