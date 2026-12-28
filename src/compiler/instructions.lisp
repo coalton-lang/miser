@@ -2,7 +2,7 @@
   (:use #:cl)
   (:local-nicknames (#:target #:miser-internal/compiler/target))
   (:export
-   #:area #:make-area #:area-p #:area-slots #:area-gap #:area-base #:area-use
+   #:make-area #:area-p #:area-slots #:area-gap #:area-base #:area-use
    #:do-operands #:defining-index #:register-roles #:register-occurrences
    #:control-transfer #:branch-targets #:terminator-p #:plain-jump-p
    #:type-note-p #:accumulator-effect #:loaded-register)

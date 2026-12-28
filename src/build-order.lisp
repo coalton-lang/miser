@@ -6,7 +6,6 @@
    #:subset-omissions
    #:target-features
    #:tape-abi-fingerprint
-   #:*stages*
    #:stage-files
    #:build-files)
   (:documentation
@@ -142,7 +141,8 @@ worlds of every subset, so their image headers must not change."
     ("clos/syntax.lisp" :host t :target nil)
     ("clos/" :host nil :target t :feature :clos)
     ("reader/" :host t :target t)
-    ("compiler/" :host t :target t :except ("disassemble"))
+    ("compiler/" :host t :target t :except ("disassemble" "eval"))
+    ("compiler/eval.lisp" :host nil :target t)
     ("compiler/disassemble.lisp" :host t :target t :feature :development-tools)
     ("kernel/stepping.lisp" :host nil :target t)
     ("kernel/tools.lisp" :host nil :target t :feature :development-tools)
