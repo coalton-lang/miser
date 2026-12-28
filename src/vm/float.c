@@ -11,10 +11,8 @@ static int get_float(value v, double *d)
 {
     if (is_single_float(v)) {
         *d = single_float_value(v);
-    } else if (is_flonum(v)) {
-        *d = flonum_value(v);
-    } else if (is_type(v, MISER_WIDETAG_DOUBLE_FLOAT)) {
-        *d = bits_double(obj(v)[MISER_DOUBLE_FLOAT_BITS]);
+    } else if (is_double_float(v)) {
+        *d = bits_double(double_float_bits(v));
     } else {
         return 0;
     }
@@ -95,7 +93,7 @@ static value classify(value v)
         fraction = bits & UINT64_C(0x007FFFFF);
         sign = (unsigned)(bits >> 31);
     } else {
-        bits = is_flonum(v) ? double_bits(flonum_value(v)) : obj(v)[MISER_DOUBLE_FLOAT_BITS];
+        bits = double_float_bits(v);
         exponent = (unsigned)(bits >> 52) & 2047;
         maximum = 2047;
         fraction = bits & UINT64_C(0x000FFFFFFFFFFFFF);

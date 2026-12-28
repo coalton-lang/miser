@@ -87,7 +87,6 @@ int element_store(unsigned w, unsigned char *b, size_t i, value x)
     size_t n, j;
     uint64_t bits;
     float f;
-    double d;
 
     switch (w) {
     case MISER_WIDETAG_SINGLE_FLOAT_VECTOR:
@@ -98,14 +97,11 @@ int element_store(unsigned w, unsigned char *b, size_t i, value x)
         memcpy(b + i * sizeof f, &f, sizeof f);
         return 1;
     case MISER_WIDETAG_DOUBLE_FLOAT_VECTOR:
-        if (is_flonum(x)) {
-            d = flonum_value(x);
-        } else if (is_type(x, MISER_WIDETAG_DOUBLE_FLOAT)) {
-            d = bits_double(obj(x)[MISER_DOUBLE_FLOAT_BITS]);
-        } else {
+        if (!is_double_float(x)) {
             return 0;
         }
-        memcpy(b + i * sizeof d, &d, sizeof d);
+        bits = double_float_bits(x);
+        memcpy(b + i * sizeof bits, &bits, sizeof bits);
         return 1;
     default:
         n = element_bytes(w);
