@@ -71,6 +71,20 @@ object EXPECTED or signals a TYPE-ERROR about it."
     (check-search 'dotted (member 'absent tail :test 'eq))
     (check-search 'dotted (member 'absent tail))))
 
+(deftest set-functions-with-an-empty-list
+  ;; There is nothing to compare, so KEY, which rejects A, is not called.
+  (check (equal (adjoin 'a '() :key #'car) '(a)))
+  (dolist (function '(union nunion set-difference nset-difference
+                      set-exclusive-or nset-exclusive-or))
+    (check (equal (funcall function (list 'a) '() :key #'car) '(a))))
+  (dolist (function '(union nunion set-exclusive-or nset-exclusive-or))
+    (check (equal (funcall function '() (list 'a) :key #'car) '(a))))
+  (dolist (function '(intersection nintersection))
+    (check (null (funcall function (list 'a) '() :key #'car)))
+    (check (null (funcall function '() (list 'a) :key #'car))))
+  (check (not (subsetp '(a) '() :key #'car)))
+  (check (subsetp '() '(a) :key #'car)))
+
 (deftest association-lists
   (let* ((big (ash 1 80))
          (alist (list nil '(a . 1) nil '(nil . 2) (cons (ash 1 80) 3) '(end)))
@@ -132,6 +146,10 @@ object EXPECTED or signals a TYPE-ERROR about it."
   (check (equal (let ((sum 0)) (mapc (lambda (x) (incf sum x)) '(1 2 3)) sum) 6))
   (check (equal (sublis '((a . 1)) '(a (b a))) '(1 (b 1))))
   (check (equal (subst 'x 'a '(a (a b))) '(x (x b)))))
+
+(deftest copying-a-long-list-as-a-tree
+  (let ((list (make-list 1000000)))
+    (check (= (length (copy-tree list)) 1000000))))
 
 (deftest destructive-substitution
   ;; NSUBST and NSUBLIS change TREE in place, so holders of its conses see it.
