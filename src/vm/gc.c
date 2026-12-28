@@ -467,7 +467,8 @@ int weak_trace(value *p, int (*live)(value), int (*keep)(value))
     size_t i;
     int again = 0;
 
-    for (i = 0; kind > MISER_WEAKNESS_ELEMENT && i + 1 < n; i += 2) {
+    for (i = 0; kind > MISER_WEAKNESS_ELEMENT && kind != MISER_WEAKNESS_KEY_AND_VALUE && i + 1 < n;
+         i += 2) {
         int key = live(e[i]);
         int val = live(e[i + 1]);
 

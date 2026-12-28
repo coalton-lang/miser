@@ -819,6 +819,19 @@ struct shared_labels {
 #define TARGET(name) SLJIT_MEM1(TMP), offsetof(struct native_code, name)
 #define RETURN(name) SLJIT_MEM1(X), offsetof(struct thread, jit_returns[0].name)
 
+/* If A is a headered pointer, leave its untagged address in X and its
+ * widetag in HEADER; otherwise jump out through the returned jump. */
+static struct sljit_jump *emit_load_widetag(struct sljit_compiler *c)
+{
+    struct sljit_jump *not_headered;
+
+    sljit_emit_op2(c, SLJIT_AND, HEADER, 0, A, 0, SLJIT_IMM, 3);
+    not_headered = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3);
+    sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+    sljit_emit_op1(c, SLJIT_MOV_U8, HEADER, 0, WORD(X, 0));
+    return not_headered;
+}
+
 /* A call from the site in B, of its global function or of the value in A.
  * Change nothing before it is certain to go ahead. */
 static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *shared)
@@ -866,10 +879,7 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     /* Any closure over the same code will do. A generic function and a
      * symbol stand for the function that they hold now. */
     sljit_set_label(other, sljit_emit_label(c));
-    sljit_emit_op2(c, SLJIT_AND, HEADER, 0, A, 0, SLJIT_IMM, 3);
-    slow[2] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3);
-    sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
-    sljit_emit_op1(c, SLJIT_MOV_U8, HEADER, 0, WORD(X, 0));
+    slow[2] = emit_load_widetag(c);
     symbol = sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, SLJIT_IMM, MISER_WIDETAG_SYMBOL);
     after_sym = sljit_emit_label(c);
     instance = sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, SLJIT_IMM, MISER_WIDETAG_FUNCALLABLE_INSTANCE);
@@ -901,18 +911,12 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_set_label(symbol, sljit_emit_label(c));
     sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(X, MISER_SYMBOL_FUNCTION));
     sljit_set_label(sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, TARGET(callee)), hit);
-    sljit_emit_op2(c, SLJIT_AND, HEADER, 0, A, 0, SLJIT_IMM, 3);
-    slow[6] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3);
-    sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
-    sljit_emit_op1(c, SLJIT_MOV_U8, HEADER, 0, WORD(X, 0));
+    slow[6] = emit_load_widetag(c);
     jump_to(c, after_sym);
     sljit_set_label(instance, sljit_emit_label(c));
     sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(X, MISER_FUNCALLABLE_INSTANCE_FUNCTION));
     sljit_set_label(sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, TARGET(callee)), hit);
-    sljit_emit_op2(c, SLJIT_AND, HEADER, 0, A, 0, SLJIT_IMM, 3);
-    slow[7] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3);
-    sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
-    sljit_emit_op1(c, SLJIT_MOV_U8, HEADER, 0, WORD(X, 0));
+    slow[7] = emit_load_widetag(c);
     jump_to(c, after_inst);
 
     label = sljit_emit_label(c);
@@ -981,11 +985,13 @@ static void header_address(struct builder *b, int reg)
     sljit_emit_op2(b->c, SLJIT_AND, A, 0, reg, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
 }
 
-static void check_object(struct builder *b, unsigned widetag)
+/* Check that reg holds an object with the given widetag, leaving its
+ * header word in HEADER. */
+static void check_object(struct builder *b, int reg, unsigned widetag)
 {
-    check_tag(b, ACC, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
-    sljit_emit_op1(b->c, SLJIT_MOV, A, 0, SLJIT_MEM1(ACC), -MISER_OBJECT_LOWTAG);
-    check_tag(b, A, MISER_HEADER_WIDETAG_MASK, widetag);
+    check_tag(b, reg, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(b->c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(reg), -MISER_OBJECT_LOWTAG);
+    check_tag(b, HEADER, MISER_HEADER_WIDETAG_MASK, widetag);
 }
 
 /* Compare A and B and put a Lisp boolean in ACC. SLJIT's condition
@@ -1868,18 +1874,13 @@ static unsigned float_tail(struct builder *b, unsigned next, int single, int las
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(b->carry->load));
         next += b->points[next].length;
     } else if (float_store(b, next)) {
-        int tag = single ? MISER_WIDETAG_SINGLE_FLOAT_VECTOR : MISER_WIDETAG_DOUBLE_FLOAT_VECTOR;
+        unsigned tag = single ? MISER_WIDETAG_SINGLE_FLOAT_VECTOR : MISER_WIDETAG_DOUBLE_FLOAT_VECTOR;
         int move = single ? SLJIT_MOV_F32 : SLJIT_MOV_F64;
 
         if (single && last >= 0) {
             single_result(b, 0);
         }
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(b->start[next + 1]));
-        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(b->start[next + 2]));
-        check_fixnum(b, B);
-        check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
-        load_length(b, MISER_OBJECT_LOWTAG, tag);
-        vector_address(b);
+        word_address(b, b->start[next + 1], b->start[next + 2], tag, 0);
         sljit_emit_fop1(c, move, SLJIT_MEM2(A, B), single ? 2 : 3, SLJIT_FR0, 0);
         next += b->points[next].length;
     } else if (single) {
@@ -1898,17 +1899,13 @@ static unsigned typed_float(struct builder *b, unsigned op, const unsigned *p, u
 
     if (op == MISER_OP_AREF1_F32 || op == MISER_OP_AREF1_F64 ||
         op == MISER_OP_LD_AREF1_F32 || op == MISER_OP_LD_AREF1_F64) {
+        unsigned tag = single ? MISER_WIDETAG_SINGLE_FLOAT_VECTOR : MISER_WIDETAG_DOUBLE_FLOAT_VECTOR;
+
         if (op == MISER_OP_LD_AREF1_F32 || op == MISER_OP_LD_AREF1_F64) {
-            sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(*p++));
+            word_address(b, p[1], (int)p[0], tag, 0);
         } else {
-            sljit_emit_op1(c, SLJIT_MOV, B, 0, ACC, 0);
+            word_address(b, p[0], -1, tag, 0);
         }
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
-        check_fixnum(b, B);
-        check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
-        load_length(b, MISER_OBJECT_LOWTAG, single ? MISER_WIDETAG_SINGLE_FLOAT_VECTOR
-                                                   : MISER_WIDETAG_DOUBLE_FLOAT_VECTOR);
-        vector_address(b);
         sljit_emit_fop1(c, single ? SLJIT_MOV_F32 : SLJIT_MOV_F64,
                         SLJIT_FR0, 0, SLJIT_MEM2(A, B), single ? 2 : 3);
         return float_tail(b, next, single, -1);
@@ -2052,10 +2049,12 @@ static void emit_step(struct builder *b)
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
 }
 
-static int emit_lda_special(struct builder *b, value sym)
+static int emit_special_access(struct builder *b, value sym, int is_store)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *global = NULL, *bound;
+    struct sljit_jump *global = NULL, *done;
+    sljit_s32 mem;
+    sljit_sw off;
     unsigned idx;
 
     if (!is_type(sym, MISER_WIDETAG_SYMBOL)) {
@@ -2064,103 +2063,84 @@ static int emit_lda_special(struct builder *b, value sym)
     idx = tls_index(sym);
     if (idx) {
         sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(tls));
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM1(A), (sljit_sw)idx * WORD_BYTES);
+        mem = SLJIT_MEM1(A);
+        off = (sljit_sw)idx * WORD_BYTES;
     } else {
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)obj(sym));
         sljit_emit_op2(c, SLJIT_LSHR, B, 0, A, 0, SLJIT_IMM, TLS_INDEX_SHIFT);
         global = sljit_emit_cmp(c, SLJIT_EQUAL, B, 0, SLJIT_IMM, 0);
         sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, FIELD(tls));
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM2(TMP, B), 3);
+        mem = SLJIT_MEM2(TMP, B);
+        off = 3;
     }
-    bound = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, SLJIT_IMM, MISER_NO_BINDING_MARKER);
-    if (global) {
-        sljit_set_label(global, sljit_emit_label(c));
-    }
-    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(),
-                   (sljit_sw)(uintptr_t)&obj(sym)[MISER_SYMBOL_VALUE]);
-    sljit_set_label(bound, sljit_emit_label(c));
-    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, MISER_UNBOUND_MARKER));
-    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
-    return 1;
-}
-
-static int emit_sta_special(struct builder *b, value sym)
-{
-    struct sljit_compiler *c = b->c;
-    struct sljit_jump *global = NULL, *absent, *done;
-    struct sljit_label *slow;
-    unsigned idx;
-
-    if (!is_type(sym, MISER_WIDETAG_SYMBOL)) {
-        return 0;
-    }
-    idx = tls_index(sym);
-    if (idx) {
-        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(tls));
-        absent = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_MEM1(A), (sljit_sw)idx * WORD_BYTES,
-                                SLJIT_IMM, MISER_NO_BINDING_MARKER);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), (sljit_sw)idx * WORD_BYTES, ACC, 0);
+    if (!is_store) {
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, mem, off);
+        done = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, SLJIT_IMM, MISER_NO_BINDING_MARKER);
+        if (global) {
+            sljit_set_label(global, sljit_emit_label(c));
+        }
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(),
+                       (sljit_sw)(uintptr_t)&obj(sym)[MISER_SYMBOL_VALUE]);
+        sljit_set_label(done, sljit_emit_label(c));
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, MISER_UNBOUND_MARKER));
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
     } else {
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)obj(sym));
-        sljit_emit_op2(c, SLJIT_LSHR, B, 0, A, 0, SLJIT_IMM, TLS_INDEX_SHIFT);
-        global = sljit_emit_cmp(c, SLJIT_EQUAL, B, 0, SLJIT_IMM, 0);
-        sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, FIELD(tls));
-        absent = sljit_emit_cmp(c, SLJIT_EQUAL, SLJIT_MEM2(TMP, B), 3,
-                                SLJIT_IMM, MISER_NO_BINDING_MARKER);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM2(TMP, B), 3, ACC, 0);
+        struct sljit_jump *absent = sljit_emit_cmp(c, SLJIT_EQUAL, mem, off,
+                                                   SLJIT_IMM, MISER_NO_BINDING_MARKER);
+        struct sljit_label *slow;
+
+        sljit_emit_op1(c, SLJIT_MOV, mem, off, ACC, 0);
+        done = sljit_emit_jump(c, SLJIT_JUMP);
+        slow = sljit_emit_label(c);
+        sljit_set_label(absent, slow);
+        if (global) {
+            sljit_set_label(global, slow);
+        }
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0,
+                       SLJIT_IMM, to_signed((uintptr_t)&obj(sym)[MISER_SYMBOL_VALUE]));
+        emit_slot_store(c, A);
+        sljit_set_label(done, sljit_emit_label(c));
     }
-    done = sljit_emit_jump(c, SLJIT_JUMP);
-    slow = sljit_emit_label(c);
-    sljit_set_label(absent, slow);
-    if (global) {
-        sljit_set_label(global, slow);
-    }
-    sljit_emit_op1(c, SLJIT_MOV_P, A, 0,
-                   SLJIT_IMM, to_signed((uintptr_t)&obj(sym)[MISER_SYMBOL_VALUE]));
-    emit_slot_store(c, A);
-    sljit_set_label(done, sljit_emit_label(c));
     return 1;
 }
 
-static int emit_bind(struct builder *b, value sym)
+static int emit_bind(struct builder *b, value sym, int slot)
 {
     struct sljit_compiler *c = b->c;
-    unsigned idx;
+    int sym_op;
+    sljit_sw sym_w, tls_off;
+    sljit_s32 tls_mem;
 
-    if (!is_type(sym, MISER_WIDETAG_SYMBOL) || !(idx = tls_index(sym))) {
-        return 0;
+    if (slot >= 0) {
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT((unsigned)slot));
+        check_object(b, A, MISER_WIDETAG_SYMBOL);
+        sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, TLS_INDEX_SHIFT);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, SLJIT_IMM, 0));
+        sym_op = A;
+        sym_w = 0;
+        tls_mem = SLJIT_MEM2(TMP, HEADER);
+        tls_off = 3;
+    } else {
+        unsigned idx;
+
+        if (!is_type(sym, MISER_WIDETAG_SYMBOL) || !(idx = tls_index(sym))) {
+            return 0;
+        }
+        sym_op = SLJIT_IMM;
+        sym_w = to_signed(sym);
+        tls_mem = SLJIT_MEM1(TMP);
+        tls_off = (sljit_sw)idx * WORD_BYTES;
     }
-    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(bsp));
-    sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(binds.fast), A, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_SIG_LESS, B, 0, SLJIT_IMM, 2 * WORD_BYTES));
-    sljit_emit_op1(c, SLJIT_MOV_P, B, 0, FIELD(tls));
-    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM1(B), (sljit_sw)idx * WORD_BYTES);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM, to_signed(sym));
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), WORD_BYTES, TMP, 0);
-    sljit_emit_op2(c, SLJIT_ADD, FIELD(bsp), A, 0, SLJIT_IMM, 2 * WORD_BYTES);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(B), (sljit_sw)idx * WORD_BYTES, ACC, 0);
-    return 1;
-}
-
-static void emit_bind_x(struct builder *b, unsigned slot)
-{
-    struct sljit_compiler *c = b->c;
-
-    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(slot));
-    check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
-    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG);
-    check_tag(b, HEADER, MISER_HEADER_WIDETAG_MASK, MISER_WIDETAG_SYMBOL);
-    sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, TLS_INDEX_SHIFT);
-    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, SLJIT_IMM, 0));
     sljit_emit_op1(c, SLJIT_MOV_P, B, 0, FIELD(bsp));
     sljit_emit_op2(c, SLJIT_SUB, TMP, 0, FIELD(binds.fast), B, 0);
     guard(b, sljit_emit_cmp(c, SLJIT_SIG_LESS, TMP, 0, SLJIT_IMM, 2 * WORD_BYTES));
     sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, FIELD(tls));
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(B), 0, A, 0);
-    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM2(TMP, HEADER), 3);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(B), 0, sym_op, sym_w);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, tls_mem, tls_off);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(B), WORD_BYTES, A, 0);
     sljit_emit_op2(c, SLJIT_ADD, FIELD(bsp), B, 0, SLJIT_IMM, 2 * WORD_BYTES);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM2(TMP, HEADER), 3, ACC, 0);
+    sljit_emit_op1(c, SLJIT_MOV, tls_mem, tls_off, ACC, 0);
+    return 1;
 }
 
 static int emit_unbind(struct builder *b, unsigned count)
@@ -2191,6 +2171,20 @@ static int emit_unbind(struct builder *b, unsigned count)
     return 1;
 }
 
+/* Bump-allocate bytes from the region at region_offset in struct thread,
+ * leaving the untagged object address in A. */
+static void emit_bump_alloc(struct builder *b, size_t region_offset, size_t bytes)
+{
+    struct sljit_compiler *c = b->c;
+    sljit_sw ptr = (sljit_sw)(region_offset + offsetof(struct region, ptr));
+    sljit_sw limit = (sljit_sw)(region_offset + offsetof(struct region, limit));
+
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SLJIT_MEM1(TH), ptr);
+    sljit_emit_op2(c, SLJIT_SUB, B, 0, SLJIT_MEM1(TH), limit, A, 0);
+    guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, (sljit_sw)bytes));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM1(TH), ptr, A, 0, SLJIT_IMM, (sljit_sw)bytes);
+}
+
 static int emit_make_closure(struct builder *b, const unsigned *p, const value *k)
 {
     struct sljit_compiler *c = b->c;
@@ -2201,10 +2195,7 @@ static int emit_make_closure(struct builder *b, const unsigned *p, const value *
     if (bytes >= MISER_LARGE_OBJECT_BYTES) {
         return 0;
     }
-    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(small.ptr));
-    sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(small.limit), A, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, (sljit_sw)bytes));
-    sljit_emit_op2(c, SLJIT_ADD, FIELD(small.ptr), A, 0, SLJIT_IMM, (sljit_sw)bytes);
+    emit_bump_alloc(b, offsetof(struct thread, small), bytes);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM,
                    to_signed(make_header(MISER_WIDETAG_CLOSURE, 0, count)));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), MISER_CLOSURE_TEMPLATE * WORD_BYTES,
@@ -2373,12 +2364,8 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
         break;
     case MISER_OP_MAKE_CELL:
-        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(small.ptr));
-        sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(small.limit), A, 0);
-        guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM,
-                               MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES));
-        sljit_emit_op2(c, SLJIT_ADD, FIELD(small.ptr), A, 0, SLJIT_IMM,
-                       MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES);
+        emit_bump_alloc(b, offsetof(struct thread, small),
+                        MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM,
                        to_signed(make_header(MISER_WIDETAG_VALUE_CELL, 0, 0)));
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), MISER_VALUE_CELL_VALUE * WORD_BYTES, ACC, 0);
@@ -2392,15 +2379,13 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         break;
     case MISER_OP_CELL_REF:
         next_tag = TAG_CELL;
-        check_object(b, MISER_WIDETAG_VALUE_CELL);
+        check_object(b, ACC, MISER_WIDETAG_VALUE_CELL);
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(ACC),
                        MISER_VALUE_CELL_VALUE * WORD_BYTES - MISER_OBJECT_LOWTAG);
         break;
     case MISER_OP_CELL_SET:
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
-        check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
-        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG);
-        check_tag(b, HEADER, MISER_HEADER_WIDETAG_MASK, MISER_WIDETAG_VALUE_CELL);
+        check_object(b, A, MISER_WIDETAG_VALUE_CELL);
         sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM,
                        MISER_VALUE_CELL_VALUE * WORD_BYTES - MISER_OBJECT_LOWTAG);
         emit_slot_store(c, A);
@@ -2408,10 +2393,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_CONS:
         /* Only the bump path of make_cons. A refill must see the
          * original operands, before either word has been written. */
-        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(conses.ptr));
-        sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(conses.limit), A, 0);
-        guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, 2 * WORD_BYTES));
-        sljit_emit_op2(c, SLJIT_ADD, FIELD(conses.ptr), A, 0, SLJIT_IMM, 2 * WORD_BYTES);
+        emit_bump_alloc(b, offsetof(struct thread, conses), 2 * WORD_BYTES);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLOT(p[0]));
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), WORD_BYTES, ACC, 0);
         emit_release_fence(c);
@@ -2427,18 +2409,37 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         break;
     case MISER_OP_STRUCT_TYPEP:
     case MISER_OP_STRUCT_REF:
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
-        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&k[p[0]]);
-        sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_IMM, op == MISER_OP_STRUCT_REF ? p[1] + 1 : 0);
-        CALL(c, SLJIT_ARGS3(P, W, W, W), structure_slots);
-        if (op == MISER_OP_STRUCT_REF) {
-            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
-            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), p[1] * WORD_BYTES);
+    case MISER_OP_STRUCT_SET: {
+        unsigned name_k = op == MISER_OP_STRUCT_SET ? p[1] : p[0];
+        unsigned slot = op == MISER_OP_STRUCT_SET ? p[2]
+                        : op == MISER_OP_STRUCT_REF ? p[1] : 0;
+
+        if (op == MISER_OP_STRUCT_SET) {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
         } else {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
+        }
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&k[name_k]);
+        sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_IMM,
+                       op == MISER_OP_STRUCT_TYPEP ? 0 : slot + 1);
+        CALL(c, SLJIT_ARGS3(P, W, W, W), structure_slots);
+        if (op == MISER_OP_STRUCT_TYPEP) {
             sljit_emit_op2u(c, SLJIT_SUB | SLJIT_SET_Z, A, 0, SLJIT_IMM, 0);
             sljit_emit_select(c, SLJIT_NOT_ZERO, ACC, T_REG, 0, NIL_REG);
+        } else {
+            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+            if (op == MISER_OP_STRUCT_REF) {
+                sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), (sljit_sw)slot * WORD_BYTES);
+            } else {
+                if (slot) {
+                    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM,
+                                   (sljit_sw)slot * WORD_BYTES);
+                }
+                emit_slot_store(c, A);
+            }
         }
         break;
+    }
     case MISER_OP_OBJECT_REF:
     case MISER_OP_OBJECT_SET:
         if (!vm.heap.verify && (op == MISER_OP_OBJECT_REF || p[1] > 0)) {
@@ -2481,26 +2482,22 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         emit_step(b);
         break;
     case MISER_OP_LDA_SPECIAL:
-        if (!emit_lda_special(b, k[p[0]])) {
-            return 0;
-        }
-        break;
     case MISER_OP_STA_SPECIAL:
-        next_tag = b->acc_tag;
-        if (!emit_sta_special(b, k[p[0]])) {
+        if (op == MISER_OP_STA_SPECIAL) {
+            next_tag = b->acc_tag;
+        }
+        if (!emit_special_access(b, k[p[0]], op == MISER_OP_STA_SPECIAL)) {
             return 0;
         }
         break;
     case MISER_OP_BIND:
+    case MISER_OP_BIND_X:
         next_tag = b->acc_tag;
-        if (emit_bind(b, k[p[0]])) {
+        if (emit_bind(b, op == MISER_OP_BIND ? k[p[0]] : 0,
+                      op == MISER_OP_BIND_X ? (int)p[0] : -1)) {
             break;
         }
         emit_step(b);
-        break;
-    case MISER_OP_BIND_X:
-        next_tag = b->acc_tag;
-        emit_bind_x(b, p[0]);
         break;
     case MISER_OP_UNBIND:
         next_tag = b->acc_tag;
@@ -2512,7 +2509,6 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_LDA_FUNCTION:
     case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR:
-    case MISER_OP_STRUCT_SET:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
     case MISER_OP_QUOTIENT:
@@ -2604,7 +2600,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
             /* The interpreter accepts boxed doubles as well. */
             check_tag(b, ACC, MISER_FIXNUM_TAG_MASK, MISER_FLONUM_TAG);
         } else if (tag) {
-            check_object(b, tag);
+            check_object(b, ACC, tag);
         } else {
             sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
             sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, p[0]);
@@ -3547,18 +3543,15 @@ static struct native_code *jit_insert(const struct native_code *fresh)
     }
     if (!vm.jit_table || (vm.njit + 1) * 2 > vm.jit_table_mask + 1) {
         size_t size = vm.jit_table ? 2 * (vm.jit_table_mask + 1) : 256;
-        uint32_t *table = calloc(size, sizeof *table);
-        size_t i;
+        uint32_t *table = malloc(size * sizeof *table);
 
         if (!table) {
             return NULL;
         }
-        for (i = 0; i < vm.njit; i++) {
-            jit_table_put(table, size - 1, vm.jit[i]->pc, (uint32_t)(i + 1));
-        }
         free(vm.jit_table);
         vm.jit_table = table;
         vm.jit_table_mask = size - 1;
+        jit_rebuild_table();
     }
     block = malloc(sizeof *block);
     if (!block) {

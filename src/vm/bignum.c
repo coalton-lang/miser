@@ -1002,8 +1002,8 @@ static int unpack_float(value v, uint64_t *sig, int *exponent, int *negative)
         bias = 127;
         limit = 255;
         *negative = (int)(bits >> 31);
-    } else if (is_flonum(v) || is_type(v, MISER_WIDETAG_DOUBLE_FLOAT)) {
-        bits = is_flonum(v) ? double_bits(flonum_value(v)) : obj(v)[MISER_DOUBLE_FLOAT_BITS];
+    } else if (is_double_float(v)) {
+        bits = double_float_bits(v);
         fraction = 52;
         bias = 1023;
         limit = 2047;
@@ -1092,13 +1092,10 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
         return PRIM_OK;
     }
     if (prim == MISER_PRIM_DOUBLE_BITS) {
-        uint64_t bits;
-
-        if (!is_flonum(av) && !is_type(av, MISER_WIDETAG_DOUBLE_FLOAT)) {
+        if (!is_double_float(av)) {
             return prim_type_error(th, av, MISER_CLASS_DOUBLE_FLOAT);
         }
-        bits = is_flonum(av) ? double_bits(flonum_value(av)) : obj(av)[MISER_DOUBLE_FLOAT_BITS];
-        return integer_from_u64(th, bits, result);
+        return integer_from_u64(th, double_float_bits(av), result);
     }
     if (!integer_view(av, &a)) {
         return prim_type_error(th, av, MISER_CLASS_INTEGER);

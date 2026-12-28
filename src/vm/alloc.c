@@ -348,15 +348,18 @@ value alloc_object(struct thread *th, unsigned widetag, uint64_t info)
     if (!words || !(p = alloc_raw(th, words, header))) {
         return 0;
     }
-    memset(p + 1, 0, (words - 1) * WORD_BYTES);
+    if (widetag == MISER_WIDETAG_TEMPLATE) {
+        p[MISER_TEMPLATE_BYTECODE_LENGTH] = make_fixnum(0);
+    }
     object_shape(p, &s);
-    for (i = 1; i < s.words && i < 32; i++) {
-        if ((s.tagged | s.weak) >> i & 1) {
-            p[i] = vm.nil;
-        }
+    for (i = 1; i < s.tail_start; i++) {
+        p[i] = i < 32 && ((s.tagged | s.weak) >> i & 1) ? vm.nil : 0;
     }
     for (i = s.tail_start; i < s.tail_end; i++) {
         p[i] = vm.nil;
+    }
+    if (s.tail_end < words) {
+        memset(p + s.tail_end, 0, (words - s.tail_end) * WORD_BYTES);
     }
     switch (widetag) {
     case MISER_WIDETAG_WEAK_VECTOR:
