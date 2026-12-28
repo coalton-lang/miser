@@ -17,8 +17,7 @@
    #:layout-constant
    #:root
    #:root-count
-   #:image-header-index
-   #:target-fixnum-p)
+   #:image-header-index)
   (:documentation
    "Genesis: from cross-compiled tapes to a cold world.
 
@@ -70,8 +69,8 @@ the offset of its record there."))
 (defun target-fixnum-p (object)
   "True if OBJECT is an integer in the target's fixnum range."
   (and (integerp object)
-       (<= (layout-constant ':most-negative-fixnum) object
-           (layout-constant ':most-positive-fixnum))))
+       (<= #.(layout-constant ':most-negative-fixnum) object
+           #.(layout-constant ':most-positive-fixnum))))
 
 ;;;; The simulated heap
 
@@ -111,10 +110,10 @@ tagged pointers, or :undefined-function."
 ;;;; Words
 
 (defun %fixnum-word (integer)
-  (ldb (byte 64 0) (ash integer (layout-constant ':fixnum-tag-bits))))
+  (ldb (byte 64 0) (ash integer #.(layout-constant ':fixnum-tag-bits))))
 
 (defun %immediate (payload subtag)
-  (logior (ash payload (layout-constant ':immediate-payload-shift)) subtag))
+  (logior (ash payload #.(layout-constant ':immediate-payload-shift)) subtag))
 
 #+miser
 (defun fnv-1a (string)
@@ -516,11 +515,8 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
                                                                     :key '%package))
                                                           (reverse *packages*))))
             (svref words 5) (%list (mapcar (lambda (entry)
-                                             (let ((cons (%allocate-cons)))
-                                               (setf (gcons-car cons) (%string (first entry))
-                                                     (gcons-cdr cons)
-                                                     (gpackage-object (%package (second entry))))
-                                               cons))
+                                             (%cons (%string (first entry))
+                                                    (gpackage-object (%package (second entry)))))
                                            (gpackage-local-nicknames package)))
             (svref words 6) (%list shadowing)
             (svref words 7) (%table (nreverse internal))

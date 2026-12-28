@@ -10,7 +10,6 @@
                     (#:defstruct #:miser-internal/kernel/defstruct)
                     (#:target #:miser-internal/compiler/target))
   (:export
-   #:convert
    #:convert-lambda
    #:*load-time-value-hook*
    #:cold-string-form-p
@@ -234,17 +233,11 @@ so that the unit does not report them undefined."
 (defun parse-body (body &key documentation)
   "Return the declaration specifiers at the start of BODY, the forms after them,
 and, if DOCUMENTATION is true, the docstring among them."
-  (let ((declarations '())
-        (docstring nil))
-    (loop
-      (let ((item (first body)))
-        (cond ((and (consp item) (eq (first item) 'declare))
-               (setf declarations (append declarations (rest item))))
-              ((and documentation (stringp item) (rest body) (null docstring))
-               (setf docstring item))
-              (t (return))))
-      (pop body))
-    (values declarations body docstring)))
+  (multiple-value-bind (declarations forms docstring)
+      (miser-internal/kernel/early-macros:parse-body body documentation)
+    (values (mapcan (lambda (declaration) (copy-list (rest declaration))) declarations)
+            forms
+            docstring)))
 
 (defun %declared-specials (declarations)
   (let ((names '()))
@@ -660,49 +653,49 @@ only an out-of-line use needs VAR."
            (integerp (second bytespec))
            (<= 0 (second bytespec) (integer-length most-positive-fixnum))
            (not (lookup-function environment 'byte))
-           (not (eq (inline-status environment 'byte) 'notinline))))))
+           (not (eq (inline-status environment 'byte) 'notinline)))))
+
+  (defun %ldb-expansion (form arguments environment testp)
+    (unless (and (%constant-width-bytespec-p arguments environment)
+                 (%unshadowed-p environment
+                                (cond (testp '(not eql logand ash let unless and integerp >= -))
+                                      (t '(logand ash let unless and integerp >= -)))))
+      (return-from %ldb-expansion form))
+    (let* ((bytespec (first arguments))
+           (integer (second arguments))
+           (size (second bytespec))
+           (mask (1- (ash 1 size)))
+           (position (third bytespec)))
+      (flet ((wrap (expression)
+               (cond (testp `(not (eql 0 ,expression)))
+                     (t expression))))
+        (cond ((and testp (integerp position) (>= position 0)
+                    (<= (+ size position) (integer-length most-positive-fixnum)))
+               (wrap `(logand ,(ash mask position) ,integer)))
+              ((eql position 0)
+               (wrap `(logand ,mask ,integer)))
+              ((and (integerp position) (> position 0))
+               (wrap `(logand ,mask (ash ,integer ,(- position)))))
+              (t (let ((pos (gensym "POSITION")))
+                   `(let ((,pos ,position))
+                      (unless (and (integerp ,pos) (>= ,pos 0))
+                        (byte ,size ,pos))
+                      ,(wrap `(logand ,mask (ash ,integer (- ,pos)))))))))))
+
+  (defun %parity-expansion (form arguments environment bit)
+    (cond ((and (= (length arguments) 1)
+                (%unshadowed-p environment '(eql logand)))
+           `(eql ,bit (logand ,(first arguments) 1)))
+          (t form))))
 
 (define-compiler-macro ldb (&whole form &rest arguments &environment environment)
   "Extract a field with a constant fixnum mask without constructing a byte
 specifier. Check the position before evaluating INTEGER, as BYTE would."
-  (unless (and (%constant-width-bytespec-p arguments environment)
-               (%unshadowed-p environment '(logand ash let unless and integerp >= -)))
-    (return-from ldb form))
-  (let* ((bytespec (first arguments))
-         (integer (second arguments))
-         (size (second bytespec))
-         (mask (1- (ash 1 size)))
-         (position (third bytespec)))
-    (cond ((eql position 0)
-           `(logand ,mask ,integer))
-          ((and (integerp position) (> position 0))
-           `(logand ,mask (ash ,integer ,(- position))))
-          (t (let ((pos (gensym "POSITION")))
-               `(let ((,pos ,position))
-                  (unless (and (integerp ,pos) (>= ,pos 0))
-                    (byte ,size ,pos))
-                  (logand ,mask (ash ,integer (- ,pos)))))))))
+  (%ldb-expansion form arguments environment nil))
 
 (define-compiler-macro ldb-test (&whole form &rest arguments &environment environment)
   "Test a field with a constant fixnum mask without constructing a byte specifier."
-  (unless (and (%constant-width-bytespec-p arguments environment)
-               (%unshadowed-p environment '(not eql logand ash let unless and integerp >= -)))
-    (return-from ldb-test form))
-  (let* ((bytespec (first arguments))
-         (integer (second arguments))
-         (size (second bytespec))
-         (mask (1- (ash 1 size)))
-         (position (third bytespec)))
-    (cond ((and (integerp position) (>= position 0)
-                (<= (+ size position) (integer-length most-positive-fixnum)))
-           `(not (eql 0 (logand ,(ash mask position) ,integer))))
-          ((and (integerp position) (> position 0))
-           `(not (eql 0 (logand ,mask (ash ,integer ,(- position))))))
-          (t (let ((pos (gensym "POSITION")))
-               `(let ((,pos ,position))
-                  (unless (and (integerp ,pos) (>= ,pos 0))
-                    (byte ,size ,pos))
-                  (not (eql 0 (logand ,mask (ash ,integer (- ,pos)))))))))))
+  (%ldb-expansion form arguments environment t))
 
 (define-compiler-macro logbitp (&whole form &rest arguments &environment environment)
   "Open-code LOGBITP with a constant nonnegative bit index."
@@ -719,17 +712,11 @@ specifier. Check the position before evaluating INTEGER, as BYTE would."
 
 (define-compiler-macro evenp (&whole form &rest arguments &environment environment)
   "Open-code EVENP as a single low-bit mask."
-  (cond ((and (= (length arguments) 1)
-              (%unshadowed-p environment '(eql logand)))
-         `(eql 0 (logand ,(first arguments) 1)))
-        (t form)))
+  (%parity-expansion form arguments environment 0))
 
 (define-compiler-macro oddp (&whole form &rest arguments &environment environment)
   "Open-code ODDP as a single low-bit mask."
-  (cond ((and (= (length arguments) 1)
-              (%unshadowed-p environment '(eql logand)))
-         `(eql 1 (logand ,(first arguments) 1)))
-        (t form)))
+  (%parity-expansion form arguments environment 1))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %lambda-expression-p (form)
@@ -799,162 +786,76 @@ of one list, without making a closure, binding its parameter afresh for each."
   (defun %sequence-scan-safe-p (environment)
     (%unshadowed-p environment
                    '(function lambda flet locally let block return-from tagbody go when unless if
-                     progn setq car cdr listp funcall))))
+                     progn setq car cdr listp funcall)))
+
+  (defun %sequence-scan-expansion (form operator arguments environment)
+    (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
+                 (%sequence-scan-safe-p environment))
+      (return-from %sequence-scan-expansion form))
+    (let* ((expression (%mapping-lambda arguments environment))
+           (seq (make-symbol "SEQ"))
+           (tail (make-symbol "TAIL"))
+           (done (make-symbol "DONE"))
+           (fn (cond (expression (make-symbol "PRED"))
+                     (t (make-symbol "FN")))))
+      (flet ((invoke (argument)
+               (cond (expression `(,fn ,argument))
+                     (t `(funcall ,fn ,argument)))))
+        (let* ((step (ecase operator
+                       ((find-if)
+                        (let ((elt (make-symbol "ELT")))
+                          `(let ((,elt (car ,tail)))
+                             (when ,(invoke elt)
+                               (return-from ,done ,elt)))))
+                       ((some)
+                        (let ((val (make-symbol "VAL")))
+                          `(let ((,val ,(invoke `(car ,tail))))
+                             (when ,val
+                               (return-from ,done ,val)))))
+                       ((every)
+                        `(unless ,(invoke `(car ,tail))
+                           (return-from ,done nil)))))
+               (default (eq operator 'every))
+               (fallback-fn (cond (expression
+                                   (let ((arg (make-symbol "ARG")))
+                                     `(lambda (,arg) (,fn ,arg))))
+                                  (t fn)))
+               (body `(if (listp ,seq)
+                          (block ,done
+                            (let ((,tail ,seq))
+                              ,(%list-loop tail step)
+                              ,default))
+                          (locally (declare (notinline ,operator))
+                            (,operator ,fallback-fn ,seq)))))
+          (cond (expression
+                 `(flet ((,fn ,@(rest expression)))
+                    (declare (inline ,fn))
+                    (let ((,seq ,(second arguments)))
+                      ,body)))
+                (t
+                 `(let ((,fn ,(first arguments))
+                        (,seq ,(second arguments)))
+                    ,body))))))))
 
 (define-compiler-macro find-if (&whole form &rest arguments &environment environment)
   "Open-code 2-argument FIND-IF on lists, avoiding closure and keyword overhead."
-  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
-               (%sequence-scan-safe-p environment))
-    (return-from find-if form))
-  (let* ((expression (%mapping-lambda arguments environment))
-         (seq (make-symbol "SEQ"))
-         (tail (make-symbol "TAIL"))
-         (elt (make-symbol "ELT"))
-         (done (make-symbol "DONE"))
-         (next (make-symbol "NEXT")))
-    (cond (expression
-           (let ((pred (make-symbol "PRED"))
-                 (arg (make-symbol "ARG")))
-             `(flet ((,pred ,@(rest expression)))
-                (declare (inline ,pred))
-                (let ((,seq ,(second arguments)))
-                  (if (listp ,seq)
-                      (block ,done
-                        (let ((,tail ,seq))
-                          (tagbody
-                           ,next
-                             (when ,tail
-                               (let ((,elt (car ,tail)))
-                                 (when (,pred ,elt)
-                                   (return-from ,done ,elt)))
-                               (setq ,tail (cdr ,tail))
-                               (go ,next)))
-                          nil))
-                      (locally (declare (notinline find-if))
-                        (find-if (lambda (,arg) (,pred ,arg)) ,seq)))))))
-          (t
-           (let ((fn (make-symbol "FN")))
-             `(let ((,fn ,(first arguments))
-                    (,seq ,(second arguments)))
-                (if (listp ,seq)
-                    (block ,done
-                      (let ((,tail ,seq))
-                        (tagbody
-                         ,next
-                           (when ,tail
-                             (let ((,elt (car ,tail)))
-                               (when (funcall ,fn ,elt)
-                                 (return-from ,done ,elt)))
-                             (setq ,tail (cdr ,tail))
-                             (go ,next)))
-                        nil))
-                    (locally (declare (notinline find-if))
-                      (find-if ,fn ,seq)))))))))
+  (%sequence-scan-expansion form 'find-if arguments environment))
 
 (define-compiler-macro some (&whole form &rest arguments &environment environment)
   "Open-code 2-argument SOME on lists, avoiding closure and &REST overhead."
-  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
-               (%sequence-scan-safe-p environment))
-    (return-from some form))
-  (let* ((expression (%mapping-lambda arguments environment))
-         (seq (make-symbol "SEQ"))
-         (tail (make-symbol "TAIL"))
-         (val (make-symbol "VAL"))
-         (done (make-symbol "DONE"))
-         (next (make-symbol "NEXT")))
-    (cond (expression
-           (let ((pred (make-symbol "PRED"))
-                 (arg (make-symbol "ARG")))
-             `(flet ((,pred ,@(rest expression)))
-                (declare (inline ,pred))
-                (let ((,seq ,(second arguments)))
-                  (if (listp ,seq)
-                      (block ,done
-                        (let ((,tail ,seq))
-                          (tagbody
-                           ,next
-                             (when ,tail
-                               (let ((,val (,pred (car ,tail))))
-                                 (when ,val
-                                   (return-from ,done ,val)))
-                               (setq ,tail (cdr ,tail))
-                               (go ,next)))
-                          nil))
-                      (locally (declare (notinline some))
-                        (some (lambda (,arg) (,pred ,arg)) ,seq)))))))
-          (t
-           (let ((fn (make-symbol "FN")))
-             `(let ((,fn ,(first arguments))
-                    (,seq ,(second arguments)))
-                (if (listp ,seq)
-                    (block ,done
-                      (let ((,tail ,seq))
-                        (tagbody
-                         ,next
-                           (when ,tail
-                             (let ((,val (funcall ,fn (car ,tail))))
-                               (when ,val
-                                 (return-from ,done ,val)))
-                             (setq ,tail (cdr ,tail))
-                             (go ,next)))
-                        nil))
-                    (locally (declare (notinline some))
-                      (some ,fn ,seq)))))))))
+  (%sequence-scan-expansion form 'some arguments environment))
 
 (define-compiler-macro every (&whole form &rest arguments &environment environment)
   "Open-code 2-argument EVERY on lists, avoiding closure and &REST overhead."
-  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
-               (%sequence-scan-safe-p environment))
-    (return-from every form))
-  (let* ((expression (%mapping-lambda arguments environment))
-         (seq (make-symbol "SEQ"))
-         (tail (make-symbol "TAIL"))
-         (done (make-symbol "DONE"))
-         (next (make-symbol "NEXT")))
-    (cond (expression
-           (let ((pred (make-symbol "PRED"))
-                 (arg (make-symbol "ARG")))
-             `(flet ((,pred ,@(rest expression)))
-                (declare (inline ,pred))
-                (let ((,seq ,(second arguments)))
-                  (if (listp ,seq)
-                      (block ,done
-                        (let ((,tail ,seq))
-                          (tagbody
-                           ,next
-                             (when ,tail
-                               (unless (,pred (car ,tail))
-                                 (return-from ,done nil))
-                               (setq ,tail (cdr ,tail))
-                               (go ,next)))
-                          t))
-                      (locally (declare (notinline every))
-                        (every (lambda (,arg) (,pred ,arg)) ,seq)))))))
-          (t
-           (let ((fn (make-symbol "FN")))
-             `(let ((,fn ,(first arguments))
-                    (,seq ,(second arguments)))
-                (if (listp ,seq)
-                    (block ,done
-                      (let ((,tail ,seq))
-                        (tagbody
-                         ,next
-                           (when ,tail
-                             (unless (funcall ,fn (car ,tail))
-                               (return-from ,done nil))
-                             (setq ,tail (cdr ,tail))
-                             (go ,next)))
-                        t))
-                    (locally (declare (notinline every))
-                      (every ,fn ,seq)))))))))
+  (%sequence-scan-expansion form 'every arguments environment))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %list-search-p (arguments environment)
     "True if there are at least two ARGUMENTS and the code of %LIST-SEARCH and its
 users would mean the same in ENVIRONMENT."
     (and (consp arguments) (consp (rest arguments))
-         (notany (lambda (operator) (lookup-function environment operator))
-                 '(let tagbody go when unless if and setq car cdr eq eql))))
+         (%unshadowed-p environment
+                        '(let tagbody go when unless if and setq car cdr eq eql))))
 
   (defun %search-test (arguments)
     "Return EQ or EQL if that is the test of MEMBER or ASSOC with ARGUMENTS and
@@ -1019,33 +920,28 @@ only an entry that matches must be tested for it."
               (if ,tail (car (cdr ,tail)) ,default)))
           (t form))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %equality-expansion (form operator arguments environment)
+    (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
+                 (%unshadowed-p environment '(let cond eq typep and locally))
+                 (not (lookup-function environment operator)))
+      (return-from %equality-expansion form))
+    (let ((a (make-symbol "A"))
+          (b (make-symbol "B")))
+      `(let ((,a ,(first arguments))
+             (,b ,(second arguments)))
+         (cond ((eq ,a ,b) t)
+               ((and (typep ,a 'fixnum) (typep ,b 'fixnum)) nil)
+               (t (locally (declare (notinline ,operator))
+                    (,operator ,a ,b))))))))
+
 (define-compiler-macro equalp (&whole form &rest arguments &environment environment)
   "Open-code EQUALP for identical objects and unequal fixnums."
-  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
-               (%unshadowed-p environment '(let cond eq typep and locally equalp)))
-    (return-from equalp form))
-  (let ((a (make-symbol "A"))
-        (b (make-symbol "B")))
-    `(let ((,a ,(first arguments))
-           (,b ,(second arguments)))
-       (cond ((eq ,a ,b) t)
-             ((and (typep ,a 'fixnum) (typep ,b 'fixnum)) nil)
-             (t (locally (declare (notinline equalp))
-                  (equalp ,a ,b)))))))
+  (%equality-expansion form 'equalp arguments environment))
 
 (define-compiler-macro equal (&whole form &rest arguments &environment environment)
   "Open-code EQUAL for identical objects and unequal fixnums."
-  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
-               (%unshadowed-p environment '(let cond eq typep and locally equal)))
-    (return-from equal form))
-  (let ((a (make-symbol "A"))
-        (b (make-symbol "B")))
-    `(let ((,a ,(first arguments))
-           (,b ,(second arguments)))
-       (cond ((eq ,a ,b) t)
-             ((and (typep ,a 'fixnum) (typep ,b 'fixnum)) nil)
-             (t (locally (declare (notinline equal))
-                  (equal ,a ,b)))))))
+  (%equality-expansion form 'equal arguments environment))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %proper-count-between-p (list min max)
@@ -1225,8 +1121,8 @@ STRUCT-SET's operands, so they must be simple."
 (defun %forget-structure-function (form)
   "If FORM quotes a function name that is being defined, forget what DEFSTRUCT
 recorded about it, so that later calls of it are not open-coded."
-  (when (and (consp form) (eq (first form) 'quote) (consp (rest form)))
-    (let ((name (second form)))
+  (let ((name (%quoted form)))
+    (when name
       (cond ((symbolp name) (remprop name 'defstruct:structure-function))
             ((%function-name-p name) (remprop (second name) 'defstruct:structure-function))))))
 
@@ -1255,21 +1151,20 @@ recorded about it, so that later calls of it are not open-coded."
                  (otherwise
                   (%global-call name (%convert-arguments (rest form) environment) status environment))))))))
 
-(defun cold-string-form-p (form)
-  "True if FORM is (%cold-string string), with a literal string."
+(defun %literal-string-form-p (form operator)
   (and (consp form)
-       (eq (first form) 'prim:%cold-string)
+       (eq (first form) operator)
        (consp (rest form))
        (stringp (second form))
        (null (cddr form))))
 
+(defun cold-string-form-p (form)
+  "True if FORM is (%cold-string string), with a literal string."
+  (%literal-string-form-p form 'prim:%cold-string))
+
 (defun source-file-form-p (form)
   "True if FORM is (%source-file string), with a literal string."
-  (and (consp form)
-       (eq (first form) 'prim:%source-file)
-       (consp (rest form))
-       (stringp (second form))
-       (null (cddr form))))
+  (%literal-string-form-p form 'prim:%source-file))
 
 (defun %convert-cold-string (form environment)
   "Convert (%cold-string string): a literal string becomes a constant that the
@@ -1965,8 +1860,6 @@ The free declarations apply to the body but not to the &AUX init forms."
     (when ftype
       (%ftype-parameters node vars (second ftype) checked
                          contract-environment body-environment inline-name))
-    (when node
-      (setf (lambda-node-debug node) (policy body-environment 'debug)))
     (let ((body (cond (aux
                        (%body vars `((let* ,aux (declare ,@declarations) ,@forms))
                               body-environment environment))
