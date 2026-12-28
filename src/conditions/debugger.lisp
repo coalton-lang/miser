@@ -9,7 +9,7 @@
   (:import-from #:miser-internal/conditions/signals #:*handler-clusters*)
   (:import-from #:miser-ext
                 #:*invoke-debugger-hook* #:disable-debugger #:enable-debugger #:backtrace)
-  (:export #:call-with-debug-level)
+  (:export #:*abandon-callback* #:call-with-debug-level)
   (:documentation
    "The debugger: INVOKE-DEBUGGER, BREAK, and the standard debugger, which
 reports a condition and its restarts on *DEBUG-IO* and reads commands from it
@@ -53,6 +53,10 @@ this variable bound to NIL, before *DEBUGGER-HOOK*; BREAK does not rebind it.")
 (defconstant +nesting-limit+ 10
   "The number of nested calls of INVOKE-DEBUGGER after which it gives up, which
 an error in the debugger itself causes.")
+
+(defvar *abandon-callback* nil
+  "NIL, or in a callback on a thread that C made, a function that leaves the
+callback. It is called where an unhandled error would end the program.")
 
 ;;;; Backtraces
 
@@ -122,10 +126,11 @@ or may not be set up yet."
 
 ;;;; The standard debugger
 
-(defun %quit (code)
-  (finish-output *standard-output*)
-  (finish-output *error-output*)
-  (%primitive 'exit code))
+(defun %quit ()
+  "Exit with status 1, or leave the callback that failed on a foreign thread."
+  (when *abandon-callback*
+    (funcall *abandon-callback*))
+  (%primitive 'exit 1))
 
 (defun %princ-safely (object stream)
   "Write OBJECT to STREAM as PRINC does, or a note if that signals an error."
@@ -155,7 +160,9 @@ or may not be set up yet."
   (let ((line (read-line stream nil nil)))
     (when (null line)
       (format stream "~&End of input in the debugger.~%")
-      (%quit 1))
+      (finish-output *standard-output*)
+      (finish-output *error-output*)
+      (%quit))
     line))
 
 (defun %named-restart (name restarts)
@@ -272,7 +279,7 @@ printer and exit with status 1."
             (stream (handler-case (%banner condition restarts *debug-io*)
                       (serious-condition ()
                         (%raw-report condition)
-                        (%primitive 'exit 1)))))
+                        (%quit)))))
        (loop
          (with-simple-restart (abort "Return to debug level ~D." level)
            (format stream "~&~D] " level)
@@ -297,7 +304,7 @@ status 1."
                   (finish-output stream))
     (serious-condition ()
       (%raw-report condition)))
-  (%primitive 'exit 1))
+  (%quit))
 
 (defun disable-debugger ()
   "Make INVOKE-DEBUGGER report the condition and a backtrace on *ERROR-OUTPUT*
