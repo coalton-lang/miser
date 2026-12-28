@@ -150,6 +150,18 @@ int64_t os_unix_time(void);
 int64_t os_unix_time_microseconds(void);
 int64_t os_real_time(void);
 int64_t os_run_time(void);
+/* Convert microseconds to milliseconds, rounding up and clamping to
+ * [0, max_ms] without overflow (for max_ms <= INT64_MAX / 1000 - 1). */
+static inline int64_t os_ms_timeout(int64_t us, int64_t max_ms)
+{
+    if (us <= 0) {
+        return 0;
+    }
+    if (us / 1000 >= max_ms) {
+        return max_ms;
+    }
+    return (us + 999) / 1000;
+}
 /* Find how many seconds local time was behind UTC at the time, in
  * seconds since 1970, counting daylight saving time, and whether
  * daylight saving time was in effect. */

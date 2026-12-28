@@ -316,6 +316,36 @@ static int string_fill(struct thread *th, value s, size_t start, size_t end, uin
     return string_splice(th, s, start, end, 0, c, (uint64_t)(end - start) * utf8_size(c));
 }
 
+/* Copy the UTF-8 bytes of characters [start, end) of string s into a new
+ * heap buffer under s's lock. Set *bytes to its length and, if ascii is
+ * non-null, *ascii to whether the snapshot was ASCII. Return NULL on
+ * allocation failure (still setting *bytes for the error report). */
+static unsigned char *copy_string_slice(struct thread *th, value s, size_t start, size_t end,
+                                        size_t *bytes, int *ascii)
+{
+    void *mutex = string_mutex(s);
+    struct string_view view;
+    size_t from, to, n;
+    unsigned char *copy;
+
+    os_mutex_lock(mutex);
+    string_snapshot(s, &view);
+    from = string_view_offset(th, s, &view, start);
+    to = end == header_length(word_load(obj(s))) ? view.length
+                                                 : string_view_offset(th, s, &view, end);
+    n = to > from ? to - from : 0;
+    copy = malloc(n + 1);
+    if (copy && n) {
+        memcpy(copy, view.bytes + from, n);
+    }
+    if (ascii) {
+        *ascii = view.ascii;
+    }
+    os_mutex_unlock(mutex);
+    *bytes = n;
+    return copy;
+}
+
 /* Store the elements source-start to source-end of the data vector
  * source in the string target from target-start. */
 static int string_replace(struct thread *th, value target, size_t target_start, value source,
@@ -326,22 +356,7 @@ static int string_replace(struct thread *th, value target, size_t target_start, 
     int status;
 
     if (is_type(source, MISER_WIDETAG_STRING)) {
-        void *src_mutex = string_mutex(source);
-        struct string_view view;
-        size_t end_off;
-
-        os_mutex_lock(src_mutex);
-        string_snapshot(source, &view);
-        i = string_view_offset(th, source, &view, source_start);
-        end_off = source_end == header_length(word_load(obj(source)))
-                      ? view.length
-                      : string_view_offset(th, source, &view, source_end);
-        n = end_off > i ? end_off - i : 0;
-        copy = malloc(n + 1);
-        if (copy && n) {
-            memcpy(copy, view.bytes + i, n);
-        }
-        os_mutex_unlock(src_mutex);
+        copy = copy_string_slice(th, source, source_start, source_end, &n, 0);
         if (!copy) {
             return prim_heap_error(th, n);
         }
@@ -730,49 +745,27 @@ int replace_vector(struct thread *th, value *args, value *result)
         return string_replace(th, target, target_start, source, start, end);
     }
     if (is_type(source, MISER_WIDETAG_STRING)) {
-        void *src_mutex = string_mutex(source);
-        struct string_view view;
-        unsigned char *copy;
-        size_t end_off, slice;
+        int ascii = 0;
+        size_t slice;
+        unsigned char *copy = copy_string_slice(th, source, start, end, &slice, &ascii);
 
-        os_mutex_lock(src_mutex);
-        string_snapshot(source, &view);
-        if (view.ascii) {
-            copy = malloc(count + 1);
-            if (copy) {
-                memcpy(copy, view.bytes + start, count);
-            }
-            os_mutex_unlock(src_mutex);
-            if (!copy) {
-                return prim_heap_error(th, count);
-            }
-            for (i = 0; status == PRIM_OK && i < count; i++) {
-                status = data_set(th, target, target_start + i, make_character(copy[i]));
-            }
-            free(copy);
-            return status;
-        }
-        at = string_view_offset(th, source, &view, start);
-        end_off = end == header_length(word_load(obj(source)))
-                      ? view.length
-                      : string_view_offset(th, source, &view, end);
-        slice = end_off > at ? end_off - at : 0;
-        copy = malloc(slice + 1);
-        if (copy && slice) {
-            memcpy(copy, view.bytes + at, slice);
-        }
-        os_mutex_unlock(src_mutex);
         if (!copy) {
             return prim_heap_error(th, slice);
         }
-        for (i = 0, at = 0; status == PRIM_OK && i < count; i++) {
-            size_t avail = slice > at ? slice - at : 0;
-            size_t step;
+        if (ascii) {
+            for (i = 0; status == PRIM_OK && i < count; i++) {
+                status = data_set(th, target, target_start + i, make_character(copy[i]));
+            }
+        } else {
+            for (i = 0, at = 0; status == PRIM_OK && i < count; i++) {
+                size_t avail = slice > at ? slice - at : 0;
+                size_t step;
 
-            x = make_character(utf8_decode_bounded(copy + at, avail));
-            step = avail ? utf8_length(copy[at]) : 0;
-            at += step <= avail ? step : avail;
-            status = data_set(th, target, target_start + i, x);
+                x = make_character(utf8_decode_bounded(copy + at, avail));
+                step = avail ? utf8_length(copy[at]) : 0;
+                at += step <= avail ? step : avail;
+                status = data_set(th, target, target_start + i, x);
+            }
         }
         free(copy);
         return status;
