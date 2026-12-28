@@ -17,7 +17,6 @@
    #:string-listen
    #:string-position
    #:string-output-builder
-   #:%output-builder
    #:fill-pointer-write-char
    #:string-column)
   (:documentation
