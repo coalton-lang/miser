@@ -1086,7 +1086,6 @@ typedef LONG(NTAPI *nt_create_file)(PHANDLE, ACCESS_MASK, nt_object *, nt_status
 typedef ULONG(NTAPI *nt_status_to_error)(LONG);
 
 #define NT_FILE_OPEN 1
-#define NT_DIRECTORY_FILE 0x1
 #define NT_SYNCHRONOUS_IO_NONALERT 0x20
 #define NT_OPEN_FOR_BACKUP_INTENT 0x4000
 #define NT_OPEN_REPARSE_POINT 0x200000
@@ -2141,11 +2140,6 @@ long os_connect_timeout(long fd, const struct os_address *a, int64_t microsecond
         WSAIoctl(s, SIO_UDP_CONNRESET, &report, sizeof report, 0, 0, &bytes, 0, 0);
     }
     return code;
-}
-
-long os_connect(long fd, const struct os_address *a)
-{
-    return os_connect_timeout(fd, a, -1);
 }
 
 long os_accept(long fd)
@@ -3257,8 +3251,6 @@ static void reset_term_input_buffer(void)
     term_repeat_left = 0;
     ReleaseSRWLockExclusive(&term_read_lock);
 }
-
-static long drain_term_buffered(void *buf, size_t bytes, int *event);
 
 long os_term_size(int *rows, int *cols)
 {

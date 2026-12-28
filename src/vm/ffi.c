@@ -548,11 +548,6 @@ done:
     return status;
 }
 
-static int foreign_call(struct thread *th, value *args, value *result)
-{
-    return invoke_foreign(th, args[0], args[1], -1, args[2], result);
-}
-
 static int foreign_call_var(struct thread *th, value *args, value *result)
 {
     int64_t fixed;
@@ -1019,7 +1014,7 @@ int ffi_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_VECTOR_DATA_POINTER:
         return data_pointer(th, args[0], result);
     case MISER_PRIM_FOREIGN_CALL:
-        return foreign_call(th, args, result);
+        return invoke_foreign(th, args[0], args[1], -1, args[2], result);
     case MISER_PRIM_FOREIGN_CALL_VAR:
         return foreign_call_var(th, args, result);
     case MISER_PRIM_FOREIGN_CALL_STRUCT:
