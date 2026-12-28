@@ -345,6 +345,29 @@ static int address_result(struct thread *th, const struct os_address *a, long co
     return PRIM_OK;
 }
 
+/* Validate addr (4- or 16-byte u8-vector) and port (fixnum in 0..65535)
+ * into *a. Return a trap status on type error, or PRIM_OK with *ok = 1 on
+ * success, or PRIM_OK with *ok = 0 and *result = os_invalid() if the port
+ * is out of range. */
+static int parse_address(struct thread *th, value addr, value port, struct os_address *a,
+                         int *ok, value *result)
+{
+    *ok = 0;
+    if (!is_type(addr, MISER_WIDETAG_U8_VECTOR) ||
+        (header_info(obj(addr)[0]) != 4 && header_info(obj(addr)[0]) != 16)) {
+        return prim_type_error(th, addr, MISER_CLASS_U8_VECTOR);
+    }
+    if (!is_fixnum(port)) {
+        return prim_type_error(th, port, MISER_CLASS_FIXNUM);
+    }
+    if (!address_of(addr, port, a)) {
+        *result = make_fixnum(os_invalid());
+        return PRIM_OK;
+    }
+    *ok = 1;
+    return PRIM_OK;
+}
+
 /* OS-SEND-TO: (fd object start end address port), and OS-RECEIVE-FROM:
  * (fd object start end). */
 static int datagram(struct thread *th, unsigned prim, value *args, value *result)
@@ -362,18 +385,10 @@ static int datagram(struct thread *th, unsigned prim, value *args, value *result
         return status;
     }
     if (sending && (args[4] != vm.nil || args[5] != vm.nil)) {
-        if (!is_type(args[4], MISER_WIDETAG_U8_VECTOR) ||
-            (header_info(obj(args[4])[0]) != 4 && header_info(obj(args[4])[0]) != 16)) {
-            return prim_type_error(th, args[4], MISER_CLASS_U8_VECTOR);
+        status = parse_address(th, args[4], args[5], &a, &has_dest, result);
+        if (status != PRIM_OK || !has_dest) {
+            return status;
         }
-        if (!is_fixnum(args[5])) {
-            return prim_type_error(th, args[5], MISER_CLASS_FIXNUM);
-        }
-        if (!address_of(args[4], args[5], &a)) {
-            *result = make_fixnum(os_invalid());
-            return PRIM_OK;
-        }
-        has_dest = 1;
     }
     status = enter_safe_holding(th, holder);
     if (status != PRIM_OK) {
@@ -382,12 +397,8 @@ static int datagram(struct thread *th, unsigned prim, value *args, value *result
     n = sending ? os_send_to(small(args[0]), bytes, length, has_dest ? &a : 0)
                 : os_receive_from(small(args[0]), bytes, length, &a);
     leave_safe_holding(th);
-    if (sending) {
+    if (sending || n < 0) {
         *result = n < 0 && os_error_kind(n) == OS_ERROR_INTERRUPTED ? vm.nil : make_fixnum(n);
-        return PRIM_OK;
-    }
-    if (n < 0) {
-        *result = os_error_kind(n) == OS_ERROR_INTERRUPTED ? vm.nil : make_fixnum(n);
         return PRIM_OK;
     }
     return address_result(th, &a, n, result);
@@ -469,28 +480,14 @@ static int wait_for_input(struct thread *th, value *args, value *result)
             int64_t deadline = timeout_us < 0 ? 0 : os_real_time() + timeout_us;
 
             for (;;) {
-                int64_t slice = 20000;
+                int64_t slice = interruptible_slice(th, timeout_us >= 0, deadline);
 
-                if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
-                    count = os_interrupted_error();
+                if (slice <= 0) {
+                    count = (long)slice;
                     break;
-                }
-                if (timeout_us >= 0) {
-                    int64_t rem = deadline - os_real_time();
-
-                    if (rem <= 0) {
-                        count = 0;
-                        break;
-                    }
-                    if (rem < slice) {
-                        slice = rem;
-                    }
                 }
                 count = os_poll(list, n, slice, ready);
-                if (count != 0) {
-                    break;
-                }
-                if (timeout_us >= 0 && os_real_time() >= deadline) {
+                if (count != 0 || (timeout_us >= 0 && os_real_time() >= deadline)) {
                     break;
                 }
             }
@@ -595,7 +592,7 @@ static int run_world(struct thread *th, value *args, value *result)
 {
     value descriptor = args[1], arguments = args[2], stack = args[3];
     const char *problem;
-    char why[256], *file = 0, **argv;
+    char why[256], *file = 0, **argv = 0;
     size_t n, i;
     long fd;
     int alone, status;
@@ -629,11 +626,7 @@ static int run_world(struct thread *th, value *args, value *result)
     }
     problem = world_problem(args[0], descriptor, &file, &fd, why, sizeof why);
     if (problem) {
-        free(file);
-        if (descriptor == vm.nil && fd >= 0) {
-            os_close(fd);
-        }
-        return string_result(th, problem, result);
+        goto cleanup;
     }
     argv = calloc(n + 3, sizeof *argv);
     for (i = 0; argv && i < n + 2; i++) {
@@ -645,23 +638,13 @@ static int run_world(struct thread *th, value *args, value *result)
         }
     }
     if (!argv || i < n + 2) {
-        if (argv) {
-            os_free_strings(argv, n + 2);
-        }
-        free(file);
-        if (descriptor == vm.nil && fd >= 0) {
-            os_close(fd);
-        }
-        return string_result(th, "the arguments cannot be passed on", result);
+        problem = "the arguments cannot be passed on";
+        goto cleanup;
     }
     if (args[4] == vm.nil) {
-        os_free_strings(argv, n + 2);
-        free(file);
-        if (descriptor == vm.nil && fd >= 0) {
-            os_close(fd);
-        }
         *result = vm.nil;
-        return PRIM_OK;
+        status = PRIM_OK;
+        goto cleanup;
     }
     next_world.path = file;
     next_world.fd = fd;
@@ -671,6 +654,16 @@ static int run_world(struct thread *th, value *args, value *result)
         stack == vm.nil ? 0 : (size_t)fixnum_value(stack) * 1024 * 1024;
     th->exit_code = VM_RUN_WORLD;
     return PRIM_EXIT;
+
+cleanup:
+    if (argv) {
+        os_free_strings(argv, n + 2);
+    }
+    free(file);
+    if (descriptor == vm.nil && fd >= 0) {
+        os_close(fd);
+    }
+    return problem ? string_result(th, problem, result) : status;
 }
 
 int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
@@ -922,17 +915,10 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
             break;
         }
         if (!resume) {
-            if (!is_type(args[1], MISER_WIDETAG_U8_VECTOR) ||
-                (header_info(obj(args[1])[0]) != 4 && header_info(obj(args[1])[0]) != 16)) {
-                status = prim_type_error(th, args[1], MISER_CLASS_U8_VECTOR);
-                break;
-            }
-            if (!is_fixnum(args[2])) {
-                status = prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
-                break;
-            }
-            if (!address_of(args[1], args[2], &address)) {
-                *result = make_fixnum(os_invalid());
+            int ok;
+
+            status = parse_address(th, args[1], args[2], &address, &ok, result);
+            if (status != PRIM_OK || !ok) {
                 break;
             }
         }
@@ -1121,32 +1107,17 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         } else {
             int64_t deadline = timeout_us < 0 ? 0 : os_real_time() + timeout_us;
 
-            code = 0;
-            event = OS_TERM_TIMEOUT;
             for (;;) {
-                int64_t slice = 20000;
+                int64_t slice = interruptible_slice(th, timeout_us > 0, deadline);
 
-                if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
-                    code = os_interrupted_error();
+                if (slice <= 0) {
+                    code = (long)slice;
+                    event = OS_TERM_TIMEOUT;
                     break;
-                }
-                if (timeout_us > 0) {
-                    int64_t rem = deadline - os_real_time();
-
-                    if (rem <= 0) {
-                        code = 0;
-                        event = OS_TERM_TIMEOUT;
-                        break;
-                    }
-                    if (rem < slice) {
-                        slice = rem;
-                    }
                 }
                 code = os_term_read(bytes, length, slice, &event);
-                if (code != 0 || event != OS_TERM_TIMEOUT) {
-                    break;
-                }
-                if (timeout_us > 0 && os_real_time() >= deadline) {
+                if (code != 0 || event != OS_TERM_TIMEOUT ||
+                    (timeout_us > 0 && os_real_time() >= deadline)) {
                     break;
                 }
             }

@@ -125,6 +125,20 @@ static int64_t extended(unsigned type, const union slot *s)
     return to_signed(u);
 }
 
+/* Marshal Lisp value x of scalar foreign type into slot *s; return 0 if x
+ * is not a valid value of that type. */
+static int marshal_scalar(unsigned type, union slot *s, value x)
+{
+    s->integer = 0;
+    if (!store_value(type, s->bytes, x)) {
+        return 0;
+    }
+    if (type < MISER_FOREIGN_TYPE_FLOAT) {
+        s->integer = extended(type, s);
+    }
+    return 1;
+}
+
 /* The result type precedes the arguments in both kinds of signature. */
 static int signature_count(value signature, unsigned widetag)
 {
@@ -506,13 +520,9 @@ static int invoke_foreign(struct thread *th, value fn, value signature, int fixe
             status = unsupported(th, signature);
             goto done;
         }
-        s->integer = 0;
-        if (!store_value(type, s->bytes, x)) {
+        if (!marshal_scalar(type, s, x)) {
             status = value_error(th, x, type);
             goto done;
-        }
-        if (type < MISER_FOREIGN_TYPE_FLOAT) {
-            s->integer = extended(type, s);
         }
 #ifdef MISER_NO_FFI
         args.types[i] = (unsigned char)type;
@@ -636,12 +646,12 @@ static int foreign_call_struct(struct thread *th, value *args, value *result)
         ffi_type *rtype;
         union slot r;
         uint64_t scratch[2];
-        void *result_buf = 0;
+        void *result_buf = 0, *rptr;
         void (*f)(void);
         int n = signature_count(signature, MISER_WIDETAG_SIMPLE_VECTOR);
         size_t bytes;
-        int fixed = -1, i;
-        ffi_status status;
+        unsigned ret_code = 0;
+        int fixed = -1, i, status;
 
         if (n < 0) {
             return unsupported(th, signature);
@@ -668,27 +678,39 @@ static int foreign_call_struct(struct thread *th, value *args, value *result)
             return prim_heap_error(th, bytes);
         }
         call_args = arguments_at(arena + 1, n);
-        rtype = parse_type_desc(arena, obj(signature)[1], 1, 0);
-        if (!rtype) {
-            free(arena);
-            return unsupported(th, signature);
+        {
+            value rdesc = obj(signature)[1];
+
+            rtype = parse_type_desc(arena, rdesc, 1, 0);
+            if (!rtype) {
+                status = unsupported(th, signature);
+                goto done;
+            }
+            if (rtype->type != FFI_TYPE_STRUCT) {
+                ret_code = (unsigned)fixnum_value(rdesc);
+            }
         }
         for (i = 0; i < n; i++) {
-            call_args.types[i] = parse_type_desc(arena, obj(signature)[2 + i], 0, 0);
+            value desc = obj(signature)[2 + i];
+
+            call_args.types[i] = parse_type_desc(arena, desc, 0, 0);
             if (!call_args.types[i]) {
-                free(arena);
-                return unsupported(th, signature);
+                status = unsupported(th, signature);
+                goto done;
+            }
+            if (call_args.types[i]->type != FFI_TYPE_STRUCT) {
+                call_args.slots[i].integer = fixnum_value(desc);
             }
         }
         if (rtype->type == FFI_TYPE_STRUCT) {
             result_buf = address_of(args[4]);
             if (!result_buf) {
-                free(arena);
-                return value_error(th, args[4], MISER_FOREIGN_TYPE_POINTER);
+                status = value_error(th, args[4], MISER_FOREIGN_TYPE_POINTER);
+                goto done;
             }
         } else if (args[4] != vm.nil) {
-            free(arena);
-            return value_error(th, args[4], MISER_FOREIGN_TYPE_POINTER);
+            status = value_error(th, args[4], MISER_FOREIGN_TYPE_POINTER);
+            goto done;
         }
         for (i = 0; i < n; i++) {
             value x = obj(args[3])[1 + i];
@@ -697,27 +719,23 @@ static int foreign_call_struct(struct thread *th, value *args, value *result)
                 void *p = address_of(x);
 
                 if (!p) {
-                    free(arena);
-                    return value_error(th, x, MISER_FOREIGN_TYPE_POINTER);
+                    status = value_error(th, x, MISER_FOREIGN_TYPE_POINTER);
+                    goto done;
                 }
                 call_args.values[i] = p;
             } else {
-                unsigned code = (unsigned)fixnum_value(obj(signature)[2 + i]);
+                unsigned code = (unsigned)call_args.slots[i].integer;
 
-                if (!store_value(code, call_args.slots[i].bytes, x)) {
-                    free(arena);
-                    return value_error(th, x, code);
-                }
-                if (code < MISER_FOREIGN_TYPE_FLOAT) {
-                    call_args.slots[i].integer = extended(code, &call_args.slots[i]);
+                if (!marshal_scalar(code, &call_args.slots[i], x)) {
+                    status = value_error(th, x, code);
+                    goto done;
                 }
                 call_args.values[i] = &call_args.slots[i];
             }
         }
-        status = prepare_call(&cif, (unsigned)n, fixed, rtype, call_args.types);
-        if (status != FFI_OK) {
-            free(arena);
-            return unsupported(th, signature);
+        if (prepare_call(&cif, (unsigned)n, fixed, rtype, call_args.types) != FFI_OK) {
+            status = unsupported(th, signature);
+            goto done;
         }
         memcpy(&f, &address, sizeof f);
         memset(&r, 0, sizeof r);
@@ -725,36 +743,30 @@ static int foreign_call_struct(struct thread *th, value *args, value *result)
         if (rtype->type == FFI_TYPE_STRUCT) {
             /* libffi may write at least sizeof(ffi_arg) (or two registers) for
              * small struct returns, so stage small structs through scratch. */
-            size_t struct_size = rtype->size;
-            void *rptr = struct_size < sizeof scratch ? (void *)scratch : result_buf;
-
-            enter_safe(th);
-            os_set_last_error(th->foreign_errno);
-            ffi_call(&cif, f, rptr, call_args.values);
-            th->foreign_errno = os_last_error();
-            leave_safe(th);
-            free(arena);
+            rptr = rtype->size < sizeof scratch ? (void *)scratch : result_buf;
+        } else {
+            rptr = &r;
+        }
+        enter_safe(th);
+        os_set_last_error(th->foreign_errno);
+        ffi_call(&cif, f, rptr, call_args.values);
+        th->foreign_errno = os_last_error();
+        leave_safe(th);
+        if (rtype->type == FFI_TYPE_STRUCT) {
             if (rptr != result_buf) {
-                memcpy(result_buf, scratch, struct_size);
+                memcpy(result_buf, scratch, rtype->size);
             }
             *result = args[4];
-            return PRIM_OK;
+            status = PRIM_OK;
+        } else if (ret_code == MISER_FOREIGN_TYPE_VOID) {
+            *result = vm.nil;
+            status = PRIM_OK;
+        } else {
+            status = load(th, ret_code, r.bytes, result);
         }
-        {
-            unsigned ret_code = (unsigned)fixnum_value(obj(signature)[1]);
-
-            enter_safe(th);
-            os_set_last_error(th->foreign_errno);
-            ffi_call(&cif, f, &r, call_args.values);
-            th->foreign_errno = os_last_error();
-            leave_safe(th);
-            free(arena);
-            if (ret_code == MISER_FOREIGN_TYPE_VOID) {
-                *result = vm.nil;
-                return PRIM_OK;
-            }
-            return load(th, ret_code, r.bytes, result);
-        }
+    done:
+        free(arena);
+        return status;
     }
 #endif
 }

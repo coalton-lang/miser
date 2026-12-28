@@ -1084,6 +1084,36 @@ int enter_safe_holding(struct thread *th, value holder);
 void leave_safe_holding(struct thread *th);
 
 /* thread.c */
+static inline int thread_interrupted(const struct thread *th)
+{
+    return th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT) != 0;
+}
+
+/* Compute the next interruptible wait slice (at most 20 ms) before deadline
+ * when has_deadline is nonzero. Return > 0 for the slice in microseconds,
+ * 0 if the deadline has already passed, or os_interrupted_error() (< 0) if
+ * the thread has a pending interrupt it can take. */
+static inline int64_t interruptible_slice(const struct thread *th, int has_deadline,
+                                          int64_t deadline)
+{
+    int64_t slice = 20000;
+
+    if (thread_interrupted(th)) {
+        return os_interrupted_error();
+    }
+    if (has_deadline) {
+        int64_t rem = deadline - os_real_time();
+
+        if (rem <= 0) {
+            return 0;
+        }
+        if (rem < slice) {
+            slice = rem;
+        }
+    }
+    return slice;
+}
+
 int threads_init(void);
 void threads_free(void);
 void world_lock(void);

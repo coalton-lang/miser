@@ -422,7 +422,7 @@ static int park(struct thread *th, value *args, value *result, int precise)
         if (timed_out <= 0) {
             break;
         }
-        if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+        if (thread_interrupted(th)) {
             timed_out = 0;
             break;
         }
@@ -452,8 +452,7 @@ void thread_sleep(struct thread *th, int64_t microseconds)
     cond = lot[(unsigned)th->id % BUCKETS].cond;
     os_mutex_lock(mutex);
     enter_safe(th);
-    while ((left = end - os_real_time()) > 0 &&
-           !(th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT))) {
+    while ((left = end - os_real_time()) > 0 && !thread_interrupted(th)) {
         os_cond_wait(cond, mutex, left > PARK_SLICE ? PARK_SLICE : left);
     }
     os_mutex_unlock(mutex);
