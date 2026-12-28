@@ -444,7 +444,7 @@ VM was signed."
     (dolist (at commands)
       (case (%get vm at 4)
         (#x19 (push (cons (%segment-name vm (+ at 8)) at) segments))
-        (#x1D (setq signature at))))
+        (#.+lc-code-signature+ (setq signature at))))
     (let ((miser (cdr (assoc "__MISER" segments :test 'string=)))
           (linkedit (cdr (assoc "__LINKEDIT" segments :test 'string=)))
           (text (cdr (assoc "__TEXT" segments :test 'string=))))
