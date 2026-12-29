@@ -680,13 +680,6 @@ function that the function name FUNCTION names, or NIL if it names neither."
         (t nil)))
 
 #-miser-xc-host
-(defun %function-name-p (object)
-  "True if OBJECT is a valid function name: a symbol or (SETF symbol)."
-  (or (symbolp object)
-      (and (consp object) (eq (car object) 'setf) (consp (cdr object))
-           (symbolp (car (cdr object))) (null (cdr (cdr object))))))
-
-#-miser-xc-host
 (defun %decode-source-file (file)
   (cond ((integerp file) (decode-cold-string file))
         (t file)))
@@ -733,7 +726,7 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
   "Return OBJECT if it is a function, or its global FDEFINITION if it names a
 defined function, or NIL."
   (cond ((functionp object) object)
-        ((and (%function-name-p object)
+        ((and (miser-internal/kernel/symbols:function-name-p object)
               (miser-internal/kernel/symbols:function-defined-p object))
          (fdefinition object))))
 
@@ -784,7 +777,7 @@ defined function, or NIL."
      #+miser-no-clos
      (values nil nil))
     ((:compiler-macro)
-     (let ((function (and (%function-name-p object) (prim:%global-compiler-macro object))))
+     (let ((function (and (miser-internal/kernel/symbols:function-name-p object) (prim:%global-compiler-macro object))))
        (cond (function (%object-or-template-source function))
              (t (values nil nil)))))
     ((:variable)
@@ -1206,7 +1199,7 @@ COMPILE-AND-LOAD-STRING is returned verbatim and need not be a path."
         #-miser-no-clos
         ((typep object 'class) (%object-source object))
         ((packagep object) (%package-source object))
-        ((%function-name-p object)
+        ((miser-internal/kernel/symbols:function-name-p object)
          (cond ((miser-internal/kernel/symbols:function-defined-p object)
                 (%function-source (fdefinition object)))
                (t (let ((macro (and (symbolp object) (prim:%global-macro object))))
