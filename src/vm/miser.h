@@ -121,7 +121,7 @@ struct call_site {
 #define JIT_MIN_SETS 128
 #define JIT_MAX_SETS 4096
 #define JIT_MIN_BYTES ((size_t)768 * 1024)
-#define JIT_MAX_BLOCKS 1024
+#define JIT_MAX_BLOCKS 4096
 #define JIT_THRESHOLD 256
 #define JIT_DEPTH 64
 

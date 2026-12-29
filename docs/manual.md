@@ -792,6 +792,11 @@ executable memory for Lisp code, for example when delivering a macOS
 application without the JIT entitlement. To omit the JIT altogether,
 build Miser with `JIT=0`.
 
+On Linux the JIT writes native code through one mapping of a memory
+file and runs it through another. A child process made by a foreign
+`fork` shares that memory with its parent, so it should call `exec`
+rather than go on running Lisp code alongside it.
+
 The `:miser-jit` feature indicates that the running VM **includes** the
 JIT, even when it is disabled.
 
