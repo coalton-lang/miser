@@ -47,7 +47,7 @@
         #     setPkgs = true;
         #     packages = inputs.miser.overlays.cl-nix-lite;
         #   };
-        flake.overlays.cl-nix-lite = import ./patched-packages.nix;
+        flake.overlays.cl-nix-lite = import ./nix/patched-packages.nix;
         perSystem =
           {
             config,
