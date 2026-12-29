@@ -4839,6 +4839,27 @@ static value struct_typep(value name)
     return asm_end(&a, 1);
 }
 
+/* A function that returns INSTANCE-REF of its argument. */
+static value instance_ref(int slot)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(INSTANCE_REF, 0, slot); I(RETURN);
+    return asm_end(&a, 1);
+}
+
+/* A function that stores its second argument with INSTANCE-SET into its
+ * first, and returns acc after it. */
+static value instance_set(int slot)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(INSTANCE_SET, 0, slot); I(RETURN);
+    return asm_end(&a, 2);
+}
+
 /* Whether the call returned what the handler of STRUCTURE-TYPE-ERROR
  * returns, (datum . name). */
 static int structure_trap(int status, value datum, value name)
@@ -4849,9 +4870,10 @@ static int structure_trap(int status, value datum, value name)
 
 #ifdef MISER_JIT
 /* Apply a structure instruction to x in native code that has only met
- * the instance hot, which it accepts. STRUCT-SET stores 42. The status
- * is that of the call, whose result is acc after the instruction, or 0
- * if native code did not run. */
+ * the instance hot, which it accepts. A store is of 42, and only the
+ * STRUCT instructions use the name. The status is that of the call,
+ * whose result is acc after the instruction, or 0 if native code did
+ * not run. */
 static int natively(unsigned op, value name, int slot, value hot, value x)
 {
     struct assembler a;
@@ -4867,6 +4889,10 @@ static int natively(unsigned op, value name, int slot, value hot, value x)
         I(LDA, 0); I(STRUCT_REF, K(name), slot);
     } else if (op == MISER_OP_STRUCT_SET) {
         I(LDA_FIXNUM, 42); I(STRUCT_SET, 0, K(name), slot);
+    } else if (op == MISER_OP_INSTANCE_REF) {
+        I(INSTANCE_REF, 0, slot);
+    } else if (op == MISER_OP_INSTANCE_SET) {
+        I(LDA_FIXNUM, 42); I(INSTANCE_SET, 0, slot);
     } else {
         I(LDA, 0); I(STRUCT_TYPEP, K(name));
     }
@@ -4934,6 +4960,20 @@ int test_structures(void)
     CHECK_RESULT(call(struct_typep(point), 1, vm.nil), vm.nil);
     CHECK_RESULT(call(struct_typep(point), 1, odd), vm.nil);
 
+    /* INSTANCE-REF and INSTANCE-SET take an instance of any structure,
+     * whatever its layout, and only the slots that it has. */
+    CHECK_RESULT(call(instance_ref(1), 1, p2), FIX(11));
+    CHECK_RESULT(call(instance_ref(2), 1, p3), FIX(12));
+    CHECK_RESULT(call(instance_ref(1), 1, odd), FIX(11));
+    CHECK(call(instance_ref(2), 1, p2) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(call(instance_ref(0), 1, e) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(call(instance_ref(0), 1, FIX(5)) == 100 + MISER_TRAP_TYPE_ERROR);
+    CHECK(call(instance_ref(0), 1, vm.nil) == 100 + MISER_TRAP_TYPE_ERROR);
+    CHECK_RESULT(call(instance_set(1), 2, odd, FIX(7)), FIX(7));
+    CHECK(obj(odd)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + 1] == FIX(7));
+    CHECK(call(instance_set(2), 2, odd, FIX(8)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(call(instance_set(0), 2, FIX(5), FIX(8)) == 100 + MISER_TRAP_TYPE_ERROR);
+
 #ifdef MISER_JIT
     /* Native code agrees, whichever instance it met first. A trap still
      * sees the instance and the name, and nothing is stored before it. */
@@ -4972,6 +5012,19 @@ int test_structures(void)
         CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, vm.nil), vm.nil);
         CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, l2), vm.nil);
         CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, odd), vm.nil);
+
+        CHECK_RESULT(natively(MISER_OP_INSTANCE_REF, vm.nil, 1, s2, p3), FIX(11));
+        CHECK_RESULT(natively(MISER_OP_INSTANCE_REF, vm.nil, 0, s2, odd), FIX(10));
+        CHECK(natively(MISER_OP_INSTANCE_REF, vm.nil, 2, s3, p2) ==
+              100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+        CHECK(natively(MISER_OP_INSTANCE_REF, vm.nil, 1, s2, FIX(5)) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK(natively(MISER_OP_INSTANCE_REF, vm.nil, 1, s2, pair) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK(natively(MISER_OP_INSTANCE_REF, vm.nil, 1, s2, vm.nil) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK_RESULT(natively(MISER_OP_INSTANCE_SET, vm.nil, 0, s2, odd), FIX(42));
+        CHECK(obj(odd)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS] == FIX(42));
+        CHECK(natively(MISER_OP_INSTANCE_SET, vm.nil, 2, s3, t2) ==
+              100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+        CHECK(natively(MISER_OP_INSTANCE_SET, vm.nil, 0, s2, pair) == 100 + MISER_TRAP_TYPE_ERROR);
     }
 #endif
 
