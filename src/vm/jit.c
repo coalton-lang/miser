@@ -73,7 +73,8 @@ static unsigned narrow_form(unsigned op)
     W(LDA) W(STA) W(MOVE) W(LDA_CONST) W(LDA_CLOSED) W(LDA_GLOBAL) W(STA_GLOBAL)
     W(LDA_SPECIAL) W(STA_SPECIAL) W(LDA_FUNCTION) W(BIND)
     W(CALL) W(CALL_GLOBAL) W(TAIL_CALL) W(TAIL_CALL_GLOBAL) W(APPLY) W(TAIL_APPLY)
-    W(MV_CALL) W(TAIL_MV_CALL) W(CALL_PRIM) W(MAKE_CLOSURE) W(VALUES) W(MV_BIND) W(PROTECT)
+    W(MV_CALL) W(TAIL_MV_CALL) W(CALL_PRIM) W(MAKE_CLOSURE) W(DX_MAKE_CLOSURE)
+    W(VALUES) W(MV_BIND) W(PROTECT)
     W(STRUCT_REF) W(STRUCT_SET) W(STRUCT_TYPEP)
     W(JUMP) W(JUMP_IF_NIL) W(JUMP_IF_NOT_NIL) W(JUMP_IF_EQ) W(JUMP_IF_NOT_EQ)
     W(JUMP_IF_UNBOUND) W(STORE_JUMP)
@@ -179,12 +180,16 @@ struct parameters {
     const value *defaults, *keywords;
     size_t positional, keys;
     int rest;
+    int dx_rest;
 };
 
+/* Return 2 if callee takes a DX &rest that permits forwarding, 1 if it takes
+ * a heap &rest that permits forwarding (heap lists only), or 0 otherwise. */
 static int can_forward_rest_apply(value *tp, size_t fixed)
 {
     const unsigned char *code = template_code(tp);
     value descriptor, rest;
+    int64_t threshold;
 
     if (code[0] != MISER_OP_ENTRY || code[1] >= header_info(tp[0])) {
         return 0;
@@ -195,8 +200,14 @@ static int can_forward_rest_apply(value *tp, size_t fixed)
         return 0;
     }
     rest = obj(descriptor)[3];
-    return is_fixnum(rest) && obj(descriptor)[4] == vm.nil &&
-           (uint64_t)fixnum_value(rest) <= fixed;
+    if (!is_fixnum(rest) || obj(descriptor)[4] != vm.nil) {
+        return 0;
+    }
+    threshold = fixnum_value(rest);
+    if (threshold < 0) {
+        return threshold <= -2 && (uint64_t)(-threshold - 2) <= fixed ? 2 : 0;
+    }
+    return (uint64_t)threshold <= fixed ? 1 : 0;
 }
 
 /* Check an ordinary call or APPLY before changing either frame. Leave
@@ -232,11 +243,20 @@ static int entry_parameters(struct thread *th, value *tp, unsigned index, const 
     params->positional = required + optional;
     params->keys = key_words / 2;
     params->rest = d[3] != vm.nil;
+    params->dx_rest = is_fixnum(d[3]) && fixnum_value(d[3]) < 0;
     if (count > params->positional) {
         size_t extra = count - params->positional;
 
-        if (params->rest && extra * 2 * WORD_BYTES > th->conses.limit - th->conses.ptr) {
-            return 0;
+        if (params->rest) {
+            if (params->dx_rest) {
+                size_t words = 1 + extra * 2;
+
+                if (words > DX_MAX_OBJECT_WORDS || words > (size_t)(th->dx.fast - th->dxp)) {
+                    return 0;
+                }
+            } else if (extra * 2 * WORD_BYTES > th->conses.limit - th->conses.ptr) {
+                return 0;
+            }
         }
         if (d[4] != vm.nil) {
             /* Scratch starts above both the live caller and the new frame,
@@ -261,11 +281,25 @@ static size_t supply_arguments(struct thread *th, value *dest, const value *args
                                size_t count, value rest, struct parameters params)
 {
     const value *defaults = params.defaults;
+    value dx_mark = params.dx_rest ? make_fixnum(th->dxp - th->dx.base) : vm.nil;
     size_t i;
 
     if (params.rest) {
-        while (count > params.positional) {
-            rest = make_cons(th, args[--count], rest);
+        if (params.dx_rest && count > params.positional) {
+            size_t run = count - params.positional;
+            value *p = th->dxp;
+
+            th->dxp = p + 1 + run * 2;
+            p[0] = (value)run << MISER_HEADER_INFO_SHIFT;
+            p++;
+            for (i = run; i > 0; i--) {
+                rest = init_cons(p + (i - 1) * 2, args[params.positional + i - 1], rest);
+            }
+            count = params.positional;
+        } else {
+            while (count > params.positional) {
+                rest = make_cons(th, args[--count], rest);
+            }
         }
     } else if (count > params.positional) {
         count = params.positional;
@@ -281,6 +315,9 @@ static size_t supply_arguments(struct thread *th, value *dest, const value *args
     }
     for (i = 0; i < params.keys; i++) {
         dest[count++] = params.keywords ? params.keywords[i] : defaults[2 * i + 1];
+    }
+    if (params.dx_rest) {
+        dest[count++] = dx_mark;
     }
     return count;
 }
@@ -332,7 +369,7 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
     value caller = atomic_load_explicit(&th->fn, memory_order_relaxed);
     value *tp = template_of(caller), *fp = th->fp, *dest, *ctp;
     value spread[APPLY_MAX_ARGS], rest_tail = vm.nil;
-    const value *args;
+    const value *args = NULL;
     struct parameters params = {0};
     const unsigned char *entry;
     unsigned op = *pc, index = pc[1];
@@ -376,19 +413,29 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
     if (apply) {
         size_t fixed = count - 1, length = 0;
         value list = fp[first + fixed], cur = list;
+        int forward = is_cons(list) ? can_forward_rest_apply(ctp, fixed) : 0;
 
-        if (is_cons(list) && can_forward_rest_apply(ctp, fixed)) {
+        if (forward) {
             while (length <= 1024 && is_cons(cur)) {
+                if (forward == 1 && in_dx_arena(object_address(cur))) {
+                    forward = 0;
+                    break;
+                }
                 cur = cdr(cur);
                 length++;
             }
-            if (cur != vm.nil) {
-                return 0;
+            if (forward) {
+                if (cur != vm.nil) {
+                    return 0;
+                }
+                rest_tail = list;
+                count = fixed;
+                args = fp + first;
             }
-            rest_tail = list;
-            count = fixed;
-            args = fp + first;
-        } else {
+        }
+        if (!forward) {
+            cur = list;
+            length = 0;
             if (fixed > APPLY_MAX_ARGS) {
                 return 0;
             }
@@ -422,7 +469,7 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
         value *scratch = fp + top > end ? fp + top : end;
 
         if (!entry_parameters(th, ctp, entry[1], args, count, scratch, &params) ||
-            params.positional + params.rest + params.keys > size ||
+            params.positional + params.rest + params.keys + params.dx_rest > size ||
             (size_t)(scratch - fp) + 1 + params.keys > (size_t)(th->regs.fast - fp)) {
             return 0;
         }
@@ -647,7 +694,7 @@ static int operands_fit(unsigned op, const unsigned *p, size_t frame, size_t con
         return p[0] < (global ? constants : frame) && (tail || p[1] >= MISER_FRAME_HEADER_WORDS)
                && (!apply || p[2] >= 1) && (size_t)p[1] + p[2] <= frame;
     }
-    if (op == MISER_OP_MAKE_CLOSURE) {
+    if (op == MISER_OP_MAKE_CLOSURE || op == MISER_OP_DX_MAKE_CLOSURE) {
         return p[0] < constants && (size_t)p[1] + p[2] <= frame;
     }
     if (op == MISER_OP_VALUES || op == MISER_OP_MV_BIND) {
@@ -2185,19 +2232,35 @@ static void emit_bump_alloc(struct builder *b, size_t region_offset, size_t byte
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM1(TH), ptr, A, 0, SLJIT_IMM, (sljit_sw)bytes);
 }
 
-static int emit_make_closure(struct builder *b, const unsigned *p, const value *k)
+/* Bump-allocate bytes from the thread's DX stack, leaving the untagged
+ * address in A. */
+static void emit_dx_alloc(struct builder *b, size_t bytes)
+{
+    struct sljit_compiler *c = b->c;
+
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(dxp));
+    sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(dx.fast), A, 0);
+    guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, (sljit_sw)bytes));
+    sljit_emit_op2(c, SLJIT_ADD, FIELD(dxp), A, 0, SLJIT_IMM, (sljit_sw)bytes);
+}
+
+static int emit_make_closure(struct builder *b, const unsigned *p, const value *k, int dx)
 {
     struct sljit_compiler *c = b->c;
     unsigned first = p[1], count = p[2], i;
     size_t bytes = (MISER_CLOSURE_FIXED_WORDS + (size_t)count) * WORD_BYTES;
 
-    /* alloc_raw gives an object this large a reservation of its own. */
-    if (bytes >= MISER_LARGE_OBJECT_BYTES) {
+    if (dx ? bytes > DX_MAX_OBJECT_WORDS * WORD_BYTES : bytes >= MISER_LARGE_OBJECT_BYTES) {
         return 0;
     }
-    emit_bump_alloc(b, offsetof(struct thread, small), bytes);
+    if (dx) {
+        emit_dx_alloc(b, bytes);
+    } else {
+        emit_bump_alloc(b, offsetof(struct thread, small), bytes);
+    }
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM,
-                   to_signed(make_header(MISER_WIDETAG_CLOSURE, 0, count)));
+                   to_signed(make_header(MISER_WIDETAG_CLOSURE,
+                                         dx ? 1u << MISER_FLAG_DX : 0, count)));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), MISER_CLOSURE_TEMPLATE * WORD_BYTES,
                    SLJIT_MEM0(), (sljit_sw)(uintptr_t)&k[p[0]]);
     sljit_emit_op2(c, SLJIT_OR, ACC, 0, A, 0, SLJIT_IMM, MISER_FUNCTION_LOWTAG);
@@ -2364,16 +2427,24 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
         break;
     case MISER_OP_MAKE_CELL:
-        emit_bump_alloc(b, offsetof(struct thread, small),
-                        MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES);
+    case MISER_OP_DX_MAKE_CELL:
+        if (op == MISER_OP_DX_MAKE_CELL) {
+            emit_dx_alloc(b, MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES);
+        } else {
+            emit_bump_alloc(b, offsetof(struct thread, small),
+                            MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES);
+        }
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM,
-                       to_signed(make_header(MISER_WIDETAG_VALUE_CELL, 0, 0)));
+                       to_signed(make_header(MISER_WIDETAG_VALUE_CELL,
+                                             op == MISER_OP_DX_MAKE_CELL ? 1u << MISER_FLAG_DX : 0,
+                                             0)));
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), MISER_VALUE_CELL_VALUE * WORD_BYTES, ACC, 0);
         emit_release_fence(c);
         sljit_emit_op2(c, SLJIT_OR, ACC, 0, A, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
         break;
     case MISER_OP_MAKE_CLOSURE:
-        if (!emit_make_closure(b, p, k)) {
+    case MISER_OP_DX_MAKE_CLOSURE:
+        if (!emit_make_closure(b, p, k, op == MISER_OP_DX_MAKE_CLOSURE)) {
             return 0;
         }
         break;
@@ -2391,13 +2462,41 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         emit_slot_store(c, A);
         break;
     case MISER_OP_CONS:
-        /* Only the bump path of make_cons. A refill must see the
-         * original operands, before either word has been written. */
-        emit_bump_alloc(b, offsetof(struct thread, conses), 2 * WORD_BYTES);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLOT(p[0]));
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), WORD_BYTES, ACC, 0);
-        emit_release_fence(c);
-        sljit_emit_op2(c, SLJIT_OR, ACC, 0, A, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+    case MISER_OP_DX_CONS:
+        /* Only the bump path. A refill must see the original operands,
+         * before either word has been written. */
+        if (op == MISER_OP_DX_CONS) {
+            emit_dx_alloc(b, 3 * WORD_BYTES);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM, 0);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), WORD_BYTES, SLOT(p[0]));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 2 * WORD_BYTES, ACC, 0);
+            emit_release_fence(c);
+            sljit_emit_op2(c, SLJIT_ADD, ACC, 0, A, 0, SLJIT_IMM, WORD_BYTES + MISER_CONS_LOWTAG);
+        } else {
+            emit_bump_alloc(b, offsetof(struct thread, conses), 2 * WORD_BYTES);
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLOT(p[0]));
+            sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), WORD_BYTES, ACC, 0);
+            emit_release_fence(c);
+            sljit_emit_op2(c, SLJIT_OR, ACC, 0, A, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+        }
+        break;
+    case MISER_OP_DX_SAVE:
+        next_tag = b->acc_tag;
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(dxp));
+        sljit_emit_op2(c, SLJIT_SUB, A, 0, A, 0, FIELD(dx.base));
+        sljit_emit_op2(c, SLJIT_LSHR, A, 0, A, 0, SLJIT_IMM, 1);
+        sljit_emit_op1(c, SLJIT_MOV, SLOT(p[0]), A, 0);
+        break;
+    case MISER_OP_DX_RESTORE:
+        next_tag = b->acc_tag;
+        if (vm.heap.stress || vm.heap.verify) {
+            emit_step(b);
+        } else {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+            sljit_emit_op2(c, SLJIT_SHL, A, 0, A, 0, SLJIT_IMM, 1);
+            sljit_emit_op1(c, SLJIT_MOV_P, B, 0, FIELD(dx.base));
+            sljit_emit_op2(c, SLJIT_ADD, FIELD(dxp), B, 0, A, 0);
+        }
         break;
     case MISER_OP_SET_CAR:
     case MISER_OP_SET_CDR:
@@ -2509,11 +2608,14 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_LDA_FUNCTION:
     case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR:
+    case MISER_OP_DX_ALLOCATE:
+    case MISER_OP_DX_ALLOCATE_VECTOR:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
     case MISER_OP_QUOTIENT:
     case MISER_OP_REMAINDER:
     case MISER_OP_MV_LIST:
+    case MISER_OP_DX_MV_LIST:
     case MISER_OP_VALUES_LIST:
         emit_step(b);
         break;
@@ -3087,7 +3189,10 @@ static int can_resume(const unsigned char *start, unsigned pc, unsigned bytes)
     return op == MISER_OP_CALL || op == MISER_OP_CALL_GLOBAL || op == MISER_OP_APPLY ||
            op == MISER_OP_CALL_PRIM || op == MISER_OP_MAKE_CELL || op == MISER_OP_MAKE_CLOSURE ||
            op == MISER_OP_CONS || op == MISER_OP_ALLOCATE || op == MISER_OP_ALLOCATE_VECTOR ||
-           op == MISER_OP_BIND || op == MISER_OP_BIND_X || op == MISER_OP_MV_LIST;
+           op == MISER_OP_BIND || op == MISER_OP_BIND_X || op == MISER_OP_MV_LIST ||
+           op == MISER_OP_DX_MAKE_CELL || op == MISER_OP_DX_MAKE_CLOSURE ||
+           op == MISER_OP_DX_CONS || op == MISER_OP_DX_ALLOCATE ||
+           op == MISER_OP_DX_ALLOCATE_VECTOR || op == MISER_OP_DX_MV_LIST;
 }
 
 static void link_exits(struct builder *b, unsigned bytes)
@@ -3836,6 +3941,26 @@ static int retry_later(struct thread *th, const unsigned char *key, size_t bytes
         (op == MISER_OP_MAKE_CLOSURE_W &&
          th->small.limit - th->small.ptr <
              (MISER_CLOSURE_FIXED_WORDS + (size_t)u16(th->pc + 5)) * WORD_BYTES) ||
+        (op == MISER_OP_DX_CONS && (size_t)(th->dx.fast - th->dxp) < 3 &&
+         (size_t)(th->dx.end - th->dxp) >= 3) ||
+        (op == MISER_OP_DX_MV_LIST && th->mv_count &&
+         (size_t)(th->dx.fast - th->dxp) < 1 + (size_t)th->mv_count * 2 &&
+         (size_t)(th->dx.end - th->dxp) >= 1 + (size_t)th->mv_count * 2) ||
+        (op == MISER_OP_DX_MAKE_CELL &&
+         (size_t)(th->dx.fast - th->dxp) < MISER_VALUE_CELL_FIXED_WORDS &&
+         (size_t)(th->dx.end - th->dxp) >= MISER_VALUE_CELL_FIXED_WORDS) ||
+        (op == MISER_OP_DX_MAKE_CLOSURE &&
+         (size_t)(th->dx.fast - th->dxp) < MISER_CLOSURE_FIXED_WORDS + (size_t)th->pc[3] &&
+         (size_t)(th->dx.end - th->dxp) >= MISER_CLOSURE_FIXED_WORDS + (size_t)th->pc[3]) ||
+        (op == MISER_OP_DX_MAKE_CLOSURE_W &&
+         (size_t)(th->dx.fast - th->dxp) < MISER_CLOSURE_FIXED_WORDS + (size_t)u16(th->pc + 5) &&
+         (size_t)(th->dx.end - th->dxp) >= MISER_CLOSURE_FIXED_WORDS + (size_t)u16(th->pc + 5)) ||
+        ((op == MISER_OP_DX_ALLOCATE || op == MISER_OP_DX_ALLOCATE_VECTOR) &&
+         is_fixnum(th->acc) && !word_less(th->acc, 0) &&
+         dx_eligible_widetag(th->pc[1]) &&
+         layout_words(th->pc[1], (uint64_t)fixnum_value(th->acc)) <= DX_MAX_OBJECT_WORDS &&
+         layout_words(th->pc[1], (uint64_t)fixnum_value(th->acc)) > (size_t)(th->dx.fast - th->dxp) &&
+         layout_words(th->pc[1], (uint64_t)fixnum_value(th->acc)) <= (size_t)(th->dx.end - th->dxp)) ||
         ((op == MISER_OP_CALL_PRIM || op == MISER_OP_CALL_PRIM_W) && !room_to_box(th))) {
         return 0;
     }

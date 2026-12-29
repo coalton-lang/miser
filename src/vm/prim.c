@@ -188,6 +188,10 @@ void string_remember_layout(struct thread *th, value s, value layout, size_t i, 
     struct string_position *cache = th->string_cache;
     value key = string_layout_key(layout);
 
+    if (word_load(obj(s)) & HEADER_FLAG(MISER_FLAG_DX)) {
+        return;
+    }
+
     if (cache[1].string == s) {
         cache[1].string = 0;
     }
@@ -1305,7 +1309,9 @@ static int frames(struct thread *th, value *args, value *result)
         return heap_exhausted(th, layout_words(MISER_WIDETAG_SIMPLE_VECTOR, 2 * n));
     }
     for (i = 0; i < n; i++) {
-        obj(v)[1 + 2 * i] = fn;
+        obj(v)[1 + 2 * i] = is_headered(fn) && (word_load(obj(fn)) & HEADER_FLAG(MISER_FLAG_DX))
+                                ? tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG)
+                                : fn;
         obj(v)[2 + 2 * i] = make_fixnum(pc);
         fp = caller(th, fp, &fn, &pc);
     }

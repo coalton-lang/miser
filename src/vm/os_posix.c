@@ -43,6 +43,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #ifdef __linux__
@@ -78,6 +79,23 @@ size_t os_page_size(void)
         size = (size_t)sysconf(_SC_PAGESIZE);
     }
     return size;
+}
+
+size_t os_address_space_limit(void)
+{
+#if defined(RLIMIT_AS) && !defined(__EMSCRIPTEN__)
+    struct rlimit rl;
+
+    if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+#if SIZE_MAX < UINT64_MAX
+        if ((uint64_t)rl.rlim_cur > (uint64_t)SIZE_MAX) {
+            return 0;
+        }
+#endif
+        return (size_t)rl.rlim_cur;
+    }
+#endif
+    return 0;
 }
 
 static void *reserve_pages(void *at, size_t bytes, int flags)

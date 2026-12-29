@@ -99,6 +99,7 @@ this file."
     (header-info-shift 16 "Shift of the 48-bit info field of a header.")
     (header-info-bits 48 "Width of the info field of a header.")
     (flag-large 0 "Header flag: the object is a large object with its own allocation.")
+    (flag-dx 1 "Header flag: the object lives on a dynamic-extent stack.")
     (flag-ascii 2 "Header flag of a string: every character is below 128.")
     (flag-indirect 3 "Header flag of a string: its first data word points to a string buffer.")
     (flag-global 7 "Header flag of a symbol: the symbol is a global variable (DEFGLOBAL) and cannot be dynamically bound.")
@@ -471,8 +472,12 @@ byte in order, little-endian.")
 
     ;; Function entry.
     (entry-exact (count) "Check that exactly count arguments were passed, and set up the frame.")
-    ;; REST-P is a generalized boolean. A register number permits APPLY
-    ;; to share its tail; T always requires a fresh rest list.
+    ;; REST-P is a generalized boolean. A nonnegative fixnum permits APPLY
+    ;; to share its tail; T always requires a fresh rest list. A negative
+    ;; fixnum allocates the rest list on the DX stack (saving the prior DX
+    ;; stack offset in the register after the parameters): -1 forbids APPLY
+    ;; tail sharing, and -(N + 2) permits sharing when at least N fixed
+    ;; arguments are supplied.
     (entry (const)
      "Parse the arguments with the lambda-list descriptor constant, a simple vector:
 #(required optional rest-p key-p allow-other-keys-p defaults...), where defaults
@@ -719,7 +724,23 @@ then u16. Probe linearly by name hash; take the earliest matching arm.")
     (logand-word (reg class) "LOGAND of machine integers.")
     (logior-word (reg class) "LOGIOR of machine integers.")
     (logxor-word (reg class) "LOGXOR of machine integers.")
-    (stld-arg (reg reg) "STLD into a temporary used only as the left operand after the next AREF1."))
+    (stld-arg (reg reg) "STLD into a temporary used only as the left operand after the next AREF1.")
+
+    ;; Dynamic-extent stack allocation. Each allocating instruction falls
+    ;; back to the heap if the object does not fit on the thread's DX stack.
+    (dx-save (reg) "Store the current DX stack word offset as a fixnum in register.")
+    (dx-restore (reg) "Restore the DX stack pointer to the fixnum word offset in register.")
+    (dx-cons (reg) "acc := (cons register acc), on the DX stack if it fits, else the heap.")
+    (dx-make-cell () "acc := a new value cell holding acc, on the DX stack if it fits, else the heap.")
+    (dx-make-closure (const reg count)
+     "acc := a closure of the template constant over count registers, on the DX stack if it fits.")
+    (dx-make-closure-w (const16 reg16 count16) "Wide DX-MAKE-CLOSURE.")
+    (dx-allocate (widetag) "Like ALLOCATE, on the DX stack if eligible and it fits, else the heap.")
+    (dx-allocate-vector (widetag)
+     "Like ALLOCATE-VECTOR, on the DX stack if eligible and it fits, else the heap.")
+    (dx-mv-list () "Like MV-LIST, on the DX stack if it fits, else the heap.")
+    (dx-exit-point (reg jump32)
+     "Like EXIT-POINT, allocating the token on the DX stack if it fits, else the heap."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps

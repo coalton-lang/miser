@@ -67,7 +67,8 @@ size_t fiber_charge_bytes(const struct fiber *f)
     floor = 3 * os_page_size();
     committed = (size_t)((f->context.regs.committed - f->context.regs.base) +
                          (f->context.binds.committed - f->context.binds.base) +
-                         (f->context.ctl.committed - f->context.ctl.base)) *
+                         (f->context.ctl.committed - f->context.ctl.base) +
+                         (f->context.dx.committed - f->context.dx.base)) *
                 WORD_BYTES;
     return committed > floor ? committed : floor;
 }
@@ -105,6 +106,18 @@ void context_free(struct context *c)
     stack_free(&c->regs);
     stack_free(&c->binds);
     stack_free(&c->ctl);
+    dx_stack_free(&c->dx);
+    free(c->read_deadlines);
+    c->read_deadlines = 0;
+    c->nread_deadlines = 0;
+}
+
+void context_free_locked(struct context *c)
+{
+    stack_free(&c->regs);
+    stack_free(&c->binds);
+    stack_free(&c->ctl);
+    dx_stack_free_locked(&c->dx);
     free(c->read_deadlines);
     c->read_deadlines = 0;
     c->nread_deadlines = 0;
@@ -122,9 +135,11 @@ static void context_save(struct context *c, const struct thread *th)
     c->pc = th->pc;
     c->bsp = th->bsp;
     c->csp = th->csp;
+    c->dxp = th->dxp;
     c->regs = th->regs;
     c->binds = th->binds;
     c->ctl = th->ctl;
+    c->dx = th->dx;
     c->cleanup_depth = th->cleanup_depth;
     c->float_traps = th->float_traps;
     c->foreign_errno = th->foreign_errno;
@@ -147,9 +162,11 @@ static void context_load(struct thread *th, const struct context *c)
     th->pc = c->pc;
     th->bsp = c->bsp;
     th->csp = c->csp;
+    th->dxp = c->dxp;
     th->regs = c->regs;
     th->binds = c->binds;
     th->ctl = c->ctl;
+    th->dx = c->dx;
     th->cleanup_depth = c->cleanup_depth;
     th->float_traps = c->float_traps;
     th->foreign_errno = c->foreign_errno;
@@ -288,6 +305,7 @@ void fiber_thread_detach(struct thread *th, struct context *orphan)
     }
     if (main && main != f) {
         if (fiber_meta_state(atomic_load(&main->meta)) == MISER_STACK_STATE_SUSPENDED) {
+            dx_stack_detach_locked(&main->context.dx);
             *orphan = main->context;
         } else {
             free(main->context.read_deadlines);
@@ -308,7 +326,7 @@ void fibers_free(void)
     while (f) {
         next = f->next;
         if (fiber_meta_state(atomic_load(&f->meta)) == MISER_STACK_STATE_SUSPENDED) {
-            context_free(&f->context);
+            context_free_locked(&f->context);
         } else {
             free(f->context.read_deadlines);
         }
@@ -411,7 +429,11 @@ static int fiber_start(struct thread *th, struct fiber *f, value argument)
     c->hold_lifted = 0;
     c->nread_deadlines = 0;
     c->read_deadlines = 0;
-    fiber_update_charge(f, fiber_charge_bytes(f));
+    world_lock();
+    dx_stack_alloc_locked(&c->dx, page, 0, f);
+    c->dxp = c->dx.base;
+    fiber_update_charge_locked(f, fiber_charge_bytes(f));
+    world_unlock();
     return 0;
 }
 
@@ -586,6 +608,7 @@ static int switch_stack(struct thread *th, value target, value v, value mode_arg
             stack_free(&th->regs);
             stack_free(&th->binds);
             stack_free(&th->ctl);
+            dx_stack_free(&th->dx);
             free(from->context.read_deadlines);
             memset(&from->context, 0, sizeof from->context);
             fiber_update_charge(from, 0);
@@ -601,12 +624,24 @@ static int switch_stack(struct thread *th, value target, value v, value mode_arg
                 }
             }
             context_save(&from->context, th);
+            if (from->context.dx.base) {
+                struct dx_slot *slot = dx_slot_of(from->context.dx.base);
+
+                slot->thread = 0;
+                slot->fiber = from;
+            }
             from->fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
             if (!from->main) {
                 fiber_update_charge(from, fiber_charge_bytes(from));
             }
         }
         context_load(th, &to->context);
+        if (th->dx.base) {
+            struct dx_slot *slot = dx_slot_of(th->dx.base);
+
+            slot->thread = th;
+            slot->fiber = 0;
+        }
         /* Maintain the acyclic caller chain and per-context holds:
          * real calls record FROM's own_defer and pass max(own_defer, FROM's
          * masked hold) to TO; returns restore TO's saved raw_hold and

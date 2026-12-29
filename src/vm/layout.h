@@ -61,6 +61,8 @@
 #define MISER_HEADER_INFO_BITS 48
 /* Header flag: the object is a large object with its own allocation. */
 #define MISER_FLAG_LARGE 0
+/* Header flag: the object lives on a dynamic-extent stack. */
+#define MISER_FLAG_DX 1
 /* Header flag of a string: every character is below 128. */
 #define MISER_FLAG_ASCII 2
 /* Header flag of a string: its first data word points to a string buffer. */

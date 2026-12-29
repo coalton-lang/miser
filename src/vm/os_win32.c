@@ -36,6 +36,11 @@ size_t os_page_size(void)
     return size;
 }
 
+size_t os_address_space_limit(void)
+{
+    return 0;
+}
+
 void *os_reserve(size_t bytes, size_t align)
 {
     /* Reservations are aligned to the allocation granularity, 64 KB. */
