@@ -570,6 +570,68 @@ build/lisp-test-compiler/."))
            (check (not (miser-jit:compiled-p sum))))
       (if enabled (miser-jit:enable-jit) (miser-jit:disable-jit)))))
 
+(defun %exits-and-cleanups (i log)
+  "Leave a block, a CATCH and an UNWIND-PROTECT in ways that depend on I, and
+return the values and what the cleanups added to LOG."
+  (let ((value (block outer
+                 (catch 'tag
+                   (unwind-protect
+                        (mapc (lambda (x)
+                                (case x
+                                  (0 (return-from outer (list ':outer i)))
+                                  (1 (throw 'tag (list ':thrown i)))
+                                  (2 (push (block inner
+                                             (mapc (lambda (y) (return-from inner y)) '(:inner)))
+                                           log))))
+                              (list 3 (mod i 4)))
+                     (push (unwind-protect ':cleanup (push ':nested log)) log))))))
+    (list (if (eql (mod i 4) 3) (length value) value) log)))
+
+(deftest exits-and-cleanups-in-native-code
+  (dotimes (i 3000)
+    (check (equal (%exits-and-cleanups i '())
+                  (case (mod i 4)
+                    (0 (list (list ':outer i) '(:cleanup :nested)))
+                    (1 (list (list ':thrown i) '(:cleanup :nested)))
+                    (2 '((3 2) (:cleanup :nested :inner)))
+                    (t '(2 (:cleanup :nested)))))))
+  ;; An exit point is of no use after its block, also when it ends natively.
+  (let ((escape nil))
+    (flet ((leave-one ()
+             (block nil
+               (setq escape (lambda () (return ':late)))
+               ':done)))
+      (dotimes (i 1000)
+        (check (eq (leave-one) ':done))))
+    (check (eq ':invalid (handler-case (funcall escape)
+                           (error () ':invalid)))))
+  ;; Handlers find their restarts and values through native frames.
+  (dotimes (i 1000)
+    (check (equal (list i ':used)
+                  (handler-bind ((simple-error (lambda (condition)
+                                                 (declare (ignore condition))
+                                                 (use-value ':used))))
+                    (list i (restart-case (error "Error ~D." i)
+                              (use-value (value) value))))))))
+
+(defun %scan (step count)
+  "Call STEP until it leaves this function, which has no other way out."
+  (let ((sum 0))
+    (loop
+      (incf sum count)
+      (funcall step sum)
+      (dotimes (i 3)
+        (decf sum)))))
+
+(deftest functions-left-by-an-exit-in-native-code
+  (dotimes (i 2000)
+    (check (eql 13 (block nil
+                     (%scan (lambda (sum) (when (> sum 12) (return sum))) 5))))
+    (check (eql 13 (catch 'found
+                     (%scan (lambda (sum) (when (> sum 12) (throw 'found sum))) 5))))
+    (check (eq ':stopped (handler-case (%scan (lambda (sum) (when (> sum 12) (error "Stop."))) 5)
+                           (error () ':stopped))))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect
