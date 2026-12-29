@@ -120,13 +120,16 @@ struct call_site {
     int resumable;              /* whether to come back after interpreting */
 };
 
-#define JIT_CALLEES 256
+#define JIT_CALLEES 2048
 /* Sets of two sites in a thread's table, each a power of two. */
 #define JIT_MIN_SETS 128
 #define JIT_MAX_SETS 4096
-#define JIT_MIN_BYTES ((size_t)768 * 1024)
-#define JIT_MAX_BLOCKS 4096
-#define JIT_THRESHOLD 256
+#define JIT_MIN_BYTES ((size_t)4 * 1024 * 1024)
+#define JIT_MAX_BLOCKS 8192
+#define JIT_THRESHOLD 128
+/* Calls from native code before the callee is compiled too, or 0 to
+ * compile it at the first one. */
+#define JIT_CALLEE_THRESHOLD 8
 #define JIT_DEPTH 64
 
 struct jit_site {
@@ -487,6 +490,7 @@ struct vm {
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
     int jit_no_memory;          /* the system refused memory for code: world_lock */
+    unsigned jit_callee_threshold;  /* JIT_CALLEE_THRESHOLD but for the C tests */
     struct native_code **jit;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
     /* The code for calls, returns, and the write barrier, shared by all
