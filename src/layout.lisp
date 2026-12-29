@@ -1270,7 +1270,10 @@ thread's active call chain.")
      "Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment
 the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving
 WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth
-and recompute the effective hold, returning T."))
+and recompute the effective hold, returning T.")
+    (scan-bytes (object start end stop-1 stop-2)
+     "Return the index of the first byte from START to END of the string or u8-vector OBJECT
+that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
