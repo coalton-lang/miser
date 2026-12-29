@@ -6,9 +6,10 @@
  * resume, with the instruction's inputs intact. No helper may collect or
  * stop the world while the native return addresses are in use.
  *
- * A block takes whole pages, so code size counts. A call just names its
- * struct call_site and jumps to code that all blocks share. The callee
- * clears its own locals.
+ * Most blocks are a few hundred bytes, and where the allocator cannot
+ * let them share pages each takes a whole one, so code size counts. A
+ * call just names its struct call_site and jumps to code that all blocks
+ * share. The callee clears its own locals.
  */
 
 #include "miser.h"
@@ -4111,12 +4112,16 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     return body;
 }
 
+/* The resident memory that code of this size takes. */
 static size_t executable_bytes(size_t size)
 {
 #if defined(SLJIT_WX_EXECUTABLE_ALLOCATOR) && SLJIT_WX_EXECUTABLE_ALLOCATOR
     size_t page = os_page_size();
 
     return (size + sizeof(sljit_uw) + page - 1) & ~(page - 1);
+#elif defined(SLJIT_PROT_EXECUTABLE_ALLOCATOR) && SLJIT_PROT_EXECUTABLE_ALLOCATOR
+    /* The process is charged for a page in each of its two mappings. */
+    return 2 * size;
 #else
     return size;
 #endif
