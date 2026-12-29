@@ -2975,6 +2975,142 @@ int test_jit_vectors(void)
     end();
     return 0;
 }
+
+/* Element i of v, or 0. */
+static value element(value v, int i)
+{
+    value x;
+
+    return vector_ref(th, v, FIX(i), &x) == PRIM_OK ? x : 0;
+}
+
+/* Store first as element 0 of v and rest as elements 1 to n - 1, those
+ * in native code that has only filled the vector warm with zero. The
+ * status is that of the call, or 0 if native code did not run. */
+static int fill_natively(value warm, value zero, value v, int n, value first, value rest)
+{
+    struct assembler a;
+    uint64_t entries = th->jit_entries;
+    value f;
+    int loop, status;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 4); I(LDA_FIXNUM, 0); I(STA_4);
+    LABEL(loop);
+    I(LDA, 2); I(SET_AREF1, 1, 4); I(MOVE, 3, 2);
+    I(LD_ADDI, 4, 1); I(STA_4); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 1);
+    f = asm_end(&a, 5);
+    if (call(f, 4, FIX(1024), warm, zero, zero) != VM_RETURNED) {
+        return 0;
+    }
+    status = call(f, 4, FIX(n), v, first, rest);
+    return th->jit_entries == entries + 2 ? status : 0;
+}
+
+/* A vector of integers takes both ends of its range from native code
+ * and refuses what lies just outside them, leaving the element as it
+ * was. A vector of floats takes floats of its format, boxed or not.
+ * Code that first met another kind of vector does the same. */
+int test_jit_stores(void)
+{
+    static const struct {
+        unsigned tag;
+        int64_t low, high;
+    } kinds[] = {
+        {MISER_WIDETAG_U8_VECTOR, 0, UINT8_MAX},
+        {MISER_WIDETAG_S8_VECTOR, INT8_MIN, INT8_MAX},
+        {MISER_WIDETAG_U16_VECTOR, 0, UINT16_MAX},
+        {MISER_WIDETAG_S16_VECTOR, INT16_MIN, INT16_MAX},
+        {MISER_WIDETAG_U32_VECTOR, 0, UINT32_MAX},
+        {MISER_WIDETAG_S32_VECTOR, INT32_MIN, INT32_MAX},
+        {MISER_WIDETAG_U64_VECTOR, 0, MISER_MOST_POSITIVE_FIXNUM},
+        {MISER_WIDETAG_S64_VECTOR, MISER_MOST_NEGATIVE_FIXNUM, MISER_MOST_POSITIVE_FIXNUM},
+    };
+    enum { KINDS = sizeof kinds / sizeof *kinds, SIMPLE = KINDS };
+    value warm[KINDS + 1], vectors[KINDS + 1], pair, doubles, singles, boxed, v, x;
+    value zero = flonum_encode(0.0), zero32 = make_single_float(0.0f);
+    int k;
+
+    boot(1 << 20);
+    exit_on_traps();
+    pair = keep(make_cons(th, vm.nil, vm.nil));
+    for (k = 0; k <= KINDS; k++) {
+        unsigned tag = k == SIMPLE ? MISER_WIDETAG_SIMPLE_VECTOR : kinds[k].tag;
+
+        warm[k] = keep(alloc_object(th, tag, 1024));
+        vectors[k] = keep(alloc_object(th, tag, 8));
+    }
+    for (k = 0; k < KINDS; k++) {
+        value w = warm[k], low = FIX(kinds[k].low), high = FIX(kinds[k].high);
+        int narrow = k < KINDS - 2;
+
+        v = vectors[k];
+        CHECK_RESULT(fill_natively(w, FIX(0), v, 4, low, high), v);
+        CHECK(element(v, 0) == low && element(v, 3) == high && element(v, 4) == FIX(0));
+        CHECK_RESULT(fill_natively(w, FIX(0), v, 8, high, low), v);
+        CHECK(element(v, 0) == high && element(v, 1) == low && element(v, 7) == low);
+        if (narrow || kinds[k].low == 0) {
+            CHECK(fill_natively(w, FIX(0), v, 4, high, FIX(kinds[k].low - 1)) ==
+                  100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+        }
+        if (narrow) {
+            CHECK(fill_natively(w, FIX(0), v, 4, high, FIX(kinds[k].high + 1)) ==
+                  100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+        }
+        CHECK(fill_natively(w, FIX(0), v, 4, high, pair) == 100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+        CHECK(element(v, 1) == low);
+        CHECK(fill_natively(w, FIX(0), v, 9, high, high) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+        CHECK(element(v, 7) == high);
+    }
+    CHECK_RESULT(fill_natively(warm[SIMPLE], FIX(0), vectors[SIMPLE], 4, FIX(1), pair),
+                 vectors[SIMPLE]);
+    CHECK(element(vectors[SIMPLE], 0) == FIX(1) && element(vectors[SIMPLE], 3) == pair &&
+          element(vectors[SIMPLE], 4) == vm.nil);
+    CHECK(fill_natively(warm[SIMPLE], FIX(0), vectors[SIMPLE], 9, vm.t, vm.t) ==
+          100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(element(vectors[SIMPLE], 7) == vm.t);
+
+    doubles = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 1024));
+    v = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 8));
+    boxed = keep(make_double(th, 0x1p-255));
+    CHECK(is_type(boxed, MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK_RESULT(fill_natively(doubles, zero, v, 4, flonum_encode(1.5), flonum_encode(-0.0)), v);
+    CHECK(element(v, 0) == flonum_encode(1.5) && element(v, 3) == flonum_encode(-0.0) &&
+          element(v, 4) == zero);
+    CHECK_RESULT(fill_natively(doubles, zero, v, 4, flonum_encode(1.5), boxed), v);
+    x = element(v, 3);
+    CHECK(is_type(x, MISER_WIDETAG_DOUBLE_FLOAT) &&
+          bits_double(obj(x)[MISER_DOUBLE_FLOAT_BITS]) == 0x1p-255);
+    CHECK(fill_natively(doubles, zero, v, 4, flonum_encode(2.5), FIX(1)) ==
+          100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    CHECK(fill_natively(doubles, zero, v, 4, flonum_encode(2.5), make_single_float(1.0f)) ==
+          100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    x = element(v, 1);
+    CHECK(element(v, 0) == flonum_encode(2.5) && is_type(x, MISER_WIDETAG_DOUBLE_FLOAT));
+    singles = keep(alloc_object(th, MISER_WIDETAG_SINGLE_FLOAT_VECTOR, 1024));
+    v = keep(alloc_object(th, MISER_WIDETAG_SINGLE_FLOAT_VECTOR, 8));
+    CHECK_RESULT(fill_natively(singles, zero32, v, 4, make_single_float(1.25f),
+                               make_single_float(-2.5f)), v);
+    CHECK(element(v, 0) == make_single_float(1.25f) && element(v, 3) == make_single_float(-2.5f) &&
+          element(v, 4) == zero32);
+    CHECK(fill_natively(singles, zero32, v, 4, make_single_float(1.0f), flonum_encode(1.0)) ==
+          100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    CHECK(element(v, 0) == make_single_float(1.0f) && element(v, 1) == make_single_float(-2.5f));
+
+    /* Code that expects one kind of vector still serves the next. */
+    for (k = 0; k <= KINDS; k++) {
+        v = vectors[(k + 1) % (KINDS + 1)];
+        CHECK_RESULT(fill_natively(warm[k], FIX(0), v, 8, FIX(1), FIX(2)), v);
+        CHECK(element(v, 0) == FIX(1) && element(v, 7) == FIX(2));
+    }
+    CHECK(fill_natively(warm[SIMPLE], FIX(0), vectors[0], 4, FIX(1), FIX(256)) ==
+          100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    CHECK(element(vectors[0], 1) == FIX(2));
+    end();
+    return 0;
+}
 #endif
 
 int test_branch_widths(void)
