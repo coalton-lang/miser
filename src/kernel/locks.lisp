@@ -6,8 +6,8 @@
    #:lock-owner
    #:lock-payload
    #:try-grab-lock
+   #:grab-lock
    #:release-lock
-   #:wait-lock-released
    #:call-with-lock
    #:with-lock
    #:with-deferred-interrupts
@@ -73,15 +73,14 @@ restoring the previous deferral depth and polling pending interrupts on exit."
   "Try once to take LOCK for VM thread id SELF; return T if acquired, else NIL."
   (null (%primitive 'compare-and-swap lock +lock-owner+ nil self)))
 
-(defun %park-lock (lock owner &optional timeout)
-  "Park on LOCK while its owner remains OWNER, for at most TIMEOUT internal
-time units (or indefinitely if NIL), maintaining the waiter count even on
-nonlocal exit."
+(defun %park-lock (lock owner)
+  "Park on LOCK while its owner remains OWNER, maintaining the waiter count
+even on nonlocal exit."
   (let ((waiting nil))
     (unwind-protect
          (progn
            (setq waiting (%primitive 'atomic-add lock +lock-waiters+ 1))
-           (%primitive 'park lock +lock-owner+ owner timeout))
+           (%primitive 'park lock +lock-owner+ owner nil))
       (when waiting
         (%primitive 'atomic-add lock +lock-waiters+ -1)))))
 
@@ -98,19 +97,6 @@ nonlocal exit."
   (when (and (eql (%primitive 'compare-and-swap lock +lock-owner+ self nil) self)
              (> (%primitive 'atomic-add lock +lock-waiters+ 0) 0))
     (%primitive 'unpark lock +lock-owner+)))
-
-(defun wait-lock-released (lock timeout)
-  "Wait up to TIMEOUT internal time units for LOCK to have no owner. Return T
-if LOCK became free, or NIL if TIMEOUT elapsed first."
-  (let ((deadline (+ (get-internal-real-time) timeout)))
-    (loop
-      (let ((owner (%object-ref-x lock +lock-owner+)))
-        (unless owner
-          (return t))
-        (let ((left (- deadline (get-internal-real-time))))
-          (when (<= left 0)
-            (return nil))
-          (%park-lock lock owner left))))))
 
 (defun call-with-lock (lock function &key (wait-p t))
   "Call FUNCTION while holding LOCK (re-entrant for the owning thread) and

@@ -499,6 +499,17 @@ and division by zero traps enabled. Rounding is to nearest, ties to even.
 operations are safe across threads. `defpackage` updates a package in
 stages, so define shared packages before using them from other threads.
 
+**CLOS.** Calling generic functions, `make-instance`, `find-class`, and
+type predicates, and adding classes, generic functions, methods, and
+conditions, are safe across threads. Metaobject updates hold a
+recursive lock and modify state in place without rollback on error, so
+MOP methods, shared-slot `:initform`s, and condition handlers entered
+during an update must not wait on another thread that also updates
+CLOS. Redefining live classes, generic functions, methods, conditions,
+or `deftype` expanders while other threads use them is not
+synchronized, nor is mutating or migrating a shared instance; define
+shared protocols before starting threads or lock around updates.
+
 **Hash tables.** `make-hash-table` accepts three additional options:
 
 - `:hash-function` supplies a hash function for a custom test.

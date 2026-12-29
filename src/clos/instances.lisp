@@ -4,6 +4,7 @@
                 #:cached-slot-value #:cached-slot-boundp #:clos-program-error
                 #:start-instance #:finish-instance)
   (:import-from #:miser-internal/kernel/hash-tables #:published)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive)
   (:local-nicknames (#:mop #:miser-mop) (#:dispatch #:miser-internal/clos/dispatch)
                     (#:struct #:miser-internal/clos/structures))
   (:export #:read-slot #:write-slot #:bound-slot-p #:unbind-slot #:cached-slot-value
@@ -44,23 +45,6 @@
 (defun read-slot (class instance slot)
   "Read effective SLOT, invoking SLOT-UNBOUND when necessary."
   (let ((value (%value instance slot)))
-    (when (eq value *unbound*)
-      (let ((name (s-name slot)))
-        (loop
-          (let* ((waited (await-instance-migration instance))
-                 (w (current-wrapper instance))
-                 (c (wrapper-class w))
-                 (s (%slot w name)))
-            (cond ((null s)
-                   (return-from read-slot (values (slot-missing c instance name 'slot-value))))
-                  ((and (not (eq s slot)) (not (c-fast-slots (class-of c))))
-                   (return-from read-slot (values (mop:slot-value-using-class c instance s))))
-                  (t
-                   (setq class c
-                         slot s
-                         value (%value instance s))
-                   (when (or (not (eq value *unbound*)) (not waited))
-                     (return))))))))
     (if (eq value *unbound*) (values (slot-unbound class instance (s-name slot))) value)))
 
 (defun %slot (wrapper name)
@@ -187,16 +171,25 @@ as %INITARG-NAMES does, which CLASS's wrapper remembers until a method of
 ALLOCATE-INSTANCE, INITIALIZE-INSTANCE, or SHARED-INITIALIZE is added or removed,
 or CLASS's own class changes."
   (let* ((wrapper (c-wrapper class))
-         (cache (wrapper-initargs wrapper))
+         (cache (published (wrapper-initargs wrapper)))
          (epoch *initarg-epoch*)
          (meta (wrapper-of class)))
     (cond ((and cache (eql (car cache) epoch) (eq (cadr cache) meta)) (cddr cache))
-          (t (let* ((prototype (mop:class-prototype class))
-                    (names (%initarg-names class (list (list 'allocate-instance class)
-                                                       (list 'initialize-instance prototype)
-                                                       (list 'shared-initialize prototype t)))))
-               (setf (wrapper-initargs wrapper) (list* epoch meta names))
-               names)))))
+          (t (with-clos-lock
+               (let* ((wrapper (c-wrapper class))
+                      (cache (wrapper-initargs wrapper))
+                      (epoch *initarg-epoch*)
+                      (meta (wrapper-of class)))
+                 (cond ((and cache (eql (car cache) epoch) (eq (cadr cache) meta)) (cddr cache))
+                       (t (let* ((prototype (mop:class-prototype class))
+                                 (names (%initarg-names class (list (list 'allocate-instance class)
+                                                                    (list 'initialize-instance prototype)
+                                                                    (list 'shared-initialize prototype t))))
+                                 (entry (list* epoch meta names)))
+                            (when (eql epoch *initarg-epoch*)
+                              (%primitive 'miser-internal/kernel/primitives::memory-barrier)
+                              (setf (wrapper-initargs wrapper) entry))
+                            names)))))))))
 
 (defun %defaulted (class args)
   (let ((extra nil))
@@ -276,12 +269,13 @@ are valid constant initargs, or :INVALID to fall back to MAKE-INSTANCE."
   (let* ((epoch *constructor-epoch*)
          (slot-epoch *slot-epoch*)
          (class (find-class name nil))
-         (wrapper (and class (c-cpl class) (dispatch:standard-construction-p class)
+         (wrapper (and class (class-ready-p class) (dispatch:standard-construction-p class)
                        (c-wrapper class))))
     (multiple-value-bind (template locations inits initarg-mask)
         (and wrapper (%constructor-plan class wrapper keys))
-      (%constructor epoch slot-epoch (and locations wrapper)
-                    (and locations (wrapper-of class)) template locations inits initarg-mask))))
+      (values (%constructor epoch slot-epoch (and locations wrapper)
+                            (and locations (wrapper-of class)) template locations inits initarg-mask)
+              (or (null class) (class-ready-p class))))))
 
 (defun start-instance (name keys cache &optional deferred-p)
   "Return a fresh instance, its slots, the positions for KEYS, and any remaining
@@ -293,17 +287,19 @@ plan, or NIL to call MAKE-INSTANCE."
                 (eql (constructor-slot-epoch plan) slot-epoch))
            (let ((wrapper (constructor-wrapper plan))
                  (inits (constructor-inits plan)))
-             (when (and wrapper (or deferred-p (null inits))
+             (when (and wrapper (wrapper-ready wrapper) (or deferred-p (null inits))
                         (eq (constructor-meta plan) (wrapper-of (wrapper-class wrapper)))
                         (constructor-bindings-p))
                (let ((slots (copy-slot-template (constructor-template plan))))
                  (values (raw-instance wrapper slots nil) slots (constructor-locations plan)
                          (and inits plan))))))
           ((eql (cdr cache) slot-epoch)
-           ;; Publish the whole plan, including a negative result, at once.
-           (let ((next (%plan-constructor name keys)))
-             (publish-constructor-plan cache plan (constructor-epoch next)
-                                       (constructor-slot-epoch next) next))
+           ;; Publish the whole plan, including a negative result, at once,
+           ;; unless the class is still mid-finalization.
+           (multiple-value-bind (next cacheable) (%plan-constructor name keys)
+             (when cacheable
+               (publish-constructor-plan cache plan (constructor-epoch next)
+                                         (constructor-slot-epoch next) next)))
            nil)
           (t
            ;; Don't compute applicable methods at one-shot call sites.
