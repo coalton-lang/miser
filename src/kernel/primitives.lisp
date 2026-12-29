@@ -3,6 +3,8 @@
   (:export
    ;; A special operator beyond the standard ones.
    #:named-lambda
+   ;; Internal trusted dynamic-extent declaration, honored at all safety levels.
+   #:%trusted-dynamic-extent
    ;; Primitive operators, which the compiler open-codes.
    #:%object-ref
    #:%object-set
@@ -172,3 +174,6 @@ COMPILE-FILE and LOAD bind it, so that the optimize proclamations of a file
 end with the file."))
 
 (in-package #:miser-internal/kernel/primitives)
+
+#-miser
+(cl:declaim (cl:declaration %trusted-dynamic-extent))

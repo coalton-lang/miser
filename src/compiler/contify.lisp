@@ -127,8 +127,12 @@ self-call modulo LAMBDA's own :RESULT check if SELF-TAIL-P."
         (t (setf (candidate-escapes-p candidate) t))))
 
 (defun %plain-p (vars)
-  "True if none of VARS is special, so that binding them adds no dynamic state."
-  (notany 'var-special-p vars))
+  "True if none of VARS adds dynamic state (a special binding or a trusted
+or SAFETY 0 dynamic-extent binding)."
+  (notany (lambda (var)
+            (or (var-special-p var)
+                (member (var-dx-declared var) '(:trusted :user-unsafe))))
+          vars))
 
 (defun %walk (node lambda tail-p self-tail-p clean-p)
   "Record the references to candidates and self-calls in NODE, which is in

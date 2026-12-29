@@ -13,6 +13,7 @@
    #:var-assigned-p #:var-constant #:var-cell-p #:var-type #:var-type-verified-p
    #:var-entry-check #:map-entry-checks
    #:var-ignore #:var-uses #:var-local-function
+   #:var-dx-declared #:var-dx-p #:var-cell-dx-p
    #:node #:node-p #:node-debug-site
    #:constant-node #:make-constant-node #:constant-node-p #:constant-node-value
    #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var #:simple-operand-p
@@ -25,7 +26,7 @@
    #:if-node #:make-if-node #:if-node-p #:if-node-test #:if-node-then #:if-node-else
    #:progn-node #:make-progn-node #:progn-node-forms
    #:let-node #:make-let-node #:let-node-p #:let-node-vars #:let-node-values
-   #:let-node-body #:let-node-recursive-p #:let-node-functions-p
+   #:let-node-body #:let-node-recursive-p #:let-node-functions-p #:let-node-dx-p
    #:lambda-node #:make-lambda-node #:lambda-node-p #:lambda-node-name
    #:lambda-node-required #:lambda-node-optional #:lambda-node-rest #:lambda-node-rest-inputs
    #:lambda-node-key-p #:map-lambda-initializers
@@ -33,18 +34,19 @@
    #:lambda-node-parent #:lambda-node-free-vars #:lambda-node-template
    #:lambda-node-lambda-list #:lambda-node-documentation #:lambda-node-debug
    #:lambda-node-group #:lambda-node-self-jump-p #:lambda-node-required-inputs
+   #:lambda-node-dx-p #:lambda-node-dx-contour-p
    #:lambda-frame #:lambda-parameters #:worker-name-p
    #:local-group #:make-local-group #:local-group-lambdas #:local-group-mode
    #:local-group-continuation
    #:call-node #:make-call-node #:call-node-p #:call-node-function #:call-node-args
-   #:call-node-jump-p #:call-node-self
+   #:call-node-jump-p #:call-node-self #:call-node-dx-p #:call-node-dx-wrap-p
    #:apply-node #:make-apply-node #:apply-node-function #:apply-node-args
-   #:mv-call-node #:make-mv-call-node #:mv-call-node-function
-   #:mv-call-node-form
+   #:mv-call-node #:make-mv-call-node #:mv-call-node-p #:mv-call-node-function
+   #:mv-call-node-form #:mv-call-node-dx-p
    #:mv-prog1-node #:make-mv-prog1-node #:mv-prog1-node-p #:mv-prog1-node-first
-   #:mv-prog1-node-forms
+   #:mv-prog1-node-forms #:mv-prog1-node-dx-p
    #:mv-bind-node #:make-mv-bind-node #:mv-bind-node-vars
-   #:mv-bind-node-form #:mv-bind-node-body
+   #:mv-bind-node-form #:mv-bind-node-body #:mv-bind-node-dx-p
    #:block-node #:make-block-node #:block-node-block #:block-node-body
    #:return-node #:make-return-node #:return-node-block #:return-node-value
    #:tagbody-node #:make-tagbody-node #:tagbody-node-info
@@ -57,12 +59,13 @@
    #:progv-node #:make-progv-node #:progv-node-symbols #:progv-node-values
    #:progv-node-body
    #:the-node #:make-the-node #:the-node-p #:the-node-form #:the-node-type #:the-node-check
-   #:the-node-binding-p #:the-node-var #:the-node-name #:the-node-contract #:make-argument-assertion
+   #:the-node-binding-p #:the-node-var #:the-node-name #:the-node-contract #:the-node-trusted-p
+   #:make-argument-assertion #:make-trusted-the
    #:ltv-node #:make-ltv-node #:ltv-node-cell
    #:block-info #:make-block-info #:block-info-lambda
-   #:block-info-escapes-p #:block-info-token
-   #:make-tagbody-info #:tagbody-info-lambda #:tagbody-info-escapes-p
-   #:tagbody-info-token #:tagbody-info-tags
+   #:block-info-escapes-p #:block-info-token #:block-info-dx-p
+   #:tagbody-info #:make-tagbody-info #:tagbody-info-lambda #:tagbody-info-escapes-p
+   #:tagbody-info-token #:tagbody-info-tags #:tagbody-info-dx-p
    #:tag-info #:make-tag-info #:tag-info-p #:tag-info-name #:tag-info-tagbody
    #:tag-info-index #:tag-info-escapes-p
    #:cell #:make-cell #:cell-p #:cell-value
@@ -214,7 +217,14 @@ if they are known."))
   (uses 0)
   ;; The lambda-node of the local function that the variable names, if it is
   ;; compiled as code in its parent function.
-  (local-function nil))
+  (local-function nil)
+  ;; NIL, :USER (declared DYNAMIC-EXTENT at safety >= 1), :USER-UNSAFE
+  ;; (declared DYNAMIC-EXTENT at safety 0), or :TRUSTED (%TRUSTED-DYNAMIC-EXTENT).
+  (dx-declared nil)
+  ;; True if this variable's binding (e.g. a &REST list) is DX-allocated.
+  (dx-p nil)
+  ;; True if this variable's value cell (when VAR-CELL-P) is DX-allocated.
+  (cell-dx-p nil))
 
 (defun var-cell-p (var)
   "True if VAR lives in a value cell: it is captured and assigned."
@@ -271,8 +281,8 @@ be assigned between two reads."
                                                   &optional recursive-p functions-p)))
   "Bindings of VARS to VALUES around BODY, in parallel, or, if RECURSIVE-P, as
 LABELS binds functions. FUNCTIONS-P says that FLET or LABELS binds VARS, which
-name local functions."
-  vars values body recursive-p functions-p)
+name local functions. DX-P says this form establishes a DX stack contour."
+  vars values body recursive-p functions-p (dx-p nil))
 
 (defstruct (lambda-node (:include node) (:constructor make-lambda-node (name parent)))
   "A function. OPTIONAL is a list of (var default supplied-var), and KEYS a list
@@ -303,7 +313,12 @@ of (keyword var default supplied-var)."
   ;; True if a tail self-call jumps back to this function's entry.
   (self-jump-p nil)
   ;; For a split worker, the required parameter count of its outer XEP, or NIL.
-  (required-inputs nil))
+  (required-inputs nil)
+  ;; True if this closure is allocated on the DX stack.
+  (dx-p nil)
+  ;; True if this function establishes a frame-wide DX contour (for DX &REST
+  ;; or DX parameter cells).
+  (dx-contour-p nil))
 
 (defun worker-name-p (name)
   "True if NAME marks a fixed-arity worker template split from a general-entry function."
@@ -339,24 +354,26 @@ takes its place."
 (defstruct (call-node (:include node) (:constructor make-call-node (function args)))
   "A call of a global function, named by a symbol, or of the value of a node.
 JUMP-P says that it jumps directly: either to a local function compiled as code
-in the frame of the call, or back to the entry of SELF, a lambda-node."
-  function args (jump-p nil) (self nil))
+in the frame of the call, or back to the entry of SELF, a lambda-node. DX-P
+allocates this primitive's result on the DX stack. DX-WRAP-P wraps this call
+in its own DX contour."
+  function args (jump-p nil) (self nil) (dx-p nil) (dx-wrap-p nil))
 
 (defstruct (apply-node (:include node) (:predicate nil) (:constructor make-apply-node (function args)))
   "A call that spreads its last argument."
   function args)
 
-(defstruct (mv-call-node (:include node) (:predicate nil) (:constructor make-mv-call-node (function form)))
+(defstruct (mv-call-node (:include node) (:constructor make-mv-call-node (function form)))
   "A call with the values of FORM as arguments."
-  function form)
+  function form (dx-p nil))
 
 (defstruct (mv-prog1-node (:include node) (:constructor make-mv-prog1-node (first forms)))
   "MULTIPLE-VALUE-PROG1."
-  first forms)
+  first forms (dx-p t))
 
 (defstruct (mv-bind-node (:include node) (:predicate nil) (:constructor make-mv-bind-node (vars form body)))
   "A binding of VARS to the values of FORM around BODY."
-  vars form body)
+  vars form body (dx-p nil))
 
 (defstruct (block-node (:include node) (:predicate nil) (:constructor make-block-node (block body)))
   "A block."
@@ -392,29 +409,35 @@ VALUES around BODY."
   symbols values body)
 
 (defstruct (the-node (:include node)
-                     (:constructor make-the-node (form type check binding-p &optional var name contract))
-                     (:constructor make-argument-assertion (form type name contract)))
+                     (:constructor make-the-node (form type check binding-p
+                                                  &optional var name contract trusted-p))
+                     (:constructor make-argument-assertion (form type name contract))
+                     (:constructor make-trusted-the (form type binding-p &optional name contract
+                                                     &aux (trusted-p t))))
   "The value of FORM, asserted to be of TYPE. CHECK is a type class for
 CHECK-CLASS, a node that checks the value of VAR and returns it, or NIL for
-a diagnostic only. BINDING-P says that a check verifies a binding and must
-not be omitted. NAME is the source variable of a binding or assignment, or
-the function named by an FTYPE. In the latter case CONTRACT is a one-based
-argument number or :RESULT for a check on the return values."
-  form type check binding-p var name contract)
+an unchecked assertion (trusted at SAFETY 0 when TRUSTED-P is true, or
+diagnostic-only otherwise). BINDING-P says that a check verifies a binding
+and must not be omitted. NAME is the source variable of a binding or
+assignment, or the function named by an FTYPE. In the latter case CONTRACT
+is a one-based argument number or :RESULT for a check on the return values."
+  form type check binding-p var name contract (trusted-p nil))
 
 (defstruct (ltv-node (:include node) (:predicate nil) (:constructor make-ltv-node (cell)))
   "The value of a load-time value, held in CELL."
   cell)
 
 (defstruct (block-info (:constructor make-block-info (lambda token)))
-  "A block: its lambda-node, the variable that holds its exit point token, and
-whether an exit reaches it from another function."
-  lambda token (escapes-p nil))
+  "A block: its lambda-node, the variable that holds its exit point token,
+whether an exit reaches it from another function, and whether its token
+can be allocated on the DX stack."
+  lambda token (escapes-p nil) (dx-p nil))
 
 (defstruct (tagbody-info (:constructor make-tagbody-info (lambda token)))
   "A tagbody: its lambda-node, the variable that holds its exit point token,
-its tags, and whether a GO reaches it from another function."
-  lambda token (tags '()) (escapes-p nil))
+its tags, whether a GO reaches it from another function, and whether its
+token can be allocated on the DX stack."
+  lambda token (tags '()) (escapes-p nil) (dx-p nil))
 
 (defstruct (tag-info (:constructor make-tag-info (name tagbody)))
   "A tag of a tagbody. INDEX numbers the tags that GOs from outside reach."
@@ -578,7 +601,7 @@ every CALL-NODE after its children are copied."
                              (make-the-node (walk (the-node-form node)) (the-node-type node)
                                             (if (node-p check) (walk check) check)
                                             (the-node-binding-p node) var (the-node-name node)
-                                            (the-node-contract node)))))))
+                                            (the-node-contract node) (the-node-trusted-p node)))))))
       (cond (root-lambda (copy-lambda root))
             (t (walk root))))))
 
