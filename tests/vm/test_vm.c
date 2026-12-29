@@ -4847,6 +4847,40 @@ static int structure_trap(int status, value datum, value name)
            cdr(th->acc) == name;
 }
 
+#ifdef MISER_JIT
+/* Apply a structure instruction to x in native code that has only met
+ * the instance hot, which it accepts. STRUCT-SET stores 42. The status
+ * is that of the call, whose result is acc after the instruction, or 0
+ * if native code did not run. */
+static int natively(unsigned op, value name, int slot, value hot, value x)
+{
+    struct assembler a;
+    uint64_t entries = th->jit_entries;
+    value f;
+    int loop, status;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    LABEL(loop);
+    if (op == MISER_OP_STRUCT_REF) {
+        I(LDA, 0); I(STRUCT_REF, K(name), slot);
+    } else if (op == MISER_OP_STRUCT_SET) {
+        I(LDA_FIXNUM, 42); I(STRUCT_SET, 0, K(name), slot);
+    } else {
+        I(LDA, 0); I(STRUCT_TYPEP, K(name));
+    }
+    I(STA_3); I(MOVE, 1, 0); I(LD_ADDI, 2, -1); I(STA_2);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop); I(LD_RETURN, 3);
+    f = asm_end(&a, 4);
+    if (call(f, 3, hot, hot, FIX(1024)) != VM_RETURNED) {
+        return 0;
+    }
+    status = call(f, 3, hot, x, FIX(2));
+    return th->jit_entries == entries + 2 ? status : 0;
+}
+#endif
+
 /* STRUCT-REF, STRUCT-SET, and STRUCT-TYPEP accept an instance of the
  * named structure or of one that includes it, and the slots below the
  * length of its layout and its own number of slots; anything else traps
@@ -4900,30 +4934,60 @@ int test_structures(void)
     CHECK_RESULT(call(struct_typep(point), 1, vm.nil), vm.nil);
     CHECK_RESULT(call(struct_typep(point), 1, odd), vm.nil);
 
-    /* A layout made obsolete by a length of 0 allows no slot. */
+#ifdef MISER_JIT
+    /* Native code agrees, whichever instance it met first. A trap still
+     * sees the instance and the name, and nothing is stored before it. */
+    {
+        value s2 = make_instance(l2, 2), s3 = make_instance(l3, 3), t2 = make_instance(l2, 2);
+        value full = make_instance(lbig, 5), pair = keep(make_cons(th, vm.nil, vm.nil));
+
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, point, 1, s2, p2), FIX(11));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, point, 1, s2, p3), FIX(11));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, point, 1, s3, p2), FIX(11));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, point3, 2, s3, p3), FIX(12));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, big, 1, full, small), FIX(11));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, big, 2, full, small), small, big));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point3, 1, s3, p2), p2, point3));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, e), e, point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, FIX(5)), FIX(5), point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, pair), pair, point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, vm.nil), vm.nil, point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, l2), l2, point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, odd), odd, point));
+
+        CHECK_RESULT(natively(MISER_OP_STRUCT_SET, point, 1, s2, t2), FIX(42));
+        CHECK(obj(t2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + 1] == FIX(42));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_SET, point, 0, s2, s3), FIX(42));
+        CHECK(obj(s3)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS] == FIX(42));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_SET, point3, 0, s3, t2), t2, point3));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_SET, big, 0, full, t2), t2, big));
+        CHECK(obj(t2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS] == FIX(10));
+
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, p2), vm.t);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, p3), vm.t);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point3, 0, s3, p2), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, e), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, FIX(5)), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, pair), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, vm.nil), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, l2), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, odd), vm.nil);
+    }
+#endif
+
+    /* A layout made obsolete by a length of 0 allows no slot, nor does
+     * one whose length is no fixnum. */
     obj(l2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_LENGTH_SLOT] = FIX(0);
     CHECK(structure_trap(call(struct_ref(point, 0), 1, p2), p2, point));
     CHECK_RESULT(call(struct_typep(point), 1, p2), vm.t);
 #ifdef MISER_JIT
-    /* Read an inherited slot, then change to an obsolete instance on
-     * the back edge. The trap must still see that instance and name. */
-    {
-        uint64_t entries = th->jit_entries;
-        value read_slot;
-        int loop;
-
-        asm_begin(&a);
-        loop = asm_label(&a);
-        I(ENTRY_EXACT, 3);
-        LABEL(loop);
-        I(LDA, 0); I(STRUCT_REF, K(point), 1); I(STA_3);
-        I(MOVE, 1, 0); I(LD_ADDI, 2, -1); I(STA_2);
-        I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop); I(LD_RETURN, 3);
-        read_slot = asm_end(&a, 4);
-        CHECK_RESULT(call(read_slot, 3, p3, p3, FIX(1024)), FIX(11));
-        CHECK(structure_trap(call(read_slot, 3, p3, p2, FIX(2)), p2, point));
-        CHECK(th->jit_entries == entries + 2);
-    }
+    CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, p3, p2), p2, point));
+    CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, p3, p2), vm.t);
+#endif
+    obj(l2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_LENGTH_SLOT] = vm.t;
+    CHECK(structure_trap(call(struct_ref(point, 0), 1, p2), p2, point));
+#ifdef MISER_JIT
+    CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 0, p3, p2), p2, point));
 #endif
     end();
     return 0;
