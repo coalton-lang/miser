@@ -41,6 +41,8 @@ _Static_assert((JIT_DEPTH & (JIT_DEPTH - 1)) == 0 && sizeof(struct jit_return) =
 /* Neither is a Lisp value: tagged pointers at address zero. */
 #define NO_CALLEE ((value)MISER_CONS_LOWTAG)
 #define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
+/* The arity of code that takes any number of arguments, or none directly. */
+#define ANY_ARITY UINT32_MAX
 
 #define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
 #define LOOP_BYTES 4096
@@ -273,40 +275,55 @@ static int can_forward_rest_apply(value *tp, size_t fixed)
     return (uint64_t)threshold <= fixed ? 1 : 0;
 }
 
+/* The words of ENTRY's descriptor at index, with what it says of any call
+ * in params and the number of required parameters. NULL if it is unsound. */
+static const value *entry_descriptor(value *tp, unsigned index, size_t *required,
+                                     struct parameters *params)
+{
+    value descriptor;
+    const value *d;
+    size_t length, optional, key_words;
+
+    if (index >= header_info(tp[0])) {
+        return NULL;
+    }
+    descriptor = template_constants(tp)[index];
+    if (!is_type(descriptor, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return NULL;
+    }
+    d = obj(descriptor);
+    length = header_length(d[0]);
+    if (length < 5 || !is_fixnum(d[1]) || !is_fixnum(d[2])) {
+        return NULL;
+    }
+    *required = (size_t)fixnum_value(d[1]);
+    optional = (size_t)fixnum_value(d[2]);
+    if (optional > length - 5) {
+        return NULL;
+    }
+    key_words = length - 5 - optional;
+    if (key_words % 2 || (key_words && d[4] == vm.nil)) {
+        return NULL;
+    }
+    params->positional = *required + optional;
+    params->keys = key_words / 2;
+    params->rest = d[3] != vm.nil;
+    params->dx_rest = is_fixnum(d[3]) && fixnum_value(d[3]) < 0;
+    return d;
+}
+
 /* Check an ordinary call or APPLY before changing either frame. Leave
  * argument errors, long spread lists, and allocation refills to ENTRY. */
 static int entry_parameters(struct thread *th, value *tp, unsigned index, const value *args,
                             size_t count, value *scratch, struct parameters *params)
 {
-    value descriptor;
-    const value *d;
-    size_t length, required, optional, key_words;
+    size_t required, optional;
+    const value *d = entry_descriptor(tp, index, &required, params);
 
-    if (index >= header_info(tp[0])) {
+    if (!d || required > count) {
         return 0;
     }
-    descriptor = template_constants(tp)[index];
-    if (!is_type(descriptor, MISER_WIDETAG_SIMPLE_VECTOR)) {
-        return 0;
-    }
-    d = obj(descriptor);
-    length = header_length(d[0]);
-    if (length < 5 || !is_fixnum(d[1]) || !is_fixnum(d[2])) {
-        return 0;
-    }
-    required = (size_t)fixnum_value(d[1]);
-    optional = (size_t)fixnum_value(d[2]);
-    if (required > count || optional > length - 5) {
-        return 0;
-    }
-    key_words = length - 5 - optional;
-    if (key_words % 2 || (key_words && d[4] == vm.nil)) {
-        return 0;
-    }
-    params->positional = required + optional;
-    params->keys = key_words / 2;
-    params->rest = d[3] != vm.nil;
-    params->dx_rest = is_fixnum(d[3]) && fixnum_value(d[3]) < 0;
+    optional = params->positional - required;
     if (count > params->positional) {
         size_t extra = count - params->positional;
 
@@ -341,45 +358,45 @@ static int entry_parameters(struct thread *th, value *tp, unsigned index, const 
 }
 
 static size_t supply_arguments(struct thread *th, value *dest, const value *args,
-                               size_t count, value rest, struct parameters params)
+                               size_t count, value rest, const struct parameters *params)
 {
-    const value *defaults = params.defaults;
-    value dx_mark = params.dx_rest ? make_fixnum(th->dxp - th->dx.base) : vm.nil;
+    const value *defaults = params->defaults;
+    value dx_mark = params->dx_rest ? make_fixnum(th->dxp - th->dx.base) : vm.nil;
     size_t i;
 
-    if (params.rest) {
-        if (params.dx_rest && count > params.positional) {
-            size_t run = count - params.positional;
+    if (params->rest) {
+        if (params->dx_rest && count > params->positional) {
+            size_t run = count - params->positional;
             value *p = th->dxp;
 
             th->dxp = p + 1 + run * 2;
             p[0] = (value)run << MISER_HEADER_INFO_SHIFT;
             p++;
             for (i = run; i > 0; i--) {
-                rest = init_cons(p + (i - 1) * 2, args[params.positional + i - 1], rest);
+                rest = init_cons(p + (i - 1) * 2, args[params->positional + i - 1], rest);
             }
-            count = params.positional;
+            count = params->positional;
         } else {
-            while (count > params.positional) {
+            while (count > params->positional) {
                 rest = make_cons(th, args[--count], rest);
             }
         }
-    } else if (count > params.positional) {
-        count = params.positional;
+    } else if (count > params->positional) {
+        count = params->positional;
     }
     if (args != dest && count) {
         memcpy(dest, args, count * sizeof *dest);
     }
-    while (count < params.positional) {
+    while (count < params->positional) {
         dest[count++] = *defaults++;
     }
-    if (params.rest) {
+    if (params->rest) {
         dest[count++] = rest;
     }
-    for (i = 0; i < params.keys; i++) {
-        dest[count++] = params.keywords ? params.keywords[i] : defaults[2 * i + 1];
+    for (i = 0; i < params->keys; i++) {
+        dest[count++] = params->keywords ? params->keywords[i] : defaults[2 * i + 1];
     }
-    if (params.dx_rest) {
+    if (params->dx_rest) {
         dest[count++] = dx_mark;
     }
     return count;
@@ -424,9 +441,34 @@ static inline void add_callee(struct thread *th, struct call_site *site, struct 
     th->jit_callees[callee_offset(target->template) / sizeof target] = target;
 }
 
+/* Parse the count arguments of a direct call to the function of the new
+ * frame fp, where they already are. Zero leaves all of ENTRY, with any
+ * error or allocation refill, to the interpreter. */
+static int SLJIT_FUNC native_entry(struct thread *th, value *fp, size_t count)
+{
+    value *tp = template_of(atomic_load_explicit(&th->fn, memory_order_relaxed));
+    size_t size = template_frame_size(tp), top = size > count ? size : count;
+    struct parameters params = {0};
+
+    if (top + 1 > (size_t)(th->regs.fast - fp) ||
+        !entry_parameters(th, tp, template_code(tp)[1], fp, count, fp + top, &params) ||
+        params.positional + params.rest + params.keys + params.dx_rest > size ||
+        top + 1 + params.keys > (size_t)(th->regs.fast - fp)) {
+        th->nargs = (unsigned)count;
+        th->sp = fp + top;
+        return 0;
+    }
+    count = supply_arguments(th, fp, fp, count, vm.nil, &params);
+    while (count < size) {
+        fp[count++] = vm.nil;
+    }
+    return 1;
+}
+
 /* Resolve the binding on every call. Before changing any frame, check
  * everything that could require an interpreter slow path, including the
- * entry poll. */
+ * entry poll. A callee that parses its own arguments can still go back
+ * to the interpreter from its new frame. */
 static uintptr_t native_call(struct thread *th, struct call_site *site, const unsigned char *pc)
 {
     value caller = atomic_load_explicit(&th->fn, memory_order_relaxed);
@@ -526,7 +568,17 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
     if (top > (size_t)(th->regs.fast - fp)) {
         return 0;
     }
-    if (*entry == MISER_OP_ENTRY) {
+    if (*entry != MISER_OP_ENTRY &&
+        (*entry != MISER_OP_ENTRY_EXACT || entry[1] != count || size < count)) {
+        return 0;
+    }
+    target = callee_code(th, ctp, *entry == MISER_OP_ENTRY ? NULL : args);
+    if (!target || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+        return 0;
+    }
+    /* The callee's own entry cannot take what APPLY has spread or left
+     * in a list. */
+    if (*entry == MISER_OP_ENTRY && (apply || !target->entry)) {
         /* Account for ENTRY's scratch register and keyword slots too. */
         value *end = frame_end(th, tp);
         value *scratch = fp + top > end ? fp + top : end;
@@ -536,17 +588,11 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
             (size_t)(scratch - fp) + 1 + params.keys > (size_t)(th->regs.fast - fp)) {
             return 0;
         }
-    } else if (*entry != MISER_OP_ENTRY_EXACT || entry[1] != count || size < count) {
-        return 0;
-    }
-    target = callee_code(th, ctp, params.defaults ? NULL : args);
-    if (!target || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
-        return 0;
     }
     dest = call_frame(th, caller, first, args == spread ? 0 : count, site);
     atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
     if (params.defaults) {
-        count = supply_arguments(th, dest, args == spread ? spread : dest, count, rest_tail, params);
+        count = supply_arguments(th, dest, args == spread ? spread : dest, count, rest_tail, &params);
         while (count < size) {
             dest[count++] = vm.nil;
         }
@@ -606,6 +652,7 @@ static uintptr_t SLJIT_FUNC make_call(struct thread *th, struct call_site *site,
     uintptr_t address;
 
     th->fp = fp;
+    th->jit_site = site;
     address = arithmetic_trap(*pc) ? native_arithmetic(th, site, pc, acc)
                                    : native_call(th, site, pc);
     if (!address) {
@@ -943,10 +990,11 @@ static struct sljit_jump *emit_load_widetag(struct sljit_compiler *c)
 }
 
 /* A call from the site in B, of its global function or of the value in A.
- * Change nothing before it is certain to go ahead. */
+ * Change nothing before it is certain to go ahead. The callee's entry
+ * still finds the site in B. */
 static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *shared)
 {
-    struct sljit_jump *other, *closure, *instance, *symbol, *tail, *slow[8], *failed;
+    struct sljit_jump *other, *closure, *instance, *symbol, *tail, *any, *slow[8], *failed;
     struct sljit_label *after_sym, *after_inst, *hit, *label;
     size_t i;
 
@@ -1008,7 +1056,9 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     slow[3] = sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, 0);
     slow[4] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, TARGET(callee));
     sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, TARGET(arity));
+    any = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, X, 0, SLJIT_IMM, (sljit_s32)ANY_ARITY);
     slow[5] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, X, 0, SITE(count));
+    sljit_set_label(any, sljit_emit_label(c));
     sljit_emit_op1(c, SLJIT_MOV_P, X, 0, SLJIT_IMM, to_signed((uintptr_t)&no_code));
     sljit_set_label(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SITE(target)), hit);
     sljit_emit_op1(c, SLJIT_MOV_P, SITE(target), TMP, 0);
@@ -1042,6 +1092,7 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));   /* only matters after arithmetic */
     sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
     sljit_emit_op1(c, SLJIT_MOV_U32, HEAD, 0, FIELD(jit_head));
+    sljit_emit_op1(c, SLJIT_MOV_P, B, 0, FIELD(jit_site));
     sljit_emit_ijump(c, SLJIT_JUMP, A, 0);
     sljit_set_label(failed, sljit_emit_label(c));
     sljit_emit_return(c, SLJIT_MOV_P, FIELD(pc));
@@ -3338,29 +3389,14 @@ static void link_exits(struct builder *b, unsigned bytes)
     }
 }
 
-/* A direct call enters a body of fixed arity here, with the arguments in
- * place or, for a tail call, at the address in HEADER. */
-static void emit_entries(struct builder *b, unsigned arity)
+/* Set the registers of the frame from number i on to NIL. */
+static void emit_clear_locals(struct builder *b, unsigned i)
 {
     struct sljit_compiler *c = b->c;
     struct sljit_label *loop;
-    unsigned i, end = (unsigned)b->frame;
+    unsigned end = (unsigned)b->frame;
 
-    b->tail_entry = sljit_emit_label(c);
-    if (arity <= 8) {
-        for (i = 0; i < arity; i++) {
-            sljit_emit_op1(c, SLJIT_MOV, SLOT(i), WORD(HEADER, i));
-        }
-    } else {
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
-        loop = sljit_emit_label(c);
-        sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_MEM2(HEADER, A), SLJIT_WORD_SHIFT);
-        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM2(FP, A), SLJIT_WORD_SHIFT, X, 0);
-        sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, 1);
-        sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, A, 0, SLJIT_IMM, arity), loop);
-    }
-    b->entry = sljit_emit_label(c);
-    for (i = arity; i < end && (end - i <= 12 || (end - i) % 4); i++) {
+    for (; i < end && (end - i <= 12 || (end - i) % 4); i++) {
         sljit_emit_op1(c, SLJIT_MOV, SLOT(i), NIL_REG, 0);
     }
     if (i < end) {
@@ -3376,6 +3412,116 @@ static void emit_entries(struct builder *b, unsigned arity)
         sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_Z, B, 0, B, 0, SLJIT_IMM, 1);
         sljit_set_label(sljit_emit_jump(c, SLJIT_NOT_ZERO), loop);
     }
+}
+
+/* A direct call enters a body of fixed arity here, with the arguments in
+ * place or, for a tail call, at the address in HEADER. */
+static void emit_entries(struct builder *b, unsigned arity)
+{
+    struct sljit_compiler *c = b->c;
+    struct sljit_label *loop;
+    unsigned i;
+
+    b->tail_entry = sljit_emit_label(c);
+    if (arity <= 8) {
+        for (i = 0; i < arity; i++) {
+            sljit_emit_op1(c, SLJIT_MOV, SLOT(i), WORD(HEADER, i));
+        }
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
+        loop = sljit_emit_label(c);
+        sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_MEM2(HEADER, A), SLJIT_WORD_SHIFT);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM2(FP, A), SLJIT_WORD_SHIFT, X, 0);
+        sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, 1);
+        sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, A, 0, SLJIT_IMM, arity), loop);
+    }
+    b->entry = sljit_emit_label(c);
+    emit_clear_locals(b, arity);
+}
+
+/* The most optional parameters whose defaults a direct call supplies
+ * without a call to C. */
+#define INLINE_OPTIONALS 6
+
+static void emit_constant(struct builder *b, unsigned slot, value v)
+{
+    if (v == vm.nil) {
+        sljit_emit_op1(b->c, SLJIT_MOV, SLOT(slot), NIL_REG, 0);
+    } else {
+        sljit_emit_op1(b->c, SLJIT_MOV, SLOT(slot), SLJIT_IMM, to_signed(v));
+    }
+}
+
+/* A direct call enters a body whose parameters are not all required
+ * here, as above, with its site in B for the number of arguments. Most
+ * calls pass no more than the positional ones: the rest are constants.
+ * native_entry takes the others, and if it declines, the interpreter
+ * starts over at ENTRY. */
+static void emit_parsing_entries(struct builder *b, value *tp)
+{
+    struct sljit_compiler *c = b->c;
+    struct sljit_label *loop;
+    struct sljit_jump *none, *parsed, *all = NULL, *some[INLINE_OPTIONALS];
+    struct parameters params = {0};
+    size_t required = 0, optional = 0, i;
+    const value *d = entry_descriptor(tp, (b->start - b->offset)[1], &required, &params);
+
+    if (d && params.positional - required <= INLINE_OPTIONALS &&
+        params.positional + params.rest + params.keys + params.dx_rest <= b->frame) {
+        optional = params.positional - required;
+    } else {
+        d = NULL;
+    }
+    b->tail_entry = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, SITE(count));
+    none = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
+    loop = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM2(HEADER, A), SLJIT_WORD_SHIFT);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM2(FP, A), SLJIT_WORD_SHIFT, TMP, 0);
+    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, 1);
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, A, 0, X, 0), loop);
+    sljit_set_label(none, sljit_emit_label(c));
+    b->entry = sljit_emit_label(c);
+    if (d) {
+        sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, SITE(count));
+        all = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, (sljit_sw)params.positional);
+        for (i = 0; i < optional; i++) {
+            some[i] = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, (sljit_sw)(required + i));
+        }
+    }
+    sljit_emit_op1(c, SLJIT_MOV_U32, TMP, 0, SITE(count));
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, B, 0, FP, 0);
+    CALL(c, SLJIT_ARGS3(32, P, P, W), native_entry);
+    parsed = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, FIELD(acc), ACC, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, FIELD(fp), FP, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U32, FIELD(jit_head), HEAD, 0);
+    sljit_emit_return(c, SLJIT_MOV_P, SLJIT_IMM, to_signed((uintptr_t)(b->start - b->offset)));
+    if (d) {
+        unsigned slot = (unsigned)params.positional;
+
+        for (i = 0; i < optional; i++) {
+            sljit_set_label(some[i], sljit_emit_label(c));
+            emit_constant(b, (unsigned)(required + i), d[6 + i]);
+        }
+        sljit_set_label(all, sljit_emit_label(c));
+        if (params.rest) {
+            emit_constant(b, slot++, vm.nil);
+        }
+        for (i = 0; i < params.keys; i++) {
+            emit_constant(b, slot++, d[6 + optional + 2 * i + 1]);
+        }
+        if (params.dx_rest) {
+            sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(dxp));
+            sljit_emit_op2(c, SLJIT_SUB, A, 0, A, 0, FIELD(dx.base));
+            sljit_emit_op2(c, SLJIT_LSHR, A, 0, A, 0, SLJIT_IMM, SLJIT_WORD_SHIFT - MISER_FIXNUM_TAG_BITS);
+            sljit_emit_op1(c, SLJIT_MOV, SLOT(slot++), A, 0);
+        }
+        emit_clear_locals(b, slot);
+    }
+    sljit_set_label(parsed, sljit_emit_label(c));
 }
 
 /* An outer loop must have a native path back to its header. A function
@@ -3441,6 +3587,8 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     emit_exit_code(&b);
     if (b.self) {
         emit_entries(&b, entry[1]);
+    } else if (!loop && direct && entry[0] == MISER_OP_ENTRY) {
+        emit_parsing_entries(&b, tp);
     }
     body = sljit_emit_label(c);
     if (b.carry) {
@@ -3708,7 +3856,7 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         block->entry = label_address(block->entry);
         block->tail_entry = label_address(block->tail_entry);
         block->frame = (uint32_t)(template_frame_size(tp) * WORD_BYTES);
-        block->arity = block->entry ? entry[1] : UINT32_MAX;
+        block->arity = entry[0] == MISER_OP_ENTRY_EXACT && block->entry ? entry[1] : ANY_ARITY;
         block->template = tag_pointer(tp, MISER_FUNCTION_LOWTAG);
         block->pc = pc;
         /* Keep the original back edge's span so exits past it are not
@@ -4042,8 +4190,9 @@ static struct native_code *find_or_compile(struct thread *at_poll, struct jit_si
 }
 
 /* A guard miss usually repeats; a poll or an allocation refill does not.
- * Normal exits include a return from the outermost compiled function
- * and a branch past the end of the loop. */
+ * Normal exits include a return from the outermost compiled function,
+ * a branch past the end of the loop, and a callee's entry that leaves
+ * its arguments to ENTRY. */
 static int retry_later(struct thread *th, const unsigned char *key, size_t bytes)
 {
     unsigned op = *th->pc;
@@ -4084,7 +4233,7 @@ static int retry_later(struct thread *th, const unsigned char *key, size_t bytes
         return 0;
     }
     return op != MISER_OP_RETURN && op != MISER_OP_LD_RETURN && op != MISER_OP_RETURN_MV &&
-           (!bytes || (uintptr_t)th->pc - (uintptr_t)key < bytes);
+           op != MISER_OP_ENTRY && (!bytes || (uintptr_t)th->pc - (uintptr_t)key < bytes);
 }
 
 /* All fragments have the same entry prologue. On falling back inside a

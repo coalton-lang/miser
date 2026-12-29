@@ -3668,6 +3668,8 @@ static int run(struct thread *th, value fn)
         fp = th->fp;
         pc = th->pc;
         acc = th->acc;
+        /* For the ENTRY of a callee that left its arguments unparsed. */
+        nargs = th->nargs;
         continue;
 #endif
 
