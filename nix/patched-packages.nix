@@ -98,6 +98,14 @@ final: prev: {
     };
   });
 
+  trivial-arguments = prev.trivial-arguments.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ../tests/bench/deps/trivial-arguments/miser.patch ];
+    src = builtins.fetchGit {
+      url = "https://codeberg.org/shinmera/trivial-arguments";
+      rev = "c219e0ebe85a401c1143cc0887b8fc6007800e1a";
+    };
+  });
+
   trivial-backtrace = prev.trivial-backtrace.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ../tests/bench/deps/trivial-backtrace/miser.patch ];
     src = builtins.fetchGit {

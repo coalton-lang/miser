@@ -1,0 +1,23 @@
+diff --git a/arguments.lisp b/arguments.lisp
+index feeed7d..4558b02 100644
+--- a/arguments.lisp
++++ b/arguments.lisp
+@@ -14,6 +14,7 @@
+    #+clasp     #:clos
+    #+lispworks #:clos
+    #+mcl       #:ccl
++   #+miser     #:miser-mop
+    #+sbcl      #:sb-mop
+    #+scl       #:clos
+    #+mezzano   #:mezzano.clos
+@@ -99,6 +100,10 @@ the given object is not one for which the arglist can be resolved."
+         (with-unknown-on-error
+           (mezzano.debug:function-lambda-list function))
+ 
++        #+miser
++        (multiple-value-bind (list known) (miser-ext:function-lambda-list function)
++          (if known list :unknown))
++
+         #+:sbcl
+         (multiple-value-bind (list unknown) (sb-introspect:function-lambda-list function)
+           (if unknown :unknown list))
