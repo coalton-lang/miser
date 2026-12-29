@@ -610,6 +610,34 @@ static int fnv1a_bytes(struct thread *th, value *args, value *result)
     return PRIM_OK;
 }
 
+/* SCAN-BYTES: (object start end stop-1 stop-2). */
+static int scan_bytes(struct thread *th, value *args, value *result)
+{
+    value holder;
+    unsigned char *bytes;
+    size_t length, i;
+    int status;
+
+    if (!is_fixnum(args[3]) || !is_fixnum(args[4])) {
+        return prim_type_error(th, is_fixnum(args[3]) ? args[4] : args[3], MISER_CLASS_FIXNUM);
+    }
+    do {
+        status = byte_range(th, args[0], args[1], args[2], 0, &bytes, &length, &holder);
+        if (status != PRIM_OK) {
+            return status;
+        }
+        for (i = 0; i < length; i++) {
+            value byte = make_fixnum(bytes[i]);
+
+            if (bytes[i] > 127 || byte == args[3] || byte == args[4]) {
+                break;
+            }
+        }
+    } while (inline_string_moved(args[0], holder));
+    *result = args[1] + make_fixnum((int64_t)i);
+    return PRIM_OK;
+}
+
 /* Return the current (non-obsolete) CLOS wrapper of V, or vm.nil if V needs
  * the Lisp slow path (array header, condition, obsolete instance, unfinalized
  * class). Acquire loads synchronize with release stores of wrappers. */
@@ -1464,6 +1492,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return compare_bytes(th, args, result);
     case MISER_PRIM_FNV1A_BYTES:
         return fnv1a_bytes(th, args, result);
+    case MISER_PRIM_SCAN_BYTES:
+        return scan_bytes(th, args, result);
     case MISER_PRIM_CLOS_LOOKUP_1:
         return clos_lookup(args, 1, result);
     case MISER_PRIM_CLOS_LOOKUP_2:

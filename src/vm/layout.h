@@ -1129,7 +1129,9 @@
 #define MISER_PRIM_MIGRATE_STACK 184
 /* Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth and recompute the effective hold, returning T. */
 #define MISER_PRIM_FIBER_CLEANUP_HOLD 185
-#define MISER_PRIM_COUNT 186
+/* Return the index of the first byte from START to END of the string or u8-vector OBJECT that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none. */
+#define MISER_PRIM_SCAN_BYTES 186
+#define MISER_PRIM_COUNT 187
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1318,7 +1320,8 @@
     X(RELEASE_STACK, "release-stack", 1) \
     X(STACK_STATE, "stack-state", 1) \
     X(MIGRATE_STACK, "migrate-stack", 2) \
-    X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1)
+    X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
+    X(SCAN_BYTES, "scan-bytes", 5)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

@@ -16,6 +16,23 @@
   (check (equal (char-name #\Space) "Space"))
   (check (char= (name-char "newline") #\Newline)))
 
+(deftest character-comparison-chains
+  (check (char<= #\a #\m #\z))
+  (check (not (char<= #\a #\A #\z)))
+  (check (char= #\a #\a #\a #\a))
+  (check (not (char= #\a #\a #\b)))
+  (check (char> #\c #\b #\a))
+  (check (not (char>= #\c #\c #\d)))
+  (check (char< #\a #\b #\c #\d #\e #\f #\g #\h #\i))
+  ;; Every argument is evaluated once, in order, whatever the result.
+  (let ((order '()))
+    (check (not (char< (progn (push 1 order) #\b)
+                       (progn (push 2 order) #\a)
+                       (progn (push 3 order) #\c))))
+    (check (equal order '(3 2 1))))
+  (check (handler-case (progn (char< #\a 5 #\c) nil)
+           (type-error () t))))
+
 (deftest character-names
   ;; NAME-CHAR, CHAR-NAME, and the reader's #\ share one table of names, and
   ;; Uxxxx and U+xxxx name a character by its code in hexadecimal.
@@ -71,6 +88,20 @@
   (check (= (parse-integer " -42 ") -42))
   (check (equal (multiple-value-list (parse-integer "12ab" :junk-allowed t)) '(12 2)))
   (check (= (parse-integer "ff" :radix 16) 255)))
+
+(deftest strings-ignoring-case
+  (check (string-equal "Hello, World: [0-9]" "hELLO, wORLD: [0-9]"))
+  (check (string-equal "" ""))
+  (check (not (string-equal "abc" "abd")))
+  (check (not (string-equal "abc" "abcd")))
+  ;; These pairs differ in the one bit that tells the cases of a letter apart.
+  (dolist (pair '(("@" "`") ("[" "{") ("^" "~") ("0" #.(string (code-char 16)))
+                  ("1" #.(string (code-char 17)))))
+    (check (not (string-equal (first pair) (second pair)))))
+  (check (string-equal "ÄbCé" "äBcÉ"))
+  (check (not (string-equal "é" "e")))
+  (check (not (string-equal "aé" "Aè")))
+  (check (string-equal "xABCx" "yabcy" :start1 1 :end1 4 :start2 1 :end2 4)))
 
 (deftest equal-strings
   ;; Strings are EQUAL if their characters are, whatever their representation.
