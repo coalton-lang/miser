@@ -2732,7 +2732,23 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         next_tag = b->acc_tag;
         emit_step(b);
         break;
-    case MISER_OP_LDA_FUNCTION:
+    case MISER_OP_LDA_FUNCTION: {
+        /* The name's word doesn't move. The interpreter signals the error
+         * for the function that stands for none. */
+        value f = k[p[0]];
+        const value *word = is_type(f, MISER_WIDETAG_FUNCTION_CELL)
+                                ? &obj(f)[MISER_FUNCTION_CELL_FUNCTION]
+                                : is_type(f, MISER_WIDETAG_SYMBOL) ? &obj(f)[MISER_SYMBOL_FUNCTION] : NULL;
+
+        if (!word) {
+            return 0;
+        }
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)word);
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(),
+                       (sljit_sw)(uintptr_t)&vm.roots[MISER_ROOT_UNDEFINED_FUNCTION]);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, A, 0));
+        break;
+    }
     case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR:
     case MISER_OP_DX_ALLOCATE:
