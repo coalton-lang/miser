@@ -1321,6 +1321,7 @@ static void end_exit_point(struct thread *th, value point)
 
 #ifdef MISER_JIT
 #define JIT_REUSE_BYTES 128
+#define JIT_WARMUP_LIMIT 256
 
 /* Count short loops across invocations, even when they call other loops.
  * A zero count with no code means compilation was declined. */
@@ -1338,13 +1339,14 @@ static inline int hot_site(struct thread *th, const unsigned char *pc)
     return site->countdown || site->compiled;
 }
 
-/* Without self recursion, only reuse a long body or finish compiling one
- * that a native caller counted down while the cache was full. */
-static inline int hot_callee(struct thread *th, const unsigned char *pc, int recursive, int reuse)
+/* Short calls seldom pay for entering native code. Leave the largest
+ * bodies to native callers so they don't crowd out hot loops. */
+static inline int hot_callee(struct thread *th, const unsigned char *pc, int recursive, value length)
 {
     struct jit_site *site;
+    int reuse = length >= make_fixnum(JIT_REUSE_BYTES);
 
-    if (recursive) {
+    if (recursive || (reuse && length < make_fixnum(JIT_WARMUP_LIMIT))) {
         return hot_site(th, pc);
     }
     site = jit_site(th, pc, 0);
@@ -2446,12 +2448,10 @@ static int run(struct thread *th, value fn)
             }
             POLL();
 #ifdef MISER_JIT
-            /* Only self calls warm up here. Other calls can reuse a long
-             * body compiled by a native caller. Keeping a site live across
-             * frame setup can make Clang spill pc on every dispatch. */
+            /* Keeping a site live across frame setup can make Clang
+             * spill pc on every dispatch. */
             if (jit_enabled(th) &&
-                hot_callee(th, code, recursive,
-                           tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES))) {
+                hot_callee(th, code, recursive, tp[MISER_TEMPLATE_BYTECODE_LENGTH])) {
                 count = 0;
                 goto hot;
             }

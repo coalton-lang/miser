@@ -637,6 +637,26 @@ build/lisp-test-compiler/."))
         (unless (equal '(nil nil) (funcall unsafe '()))
           (check (null i)))))))
 
+(deftest warming-long-bodies
+  ;; Call a family of functions from straight-line code so a native
+  ;; loop cannot compile them for us. Leave the choice of bodies to the VM.
+  (let ((batch (compile nil `(lambda (fn x)
+                               ,@(loop repeat 64 collect '(funcall fn x)))))
+        (sums '()))
+    (dolist (n '(8 16 24 32 64))
+      (let ((sum (compile nil `(lambda (v)
+                                 (+ ,@(loop for i below n collect `(aref v ,i))))))
+            (v (make-array n :initial-element 1)))
+        (push sum sums)
+        (dotimes (i 32)
+          (setf (aref v 0) i)
+          (check (= (+ (1- n) i) (funcall batch sum v))))
+        (setf (aref v 0) 1/2)
+        (check (= (- n 1/2) (funcall sum v)))
+        (check (handler-case (progn (funcall sum #()) nil) (error () t)))))
+    (when (miser-jit:jit-enabled-p)
+      (check (some #'miser-jit:compiled-p sums)))))
+
 (defun %exits-and-cleanups (i log)
   "Leave a block, a CATCH and an UNWIND-PROTECT in ways that depend on I, and
 return the values and what the cleanups added to LOG."
