@@ -1303,7 +1303,11 @@ WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decremen
 and recompute the effective hold, returning T.")
     (scan-bytes (object start end stop-1 stop-2)
      "Return the index of the first byte from START to END of the string or u8-vector OBJECT
-that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none."))
+that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none.")
+    (change-case (string start end change)
+                 "Change the letters START to END of STRING, a simple string, to uppercase if CHANGE is 0, to
+lowercase if it is 1, and as STRING-CAPITALIZE does if it is 2. Return STRING, or NIL without
+changing it if not all its characters are ASCII."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

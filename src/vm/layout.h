@@ -1134,7 +1134,9 @@
 #define MISER_PRIM_FIBER_CLEANUP_HOLD 185
 /* Return the index of the first byte from START to END of the string or u8-vector OBJECT that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none. */
 #define MISER_PRIM_SCAN_BYTES 186
-#define MISER_PRIM_COUNT 187
+/* Change the letters START to END of STRING, a simple string, to uppercase if CHANGE is 0, to lowercase if it is 1, and as STRING-CAPITALIZE does if it is 2. Return STRING, or NIL without changing it if not all its characters are ASCII. */
+#define MISER_PRIM_CHANGE_CASE 187
+#define MISER_PRIM_COUNT 188
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1324,7 +1326,8 @@
     X(STACK_STATE, "stack-state", 1) \
     X(MIGRATE_STACK, "migrate-stack", 2) \
     X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
-    X(SCAN_BYTES, "scan-bytes", 5)
+    X(SCAN_BYTES, "scan-bytes", 5) \
+    X(CHANGE_CASE, "change-case", 4)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

@@ -704,6 +704,7 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_FNV1A_BYTES:
     case MISER_PRIM_SCAN_BYTES:
     case MISER_PRIM_REPLACE_BYTES:
+    case MISER_PRIM_CHANGE_CASE:
     case MISER_PRIM_INTEGER_ADD:
     case MISER_PRIM_INTEGER_SUBTRACT:
     case MISER_PRIM_INTEGER_MULTIPLY:
