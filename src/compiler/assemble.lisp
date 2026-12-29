@@ -144,8 +144,8 @@ ENTRY has no wide form. Give the next indices to frequently used names."
     ((:lda-special :sta-special :lda-global :sta-global :lda-function :bind :struct-ref :struct-typep)
      (values (second instruction) 1))
     ((:struct-set :struct-set-w) (values (third instruction) 1))
-    ((:switch :lda-const :call-global :tail-call-global :make-closure
-      :lda-const-w :call-global-w :tail-call-global-w :make-closure-w
+    ((:switch :lda-const :call-global :tail-call-global :make-closure :dx-make-closure
+      :lda-const-w :call-global-w :tail-call-global-w :make-closure-w :dx-make-closure-w
       :lda-special-w :sta-special-w :lda-global-w :sta-global-w
       :lda-function-w :bind-w :struct-ref-w :struct-typep-w)
      (values (second instruction) 2))

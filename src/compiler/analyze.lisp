@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/compiler/analyze
   (:use #:cl #:miser-internal/compiler/ir)
-  (:local-nicknames (#:contify #:miser-internal/compiler/contify))
+  (:local-nicknames (#:contify #:miser-internal/compiler/contify)
+                    (#:dx #:miser-internal/compiler/dx))
   (:export #:analyze)
   (:documentation
    "Analysis of the intermediate representation.
@@ -160,4 +161,5 @@ uninterned variables, which macros make, are exempt."
     (%walk lambda-node)
     (%settle-constant-functions *candidates*)
     (mapc '%check-ignore (reverse *bound*))
+    (dx:analyze-dx lambda-node)
     lambda-node))

@@ -328,8 +328,19 @@ the last intermediate of its expansion, which can be a predicate."
   (unless (eq (first instruction) ':check-end)
     (when (eq (first instruction) ':check-start)
       (push (list* instruction acc guard) checks))
-    (return-from confirm-note
-      (values acc facts (unless guard (assoc instruction candidates)) guard checks)))
+    (let ((conflict (unless guard (assoc instruction candidates)))
+          (kind (third instruction))
+          (target (fourth instruction))
+          (trusted (sixth instruction)))
+      (when (and trusted (not conflict) kind target)
+        (let* ((class (target:type-specifier-class (ir:the-node-type (second instruction))))
+               (prior (if (eq target ':acc) acc (register-fact target facts)))
+               (refined (%checked-fact prior kind class)))
+          (unless (eq refined ':impossible)
+            (cond ((eq target ':acc) (setq acc refined))
+                  (t (setq facts (assign target refined facts)))))))
+      (return-from confirm-note
+        (values acc facts conflict guard checks))))
   ;; A check on a path that did not return can have no closing
   ;; note. Match the exact opening instruction, not the IR node.
   (destructuring-bind (op start kind target source) instruction

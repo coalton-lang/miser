@@ -102,7 +102,7 @@ byte load yields a fixnum without needing a different instruction."
       ((:vector-length :byte-ref :byte-length :char-code :header-info :type-code)
        ':fixnum)
       ((:values) (register-fact (first (insn:area-slots arg)) facts))
-      ((:allocate-vector) (vector-kind arg))
+      ((:allocate-vector :dx-allocate-vector) (vector-kind arg))
       ((:schar :code-char) ':character)
       ((:vector-call)
        (ecase (aref constants arg)
@@ -188,13 +188,20 @@ they must expand to their generic implementations."
     (values acc facts)))
 
 (defun %note (instruction acc facts)
-  "Observe the input before learning what normal completion establishes."
-  (let ((kind (third instruction)) (target (fourth instruction))
-        (conflict (unless (eq (first instruction) ':check-end)
-                    (conflict:observe instruction acc facts))))
-    (when kind
-      (cond ((eq target ':acc) (setq acc kind))
-            (target (setq facts (assign target kind facts)))))
+  "Observe the input before learning what normal completion establishes.
+A trusted unchecked note at SAFETY 0 is ignored if it conflicts with the
+inferred input type, and never weakens a more specific inferred type."
+  (let* ((kind (third instruction))
+         (target (fourth instruction))
+         (trusted (sixth instruction))
+         (conflict (unless (eq (first instruction) ':check-end)
+                     (conflict:observe instruction acc facts))))
+    (when (and kind (not (and trusted conflict)))
+      (let ((prior (cond ((eq target ':acc) acc)
+                         (target (register-fact target facts)))))
+        (unless (and trusted prior (target:subclass-p prior kind))
+          (cond ((eq target ':acc) (setq acc kind))
+                (target (setq facts (assign target kind facts)))))))
     (values acc facts conflict)))
 
 (defun %test (tail constants producer acc confirm)
@@ -305,7 +312,7 @@ through a temporary even if no branch immediately follows it."
               ((eq op ':lda-nil) (setq acc ':null))
               ((eq op ':lda-fixnum)
                (setq acc (if candidates (conflict:literal-fact arg ':fixnum) ':fixnum)))
-              ((eq op ':area-start))
+              ((or (eq op ':area-start) (eq op ':dx-save) (eq op ':dx-restore)))
               ((eq op ':check-class)
                (when candidates
                  (multiple-value-setq (acc facts)

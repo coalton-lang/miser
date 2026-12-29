@@ -472,14 +472,6 @@ and whether it was there."
                       (return (values plist t)))
             (t (return (values (cdr (cdr tail)) t)))))))
 
-(defun %set-car (cons value)
-  (rplaca cons value)
-  value)
-
-(defun %set-cdr (cons value)
-  (rplacd cons value)
-  value)
-
 (defun %set-nth (n list value)
   (rplaca (nthcdr n list) value)
   value)
@@ -488,7 +480,7 @@ and whether it was there."
 
 (defun %cxr-expander (store accessors)
   "Return the setf expander of a place (cxr list): its value form applies
-ACCESSORS, innermost last, to the list, and STORE, %set-car or %set-cdr,
+ACCESSORS, innermost last, to the list, and STORE, rplaca or rplacd,
 stores in the result."
   (lambda (place environment)
     (declare (ignore environment))
@@ -498,23 +490,23 @@ stores in the result."
       (dolist (accessor (reverse accessors))
         (setq form (list accessor form)))
       (values (list object) (list form) (list new)
-              (list store object new)
-              (list (cond ((eq store '%set-car) 'car) (t 'cdr)) object)))))
+              `(progn (,store ,object ,new) ,new)
+              (list (cond ((eq store 'rplaca) 'car) (t 'cdr)) object)))))
 
-(dolist (entry '((car %set-car) (cdr %set-cdr) (first %set-car) (rest %set-cdr)
-                 (caar %set-car car) (cadr %set-car cdr) (cdar %set-cdr car)
-                 (cddr %set-cdr cdr) (caaar %set-car car car) (caadr %set-car car cdr)
-                 (cadar %set-car cdr car) (caddr %set-car cdr cdr) (cdaar %set-cdr car car)
-                 (cdadr %set-cdr car cdr) (cddar %set-cdr cdr car) (cdddr %set-cdr cdr cdr)
-                 (caaaar %set-car car car car) (caaadr %set-car car car cdr)
-                 (caadar %set-car car cdr car) (caaddr %set-car car cdr cdr)
-                 (cadaar %set-car cdr car car) (cadadr %set-car cdr car cdr)
-                 (caddar %set-car cdr cdr car) (cadddr %set-car cdr cdr cdr)
-                 (cdaaar %set-cdr car car car) (cdaadr %set-cdr car car cdr)
-                 (cdadar %set-cdr car cdr car) (cdaddr %set-cdr car cdr cdr)
-                 (cddaar %set-cdr cdr car car) (cddadr %set-cdr cdr car cdr)
-                 (cdddar %set-cdr cdr cdr car) (cddddr %set-cdr cdr cdr cdr)
-                 (second %set-car cdr) (third %set-car cdr cdr) (fourth %set-car cdr cdr cdr)))
+(dolist (entry '((car rplaca) (cdr rplacd) (first rplaca) (rest rplacd)
+                 (caar rplaca car) (cadr rplaca cdr) (cdar rplacd car)
+                 (cddr rplacd cdr) (caaar rplaca car car) (caadr rplaca car cdr)
+                 (cadar rplaca cdr car) (caddr rplaca cdr cdr) (cdaar rplacd car car)
+                 (cdadr rplacd car cdr) (cddar rplacd cdr car) (cdddr rplacd cdr cdr)
+                 (caaaar rplaca car car car) (caaadr rplaca car car cdr)
+                 (caadar rplaca car cdr car) (caaddr rplaca car cdr cdr)
+                 (cadaar rplaca cdr car car) (cadadr rplaca cdr car cdr)
+                 (caddar rplaca cdr cdr car) (cadddr rplaca cdr cdr cdr)
+                 (cdaaar rplacd car car car) (cdaadr rplacd car car cdr)
+                 (cdadar rplacd car cdr car) (cdaddr rplacd car cdr cdr)
+                 (cddaar rplacd cdr car car) (cddadr rplacd cdr car cdr)
+                 (cdddar rplacd cdr cdr car) (cddddr rplacd cdr cdr cdr)
+                 (second rplaca cdr) (third rplaca cdr cdr) (fourth rplaca cdr cdr cdr)))
   (%install-setf-expander (car entry) (%cxr-expander (car (cdr entry)) (cdr (cdr entry)))))
 
 (defun %nth-expander (n)
