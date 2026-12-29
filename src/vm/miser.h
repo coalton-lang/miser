@@ -439,6 +439,7 @@ struct vm {
     struct dx_arena dx_arena;     /* contiguous reservation for all DX stacks */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
+    int jit_no_memory;          /* the system refused memory for code: world_lock */
     struct native_code **jit;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
     /* The code for calls and returns, shared by all blocks. */

@@ -4043,6 +4043,10 @@ static void report_error(struct sljit_compiler *c)
 {
     if (!c) {
         fputs("miser: cannot allocate a JIT compiler; interpreting bytecode\n", stderr);
+    } else if (sljit_get_compiler_error(c) == SLJIT_ERR_EX_ALLOC_FAILED) {
+        /* The system would refuse the next block too. */
+        fputs("miser: cannot allocate memory for native code; interpreting bytecode\n", stderr);
+        vm.jit_no_memory = 1;
     } else if (sljit_get_compiler_error(c)) {
         fprintf(stderr, "miser: SLJIT error %d; interpreting bytecode\n", sljit_get_compiler_error(c));
     }
@@ -4475,6 +4479,18 @@ static void make_room(struct thread *th, size_t needed)
     start_world();
 }
 
+/* With the world stopped. */
+static void set_enabled(int enabled)
+{
+    struct thread *t;
+
+    vm.jit_enabled = enabled;
+    vm.jit_no_memory = 0;
+    for (t = vm.threads; t; t = t->next) {
+        jit_forget_returns(t);
+    }
+}
+
 /* The world lock serializes installation, not execution. Only a stopped
  * world can discard code, and threads cannot stop while in native code. */
 static struct native_code *find_or_compile(struct thread *at_poll, struct jit_site *site, value *tp,
@@ -4498,7 +4514,7 @@ static struct native_code *find_or_compile(struct thread *at_poll, struct jit_si
             countdown = JIT_THRESHOLD;
         } else if (full && (!at_poll || vm.stopping)) {
             countdown = site->pc == pc && site->countdown == 1 ? 1 : JIT_THRESHOLD;
-        } else if (compile(tp, pc, bytes, sample, &fresh)) {
+        } else if (!vm.jit_no_memory && compile(tp, pc, bytes, sample, &fresh)) {
             if (at_poll && !vm.stopping && vm.njit > 0 &&
                 (vm.njit >= JIT_MAX_BLOCKS || vm.jit_code_bytes + fresh.code_bytes > limit)) {
                 make_room(at_poll, fresh.code_bytes);
@@ -4508,6 +4524,13 @@ static struct native_code *find_or_compile(struct thread *at_poll, struct jit_si
                 free_block(&fresh);
                 countdown = JIT_THRESHOLD;
             }
+        }
+        /* Without memory for code, turn the JIT off rather than count
+         * toward compilations that cannot happen. */
+        if (vm.jit_no_memory && at_poll && !vm.stopping) {
+            stop_world(at_poll);
+            set_enabled(0);
+            start_world();
         }
     }
     world_unlock();
@@ -4801,12 +4824,7 @@ int jit_prim(struct thread *th, unsigned prim, const value *args, value *result)
         if (prim == MISER_PRIM_JIT_CLEAR_CACHE) {
             jit_sweep(1, 0);
         } else {
-            struct thread *t;
-
-            vm.jit_enabled = args[0] != vm.nil;
-            for (t = vm.threads; t; t = t->next) {
-                jit_forget_returns(t);
-            }
+            set_enabled(args[0] != vm.nil);
         }
         start_world();
         world_unlock();
