@@ -2370,6 +2370,79 @@ int test_jit_entries(void)
     return 0;
 }
 
+/* A native caller enters a callee that parses its own arguments without
+ * leaving native code, whether it passes some of the optional ones or
+ * none, also from a tail call. A wrong number of them still reaches
+ * ENTRY's trap. SUM takes (a &optional (b 2) (c 5) &key (k 7)). */
+int test_jit_defaults(void)
+{
+    static const int sums[] = {0, 10 + 2 + 5 + 7, 10 + 20 + 5 + 7, 10 + 20 + 30 + 7};
+    struct assembler a;
+    value name, tail, key, caller;
+    uint64_t entries;
+    int loop, skip, n;
+
+    boot(1 << 20);
+    exit_on_traps();
+    name = symbol();
+    tail = symbol();
+    key = symbol();
+    asm_begin(&a);
+    I(ENTRY, K(descriptor(1, 2, 0, 1, 0, 4, FIX(2), FIX(5), key, FIX(7))));
+    I(LD_ADD, 0, 1); I(ADD, 2); I(ADD, 3); I(RETURN);
+    defun(name, asm_end(&a, 5));
+    for (n = 1; n <= 3; n++) {
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 1);
+        LABEL(loop);
+        I(LDA_FIXNUM, 10); I(STA_5); I(LDA_FIXNUM, 20); I(STA_6); I(LDA_FIXNUM, 30); I(STA_7);
+        I(CALL_GLOBAL, K(name), 5, n); I(STA_1);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LD_RETURN, 1);
+        caller = asm_end(&a, 8);
+        CHECK_RESULT(call(caller, 1, FIX(2 * JIT_THRESHOLD)), FIX(sums[n]));
+        /* The first call enters SUM from the interpreter. The loop then
+         * goes native, and so do the other 99. */
+        entries = th->jit_entries;
+        CHECK_RESULT(call(caller, 1, FIX(100)), FIX(sums[n]));
+        CHECK(th->jit_entries == entries + 2);
+    }
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(MOVE, 0, 1); I(TAIL_CALL_GLOBAL, K(name), 1, 1);
+    defun(tail, asm_end(&a, 2));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(MOVE, 0, 5); I(CALL_GLOBAL, K(tail), 5, 1); I(STA_1);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 1);
+    caller = asm_end(&a, 6);
+    CHECK_RESULT(call(caller, 1, FIX(2 * JIT_THRESHOLD)), FIX(1 + 2 + 5 + 7));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(caller, 1, FIX(100)), FIX(1 + 2 + 5 + 7));
+    CHECK(th->jit_entries == entries + 2);
+    /* Only native code makes this call, on the loop's last iterations. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LDA_FIXNUM, 2); I(JUMP_IF_NOT_EQ, 0, skip);
+    I(CALL_GLOBAL, K(name), 5, 0);
+    LABEL(skip);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    caller = asm_end(&a, 6);
+    CHECK(call(caller, 1, FIX(2 * JIT_THRESHOLD)) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
+    CHECK(th->trap_args[1] == FIX(0));
+    thread_reset(th);
+    CHECK_RESULT(call(name, 2, FIX(1), FIX(1)), FIX(1 + 1 + 5 + 7));
+    end();
+    return 0;
+}
+
 /* Entry skips the step block. Only the backward jump reaches it, and
  * the step then falls through to a test we have already emitted.
  * SUM takes (end &optional (step 2) (sum 5) &key (start 1)). */

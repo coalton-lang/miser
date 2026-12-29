@@ -90,7 +90,7 @@ struct native_code {
      * sentinel value, so the next call must stop to show that the code
      * is still in use. */
     _Atomic value callee;
-    uintptr_t entry;            /* with the arguments in place, or 0 */
+    uintptr_t entry;            /* with the arguments in place, or 0 for a loop */
     uintptr_t tail_entry;       /* with the arguments still to be moved */
     uint32_t frame;             /* bytes */
     uint32_t arity;
@@ -209,6 +209,7 @@ struct thread {
     struct native_code *jit_callees[JIT_CALLEES];
     struct jit_continuation jit_resume;
     uintptr_t jit_next;         /* a side exit's successor, or zero */
+    struct call_site *jit_site; /* of the last call that left native code for C */
     /* Recent native returns, the newest at the byte offset jit_head. If
      * that isn't for the current frame, it returns by way of the ordinary
      * bytecode offset in its header. */
