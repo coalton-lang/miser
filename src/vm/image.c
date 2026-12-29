@@ -1063,6 +1063,10 @@ static int place(value v)
     if (sv.failed || placed(v)) {
         return 0;
     }
+    if (is_pointer(v) && in_dx_arena((const void *)key)) {
+        failure(os_invalid());
+        return 0;
+    }
     if (make_room() != 0 || add(is_cons(v) ? &sv.conses : &sv.objects, v) != 0) {
         sv.failed = 1;
         return 0;

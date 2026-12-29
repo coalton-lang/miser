@@ -6762,6 +6762,258 @@ static int time_runs(const char *name, value f, int64_t n, value expected, doubl
     return 0;
 }
 
+/* Dynamic-extent stack allocation: opcodes, GC marking (including cycles
+ * and heap references), nonlocal exits, DX &rest entry, large-object heap
+ * fallback, and image-save rejection. */
+int test_dx(void)
+{
+    struct assembler a;
+    value inner, fn, tag, desc, dx_rest_fn, caller, cell;
+    int loop, done, land, exit_land;
+
+    boot(1 << 20);
+    exit_on_traps();
+
+    /* Basic loop allocating DX cons, cell, closure, vector, and mv-list
+     * in each iteration must not grow the DX stack, and must survive a
+     * GC triggered with cyclic DX objects pointing to heap objects. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CLOSED, 0); I(CELL_REF); I(RETURN);
+    inner = asm_end(&a, 0);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(STA, 1); /* sum */
+    I(LDA_FIXNUM, 0); I(STA, 12); /* index 0 */
+    LABEL(loop);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(DX_SAVE, 2);
+    /* DX value cell holding a heap cons, captured by a DX closure. */
+    I(LDA, 0); I(CONS, 0);
+    I(DX_MAKE_CELL); I(STA, 3);
+    I(DX_MAKE_CLOSURE, K(inner), 3, 1); I(STA, 4);
+    /* Cyclic DX cons pointing to the DX cell. */
+    I(LDA_NIL); I(DX_CONS, 3); I(STA, 5);
+    I(LDA, 5); I(SET_CDR, 5);
+    /* DX simple vector holding the DX closure at index 0. */
+    I(LDA_FIXNUM, 2); I(DX_ALLOCATE_VECTOR, MISER_WIDETAG_SIMPLE_VECTOR); I(STA, 6);
+    I(LDA, 4); I(SET_SVREF, 6, 12);
+    /* Trigger GC while DX objects are live. */
+    I(LDA_NIL); I(STA, 10);
+    I(CALL_PRIM, MISER_PRIM_GC, 10, 1);
+    /* Read the DX closure back from the DX vector, call it, and check the heap cons. */
+    I(LDA, 12); I(SVREF, 6); I(STA, 7);
+    I(CALL, 7, 16, 0);
+    I(CAR); I(ADD, 1); I(STA, 1);
+    /* DX-MV-LIST with 2 values. */
+    I(LDA_FIXNUM, 1); I(STA, 8);
+    I(LDA_FIXNUM, 2); I(STA, 9);
+    I(VALUES, 8, 2);
+    I(DX_MV_LIST);
+    I(CDR); I(CAR); I(ADD, 1); I(STA, 1);
+    I(DX_RESTORE, 2);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 1); I(RETURN);
+    fn = asm_end(&a, 16);
+    CHECK_RESULT(call(fn, 1, FIX(5)), FIX(15 + 10));
+    CHECK(th->dxp == th->dx.base);
+
+    /* Nonlocal THROW and DX-EXIT-POINT unwind and restore dxp. */
+    tag = symbol();
+    asm_begin(&a);
+    land = asm_label(&a);
+    exit_land = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(tag)); I(STA, 0);
+    I(CATCH, 0, land);
+    I(DX_SAVE, 1);
+    I(DX_EXIT_POINT, 2, exit_land);
+    I(LDA_FIXNUM, 7); I(DX_CONS, 0); I(STA, 3);
+    I(LDA_FIXNUM, 99); I(STA, 4);
+    I(VALUES, 4, 1);
+    I(THROW, 0);
+    LABEL(exit_land);
+    I(EXIT_POINT_END, 2);
+    I(DX_RESTORE, 1);
+    LABEL(land);
+    I(UNCATCH);
+    I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 6), 0), FIX(99));
+    CHECK(th->dxp == th->dx.base);
+
+    /* DX &rest entry (negative rest-p = -2, allowing APPLY tail sharing). */
+    desc = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5);
+    obj(desc)[1] = FIX(0);
+    obj(desc)[2] = FIX(0);
+    obj(desc)[3] = FIX(-2);
+    obj(desc)[4] = vm.nil;
+    obj(desc)[5] = vm.nil;
+    desc = keep(desc);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    /* Register 0: &rest, register 1: saved dx_mark, register 2: sum. */
+    I(ENTRY, K(desc));
+    I(LDA_FIXNUM, 0); I(STA, 2);
+    LABEL(loop);
+    I(LDA, 0); I(JUMP_IF_NIL, done);
+    I(CAR); I(ADD, 2); I(STA, 2);
+    I(LDA, 0); I(CDR); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 2);
+    I(DX_RESTORE, 1);
+    I(RETURN);
+    dx_rest_fn = asm_end(&a, 3);
+
+    /* Run enough times to exercise JIT native_call + supply_arguments too. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(STA, 1);
+    I(LDA_CONST, K(dx_rest_fn)); I(STA, 2);
+    LABEL(loop);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA_FIXNUM, 1); I(STA, 6);
+    I(LDA_FIXNUM, 2); I(STA, 7);
+    I(LDA_FIXNUM, 3); I(STA, 8);
+    I(CALL, 2, 6, 3);
+    I(ADD, 1); I(STA, 1);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 1); I(RETURN);
+    caller = asm_end(&a, 10);
+    CHECK_RESULT(call(caller, 1, FIX(300)), FIX(1800));
+    CHECK(th->dxp == th->dx.base);
+
+    /* Large DX allocation (> 64 KB) falls back to the heap cleanly. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(DX_SAVE, 0);
+    I(LDA_CONST, K(FIX(16384)));
+    I(DX_ALLOCATE_VECTOR, MISER_WIDETAG_SIMPLE_VECTOR);
+    I(VECTOR_LENGTH);
+    I(DX_RESTORE, 0);
+    I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 2), 0), FIX(16384));
+    CHECK(th->dxp == th->dx.base);
+
+    /* Stale DX cons pointer left in a register while the same DX address
+     * is reused by a raw u8-vector containing pointer-like bytes, plus a
+     * DX ASCII string promoted to indirect, must survive GC cleanly. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(DX_SAVE, 0);
+    I(LDA_NIL); I(DX_CONS, 0); I(STA, 1); /* stale cons ptr kept in r1 */
+    I(DX_RESTORE, 0);
+    I(DX_SAVE, 0);
+    I(LDA_FIXNUM, 24); I(DX_ALLOCATE_VECTOR, MISER_WIDETAG_U8_VECTOR); I(STA, 2);
+    I(LDA_FIXNUM, 0); I(STA, 3);
+    I(LDA_FIXNUM, 3); I(BYTE_SET, 2, 3); /* lowtag 3 inside raw bytes */
+    I(LDA_FIXNUM, 16); I(DX_ALLOCATE_VECTOR, MISER_WIDETAG_STRING); I(STA, 4);
+    I(LDA_CONST, K(make_character(0x03BB))); I(SET_AREF1, 4, 3); /* promote to indirect */
+    I(LDA_NIL); I(STA, 5);
+    I(CALL_PRIM, MISER_PRIM_GC, 5, 1);
+    I(LDA, 3); I(SCHAR, 4);
+    I(DX_RESTORE, 0);
+    I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 8), 0), make_character(0x03BB));
+    CHECK(th->dxp == th->dx.base);
+
+    /* image_save refuses to save a root pointing into a DX stack. */
+    cell = dx_make_cons(th, FIX(1), vm.nil);
+    CHECK(in_dx_active(&th->dx, th->dxp, object_address(cell)));
+    CHECK(image_save("miser-test-dx.mir", cell, 0, 0) < 0);
+    dx_restore(th, th->dx.base);
+    CHECK(th->dxp == th->dx.base);
+
+    /* APPLY with a DX list must not forward it to a heap &rest callee,
+     * while forwarding into a DX &rest callee allocates no heap memory. */
+    {
+        value d_heap, d_dx, heap_rest, dx_rest, caller_heap, caller_dx;
+        size_t before;
+
+        d_heap = descriptor(0, 0, 1, 0, 0, 0);
+        obj(d_heap)[3] = FIX(0);
+        asm_begin(&a);
+        I(ENTRY, K(d_heap));
+        I(LD_RETURN, 0);
+        heap_rest = keep(asm_end(&a, 1));
+
+        d_dx = descriptor(0, 0, 1, 0, 0, 0);
+        obj(d_dx)[3] = FIX(-2);
+        asm_begin(&a);
+        I(ENTRY, K(d_dx));
+        I(LD_CAR, 0); I(DX_RESTORE, 1); I(RETURN);
+        dx_rest = keep(asm_end(&a, 2));
+
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(DX_SAVE, 0);
+        I(LDA_FIXNUM, 77); I(STA, 1);
+        I(LDA_NIL); I(DX_CONS, 1); I(STA, 5);
+        I(LDA_CONST, K(heap_rest)); I(STA, 2);
+        I(APPLY, 2, 5, 1);
+        I(DX_RESTORE, 0);
+        I(RETURN);
+        caller_heap = asm_end(&a, 6);
+
+        CHECK(call(caller_heap, 0) == VM_RETURNED && is_cons(th->acc));
+        CHECK(!in_dx_arena(object_address(th->acc)));
+        CHECK(car(th->acc) == FIX(77) && cdr(th->acc) == vm.nil);
+        CHECK(th->dxp == th->dx.base);
+
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(DX_SAVE, 0);
+        I(LDA_FIXNUM, 88); I(STA, 1);
+        I(LDA_NIL); I(DX_CONS, 1); I(STA, 5);
+        I(LDA_CONST, K(dx_rest)); I(STA, 2);
+        I(APPLY, 2, 5, 1);
+        I(DX_RESTORE, 0);
+        I(RETURN);
+        caller_dx = asm_end(&a, 6);
+
+        before = vm.heap.allocated;
+        CHECK_RESULT(call(caller_dx, 0), FIX(88));
+        CHECK(vm.heap.allocated == before && th->dxp == th->dx.base);
+    }
+
+    /* Empty (exhausted-arena) DX stack falls back to heap and trims safely. */
+    {
+        struct stack saved_dx = th->dx;
+        value *saved_dxp = th->dxp;
+
+        memset(&th->dx, 0, sizeof th->dx);
+        th->dxp = 0;
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(DX_SAVE, 0);
+        I(LDA_FIXNUM, 91); I(STA, 1);
+        I(LDA_NIL); I(DX_CONS, 1); I(STA, 2);
+        I(LDA, 2); I(CAR);
+        I(DX_RESTORE, 0);
+        I(RETURN);
+        fn = asm_end(&a, 3);
+        CHECK_RESULT(call(fn, 0), FIX(91));
+        stack_trim(&th->dx, th->dxp);
+        gc_collect_all(th, 1);
+        th->dx = saved_dx;
+        th->dxp = saved_dxp;
+    }
+
+    end();
+    return 0;
+}
+
 int run_benchmarks(void)
 {
     struct assembler a;

@@ -243,6 +243,21 @@ int gc_is_live(value v)
     if (in_image(p)) {
         return !gc.image_marks || image_marked(p);
     }
+    if (in_dx_arena(p)) {
+        const struct dx_slot *slot = dx_slot_of(p);
+
+        if (gc.weakening) {
+            return 0;
+        }
+        if (slot->thread) {
+            return (uintptr_t)p < (uintptr_t)slot->thread->dxp;
+        }
+        if (slot->fiber) {
+            return (uintptr_t)p < (uintptr_t)slot->fiber->context.dxp &&
+                   gc_is_live(slot->fiber->object);
+        }
+        return 0;
+    }
     if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
         return ((struct large *)p - 1)->mark != 0;
     }
@@ -273,8 +288,10 @@ static int needs_scan(const value *p, const struct shape *s)
 }
 
 /* Mark the object v refers to, if it is in the heap, or in the image in
- * a full collection, and unmarked, and push it if it needs scanning.
- * Return 1 if this marked it. */
+ * a full collection, and unmarked, and push it if it needs scanning. DX
+ * stack objects are scanned by trace_dx; a live pointer into a suspended
+ * fiber's DX stack marks that fiber so its stacks stay alive. Stale popped
+ * or retired DX pointers are ignored. Return 1 if this marked an object. */
 static int mark(value v)
 {
     value *p;
@@ -301,6 +318,16 @@ static int mark(value v)
             }
         }
         return 1;
+    }
+    if (in_dx_arena(p)) {
+        if (!gc.weakening) {
+            const struct dx_slot *slot = dx_slot_of(p);
+
+            if (slot->fiber && (uintptr_t)p < (uintptr_t)slot->fiber->context.dxp) {
+                return mark(slot->fiber->object);
+            }
+        }
+        return 0;
     }
     if (is_cons(v)) {
         b = block_of(p);
@@ -378,6 +405,46 @@ static void trace_range(const value *p, size_t n, int (*keep)(value))
     }
 }
 
+/* Walk an active DX stack object by object. A word with widetag 0
+ * introduces a cons (info == 0 -> 1 cons) or a run of info conses; any
+ * other word is an ordinary object header. Strings promoted to indirect
+ * keep their original ASCII-sized slot on the DX stack. */
+static void trace_dx(const struct stack *dx, const value *dxp, int (*keep)(value))
+{
+    const value *p = dx->base;
+
+    while (p < dxp) {
+        value h = p[0];
+        unsigned w = header_widetag(h);
+
+        if (w == 0) {
+            size_t n = (size_t)header_info(h);
+            size_t words = (n ? n : 1) * 2;
+
+            trace_range(p + 1, words, keep);
+            p += 1 + words;
+        } else {
+            struct shape s;
+            uint32_t mask;
+            size_t i, step;
+
+            object_shape(p, &s);
+            for (mask = s.tagged >> 1, i = 1; mask; i++, mask >>= 1) {
+                if (mask & 1) {
+                    keep(p[i]);
+                }
+            }
+            for (i = s.weak_end; i < s.tail_end; i++) {
+                keep(p[i]);
+            }
+            step = w == MISER_WIDETAG_STRING && (h & HEADER_FLAG(MISER_FLAG_INDIRECT))
+                       ? layout_words(MISER_WIDETAG_STRING, header_info(h))
+                       : s.words;
+            p += step;
+        }
+    }
+}
+
 /* Trace a MISER_WIDETAG_STACK object's entry function and parked stacks. */
 static void trace_stack(const value *p, int (*keep)(value))
 {
@@ -395,6 +462,7 @@ static void trace_stack(const value *p, int (*keep)(value))
                         (size_t)(f->context.bsp - f->context.binds.base), keep);
             trace_range(f->context.ctl.base,
                         (size_t)(f->context.csp - f->context.ctl.base), keep);
+            trace_dx(&f->context.dx, f->context.dxp, keep);
             keep(f->fn);
         }
     }
@@ -630,10 +698,21 @@ static int wait_rehash(unsigned bits)
  * the word half refers to. */
 static int wait_for(value half, const value *other)
 {
+    value *target;
     size_t b;
 
     if (waiting.overflow) {
         return -1;
+    }
+    target = object_address(half);
+    if (in_dx_arena(target)) {
+        const struct dx_slot *slot = dx_slot_of(target);
+
+        if (gc.weakening || !slot->fiber ||
+            (uintptr_t)target >= (uintptr_t)slot->fiber->context.dxp) {
+            return 0;
+        }
+        target = object_address(slot->fiber->object);
     }
     if (waiting.count == waiting.capacity) {
         size_t n = waiting.capacity ? 2 * waiting.capacity : 256;
@@ -650,8 +729,8 @@ static int wait_for(value half, const value *other)
         wait_rehash(waiting.buckets ? waiting.bits + 1 : 9) != 0) {
         return -1;
     }
-    b = wait_bucket(object_address(half));
-    waiting.waiters[waiting.count].half = object_address(half);
+    b = wait_bucket(target);
+    waiting.waiters[waiting.count].half = target;
     waiting.waiters[waiting.count].other = other;
     waiting.waiters[waiting.count].next = waiting.buckets[b];
     waiting.buckets[b] = ++waiting.count;
@@ -996,6 +1075,7 @@ static void trace_thread_roots(const struct thread *t, int (*keep)(value))
     trace_range(t->regs.base, (size_t)(t->sp - t->regs.base), keep);
     trace_range(t->binds.base, (size_t)(t->bsp - t->binds.base), keep);
     trace_range(t->ctl.base, (size_t)(t->csp - t->ctl.base), keep);
+    trace_dx(&t->dx, t->dxp, keep);
     keep(t->acc);
     keep(atomic_load_explicit(&t->fn, memory_order_relaxed));
     if (t->mv_count > 1) {
@@ -1055,7 +1135,7 @@ static void sweep_fibers(void)
                 word_store(&obj(f->object)[MISER_STACK_CONTEXT], 0);
             }
             if (st == MISER_STACK_STATE_SUSPENDED) {
-                context_free(&f->context);
+                context_free_locked(&f->context);
             } else {
                 free(f->context.read_deadlines);
             }
@@ -1075,6 +1155,7 @@ static void sweep_fibers(void)
             stack_trim(&f->context.regs, high);
             stack_trim(&f->context.binds, f->context.bsp);
             stack_trim(&f->context.ctl, f->context.csp);
+            stack_trim(&f->context.dx, f->context.dxp);
             if (!f->main) {
                 fiber_update_charge_locked(f, fiber_charge_bytes(f));
             }
@@ -1173,6 +1254,7 @@ static void collect(struct thread *th, int trim)
     /* A steady heap can reuse its holes. Explicit collections, including
      * the idle REPL's, still give unused pages back immediately. */
     sweep(trim || gc.live < vm.heap.live);
+    dx_arena_recycle();
     vm.heap.live = gc.live;
     vm.heap.total_allocated += vm.heap.allocated;
     vm.heap.allocated = 0;
@@ -1189,6 +1271,7 @@ static void collect(struct thread *th, int trim)
             stack_trim(&t->regs, high);
             stack_trim(&t->binds, t->bsp);
             stack_trim(&t->ctl, t->csp);
+            stack_trim(&t->dx, t->dxp);
 #ifdef MISER_JIT
             jit_clear_stack(t, high);
 #endif
@@ -1443,6 +1526,18 @@ static int census_is_live(value v)
         g = image_offset(p) / WORD_BYTES;
         return cs.image_marks != 0 && (cs.image_marks[g / 64] >> (g % 64) & 1) != 0;
     }
+    if (in_dx_arena(p)) {
+        const struct dx_slot *slot = dx_slot_of(p);
+
+        if (slot->thread) {
+            return (uintptr_t)p < (uintptr_t)slot->thread->dxp;
+        }
+        if (slot->fiber) {
+            return (uintptr_t)p < (uintptr_t)slot->fiber->context.dxp &&
+                   census_is_live(slot->fiber->object);
+        }
+        return 0;
+    }
     if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
         id = ptr_map_get(&cs.large_map, (const struct large *)p - 1, 3);
         return id != 0 && cs.large_marks[id - 1] != 0;
@@ -1483,6 +1578,14 @@ static int census_mark(value v)
         cs.image_bytes[type] += (uint64_t)words * WORD_BYTES;
         census_push(v);
         return 1;
+    }
+    if (in_dx_arena(p)) {
+        const struct dx_slot *slot = dx_slot_of(p);
+
+        if (slot->fiber && (uintptr_t)p < (uintptr_t)slot->fiber->context.dxp) {
+            return census_mark(slot->fiber->object);
+        }
+        return 0;
     }
     if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
         const struct large *l = (const struct large *)p - 1;
@@ -1788,7 +1891,8 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
         }
         stacks_committed += add_stack(&t->regs, t->sp, full ? out + 36 : 0) +
                             add_stack(&t->binds, t->bsp, full ? out + 39 : 0) +
-                            add_stack(&t->ctl, t->csp, full ? out + 42 : 0);
+                            add_stack(&t->ctl, t->csp, full ? out + 42 : 0) +
+                            add_stack(&t->dx, t->dxp, 0);
         tls_committed += (uint64_t)t->tls_words * WORD_BYTES;
     }
     for (f = vm.fibers; f; f = f->next) {
@@ -1796,7 +1900,8 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
             MISER_STACK_STATE_SUSPENDED) {
             stacks_committed += add_stack(&f->context.regs, f->context.sp, full ? out + 36 : 0) +
                                 add_stack(&f->context.binds, f->context.bsp, full ? out + 39 : 0) +
-                                add_stack(&f->context.ctl, f->context.csp, full ? out + 42 : 0);
+                                add_stack(&f->context.ctl, f->context.csp, full ? out + 42 : 0) +
+                                add_stack(&f->context.dx, f->context.dxp, 0);
         }
     }
     allocated = vm.heap.allocated > bump_bytes ? vm.heap.allocated - bump_bytes : 0;

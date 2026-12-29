@@ -86,6 +86,27 @@ void world_yield(struct thread *th)
     }
 }
 
+static int in_heap_or_image(const void *p)
+{
+    const struct chunk *c;
+    const struct large *l;
+
+    if (in_image(p)) {
+        return 1;
+    }
+    for (c = vm.heap.chunks; c; c = c->next) {
+        if ((uintptr_t)p - (uintptr_t)c->base < c->bytes) {
+            return 1;
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        if (p == (const void *)(l + 1)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void request_stop(struct thread *th, int flags)
 {
     struct thread *t;
@@ -120,9 +141,13 @@ void sample_world(struct thread *th)
     request_stop(th, PENDING_STOP | PENDING_SAMPLE);
     for (t = vm.threads; t; t = t->next) {
         /* A thread can stop in the allocator or enter the system without
-         * reaching a poll. In that case there is no measured delay. */
+         * reaching a poll. In that case there is no measured delay.
+         * Also drop DX closures, which may have been popped or freed. */
         if (atomic_load(&t->pending) & PENDING_SAMPLE) {
             atomic_fetch_and(&t->pending, ~PENDING_SAMPLE);
+            t->sampled_fn = 0;
+        } else if (t->sampled_fn && is_pointer(t->sampled_fn) &&
+                   !in_heap_or_image(object_address(t->sampled_fn))) {
             t->sampled_fn = 0;
         }
     }
@@ -193,6 +218,7 @@ static void thread_main(void *arg)
     }
     world_lock();
     fiber_thread_detach(th, &orphan);
+    dx_stack_detach_locked(&th->dx);
     th->state = THREAD_EXITED;
     vm.running--;
     os_cond_broadcast(vm.world_changed);

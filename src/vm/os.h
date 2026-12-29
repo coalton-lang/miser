@@ -60,6 +60,8 @@ void *os_reserve(size_t bytes, size_t align);
 int os_commit(void *p, size_t bytes);
 void os_decommit(void *p, size_t bytes);
 void os_release(void *p, size_t bytes);
+/* Current soft virtual address-space limit in bytes, or 0 if unlimited. */
+size_t os_address_space_limit(void);
 
 /* Errors. The functions below that can fail return a negative error
  * code: the platform's error number (errno, or GetLastError on

@@ -370,18 +370,39 @@ value make_cons(struct thread *th, value a, value d)
     return init_cons(c, a, d);
 }
 
-value alloc_object(struct thread *th, unsigned widetag, uint64_t info)
+value *dx_alloc_raw(struct thread *th, size_t words, value header)
 {
-    unsigned flags = widetag == MISER_WIDETAG_STRING ? 1u << MISER_FLAG_ASCII : 0;
-    value header = make_header(widetag, flags, info);
-    size_t words = layout_words(widetag, info);
-    struct shape s;
-    value *p;
-    size_t i;
+    value *p = th->dxp;
 
-    if (!words || !(p = alloc_raw(th, words, header))) {
+    if (words > DX_MAX_OBJECT_WORDS) {
         return 0;
     }
+    if ((size_t)(th->dx.fast - p) < words &&
+        stack_reach(&th->dx, p, words) != STACK_OK) {
+        return 0;
+    }
+    th->dxp = p + words;
+    p[0] = header | HEADER_FLAG(MISER_FLAG_DX);
+    return p;
+}
+
+value dx_make_cons(struct thread *th, value a, value d)
+{
+    value *p = th->dxp;
+
+    if ((size_t)(th->dx.fast - p) < 3 &&
+        stack_reach(&th->dx, p, 3) != STACK_OK) {
+        return make_cons(th, a, d);
+    }
+    th->dxp = p + 3;
+    return init_dx_cons(p, a, d);
+}
+
+static value finish_object(value *p, unsigned widetag, size_t words)
+{
+    struct shape s;
+    size_t i;
+
     if (widetag == MISER_WIDETAG_TEMPLATE) {
         p[MISER_TEMPLATE_BYTECODE_LENGTH] = make_fixnum(0);
     }
@@ -409,6 +430,38 @@ value alloc_object(struct thread *th, unsigned widetag, uint64_t info)
                               widetag == MISER_WIDETAG_CLOSURE ||
                               widetag == MISER_WIDETAG_FUNCALLABLE_INSTANCE
                           ? MISER_FUNCTION_LOWTAG : MISER_OBJECT_LOWTAG);
+}
+
+value alloc_object(struct thread *th, unsigned widetag, uint64_t info)
+{
+    unsigned flags = widetag == MISER_WIDETAG_STRING ? 1u << MISER_FLAG_ASCII : 0;
+    value header = make_header(widetag, flags, info);
+    size_t words = layout_words(widetag, info);
+    value *p;
+
+    if (!words || !(p = alloc_raw(th, words, header))) {
+        return 0;
+    }
+    return finish_object(p, widetag, words);
+}
+
+value dx_alloc_object(struct thread *th, unsigned widetag, uint64_t info)
+{
+    unsigned flags = widetag == MISER_WIDETAG_STRING ? 1u << MISER_FLAG_ASCII : 0;
+    value header = make_header(widetag, flags, info);
+    size_t words = layout_words(widetag, info);
+    value *p;
+
+    if (!words) {
+        return 0;
+    }
+    if (dx_eligible_widetag(widetag) && (p = dx_alloc_raw(th, words, header)) != 0) {
+        return finish_object(p, widetag, words);
+    }
+    if (!(p = alloc_raw(th, words, header))) {
+        return 0;
+    }
+    return finish_object(p, widetag, words);
 }
 
 value make_double(struct thread *th, double d)

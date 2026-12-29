@@ -51,9 +51,10 @@ static inline int valid_stack_size(uint64_t mb)
  * for another thread to restart the world. */
 enum { THREAD_RUNNING, THREAD_SAFE, THREAD_STOPPED, THREAD_EXITED };
 
-/* Control stack entries: seven tagged words. */
+/* Control stack entries: eight tagged words. */
 enum {
-    ENTRY_KIND, ENTRY_FP, ENTRY_FN, ENTRY_PC, ENTRY_BINDINGS, ENTRY_DEPTH, ENTRY_DATUM, ENTRY_WORDS
+    ENTRY_KIND, ENTRY_FP, ENTRY_FN, ENTRY_PC, ENTRY_BINDINGS, ENTRY_DEPTH, ENTRY_DATUM,
+    ENTRY_DX, ENTRY_WORDS
 };
 enum { KIND_CATCH, KIND_PROTECT, KIND_EXIT_POINT };
 
@@ -161,12 +162,13 @@ struct thread {
     value *mv_buf;      /* values after the first */
     value *bsp;         /* top of the binding stack */
     value *csp;         /* top of the control stack */
+    value *dxp;         /* top of the dynamic-extent allocation stack */
     /* The control stack entries that no exit can reach, which belong to
      * the code that called the foreign function now calling back. */
     size_t exit_floor;
     unsigned callbacks;     /* foreign functions now calling back */
     int64_t foreign_errno;  /* errno / GetLastError saved across foreign calls */
-    struct stack regs, binds, ctl;
+    struct stack regs, binds, ctl, dx;
     unsigned nhandles;
     value handles[THREAD_HANDLES];
     value trap_args[3];
@@ -244,7 +246,8 @@ struct context {
     const unsigned char *pc;
     value *bsp;
     value *csp;
-    struct stack regs, binds, ctl;
+    value *dxp;
+    struct stack regs, binds, ctl, dx;
     size_t cleanup_depth;
     unsigned float_traps;
     int64_t foreign_errno;
@@ -367,6 +370,38 @@ struct image {
     size_t control_stack_bytes;   /* the main thread's, or 0 for the default */
 };
 
+#if defined(__EMSCRIPTEN__)
+#define DX_SLOT_SHIFT 17
+#define DX_ARENA_MAX_SLOTS 8
+#elif UINTPTR_MAX <= UINT32_MAX
+#define DX_SLOT_SHIFT 17
+#define DX_ARENA_MAX_SLOTS 256
+#else
+#define DX_SLOT_SHIFT 18
+#define DX_ARENA_MAX_SLOTS 16384
+#endif
+#define DX_SLOT_BYTES ((size_t)1 << DX_SLOT_SHIFT)
+
+struct dx_slot {
+    struct thread *thread;  /* non-NULL when active on this thread */
+    struct fiber *fiber;    /* non-NULL when suspended in this fiber */
+    int next_free;          /* freelist or retired link, or -1 */
+};
+
+/* One contiguous reservation holds every DX stack for the life of the VM so
+ * heap pointers never fall inside it and stale pointers into freed slots are
+ * rejected in O(1) without touching unmapped memory. */
+struct dx_arena {
+    uintptr_t base;
+    size_t bytes;
+    size_t nslots;
+    size_t used;
+    struct dx_slot *slots;
+    int free_head;
+    int retired_head;
+    int initialized;
+};
+
 /* Process-wide state, shared by every thread. */
 struct vm {
     value roots[MISER_ROOT_COUNT];
@@ -394,6 +429,7 @@ struct vm {
     size_t callback_count, callback_capacity;
     void *callback_list;          /* the callbacks, which ffi.c frees */
     struct fiber *fibers;         /* live fibers, guarded by world_lock / STW */
+    struct dx_arena dx_arena;     /* contiguous reservation for all DX stacks */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
     struct native_code **jit;
@@ -464,6 +500,42 @@ static inline value *special_cell(const struct thread *th, value symbol)
 static inline int in_image(const void *p)
 {
     return image_offset(p) < vm.image.span;
+}
+
+static inline int in_dx_arena(const void *p)
+{
+    return (uintptr_t)p - vm.dx_arena.base < vm.dx_arena.bytes;
+}
+
+static inline struct dx_slot *dx_slot_of(const void *p)
+{
+    return &vm.dx_arena.slots[((uintptr_t)p - vm.dx_arena.base) >> DX_SLOT_SHIFT];
+}
+
+static inline int in_dx_active(const struct stack *dx, const value *dxp, const void *p)
+{
+    return (uintptr_t)p - (uintptr_t)dx->base < (uintptr_t)dxp - (uintptr_t)dx->base;
+}
+
+/* Maximum size of a single object placed on a thread's DX stack;
+ * larger objects fall back to the heap. */
+#define DX_MAX_OBJECT_WORDS ((size_t)65536 / WORD_BYTES)
+
+static inline int dx_eligible_widetag(unsigned widetag)
+{
+    return widetag != MISER_WIDETAG_WEAK_POINTER && widetag != MISER_WIDETAG_WEAK_VECTOR &&
+           widetag != MISER_WIDETAG_TEMPLATE && widetag != MISER_WIDETAG_SYMBOL &&
+           widetag != MISER_WIDETAG_FUNCTION_CELL && widetag != MISER_WIDETAG_STACK;
+}
+
+static inline void dx_restore(struct thread *th, value *to)
+{
+    if (to < th->dxp) {
+        if (vm.heap.stress || vm.heap.verify) {
+            memset(to, 0x5A, (size_t)(th->dxp - to) * WORD_BYTES);
+        }
+        th->dxp = to;
+    }
 }
 
 /* Data vectors hold the elements of arrays. String buffers are the
@@ -636,10 +708,20 @@ static inline value init_cons(value *cell, value a, value d)
 }
 
 value make_cons(struct thread *th, value car, value cdr);
+value *dx_alloc_raw(struct thread *th, size_t words, value header);
+value dx_make_cons(struct thread *th, value car, value cdr);
+static inline value init_dx_cons(value *slot, value a, value d)
+{
+    slot[0] = 0;
+    slot[1] = a;
+    slot[2] = d;
+    return tag_pointer(slot + 1, MISER_CONS_LOWTAG);
+}
 /* Allocate an object of the widetag with the header info, sized by its
  * layout, with tagged words NIL and other words zero; 0 on failure. A
  * string is an ASCII string of zero bytes. */
 value alloc_object(struct thread *th, unsigned widetag, uint64_t info);
+value dx_alloc_object(struct thread *th, unsigned widetag, uint64_t info);
 /* Return the double as a flonum or a new boxed double; 0 on failure. */
 value make_double(struct thread *th, double d);
 static inline int room_to_box(struct thread *th)
@@ -819,6 +901,12 @@ struct thread *vm_current_thread(void);
 int stack_init_step(struct stack *s, size_t bytes, size_t reserve, size_t step);
 /* Release the memory of s, if it has any, and clear it. */
 void stack_free(struct stack *s);
+/* DX stack arena management (interp.c). */
+void dx_stack_alloc_locked(struct stack *s, size_t step, struct thread *th, struct fiber *f);
+void dx_stack_detach_locked(const struct stack *s);
+void dx_stack_free_locked(struct stack *s);
+void dx_stack_free(struct stack *s);
+void dx_arena_recycle(void);
 /* Unwind special bindings on th back to to. */
 void unbind_to(struct thread *th, value *to);
 /* The template or closure that calling f runs, or 0 if f is not callable
@@ -837,6 +925,7 @@ int float_trap(double result, double x, double y, int division, unsigned mask);
 
 /* fiber.c */
 void context_free(struct context *c);
+void context_free_locked(struct context *c);
 /* Committed off-heap stack bytes to charge against vm.heap.parked_stack_bytes. */
 size_t fiber_charge_bytes(const struct fiber *f);
 /* Update f->charged_bytes and vm.heap.parked_stack_bytes (0 refunds);
