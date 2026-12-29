@@ -6608,6 +6608,7 @@ int test_blocked_write(void)
     int buffered;
 
     CHECK(text && got);
+    test_start_sockets();
     for (buffered = 0; buffered <= 1; buffered++) {
         struct assembler a;
         size_t expected = n + (size_t)buffered, total = 0, i;
