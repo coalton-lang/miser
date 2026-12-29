@@ -1734,17 +1734,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         }
         unbind_to(th, th->bsp - 2 * pc[1]);
         break;
-    case MISER_OP_LDA_FUNCTION_W:
-        name = k[U16(1)];
-        goto lda_function;
-    case MISER_OP_LDA_FUNCTION:
-        name = k[pc[1]];
-    lda_function:
-        v = global_function(name, &name);
-        if (is_function(v) && template_of(v) == undefined_template()) {
-            return 0;
-        }
-        break;
     case MISER_OP_CATCH:
     case MISER_OP_PROTECT:
     case MISER_OP_PROTECT_W:
