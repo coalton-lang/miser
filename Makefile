@@ -101,18 +101,16 @@ $(error JIT=1 requires a 64-bit x86-64 or ARM64 target)
 endif
 include tools/sljit.mk
 SLJIT_DIR ?= build/sljit-$(SLJIT_REV)
-# Blocks of native code share pages where SLJIT can keep them from being
-# writable and executable at one address: on Apple silicon with MAP_JIT
-# and per-thread write protection, and on Linux by mapping a memfd twice,
-# to write and to execute. Elsewhere each block takes whole pages that
-# are writable or executable in turn.
-MEMFD := $(shell printf '%s\n' 'int memfd_create(const char *, unsigned);' \
-	'int main(void) { return memfd_create("", 0); }' | \
-	$(CC) $(CFLAGS) -x c - -o /dev/null 2>/dev/null && echo memfd)
+# Blocks of native code share pages where no page need be writable and
+# executable at one address: on Apple silicon with MAP_JIT and per-thread
+# write protection, and on Linux in a memory file that is mapped twice, to
+# write and to execute. Elsewhere each block takes whole pages that are
+# writable or executable in turn.
+SLJIT_SRC := $(SLJIT_DIR)/sljit_src/sljitLir.c
 ifeq ($(UNAME_S)-$(JIT_ARCH),Darwin-arm64)
-else ifeq ($(UNAME_S)-$(MEMFD),Linux-memfd)
+else ifeq ($(UNAME_S),Linux)
 SLJIT_FLAGS += -DSLJIT_PROT_EXECUTABLE_ALLOCATOR=1
-SLJIT_ALLOCATOR_FLAGS := -D_GNU_SOURCE -DHAVE_MEMFD_CREATE
+SLJIT_SRC := tools/sljit-linux.c
 else
 SLJIT_FLAGS += -DSLJIT_WX_EXECUTABLE_ALLOCATOR=1
 endif
@@ -125,8 +123,8 @@ build/sljit-$(SLJIT_REV)/sljit_src/sljitLir.c: | build
 	    if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi
 	tar -xzf build/sljit.tar.gz -C build sljit-$(SLJIT_REV)/sljit_src sljit-$(SLJIT_REV)/LICENSE
 
-build/sljit.o: $(SLJIT_DIR)/sljit_src/sljitLir.c Makefile tools/sljit.mk build/vm-config | build
-	$(CC) $(CFLAGS) $(SLJIT_FLAGS) $(SLJIT_ALLOCATOR_FLAGS) -c $< -o $@
+build/sljit.o: $(SLJIT_SRC) $(SLJIT_DIR)/sljit_src/sljitLir.c Makefile tools/sljit.mk build/vm-config | build
+	$(CC) $(CFLAGS) $(SLJIT_FLAGS) -I$(SLJIT_DIR)/sljit_src -c $< -o $@
 else ifneq ($(JIT),0)
 $(error JIT must be 0 or 1)
 endif

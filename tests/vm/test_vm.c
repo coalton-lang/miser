@@ -8,11 +8,18 @@
 
 /* MSVC deprecates fopen in favor of its own extensions. */
 #define _CRT_SECURE_NO_WARNINGS
+#ifdef SLJIT_PROT_EXECUTABLE_ALLOCATOR
+#define _POSIX_C_SOURCE 200809L /* for test_jit_no_memory */
+#endif
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#ifdef SLJIT_PROT_EXECUTABLE_ALLOCATOR
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 #include "test.h"
 #include "../../src/vm/miser.h"
@@ -6875,6 +6882,61 @@ int test_jit_image_barriers(void)
     remove_image_files();
     return failed;
 }
+
+#ifdef SLJIT_PROT_EXECUTABLE_ALLOCATOR
+/* A countdown loop, which the JIT compiles when it can. */
+static value countdown_loop(void)
+{
+    struct assembler a;
+    int loop;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0);
+    LABEL(loop);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    return asm_end(&a, 1);
+}
+
+/* Code lives in a memory file. When the system refuses one, here for
+ * want of a descriptor, programs run in the interpreter and the VM says
+ * so once, until the program turns the JIT on again. */
+int test_jit_no_memory(void)
+{
+    struct rlimit limit, none;
+    char text[512];
+    int fds[2], saved, first, second, lines = 0;
+    long i, n;
+
+    boot(1 << 20);
+    CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 && pipe(fds) == 0 && (saved = dup(2)) >= 0);
+    fflush(stderr);
+    none = limit;
+    none.rlim_cur = 0;
+    CHECK(dup2(fds[1], 2) == 2 && setrlimit(RLIMIT_NOFILE, &none) == 0);
+    first = call(countdown_loop(), 1, FIX(2 * JIT_THRESHOLD));
+    second = call(countdown_loop(), 1, FIX(2 * JIT_THRESHOLD));
+    fflush(stderr);
+    CHECK(setrlimit(RLIMIT_NOFILE, &limit) == 0 && dup2(saved, 2) == 2);
+    close(saved);
+    close(fds[1]);
+    n = (long)read(fds[0], text, sizeof text);
+    close(fds[0]);
+    for (i = 0; i < n; i++) {
+        lines += text[i] == '\n';
+    }
+    CHECK(lines == 1);
+    CHECK(first == VM_RETURNED);
+    CHECK_RESULT(second, FIX(0));
+    CHECK(!vm.jit_enabled && vm.jit_compilations == 0 && th->jit_entries == 0);
+    CHECK(primitive(MISER_PRIM_SET_JIT_ENABLED, vm.t, 0, 0, 0) == vm.nil);
+    CHECK_RESULT(call(countdown_loop(), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+    CHECK(vm.jit_enabled && vm.jit_compilations == 1 && th->jit_entries == 1);
+    end();
+    return 0;
+}
+#endif
 #endif
 
 /* The names of worlds that the VM loads. */
