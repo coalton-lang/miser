@@ -550,7 +550,10 @@ return its values, deferring finalizers until the lock is released."
   "Evaluate BODY holding the lock of TABLE, and return its values. Meanwhile,
 no other thread uses TABLE in WITH-LOCKED-HASH-TABLE, or at all if TABLE is
 synchronized."
-  `(%call-locked ,table (lambda () ,@body)))
+  (let ((fn (gensym "HT-LOCK")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-locked ,table #',fn))))
 
 (defun hash-table-synchronized-p (table)
   "True if every operation on TABLE holds its lock, as for a table made with
@@ -1116,31 +1119,14 @@ given, or remove it."
   (%check-table table)
   (when (%must-lock-p table)
     (return-from maphash (%call-locked table (lambda () (maphash function table)))))
-  (let ((next (%iterator table)))
-    (loop
-      (multiple-value-bind (more key value) (funcall next)
-        (unless more
-          (return nil))
-        (funcall function key value)))))
-
-(defun %iterator (table)
-  "Return a function that returns the entries of TABLE one by one, in the order
-they were added, as true, the key, and the value, and then NIL. Between calls,
-the entry returned last may be removed, or its value changed."
-  (%check-table table)
   (let* ((vector (%prepare table))
          (offset (%slot table offset))
-         (fill (cond (vector (%slot table fill)) (t 0)))
-         (next 0))
-    (lambda ()
-      (loop
-        (when (>= next fill)
-          (return nil))
-        (let ((key (%object-ref-x vector (+ offset (* 2 next))))
-              (value (%object-ref-x vector (+ offset (* 2 next) 1))))
-          (setq next (+ next 1))
-          (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
-            (return (values t key value))))))))
+         (fill (cond (vector (%slot table fill)) (t 0))))
+    (dotimes (i fill nil)
+      (let ((key (%object-ref-x vector (+ offset (* 2 i))))
+            (value (%object-ref-x vector (+ offset (* 2 i) 1))))
+        (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
+          (funcall function key value))))))
 
 (defun make-load-form (object &optional environment)
   "Return the forms that make an object like OBJECT when a compiled file is
@@ -1164,18 +1150,38 @@ by MAKE-LOAD-FORM-SAVING-SLOTS; other objects signal an error."
 (defmacro with-hash-table-iterator ((name table) &body body)
   "Evaluate BODY with NAME a local macro that returns the next entry of TABLE:
 true, its key, and its value, or NIL when there are no more."
-  (let ((iterator (gensym "ITERATOR")))
-    `(%call-with-iterator ,table (lambda (,iterator)
-                                   (macrolet ((,name () '(funcall ,iterator)))
-                                     ,@body)))))
+  (let ((iterator (gensym "ITERATOR"))
+        (body-fn (gensym "ITER-BODY")))
+    `(flet ((,body-fn (,iterator)
+              (macrolet ((,name () '(funcall ,iterator)))
+                ,@body)))
+       (declare (%trusted-dynamic-extent #',body-fn))
+       (%call-with-iterator ,table #',body-fn))))
 
 (defun %call-with-iterator (table function)
-  "Call FUNCTION with an iterator of TABLE, as %ITERATOR returns, holding TABLE's
-lock if it is synchronized, and return its values."
+  "Call FUNCTION with a dynamic-extent iterator of TABLE, holding TABLE's lock
+if it is synchronized, and return its values."
   (%check-table table)
   (cond ((%must-lock-p table)
-         (%call-locked table (lambda () (%call-with-iterator table function))))
-        (t (funcall function (%iterator table)))))
+         (flet ((locked () (%call-with-iterator table function)))
+           (declare (%trusted-dynamic-extent #'locked))
+           (%call-locked table #'locked)))
+        (t
+         (let* ((vector (%prepare table))
+                (offset (%slot table offset))
+                (fill (cond (vector (%slot table fill)) (t 0)))
+                (next 0))
+           (flet ((step ()
+                    (loop
+                      (when (>= next fill)
+                        (return nil))
+                      (let ((key (%object-ref-x vector (+ offset (* 2 next))))
+                            (value (%object-ref-x vector (+ offset (* 2 next) 1))))
+                        (setq next (+ next 1))
+                        (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
+                          (return (values t key value)))))))
+             (declare (%trusted-dynamic-extent #'step))
+             (funcall function #'step))))))
 
 ;;;; SXHASH
 

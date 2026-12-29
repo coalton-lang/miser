@@ -530,7 +530,10 @@ RELEASE. Allow them while waiting and in BODY if enabled on entry."
   "Evaluate BODY holding MUTEX and return its values. Release MUTEX even
 if BODY exits nonlocally. Return NIL without evaluating BODY if the wait
 times out or if WAIT-P is false and MUTEX is unavailable."
-  `(%call-with-mutex (lambda () ,@body) ,mutex ,wait-p ,timeout))
+  (let ((fn (gensym "MUTEX-BODY")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-with-mutex #',fn ,mutex ,wait-p ,timeout))))
 
 ;;;; Recursive locks
 
@@ -599,10 +602,11 @@ LOCK can also be an ordinary mutex. If this thread already holds that
 mutex, evaluate BODY without acquiring or releasing it."
   (let ((function (gensym "FUNCTION"))
         (value (gensym "LOCK")))
-    `(let ((,function (lambda () ,@body))
-           (,value ,lock))
-       (cond ((and (mutexp ,value) (holding-mutex-p ,value)) (funcall ,function))
-             (t (%call-with-recursive-lock ,function ,value ,wait-p ,timeout))))))
+    `(flet ((,function () ,@body))
+       (declare (%trusted-dynamic-extent #',function))
+       (let ((,value ,lock))
+         (cond ((and (mutexp ,value) (holding-mutex-p ,value)) (,function))
+               (t (%call-with-recursive-lock #',function ,value ,wait-p ,timeout)))))))
 
 ;;;; Condition variables
 
@@ -970,7 +974,10 @@ when told to, or when no timeout has been set for +TIMER-IDLE+ seconds."
 more than SECONDS. The timeout interrupts BODY as INTERRUPT-THREAD does, so it
 waits while interrupts are deferred and for a call into the system other than
 a wait of this package's or SLEEP, such as reading a stream, to return."
-  `(%call-with-timeout ,seconds (lambda () ,@body)))
+  (let ((fn (gensym "TIMEOUT-BODY")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-with-timeout ,seconds #',fn))))
 
 ;;;; Atomic places
 

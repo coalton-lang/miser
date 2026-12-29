@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/sequences/basic
-  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage #:miser-internal/sequences/common)
+  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags
+        #:miser-internal/arrays/storage #:miser-internal/sequences/common)
   (:import-from #:miser-internal/kernel/strings #:make-builder #:builder-add-bytes #:builder-string)
   (:documentation
    "The basic sequence functions (CLHS 17): LENGTH, ELT, SUBSEQ, COPY-SEQ, FILL,
@@ -18,11 +19,6 @@ is the fill pointer."
              (setq length (1+ length)))))
         ((vectorp sequence) (vector-length sequence))
         (t (sequence-error sequence))))
-
-(defun %elements (sequence start end)
-  "Return a new simple vector of the elements of SEQUENCE from START to END."
-  (cond ((listp sequence) (list-elements sequence start end))
-        (t (vector-elements sequence start end))))
 
 (defun %index (sequence index)
   "Return the cons of the list SEQUENCE at INDEX, after checking that INDEX is the
@@ -101,10 +97,15 @@ END1, as many as fit, and return SEQUENCE-1."
     (cond ((and (vectorp sequence-1) (vectorp sequence-2))
            (replace-elements sequence-1 start1 sequence-2 start2 count))
           ((vectorp sequence-1)
-           (replace-elements sequence-1 start1 (list-elements sequence-2 start2 (+ start2 count))
-                             0 count))
-          (t (let ((elements (%elements sequence-2 start2 (+ start2 count)))
+           (let ((elements (%allocate-vector ':simple-vector count)))
+             (declare (%trusted-dynamic-extent elements))
+             (fill-list-elements elements sequence-2 start2 count)
+             (replace-elements sequence-1 start1 elements 0 count)))
+          (t (let ((elements (%allocate-vector ':simple-vector count))
                    (tail (nthcdr start1 sequence-1)))
+               (declare (%trusted-dynamic-extent elements))
+               (cond ((listp sequence-2) (fill-list-elements elements sequence-2 start2 count))
+                     (t (replace-elements elements 0 sequence-2 start2 count)))
                (dotimes (index count)
                  (setf (car tail) (svref elements index))
                  (setq tail (cdr tail))))))
@@ -121,9 +122,15 @@ END1, as many as fit, and return SEQUENCE-1."
   "Return a new sequence of the elements of SEQUENCE in reverse order."
   (cond ((listp sequence) (revappend sequence nil))
         ((vectorp sequence)
-         (let ((length (vector-length sequence)))
-           (vector-from-elements (array-data-code sequence)
-                                 (%reverse-elements (vector-elements sequence 0 length) 0 length))))
+         (let ((length (vector-length sequence))
+               (code (array-data-code sequence)))
+           (cond ((eql code +widetag-simple-vector+)
+                  (%reverse-elements (vector-elements sequence 0 length) 0 length))
+                 (t (let ((elements (%allocate-vector ':simple-vector length)))
+                      (declare (%trusted-dynamic-extent elements))
+                      (replace-elements elements 0 sequence 0 length)
+                      (%reverse-elements elements 0 length)
+                      (vector-from-elements code elements))))))
         (t (sequence-error sequence))))
 
 (defun nreverse (sequence)
@@ -163,6 +170,7 @@ if a sequence is not a simple string."
 
 (defun concatenate (result-type &rest sequences)
   "Return a new sequence of type RESULT-TYPE with the elements of SEQUENCES in order."
+  (declare (%trusted-dynamic-extent sequences))
   (when (or (eq result-type 'string) (eq result-type 'simple-string))
     (let ((result (%concatenate-strings sequences)))
       (when result

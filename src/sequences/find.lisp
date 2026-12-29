@@ -92,7 +92,8 @@ EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."
                (dotimes (i length (values nil nil))
                  (when (eq item (schar sequence i))
                    (return (values item i)))))))
-        (t (%find (item-predicate item test test-not) sequence from-end start end key))))
+        (t (with-item-predicate (predicate item test test-not)
+             (%find predicate sequence from-end start end key)))))
 
 (defun find (item sequence &key from-end test test-not (start 0) end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
@@ -113,7 +114,8 @@ whose key satisfies PREDICATE, or NIL."
 (defun find-if-not (predicate sequence &key from-end (start 0) end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
 whose key does not satisfy PREDICATE, or NIL."
-  (values (%find (not-predicate predicate) sequence from-end start end key)))
+  (with-not-predicate (pred predicate)
+    (values (%find pred sequence from-end start end key))))
 
 (defun position (item sequence &key from-end test test-not (start 0) end key)
   "Return the index of the first element of SEQUENCE from START to END, or the last
@@ -130,7 +132,8 @@ if FROM-END, whose key satisfies PREDICATE, or NIL."
 (defun position-if-not (predicate sequence &key from-end (start 0) end key)
   "Return the index of the first element of SEQUENCE from START to END, or the last
 if FROM-END, whose key does not satisfy PREDICATE, or NIL."
-  (nth-value 1 (%find (not-predicate predicate) sequence from-end start end key)))
+  (with-not-predicate (pred predicate)
+    (nth-value 1 (%find pred sequence from-end start end key))))
 
 (defun %count (predicate sequence from-end start end key)
   "Return the number of elements of SEQUENCE from START to END whose keys satisfy
@@ -144,7 +147,8 @@ PREDICATE, which is called on them from the end if FROM-END."
 (defun count (item sequence &key from-end test test-not (start 0) end key)
   "Return the number of elements of SEQUENCE from START to END whose keys satisfy the
 test against ITEM."
-  (%count (item-predicate item test test-not) sequence from-end start end key))
+  (with-item-predicate (predicate item test test-not)
+    (%count predicate sequence from-end start end key)))
 
 (defun count-if (predicate sequence &key from-end (start 0) end key)
   "Return the number of elements of SEQUENCE from START to END whose keys satisfy
@@ -154,7 +158,8 @@ PREDICATE."
 (defun count-if-not (predicate sequence &key from-end (start 0) end key)
   "Return the number of elements of SEQUENCE from START to END whose keys do not
 satisfy PREDICATE."
-  (%count (not-predicate predicate) sequence from-end start end key))
+  (with-not-predicate (pred predicate)
+    (%count pred sequence from-end start end key)))
 
 (defun mismatch (sequence-1 sequence-2 &key from-end test test-not key (start1 0) end1
                                             (start2 0) end2)
@@ -163,9 +168,9 @@ does not match the corresponding element of SEQUENCE-2, from START2 to END2, or
 the index where the shorter range ends; or NIL if they match entirely. If
 FROM-END, compare from the ends, and return one more than the index of the last
 element that does not match."
-  (let ((test (two-argument-test test test-not)))
-    (multiple-value-bind (data-1 offset-1 end1) (random-access sequence-1 start1 end1)
-      (multiple-value-bind (data-2 offset-2 end2) (random-access sequence-2 start2 end2)
+  (with-two-argument-test (test test test-not)
+    (with-random-access (data-1 offset-1 end1) (sequence-1 start1 end1)
+      (with-random-access (data-2 offset-2 end2) (sequence-2 start2 end2)
         (flet ((match-p (index-1 index-2)
                  (funcall test (apply-key key (%aref1 data-1 (+ offset-1 index-1)))
                           (apply-key key (%aref1 data-2 (+ offset-2 index-2))))))
@@ -189,9 +194,9 @@ element that does not match."
   "Return the index in SEQUENCE-2 of the first subsequence, from START2 to END2, that
 matches the elements of SEQUENCE-1 from START1 to END1, or of the last if
 FROM-END, or NIL if there is none."
-  (let ((test (two-argument-test test test-not)))
-    (multiple-value-bind (data-1 offset-1 end1) (random-access sequence-1 start1 end1)
-      (multiple-value-bind (data-2 offset-2 end2) (random-access sequence-2 start2 end2)
+  (with-two-argument-test (test test test-not)
+    (with-random-access (data-1 offset-1 end1) (sequence-1 start1 end1)
+      (with-random-access (data-2 offset-2 end2) (sequence-2 start2 end2)
         (let ((length (- end1 start1))
               (last (- end2 (- end1 start1))))
           (flet ((match-at-p (position)

@@ -327,9 +327,13 @@ the rest of the system interface."))
   (check (stringp (car *command-line*)))
   (check (plusp (length (machine-type)))))
 
-(defun %ephemeral-weak-pointer (box)
-  (setf (car box) (miser-ext:make-weak-pointer (list 'ephemeral)))
-  nil)
+(declaim (notinline %ephemeral-weak-pointer))
+(defun %ephemeral-weak-pointer (box &optional (depth 8))
+  (cond ((plusp depth)
+         (%ephemeral-weak-pointer box (1- depth))
+         nil)
+        (t (setf (car box) (miser-ext:make-weak-pointer (list 'ephemeral)))
+           nil)))
 
 (deftest room-diagnostics
   (when (and (null (getenv "MISER_GC_STRESS")) (null (getenv "MISER_GC_THRESHOLD")))

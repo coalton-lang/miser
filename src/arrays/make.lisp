@@ -68,6 +68,7 @@ the data vector DATA of SIZE elements, or NIL, in row-major order."
              (%primitive 'replace-vector data 0 from offset (+ offset size)))))
         ((simple-vector-p data) (%gather dimensions contents data))
         (t (let ((vector (%allocate-vector ':simple-vector size)))
+             (declare (%trusted-dynamic-extent vector))
              (%gather dimensions contents vector)
              (when (plusp size)
                (%primitive 'replace-vector data 0 vector 0 size))))))

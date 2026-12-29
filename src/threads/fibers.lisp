@@ -10,7 +10,7 @@
   (:import-from #:miser-internal/kernel/system #:*exit-catch* #:%exit)
   (:import-from #:miser-internal/compiler/target #:*switch-failures*)
   (:import-from #:miser-internal/conditions/signals #:*handler-clusters*)
-  (:import-from #:miser-internal/conditions/restarts #:*restart-clusters*)
+  (:import-from #:miser-internal/conditions/restarts #:*restart-clusters* #:*condition-restarts*)
   (:import-from #:miser-thread #:*current-thread* #:threadp #:thread-alive-p
                 #:thread-yield #:interrupt-thread #:interrupt-thread-error
                 #:timeout #:make-mutex #:with-mutex #:without-interrupts)
@@ -412,6 +412,7 @@ exiting after they unwind. This never returns."
   (let ((*fiber* fiber)
         (*handler-clusters* *entry-handlers*)
         (*restart-clusters* '())
+        (*condition-restarts* '())
         (*interrupts-enabled* t)
         (*allow-with-interrupts* t)
         (initial-values (%unpack-resume fiber payload)))

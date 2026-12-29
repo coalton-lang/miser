@@ -665,6 +665,7 @@ return no values."
 
 (defun write-to-string (object &rest arguments)
   "Return a string of OBJECT printed as WRITE with ARGUMENTS prints it."
+  (declare (%trusted-dynamic-extent arguments))
   (let ((stream (make-string-output-stream)))
     (apply 'write object :stream stream arguments)
     (get-output-stream-string stream)))

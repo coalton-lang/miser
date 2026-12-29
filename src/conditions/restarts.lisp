@@ -3,7 +3,8 @@
   (:import-from #:miser-internal/conditions/types #:coerce-to-condition)
   (:import-from #:miser-ext #:simple-control-error)
   (:export
-   #:*restart-clusters*)
+   #:*restart-clusters*
+   #:*condition-restarts*)
   (:documentation
    "Restarts (section 9.1.4.2 of the standard): RESTART-BIND and RESTART-CASE,
 which establish them, the functions that find and invoke them, and the
@@ -174,9 +175,11 @@ restarts of the innermost cluster with it."
   "Evaluate FORMS with the restarts of BINDINGS active. A binding is (name
 function {key value}*), with the keys :REPORT-FUNCTION, :INTERACTIVE-FUNCTION,
 and :TEST-FUNCTION."
-  `(let ((*restart-clusters* (cons (list ,@(mapcar '%restart-form bindings))
-                                   *restart-clusters*)))
-     ,@forms))
+  (let ((temps (mapcar (lambda (binding) (declare (ignore binding)) (gensym "RESTART")) bindings)))
+    `(let ,(mapcar (lambda (temp binding) `(,temp ,(%restart-form binding))) temps bindings)
+       (let ((*restart-clusters* (cons (list ,@temps) *restart-clusters*)))
+         (declare (%trusted-dynamic-extent *restart-clusters*))
+         ,@forms))))
 
 (defmacro restart-case (restartable-form &rest clauses &environment environment)
   "Evaluate RESTARTABLE-FORM with a restart for each of CLAUSES active. A clause
@@ -228,8 +231,13 @@ report, that returns NIL and T from WITH-SIMPLE-RESTART."
 (defmacro with-condition-restarts (condition-form restarts-form &body forms)
   "Evaluate FORMS with the restarts that RESTARTS-FORM returns associated with
 the condition that CONDITION-FORM returns."
-  `(let ((*condition-restarts* (cons (cons ,condition-form ,restarts-form) *condition-restarts*)))
-     ,@forms))
+  (let ((condition (gensym "CONDITION"))
+        (restarts (gensym "RESTARTS")))
+    `(let ((,condition ,condition-form)
+           (,restarts ,restarts-form))
+       (let ((*condition-restarts* (cons (cons ,condition ,restarts) *condition-restarts*)))
+         (declare (%trusted-dynamic-extent *condition-restarts*))
+         ,@forms))))
 
 ;;;; The standard restart functions
 

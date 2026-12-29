@@ -501,7 +501,10 @@ this thread or another.
 
 Signal SOCKET-ERROR if SOCKET is closed. To keep the descriptor, see
 DETACH-SOCKET-DESCRIPTOR."
-  `(%call-with-socket-descriptor (lambda (,variable) ,@body) ,socket))
+  (let ((fn (gensym "SOCKET-DESC")))
+    `(flet ((,fn (,variable) ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-with-socket-descriptor #',fn ,socket))))
 
 (defun detach-socket-descriptor (socket)
   "Transfer the ownership of SOCKET's descriptor to the caller and return it,

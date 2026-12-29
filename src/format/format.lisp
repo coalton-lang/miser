@@ -1031,7 +1031,9 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
 
 (defun %format (stream control arguments &optional formatter-p)
   (cond (formatter-p (apply control stream arguments))
-        (t (%call-with-format stream arguments (lambda () (%interpret control))))))
+        (t (flet ((run () (%interpret control)))
+             (declare (miser-internal/kernel/primitives:%trusted-dynamic-extent #'run))
+             (%call-with-format stream arguments #'run)))))
 
 (defun %format-destination (destination control arguments &optional formatter-p)
   (cond
@@ -1075,18 +1077,40 @@ fill pointer is extended, and a stream is written directly."
                            ,parameters ,colon-p ,atsign-p))))))
     (t `(%execute-directive ',node))))
 
-(defun %formatter (control)
+(defun %formatter (control &optional dx-arguments-p)
   (unless (stringp control) (error "FORMATTER requires a literal control string."))
   (let ((forms (mapcar '%compiled-node (%parse control))))
-    `(lambda (stream &rest arguments)
-       (values (%call-with-format stream arguments (lambda () ,@forms))))))
+    (cond (dx-arguments-p
+           `(lambda (stream &rest arguments)
+              (declare (miser-internal/kernel/primitives:%trusted-dynamic-extent arguments))
+              (%call-with-format stream arguments (lambda () ,@forms))
+              nil))
+          (t
+           `(lambda (stream &rest arguments)
+              (values (%call-with-format stream arguments (lambda () ,@forms))))))))
 
 (defun %format-expansion (form arguments)
   (cond
     ((and (consp arguments) (consp (cdr arguments)) (stringp (second arguments)))
      (handler-case
-         `(%format-destination ,(first arguments) ,(%formatter (second arguments))
-                               (list ,@(cddr arguments)) t)
+         (let* ((dest (first arguments))
+                (control (second arguments))
+                (args (cddr arguments))
+                (dx-p (and args
+                           (not (position #\? control))
+                           (not (position #\< control))
+                           (not (position #\{ control))))
+                (formatter (%formatter control dx-p)))
+           (cond (dx-p
+                  (let ((dest-var (gensym "DEST"))
+                        (temps (mapcar (lambda (a) (declare (ignore a)) (gensym "ARG")) args))
+                        (list-var (gensym "ARGS")))
+                    `(let ((,dest-var ,dest)
+                           ,@(mapcar #'list temps args))
+                       (let ((,list-var (list ,@temps)))
+                         (declare (miser-internal/kernel/primitives:%trusted-dynamic-extent ,list-var))
+                         (%format-destination ,dest-var ,formatter ,list-var t)))))
+                 (t `(%format-destination ,dest ,formatter (list ,@args) t))))
        (simple-error ()
          ;; Leave malformed controls to signal when FORMAT is executed.
          form)))

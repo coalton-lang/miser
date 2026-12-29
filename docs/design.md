@@ -51,6 +51,16 @@ as the function. Otherwise it pairs the template with a flat sequence
 of captured values to make a closure. Closures that capture the same
 assignable binding share a cell.
 
+[Escape analysis](../src/compiler/dx.lisp) then decides which short-lived
+objects — conses, `&rest` lists, closures, vectors, value cells, and
+exit points — can live on a thread's dynamic-extent stack instead of the
+heap. Keeping them on a separate stack preserves the register stack's
+uniform tagged words and lets the collector walk active dynamic-extent
+allocations directly while ignoring stale pointers left in dead frame
+registers. Control-stack entries record the dynamic-extent pointer so
+nonlocal exits reclaim it alongside dynamic bindings. Objects that do not
+fit fall back to the heap.
+
 ## Calls and returns
 
 The [code generator](../src/compiler/codegen.lisp) emits
@@ -96,8 +106,8 @@ between VMs [with and without a JIT](manual.md#just-in-time-compilation).
 A tail call moves its arguments down and reuses the header, regardless
 of the callee's identity or arity (at `debug` 0 and 1, direct tail
 self-calls compile to backward jumps instead). The caller must keep its
-frame if it
-has a dynamic binding to restore, a `catch` to honor, or a cleanup to run.
+frame if it has a dynamic binding to restore, a `catch` to honor, a
+cleanup to run, or a live dynamic-extent allocation to reclaim.
 
 At `debug` 2, for instance, the compiler wraps `scan`'s body in a
 private `catch`, so each recursive call leaves a frame for the
@@ -111,7 +121,7 @@ imply that the sum is a fixnum. On overflow, the VM calls a
 [Lisp handler](../src/numbers/arithmetic.lisp)
 and resumes at the next instruction with a bignum in the accumulator.
 
-Because Lisp calls do not recurse in C, a thread can swap the three
+Because Lisp calls do not recurse in C, a thread can swap the four
 stacks and interpreter registers it runs on for another
 [fiber](../src/vm/fiber.c)'s. A `stack` object wraps each fiber's
 suspended context; `SWITCH-STACK` exchanges the active context, swaps
