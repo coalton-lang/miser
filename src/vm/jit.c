@@ -878,6 +878,7 @@ struct builder {
     struct sljit_label *entry, *tail_entry;
     struct sljit_label *leave, *leave_next;     /* see emit_exit_code */
     unsigned char acc_tag, reg_tag[256];
+    unsigned char acc_from, reg_from[256];      /* see reg_source */
 };
 
 enum { TAG_SELF = 254, TAG_CELL = 255 };
@@ -892,7 +893,30 @@ static void set_reg_tag(struct builder *b, unsigned slot, unsigned char tag)
 {
     if (slot < sizeof b->reg_tag) {
         b->reg_tag[slot] = tag;
+        b->reg_from[slot] = 0;
     }
+}
+
+/* What to keep as the origin of a copy of reg: one more than it, or 0
+ * for a distant register. */
+static unsigned char copy_of(unsigned reg)
+{
+    return reg < UCHAR_MAX ? (unsigned char)(reg + 1) : 0;
+}
+
+static void set_reg_from(struct builder *b, unsigned slot, unsigned char from)
+{
+    if (slot < sizeof b->reg_from) {
+        b->reg_from[slot] = from;
+    }
+}
+
+/* The register that slot was last copied from, or else slot: where a
+ * sample of an argument is, since a call overwrites the argument itself.
+ * Also only a hint. */
+static unsigned reg_source(const struct builder *b, unsigned slot)
+{
+    return slot < sizeof b->reg_from && b->reg_from[slot] ? b->reg_from[slot] - 1u : slot;
 }
 
 static void patch(struct builder *b, struct sljit_jump *jump, unsigned target, int native)
@@ -1345,6 +1369,76 @@ static int SLJIT_FUNC matrix_element(struct thread *th, const value *args, int s
     return 1;
 }
 
+enum { MATRIX_MISSES = 7, VECTOR_WRITE_MISSES = 6 };
+
+static struct sljit_jump *typed_vector_read(struct builder *b, unsigned tag);
+static unsigned vector_write(struct builder *b, unsigned tag, struct sljit_jump **miss);
+
+/* The widetag to expect of the data vector of the rank-2 array that is
+ * the argument in reg, or 0 if native code does not read and store such
+ * elements itself. Without a sample, expect a simple vector. */
+static unsigned matrix_tag(const struct builder *b, unsigned reg, int set)
+{
+    unsigned last = set ? MISER_WIDETAG_DOUBLE_FLOAT_VECTOR : MISER_WIDETAG_S64_VECTOR;
+    const value *p;
+    value data;
+    unsigned w;
+
+    reg = reg_source(b, reg);
+    if (!b->sample || reg >= b->sampled) {
+        return MISER_WIDETAG_SIMPLE_VECTOR;
+    }
+    if (!is_type(b->sample[reg], MISER_WIDETAG_ARRAY_HEADER)) {
+        return 0;
+    }
+    p = obj(b->sample[reg]);
+    data = word_load(&p[MISER_ARRAY_HEADER_DATA]);
+    if (header_info(word_load(p)) != 2 || is_fixnum(word_load(&p[MISER_ARRAY_HEADER_DISPLACEMENT])) ||
+        !is_headered(data)) {
+        return 0;
+    }
+    w = widetag_of(data);
+    return w == MISER_WIDETAG_SIMPLE_VECTOR || (w >= MISER_WIDETAG_U8_VECTOR && w <= last) ? w : 0;
+}
+
+/* The registers from reg on hold an array, a row and a column. Leave
+ * the array's data vector in A and the element's index in B if the array
+ * has rank 2 and is not displaced, and each subscript is within its own
+ * axis, as matrix_element requires. Otherwise jump. Returns the number
+ * of jumps. */
+static unsigned matrix_index(struct sljit_compiler *c, unsigned reg, struct sljit_jump **miss)
+{
+    unsigned n = 0;
+
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(reg));
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+    miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+    sljit_emit_op2(c, SLJIT_SUB, A, 0, A, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), 0);
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_WIDETAG_MASK);
+    miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_ARRAY_HEADER);
+    sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+    miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 2);
+    /* A displaced array has a fixnum offset. */
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, WORD(A, MISER_ARRAY_HEADER_DISPLACEMENT));
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+    miss[n++] = sljit_emit_jump(c, SLJIT_ZERO);
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(reg + 1));
+    sljit_emit_op1(c, SLJIT_MOV, X, 0, SLOT(reg + 2));
+    sljit_emit_op2(c, SLJIT_OR, TMP, 0, B, 0, X, 0);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+    miss[n++] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+    miss[n++] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0,
+                               WORD(A, MISER_ARRAY_HEADER_FIXED_WORDS));
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, WORD(A, MISER_ARRAY_HEADER_FIXED_WORDS + 1));
+    miss[n++] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, X, 0, HEADER, 0);
+    sljit_emit_op2(c, SLJIT_LSHR, B, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    sljit_emit_op2(c, SLJIT_MUL, B, 0, B, 0, HEADER, 0);
+    sljit_emit_op2(c, SLJIT_ADD, B, 0, B, 0, X, 0);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(A, MISER_ARRAY_HEADER_DATA));
+    return n;
+}
+
 #define NIL_GUARDS 3
 
 struct short_path {
@@ -1550,12 +1644,31 @@ static void emit_lisp_call(struct builder *b, unsigned op, const unsigned *p, co
     if (kind == LEAF_ARG) {
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(first + path.left));
     } else if (kind == LEAF_MATRIX_REF || kind == LEAF_MATRIX_SET) {
+        int set = kind == LEAF_MATRIX_SET;
+        unsigned tag = matrix_tag(b, first + set, set), n;
+        struct sljit_jump *other[MATRIX_MISSES + VECTOR_WRITE_MISSES], *hit = NULL;
+
+        if (tag) {
+            n = matrix_index(c, first + set, other);
+            if (set) {
+                sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(first));
+                n += vector_write(b, tag, other + n);
+            } else {
+                other[n++] = typed_vector_read(b, tag);
+            }
+            hit = sljit_emit_jump(c, SLJIT_JUMP);
+            /* Another kind of array or element, or an error for Lisp. */
+            set_labels(c, other, n);
+        }
         sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
         sljit_emit_op2(c, SLJIT_ADD, B, 0, FP, 0, SLJIT_IMM, first * WORD_BYTES);
-        sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, kind == LEAF_MATRIX_SET);
+        sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, set);
         CALL(c, SLJIT_ARGS3(32, P, P, 32), matrix_element);
         miss[nmiss++] = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0);
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
+        if (hit) {
+            sljit_set_label(hit, sljit_emit_label(c));
+        }
     } else if (kind == LEAF_EQ || kind == LEAF_EQL || kind == LEAF_TEST) {
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(first + path.left));
         sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(first + path.right));
@@ -2266,8 +2379,6 @@ static void emit_slot_store(struct sljit_compiler *c, int addr)
     emit_card_mark(c, addr);
 }
 
-enum { VECTOR_WRITE_MISSES = 6 };
-
 /* Store ACC as element B of the vector in A if the vector has the
  * widetag, B is an index into it, and ACC is one of its elements: for a
  * vector of integers, a fixnum in its range, and for one of floats, a
@@ -2622,25 +2733,30 @@ static void multiple_values(struct sljit_compiler *c, unsigned op, unsigned firs
 static int instruction(struct builder *b, unsigned op, const unsigned *p, const value *k)
 {
     struct sljit_compiler *c = b->c;
-    unsigned char next_tag = 0;
+    unsigned char next_tag = 0, next_from = 0;
     unsigned from, to, i;
 
     if (op >= MISER_OP_STA_0 && op <= MISER_OP_STA_15) {
         b->reg_tag[op - MISER_OP_STA_0] = b->acc_tag;
+        b->reg_from[op - MISER_OP_STA_0] = b->acc_from;
         sljit_emit_op1(c, SLJIT_MOV, SLOT(op - MISER_OP_STA_0), ACC, 0);
         return 1;
     }
     switch (op) {
     case MISER_OP_NOP:
         next_tag = b->acc_tag;
+        next_from = b->acc_from;
         break;
     case MISER_OP_LDA:
         next_tag = reg_tag(b, p[0]);
+        next_from = copy_of(p[0]);
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(p[0]));
         break;
     case MISER_OP_STA:
         next_tag = b->acc_tag;
+        next_from = b->acc_from;
         set_reg_tag(b, p[0], next_tag);
+        set_reg_from(b, p[0], next_from);
         sljit_emit_op1(c, SLJIT_MOV, SLOT(p[0]), ACC, 0);
         break;
     case MISER_OP_MOVE:
@@ -2648,7 +2764,9 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         from = op == MISER_OP_MOVE ? p[0] : p[0] & 15;
         to = op == MISER_OP_MOVE ? p[1] : p[0] >> 4;
         set_reg_tag(b, to, reg_tag(b, from));
+        set_reg_from(b, to, copy_of(from));
         next_tag = b->acc_tag;
+        next_from = b->acc_from;
         sljit_emit_op1(c, SLJIT_MOV, SLOT(to), SLOT(from));
         break;
     case MISER_OP_STLD_ARG:
@@ -2657,7 +2775,9 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         to = op == MISER_OP_STLD4 ? p[0] & 15 : p[0];
         from = op == MISER_OP_STLD4 ? p[0] >> 4 : p[1];
         next_tag = reg_tag(b, from);
+        next_from = copy_of(from);
         set_reg_tag(b, to, b->acc_tag);
+        set_reg_from(b, to, b->acc_from);
         sljit_emit_op1(c, SLJIT_MOV, SLOT(to), ACC, 0);
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(from));
         break;
@@ -3218,6 +3338,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         return 0;
     }
     b->acc_tag = next_tag;
+    b->acc_from = next_from;
     return 1;
 }
 
