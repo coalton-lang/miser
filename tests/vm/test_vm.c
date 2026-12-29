@@ -1907,7 +1907,7 @@ int test_jit_cache(void)
     struct assembler a;
     int loop, again, i, span;
     size_t unit, before;
-    value seen[JIT_SETS][2] = {{0}}, f, g, h, name, caller;
+    value seen[JIT_MIN_SETS][2] = {{0}}, f, g, h, name, caller;
     uint64_t entries, evictions;
 
     boot(1 << 20);
@@ -1920,13 +1920,13 @@ int test_jit_cache(void)
     /* Alternate three loops with the same primary slot but distinct
      * secondary slots for the two displaced loops. Each call takes
      * just one backward jump, so all three counters must survive. */
-    for (i = 0; i < 4 * JIT_SETS; i++) {
+    for (i = 0; i < 4 * JIT_MIN_SETS; i++) {
         const unsigned char *pc;
         size_t index;
 
         h = asm_end(&a, 1);
         pc = template_code(template_of(h)) + a.labels[loop];
-        index = jit_set_index(pc);
+        index = jit_set_index(th, pc);
         f = seen[index][0];
         g = seen[index][1];
         if (g) {
@@ -1934,12 +1934,12 @@ int test_jit_cache(void)
         }
         if (!f) {
             seen[index][0] = h;
-        } else if (jit_secondary_index(pc) !=
-                   jit_secondary_index(template_code(template_of(f)) + a.labels[loop])) {
+        } else if (jit_secondary_index(th, pc) !=
+                   jit_secondary_index(th, template_code(template_of(f)) + a.labels[loop])) {
             seen[index][1] = h;
         }
     }
-    CHECK(i < 4 * JIT_SETS);
+    CHECK(i < 4 * JIT_MIN_SETS);
     for (i = 0; i < JIT_THRESHOLD; i++) {
         CHECK_RESULT(call(f, 1, FIX(2)), FIX(0));
         CHECK_RESULT(call(g, 1, FIX(2)), FIX(0));
@@ -2045,6 +2045,61 @@ int test_jit_cache(void)
     entries = th->jit_entries;
     CHECK_RESULT(call(caller, 2, FIX(16), g), FIX(2));
     CHECK(th->jit_entries == entries + 1);
+    end();
+    return 0;
+}
+
+/* A thread that visits more loops than its first table of sites holds
+ * must not keep losing the sites of those it compiled: each would then
+ * run interpreted until it had counted down again. And loops that take
+ * turns must each get to count far enough to be compiled. */
+int test_jit_sites(void)
+{
+    enum { HOT = 96, COLD = 6 * JIT_MIN_SETS, ROUNDS = 12 };
+    struct assembler a;
+    value hot[HOT], cold[COLD];
+    uint64_t entries;
+    int loop, i, round;
+
+    boot(1 << 22);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    for (i = 0; i < HOT; i++) {
+        hot[i] = keep(asm_end(&a, 1));
+    }
+    for (i = 0; i < COLD; i++) {
+        cold[i] = keep(asm_end(&a, 1));
+    }
+    for (round = 0; round < ROUNDS; round++) {
+        /* Long enough to find the code again after losing a site. */
+        for (i = 0; i < HOT; i++) {
+            CHECK_RESULT(call(hot[i], 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+        }
+        for (i = 0; i < COLD; i++) {
+            CHECK_RESULT(call(cold[i], 1, FIX(2)), FIX(0));
+        }
+    }
+    CHECK(vm.njit == HOT);
+    entries = th->jit_entries;
+    for (i = 0; i < HOT; i++) {
+        CHECK_RESULT(call(hot[i], 1, FIX(2)), FIX(0));
+    }
+    CHECK(th->jit_entries - entries >= HOT * 3 / 4);
+    for (round = 0; round < JIT_THRESHOLD + ROUNDS; round++) {
+        for (i = 0; i < COLD; i++) {
+            CHECK_RESULT(call(cold[i], 1, FIX(2)), FIX(0));
+        }
+    }
+    /* Where a block takes whole pages, the cache holds only some. */
+    entries = th->jit_entries;
+    for (i = 0; i < COLD; i++) {
+        CHECK_RESULT(call(cold[i], 1, FIX(2)), FIX(0));
+    }
+    CHECK(th->jit_entries - entries >= COLD / 16);
     end();
     return 0;
 }

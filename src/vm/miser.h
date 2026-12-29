@@ -117,7 +117,9 @@ struct call_site {
 };
 
 #define JIT_CALLEES 256
-#define JIT_SETS 128
+/* Sets of two sites in a thread's table, each a power of two. */
+#define JIT_MIN_SETS 128
+#define JIT_MAX_SETS 4096
 #define JIT_MIN_BYTES ((size_t)768 * 1024)
 #define JIT_MAX_BLOCKS 1024
 #define JIT_THRESHOLD 256
@@ -198,7 +200,11 @@ struct thread {
     } string_cache[2];
 #ifdef MISER_JIT
     int jit_inhibited;          /* dynamic extent of WITHOUT-JIT */
-    struct jit_site sites[JIT_SETS][2];
+    /* Where the thread counts toward compiling a loop or a function and
+     * then finds its code. A site that loses its place counts again. */
+    struct jit_site (*sites)[2];
+    unsigned site_sets;
+    unsigned site_losses;       /* sites of use displaced since the table grew */
     /* Direct callees by template, for call sites that have several. */
     struct native_code *jit_callees[JIT_CALLEES];
     struct jit_continuation jit_resume;
@@ -801,35 +807,36 @@ int jit_vector_set(value v, value index, value x, struct thread *th);
 int jit_replace_vector(struct thread *th, const value *args);
 
 /* Include the low bits: an entry and its loop can be two bytes apart. */
-static inline size_t jit_set_index(const unsigned char *pc)
+static inline size_t jit_set_index(const struct thread *th, const unsigned char *pc)
 {
     uintptr_t key = (uintptr_t)pc;
 
-    return ((key >> 3) ^ (key >> 10) ^ (key << 4)) % JIT_SETS;
+    return ((key >> 3) ^ (key >> 10) ^ (key << 4)) & (th->site_sets - 1);
 }
 
 /* Use a different hash for displaced sites. A change in bytecode size
  * can otherwise make three hot PCs compete for the same two slots. */
-static inline size_t jit_secondary_index(const unsigned char *pc)
+static inline size_t jit_secondary_index(const struct thread *th, const unsigned char *pc)
 {
-    return ((uintptr_t)pc * UINT64_C(0x9E3779B97F4A7C15) >> 32) % JIT_SETS;
+    return ((uintptr_t)pc * UINT64_C(0x9E3779B97F4A7C15) >> 32) & (th->site_sets - 1);
 }
 
+struct jit_site *jit_new_site(struct thread *th, const unsigned char *pc);
+
+/* The site of pc, or else where a new one goes. Inserting can move the
+ * table, so no site found earlier stays valid. */
 static inline struct jit_site *jit_site(struct thread *th, const unsigned char *pc, int insert)
 {
-    struct jit_site *first = &th->sites[jit_set_index(pc)][0], *second;
+    struct jit_site *first = &th->sites[jit_set_index(th, pc)][0], *second;
 
     if (first->pc == pc) {
         return first;
     }
-    second = &th->sites[jit_secondary_index(pc)][1];
+    second = &th->sites[jit_secondary_index(th, pc)][1];
     if (second->pc == pc) {
         return second;
     }
-    if (insert && first->pc) {
-        th->sites[jit_secondary_index(first->pc)][1] = *first;
-    }
-    return first;
+    return insert ? jit_new_site(th, pc) : first;
 }
 
 /* jit.c */

@@ -135,6 +135,69 @@ static inline size_t callee_offset(value template)
     return (size_t)((template ^ template >> CALLEE_MIX) >> CALLEE_SHIFT) & CALLEE_MASK;
 }
 
+/* Double a thread's table of sites. If there is no memory for that, the
+ * table stays as it is until as many sites are lost again. */
+static void grow_sites(struct thread *th)
+{
+    unsigned sets = th->site_sets, i, way;
+    struct jit_site (*sites)[2] = th->sites, (*grown)[2] = calloc(2 * (size_t)sets, sizeof *grown);
+
+    th->site_losses = 0;
+    if (!grown) {
+        return;
+    }
+    th->sites = grown;
+    th->site_sets = 2 * sets;
+    for (i = 0; i < sets; i++) {
+        for (way = 0; way < 2; way++) {
+            const unsigned char *pc = sites[i][way].pc;
+
+            if (pc) {
+                struct jit_site *first = &grown[jit_set_index(th, pc)][0];
+
+                *(first->pc ? &grown[jit_secondary_index(th, pc)][1] : first) = sites[i][way];
+            }
+        }
+    }
+    free(sites);
+}
+
+/* Whether a thread would miss this site: it has code, or was declined
+ * some, or has counted more than once toward it. */
+static int site_matters(const struct jit_site *site)
+{
+    return site->pc && (site->compiled || site->countdown < JIT_THRESHOLD - 1);
+}
+
+/* A slot for a new site of pc: its primary one or, with that taken, its
+ * secondary one. With both taken, the site in the primary slot moves to
+ * its own secondary slot, unless that would cost a site its code where
+ * taking the new site's secondary slot would not. A site that matters and
+ * loses its slot must count down again before the interpreter finds its
+ * code, so a table that keeps losing them is too small for what the
+ * thread runs. */
+struct jit_site *jit_new_site(struct thread *th, const unsigned char *pc)
+{
+    struct jit_site *first, *second, *moved;
+
+    if (th->site_losses >= th->site_sets / 2 && th->site_sets < JIT_MAX_SETS) {
+        grow_sites(th);
+    }
+    first = &th->sites[jit_set_index(th, pc)][0];
+    second = &th->sites[jit_secondary_index(th, pc)][1];
+    if (!first->pc || !second->pc) {
+        return first->pc ? second : first;
+    }
+    moved = &th->sites[jit_secondary_index(th, first->pc)][1];
+    if (moved->compiled && !second->compiled) {
+        th->site_losses += site_matters(second);
+        return second;
+    }
+    th->site_losses += site_matters(moved);
+    *moved = *first;
+    return first;
+}
+
 /* A cache hit should not set up the compiler's stack frame. */
 static inline struct native_code *callee_code(struct thread *th, value *tp, const value *sample)
 {
@@ -3827,20 +3890,18 @@ static void retire_blocks(int all, int any_evicted)
         return;
     }
     for (t = vm.threads; t; t = t->next) {
+        size_t s;
+
         jit_forget_returns(t);
         if (all) {
-            memset(t->sites, 0, sizeof t->sites);
             memset(t->jit_callees, 0, sizeof t->jit_callees);
-        } else {
-            size_t s;
+        }
+        /* A thread that has exited has no sites left. */
+        for (s = 0; s < 2 * (size_t)t->site_sets; s++) {
+            struct jit_site *site = &t->sites[s / 2][s % 2];
 
-            for (s = 0; s < JIT_SETS; s++) {
-                if (t->sites[s][0].compiled && t->sites[s][0].compiled->evicted) {
-                    t->sites[s][0] = (struct jit_site){0};
-                }
-                if (t->sites[s][1].compiled && t->sites[s][1].compiled->evicted) {
-                    t->sites[s][1] = (struct jit_site){0};
-                }
+            if (all || (site->compiled && site->compiled->evicted)) {
+                *site = (struct jit_site){0};
             }
         }
     }
@@ -4086,9 +4147,12 @@ void jit_run(struct thread *th, value *tp, size_t bytes)
     /* This frame returns to the interpreter. The one that is waiting for
      * it may still continue in native code: see jit_resume. */
     newest_return(th)->fp = NULL;
-    if (!execute(th, block->code, block->body) && retry_later(th, key, block->loop_bytes) &&
-        site->pc == key) {
-        site->countdown = JIT_THRESHOLD;
+    if (!execute(th, block->code, block->body) && retry_later(th, key, block->loop_bytes)) {
+        /* The calls that the code made can have moved the table. */
+        site = jit_site(th, key, 0);
+        if (site->pc == key) {
+            site->countdown = JIT_THRESHOLD;
+        }
     }
 }
 
