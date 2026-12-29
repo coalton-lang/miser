@@ -792,10 +792,15 @@ executable memory for Lisp code, for example when delivering a macOS
 application without the JIT entitlement. To omit the JIT altogether,
 build Miser with `JIT=0`.
 
-On Linux the JIT writes native code through one mapping of a memory
-file and runs it through another. A child process made by a foreign
+On Linux the JIT keeps native code in memory files made by
+`memfd_create`, which it writes through one mapping and runs through
+another. It never writes them to disk. A child process made by a foreign
 `fork` shares that memory with its parent, so it should call `exec`
 rather than go on running Lisp code alongside it.
+
+If the system refuses memory for native code, as a sandbox that blocks
+`memfd_create` does, Miser prints one message to standard error, turns
+the JIT off, and goes on interpreting.
 
 The `:miser-jit` feature indicates that the running VM **includes** the
 JIT, even when it is disabled.
