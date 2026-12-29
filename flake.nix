@@ -16,8 +16,11 @@
     inputs@{ flake-parts, ... }:
 
     flake-parts.lib.mkFlake { inherit inputs; } (
-      { withSystem, ... }:
+      { withSystem, lib, ... }:
       let
+        withSystems = systems: f:
+          lib.genAttrs systems (system: withSystem system f);
+
         miser-for =
           buildPkgs: targetPkgs:
           buildPkgs.lib.makeScope targetPkgs.newScope (self: {
@@ -66,13 +69,7 @@
             packages.miser-asdf = (miser-for pkgs pkgs).miser-asdf;
           };
 
-        flake.packages.x86_64-linux = withSystem "x86_64-linux" (
-          { pkgs, config, ... }: {
-            miser-static = (miser-for pkgs pkgs.pkgsStatic).miser;
-            miser-asdf-static = (miser-for pkgs pkgs.pkgsStatic).miser-asdf;
-          }
-        );
-        flake.packages.aarch64-linux = withSystem "aarch64-linux" (
+        flake.packages = withSystems [ "x86_64-linux" "aarch64-linux" ](
           { pkgs, config, ... }: {
             miser-static = (miser-for pkgs pkgs.pkgsStatic).miser;
             miser-asdf-static = (miser-for pkgs pkgs.pkgsStatic).miser-asdf;
