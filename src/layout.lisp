@@ -740,7 +740,17 @@ then u16. Probe linearly by name hash; take the earliest matching arm.")
      "Like ALLOCATE-VECTOR, on the DX stack if eligible and it fits, else the heap.")
     (dx-mv-list () "Like MV-LIST, on the DX stack if it fits, else the heap.")
     (dx-exit-point (reg jump32)
-     "Like EXIT-POINT, allocating the token on the DX stack if it fits, else the heap."))
+     "Like EXIT-POINT, allocating the token on the DX stack if it fits, else the heap.")
+
+    ;; Slots of an instance that STRUCT-REF or STRUCT-SET has already
+    ;; tested. These test only what keeps the access within the instance.
+    (instance-ref (reg count)
+     "acc := slot count of the structure instance in register, whatever its structure. Trap
+TYPE-ERROR with class STRUCTURE if it is no structure instance, and INDEX-OUT-OF-BOUNDS if it
+has no such slot.")
+    (instance-set (reg count)
+     "Store acc in slot count of the structure instance in register, checked as INSTANCE-REF
+checks it."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps

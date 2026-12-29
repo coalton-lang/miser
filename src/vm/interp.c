@@ -3313,6 +3313,23 @@ static int run(struct thread *th, value fn)
             acc = structure_slots(acc, k[U16(0)], 0) ? t : nil;
             pc += 2;
             continue;
+        case MISER_OP_INSTANCE_REF:
+        case MISER_OP_INSTANCE_SET:
+            a = fp[pc[0]];
+            count = pc[1];
+            pc += 2;
+            if (!is_type(a, MISER_WIDETAG_STRUCTURE_INSTANCE)) {
+                TYPE_ERROR(a, MISER_CLASS_STRUCTURE);
+            }
+            if (count >= header_length(obj(a)[0])) {
+                INDEX_ERROR(a, make_fixnum(count), header_length(obj(a)[0]));
+            }
+            if (pc[-3] == MISER_OP_INSTANCE_REF) {
+                acc = word_load(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count]);
+                continue;
+            }
+            store(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count], acc);
+            continue;
         case MISER_OP_STLD4:
         stld4:
             fp[*pc & 15] = acc;

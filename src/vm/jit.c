@@ -2729,6 +2729,26 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         }
         break;
     }
+    case MISER_OP_INSTANCE_REF:
+    case MISER_OP_INSTANCE_SET: {
+        sljit_sw word = (MISER_STRUCTURE_INSTANCE_FIXED_WORDS + (sljit_sw)p[1]) * WORD_BYTES -
+                        MISER_OBJECT_LOWTAG;
+        struct sljit_jump *miss[INSTANCE_MISSES];
+        unsigned n;
+
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+        n = check_instance(c, A, p[1] + 1, miss);
+        while (n--) {
+            guard(b, miss[n]);
+        }
+        if (op == MISER_OP_INSTANCE_REF) {
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), word);
+        } else {
+            sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, word);
+            emit_slot_store(c, A);
+        }
+        break;
+    }
     case MISER_OP_OBJECT_REF:
     case MISER_OP_OBJECT_SET:
         if (!vm.heap.verify && (op == MISER_OP_OBJECT_REF || p[1] > 0)) {
