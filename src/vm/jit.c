@@ -2161,27 +2161,32 @@ static void float_vector_paths(struct builder *b)
     }
 }
 
-/* Inline the sampled integer width, or a simple-vector load. SVREF
- * must not accept a specialized vector even if its index is in range. */
-static void vector_read(struct builder *b, unsigned reg, int simple_only)
+/* The widetag to expect of the vector in reg: that of its sampled
+ * value, or of a hint, if it is a specialized vector up to LAST; else a
+ * simple vector's. */
+static unsigned expected_vector(const struct builder *b, unsigned reg, unsigned last)
+{
+    if (b->sample && reg < b->sampled && is_headered(b->sample[reg])) {
+        unsigned w = widetag_of(b->sample[reg]);
+
+        if (w >= MISER_WIDETAG_U8_VECTOR && w <= last) {
+            return w;
+        }
+    } else if (reg_tag(b, reg) && reg_tag(b, reg) < TAG_SELF) {
+        return reg_tag(b, reg);
+    }
+    return MISER_WIDETAG_SIMPLE_VECTOR;
+}
+
+/* Read element B of the vector in A into ACC if the vector has the
+ * widetag. Otherwise jump, with A and B as they were. */
+static struct sljit_jump *typed_vector_read(struct builder *b, unsigned tag)
 {
     static const int loads[] = {SLJIT_MOV_U8, SLJIT_MOV_S8, SLJIT_MOV_U16, SLJIT_MOV_S16,
                                 SLJIT_MOV_U32, SLJIT_MOV_S32};
     struct sljit_compiler *c = b->c;
     struct sljit_jump *other;
-    unsigned tag = MISER_WIDETAG_SIMPLE_VECTOR;
 
-    if (!simple_only) {
-        if (b->sample && reg < b->sampled && is_headered(b->sample[reg])) {
-            unsigned w = widetag_of(b->sample[reg]);
-
-            if (w >= MISER_WIDETAG_U8_VECTOR && w <= MISER_WIDETAG_S64_VECTOR) {
-                tag = w;
-            }
-        } else if (reg_tag(b, reg) && reg_tag(b, reg) < TAG_SELF) {
-            tag = reg_tag(b, reg);
-        }
-    }
     check_fixnum(b, B);
     check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
     sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG);
@@ -2208,6 +2213,18 @@ static void vector_read(struct builder *b, unsigned reg, int simple_only)
         sljit_emit_op1(c, loads[kind], ACC, 0, SLJIT_MEM2(A, B), kind / 2);
         sljit_emit_op2(c, SLJIT_SHL, ACC, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
     }
+    return other;
+}
+
+/* Inline the sampled integer width, or a simple-vector load. SVREF
+ * must not accept a specialized vector even if its index is in range. */
+static void vector_read(struct builder *b, unsigned reg, int simple_only)
+{
+    struct sljit_compiler *c = b->c;
+    struct sljit_jump *other = typed_vector_read(
+        b, simple_only ? MISER_WIDETAG_SIMPLE_VECTOR
+                       : expected_vector(b, reg, MISER_WIDETAG_S64_VECTOR));
+
     if (simple_only) {
         guard(b, other);
     } else {
@@ -2247,6 +2264,67 @@ static void emit_slot_store(struct sljit_compiler *c, int addr)
     emit_release_fence(c);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(addr), 0, ACC, 0);
     emit_card_mark(c, addr);
+}
+
+enum { VECTOR_WRITE_MISSES = 6 };
+
+/* Store ACC as element B of the vector in A if the vector has the
+ * widetag, B is an index into it, and ACC is one of its elements: for a
+ * vector of integers, a fixnum in its range, and for one of floats, a
+ * float that needs no box. Otherwise jump, with A and B perhaps changed.
+ * Returns the number of jumps. */
+static unsigned vector_write(struct builder *b, unsigned tag, struct sljit_jump **miss)
+{
+    static const int stores[] = {SLJIT_MOV_U8, SLJIT_MOV_U16, SLJIT_MOV_U32, SLJIT_MOV};
+    struct sljit_compiler *c = b->c;
+    unsigned n = 0;
+
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+    miss[n++] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+    miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG);
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_WIDETAG_MASK);
+    miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, tag);
+    sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+    sljit_emit_op2(c, SLJIT_LSHR, B, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    miss[n++] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, HEADER, 0);
+    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
+    if (tag == MISER_WIDETAG_SIMPLE_VECTOR) {
+        sljit_emit_op2(c, SLJIT_SHL, B, 0, B, 0, SLJIT_IMM, 3);
+        sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, B, 0);
+        emit_slot_store(c, A);
+    } else if (tag >= MISER_WIDETAG_SINGLE_FLOAT_VECTOR) {
+        int single = tag == MISER_WIDETAG_SINGLE_FLOAT_VECTOR;
+
+        sljit_emit_op2(c, SLJIT_AND, TMP, 0, ACC, 0, SLJIT_IMM,
+                       single ? MISER_IMMEDIATE_SUBTAG_MASK : MISER_FIXNUM_TAG_MASK);
+        miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM,
+                                   single ? MISER_SINGLE_FLOAT_SUBTAG : MISER_FLONUM_TAG);
+        unpack_float(c, ACC, SLJIT_FR0, single);
+        sljit_emit_fop1(c, single ? SLJIT_MOV_F32 : SLJIT_MOV_F64,
+                        SLJIT_MEM2(A, B), single ? 2 : 3, SLJIT_FR0, 0);
+    } else {
+        unsigned kind = tag - MISER_WIDETAG_U8_VECTOR, bits = 8u << (kind / 2);
+        int is_signed = kind & 1;
+        /* Every bit a fixnum in the range leaves clear, once a signed
+         * range has been moved up to start at zero. */
+        uint64_t outside = bits < 64 ? ~(((UINT64_C(1) << bits) - 1) << MISER_FIXNUM_TAG_BITS)
+                           : is_signed ? MISER_FIXNUM_TAG_MASK
+                                       : MISER_FIXNUM_TAG_MASK | UINT64_C(1) << 63;
+
+        if (is_signed && bits < 64) {
+            sljit_emit_op2(c, SLJIT_ADD, TMP, 0, ACC, 0,
+                           SLJIT_IMM, to_signed(UINT64_C(1) << (bits - 1 + MISER_FIXNUM_TAG_BITS)));
+            sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, to_signed(outside));
+        } else {
+            sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, to_signed(outside));
+        }
+        miss[n++] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+        sljit_emit_op2(c, SLJIT_ASHR, TMP, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+        sljit_emit_op1(c, stores[kind / 2], SLJIT_MEM2(A, B), kind / 2, TMP, 0);
+    }
+    return n;
 }
 
 static void emit_step(struct builder *b)
@@ -3095,14 +3173,24 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, B, 0);
         emit_slot_store(c, A);
         break;
-    case MISER_OP_SET_AREF1:
+    case MISER_OP_SET_AREF1: {
+        struct sljit_jump *miss[VECTOR_WRITE_MISSES], *done;
+        unsigned n;
+
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(p[1]));
+        n = vector_write(b, expected_vector(b, p[0], MISER_WIDETAG_DOUBLE_FLOAT_VECTOR), miss);
+        done = sljit_emit_jump(c, SLJIT_JUMP);
+        set_labels(c, miss, n);
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
         sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(p[1]));
         sljit_emit_op1(c, SLJIT_MOV, TMP, 0, ACC, 0);
         sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, TH, 0);
         CALL(c, SLJIT_ARGS4(32, W, W, W, P), jit_vector_set);
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+        sljit_set_label(done, sljit_emit_label(c));
         break;
+    }
     case MISER_OP_VALUES:
     case MISER_OP_MV_BIND:
         if (op == MISER_OP_MV_BIND) {
