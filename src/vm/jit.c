@@ -2797,6 +2797,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_LD_CDR:
     case MISER_OP_CAR:
     case MISER_OP_CDR:
+        /* link_exits expects every guard here to leave the operand in A. */
         if (op == MISER_OP_LD_CAR || op == MISER_OP_LD_CDR) {
             sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
         } else {
@@ -3234,6 +3235,12 @@ static int can_resume(const unsigned char *start, unsigned pc, unsigned bytes)
            op == MISER_OP_EXIT_POINT || op == MISER_OP_DX_EXIT_POINT;
 }
 
+static int takes_list(unsigned op)
+{
+    return op == MISER_OP_CAR || op == MISER_OP_CDR || op == MISER_OP_LD_CAR ||
+           op == MISER_OP_LD_CDR;
+}
+
 static void link_exits(struct builder *b, unsigned bytes)
 {
     struct patch *p;
@@ -3247,6 +3254,16 @@ static void link_exits(struct builder *b, unsigned bytes)
 
             exit = sljit_emit_label(b->c);
             last = p->target;
+            if (last < bytes && takes_list(b->start[last]) &&
+                last + b->points[last].length < bytes) {
+                /* The object, in A, is not a cons. The end of a list is
+                 * too common to leave for. */
+                struct sljit_jump *other = sljit_emit_cmp(b->c, SLJIT_NOT_EQUAL, A, 0, NIL_REG, 0);
+
+                sljit_emit_op1(b->c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+                jump_to(b->c, b->points[last + b->points[last].length].label);
+                sljit_set_label(other, sljit_emit_label(b->c));
+            }
             resumable = last < bytes && can_resume(b->start, last, bytes);
             if (resumable) {
                 sljit_set_label(sljit_emit_op_addr(b->c, SLJIT_MOV_ADDR, HEADER, 0),

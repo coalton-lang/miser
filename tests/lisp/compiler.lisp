@@ -570,6 +570,73 @@ build/lisp-test-compiler/."))
            (check (not (miser-jit:compiled-p sum))))
       (if enabled (miser-jit:enable-jit) (miser-jit:disable-jit)))))
 
+(deftest ends-of-lists-in-native-code
+  (labels ((outcome (function object)
+             ;; The value, or what a handler and a debugger see of the error.
+             (block nil
+               (handler-bind
+                   ((error (lambda (e)
+                             (return (list ':error (type-of e) (type-error-datum e)
+                                           (type-error-expected-type e)
+                                           (mapcar #'restart-name (compute-restarts e))
+                                           (miser-debug:call-with-debugging-environment
+                                            (lambda ()
+                                              (mapcar (lambda (frame)
+                                                        (list (miser-debug:frame-name frame)
+                                                              (miser-debug:frame-pc frame)))
+                                                      (miser-debug:compute-backtrace)))))))))
+                 (funcall function object))))
+           (outcomes (function objects)
+             (mapcar (lambda (object) (outcome function object)) objects)))
+    (dolist (body '((car x)
+                    (cdr x)
+                    (cddr x)
+                    (let ((y (car x))) (list y (cdr x) y))
+                    (loop :for y :on x :count (car y))
+                    (progn (setf (car x) 1) x)
+                    (progn (setf (cdr x) 1) x)
+                    (handler-case (dotimes (j 3 (list (car x) (cdr x))) (car x))
+                      (type-error (e) (list ':handled (type-error-datum e))))
+                    (let ((y (cons x nil)))
+                      (declare (dynamic-extent y))
+                      (list (car (cdr y)) (cdr (car y)) (null (car y))))
+                    (let ((y (list 1 x)))
+                      (declare (dynamic-extent y))
+                      (list (car (cddr y)) (cdr (cddr y)) (caadr y)))))
+      (let* ((function (compile nil `(lambda (object &aux value)
+                                       ;; Enter native code on a good list. A bad
+                                       ;; object must first reach CAR/CDR there.
+                                       (dotimes (i 8 value)
+                                         (let ((x (if (< i 7) (list nil nil) object)))
+                                           (setq value ,body))))))
+             (objects (list '() 1 'a "s" 2.5 #'car))
+             (setter (eq (car body) 'progn))
+             (results (loop :repeat 3
+                            :collect (outcomes function objects)
+                            :do (dotimes (i 3000)
+                                  (funcall function (list nil i))
+                                  (unless setter
+                                    (funcall function '()))))))
+        ;; The first results are from before there was native code, which a
+        ;; loop gets however short it is.
+        (when (miser-jit:jit-enabled-p)
+          (check (miser-jit:compiled-p function)))
+        (when (member (car body) '(car cdr))
+          (loop for datum in (rest objects)
+                for result in (cdar results)
+                do (check (and (consp result) (eq (first result) ':error)
+                               (subtypep (second result) 'type-error)
+                               (eql datum (third result))))))
+        (check (equal (first results) (second results)))
+        (check (equal (first results) (third results)))
+        (check (eq setter (and (consp (caar results)) (eq ':error (caaar results)))))))
+    (let ((unsafe (compile nil '(lambda (x)
+                                 (declare (list x) (optimize (safety 0) (speed 3)))
+                                 (list (car x) (cdr x))))))
+      (dotimes (i 3000)
+        (unless (equal '(nil nil) (funcall unsafe '()))
+          (check (null i)))))))
+
 (defun %exits-and-cleanups (i log)
   "Leave a block, a CATCH and an UNWIND-PROTECT in ways that depend on I, and
 return the values and what the cleanups added to LOG."
