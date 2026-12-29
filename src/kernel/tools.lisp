@@ -1,12 +1,12 @@
 (defpackage #:miser-internal/kernel/tools
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
-  (:import-from #:miser-internal/conditions/frames #:%function-name)
+  (:import-from #:miser-internal/conditions/frames)
   (:import-from #:miser-internal/streams/base #:output-designator)
   (:import-from #:miser-internal/kernel/packages #:implementation-package-p)
   (:import-from #:miser-internal/kernel/environment
                 #:%name-symbol #:%special-operator-lambda-list)
   (:import-from #:miser-internal/kernel/symbols
-                #:encapsulate #:encapsulation #:unencapsulate)
+                #:encapsulate #:encapsulation #:unencapsulate #:%function-name)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-slots #:slot-description-name #:slot-description-index)
   (:import-from #:miser-internal/kernel/hash-tables #:*finalizers*)

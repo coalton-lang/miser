@@ -12,6 +12,7 @@
   (:export
    #:name-hash
    #:function-defined-p
+   #:%function-name
    #:function-name-p
    #:encapsulate
    #:encapsulation
@@ -192,6 +193,16 @@ and the accessing form."
         (t (let ((cell (get (%name-symbol name) 'setf-function-cell)))
              (cond (cell (%object-ref cell ':function-cell ':function))
                    (t (vm-root undefined-function)))))))
+
+(defun %function-name (function)
+  "Return the name of FUNCTION's template, or NIL."
+  (let ((template (cond ((= (%type-code function) +widetag-closure+)
+                         (%object-ref function ':closure ':template))
+                        (t function))))
+    (when (= (%type-code template) +widetag-template+)
+      (let ((name (%object-ref template ':template ':name)))
+        (cond ((and (consp name) (eq (car name) ':worker)) (cdr name))
+              (t name))))))
 
 (defun function-name-p (object)
   "True if OBJECT is a symbol or (SETF symbol)."
