@@ -112,9 +112,13 @@ and by CLOSE."))
                  (release-lock lock self))))))))
 
 (defmacro %with-input-lock ((stream &key (wait-p t)) &body body)
-  (let ((lock (gensym "LOCK")))
+  (let ((lock (gensym "LOCK"))
+        (fn (gensym "INPUT-LOCK")))
     `(let ((,lock (%file-input-lock ,stream)))
-       (cond (,lock (%call-with-input-lock ,lock (lambda () ,@body) ,wait-p))
+       (cond (,lock
+              (flet ((,fn () ,@body))
+                (declare (%trusted-dynamic-extent #',fn))
+                (%call-with-input-lock ,lock #',fn ,wait-p)))
              (t ,@body)))))
 
 (defun %out-fill (stream)

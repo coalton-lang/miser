@@ -185,6 +185,7 @@ the result is in lowest terms without the GCD of its large terms."
 
 (defun - (number &rest more)
   "Negate NUMBER, or subtract MORE from it in order."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((null more) (%negate number))
         (t (let ((result (rep:check-number number)))
              (dolist (x more result)
@@ -192,6 +193,7 @@ the result is in lowest terms without the GCD of its large terms."
 
 (defun / (number &optional (divisor nil supplied-p) &rest more)
   "Return NUMBER's reciprocal, or divide it by DIVISOR and then MORE in order."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((not supplied-p) (divide2 1 number))
         (t (let ((result (divide2 number divisor)))
              (dolist (x more result)
@@ -305,13 +307,16 @@ integers A and B, returning -1, 0, or 1."
 
 (defun = (number &optional (next nil supplied-p) &rest more)
   "Return true if every argument has the same mathematical value."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':equal number next supplied-p more))
 
 (defun /= (number &optional (next nil supplied-p) &rest more)
   "Return true if the arguments have pairwise distinct values."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((not supplied-p) (rep:check-number number) t)
         ((null more) (not (= number next)))
         (t (let ((numbers (list* number next more)))
+             (declare (prim:%trusted-dynamic-extent numbers))
              (dolist (x numbers) (rep:check-number x))
              (do ((tail numbers (cdr tail)))
                  ((null tail) t)
@@ -320,22 +325,27 @@ integers A and B, returning -1, 0, or 1."
 
 (defun < (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are strictly increasing."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':less number next supplied-p more))
 
 (defun > (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are strictly decreasing."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':greater number next supplied-p more))
 
 (defun <= (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are nondecreasing."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':less-equal number next supplied-p more))
 
 (defun >= (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are nonincreasing."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':greater-equal number next supplied-p more))
 
 (defun min (number &optional (next nil supplied-p) &rest more)
   "Return the least argument unchanged, choosing the first on ties."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((not supplied-p) (rep:check-real number))
         (t (let ((result (cond ((> number next) next) (t number))))
              (dolist (x more result)
@@ -344,6 +354,7 @@ integers A and B, returning -1, 0, or 1."
 
 (defun max (number &optional (next nil supplied-p) &rest more)
   "Return the greatest argument unchanged, choosing the first on ties."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((not supplied-p) (rep:check-real number))
         (t (let ((result (cond ((< number next) next) (t number))))
              (dolist (x more result)

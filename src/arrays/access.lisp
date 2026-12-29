@@ -51,6 +51,7 @@ unless they are valid."
 
 (defun array-row-major-index (array &rest subscripts)
   "Return the index in row-major order of the element of ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (%row-major-index array subscripts))
 
 (defun array-in-bounds-p (array &rest subscripts)
@@ -67,12 +68,14 @@ unless they are valid."
 
 (defun aref (array &rest subscripts)
   "Return the element of ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (cond ((and (vectorp array) (consp subscripts) (null (cdr subscripts)))
          (%aref1 array (car subscripts)))
         (t (%row-major-ref array (%row-major-index array subscripts)))))
 
 (defun (setf aref) (new-element array &rest subscripts)
   "Store NEW-ELEMENT in ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (cond ((and (vectorp array) (consp subscripts) (null (cdr subscripts)))
          (%set-aref1 array (car subscripts) new-element))
         (t (%row-major-set new-element array (%row-major-index array subscripts)))))
@@ -208,6 +211,7 @@ subscripts separately: an invalid column could otherwise index another row."
 
 (defun bit (bit-array &rest subscripts)
   "Return the bit of BIT-ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (cond ((and (consp subscripts) (null (cdr subscripts)))
          (%bit-1 bit-array (car subscripts)))
         (t (%check-type bit-array '(array bit) 'bit-array-p)
@@ -215,6 +219,7 @@ subscripts separately: an invalid column could otherwise index another row."
 
 (defun (setf bit) (new-bit bit-array &rest subscripts)
   "Store NEW-BIT in BIT-ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (cond ((and (consp subscripts) (null (cdr subscripts)))
          (%set-bit-1 new-bit bit-array (car subscripts)))
         (t (%check-type bit-array '(array bit) 'bit-array-p)
@@ -222,6 +227,7 @@ subscripts separately: an invalid column could otherwise index another row."
 
 (defun sbit (bit-array &rest subscripts)
   "Return the bit of the simple BIT-ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (cond ((and (consp subscripts) (null (cdr subscripts)))
          (%sbit-1 bit-array (car subscripts)))
         (t (%check-type bit-array '(simple-array bit) '%simple-bit-array-p)
@@ -229,6 +235,7 @@ subscripts separately: an invalid column could otherwise index another row."
 
 (defun (setf sbit) (new-bit bit-array &rest subscripts)
   "Store NEW-BIT in the simple BIT-ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (cond ((and (consp subscripts) (null (cdr subscripts)))
          (%set-sbit-1 new-bit bit-array (car subscripts)))
         (t (%check-type bit-array '(simple-array bit) '%simple-bit-array-p)

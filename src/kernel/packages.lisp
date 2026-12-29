@@ -98,7 +98,10 @@ outside *PACKAGE-LOCK* before retrying.")
           (t (call-with-system-lock lock function)))))
 
 (defmacro with-package-lock (&body body)
-  `(%call-with-package-lock (lambda () ,@body)))
+  (let ((fn (gensym "PACKAGE-LOCK")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-with-package-lock #',fn))))
 
 (defun %run-package-step (step)
   "Loop calling STEP under *PACKAGE-LOCK*. STEP returns (VALUES *RETRY-TAG* THUNK)
@@ -110,7 +113,10 @@ to invoke THUNK outside *PACKAGE-LOCK* and retry, or its single result."
       (funcall retry))))
 
 (defmacro with-package-operation (&body body)
-  `(%run-package-step (lambda () ,@body)))
+  (let ((fn (gensym "PACKAGE-STEP")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%run-package-step #',fn))))
 
 (defun %publish (object)
   "Order prior writes to OBJECT before storing it where another thread may read

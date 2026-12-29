@@ -5,7 +5,8 @@
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:with-lock #:lock-owner #:try-grab-lock #:release-lock
                 #:wait-lock-released #:call-with-lock)
-  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%object-ref #:%header-info)
+  (:import-from #:miser-internal/kernel/primitives
+                #:%primitive #:%object-ref #:%header-info #:%trusted-dynamic-extent)
   (:import-from #:miser-internal/kernel/symbols #:*cold-string-decoder*)
   (:import-from #:miser-internal/conditions/types #:conditionp #:condition-class-of
                 #:condition-class-clos-class #:condition-class-name)
@@ -68,7 +69,10 @@
 
 (defmacro with-clos-lock (&body body)
   "Evaluate BODY while holding *CLOS-LOCK*."
-  `(call-with-clos-lock (lambda () ,@body)))
+  (let ((fn (gensym "CLOS-LOCK")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (call-with-clos-lock #',fn))))
 
 (defglobal *wrapper-hash* 0 "The hash of the wrapper made last.")
 

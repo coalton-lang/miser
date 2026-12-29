@@ -681,36 +681,50 @@ directly or building higher-level interfaces such as CFFI.
 Miser compiles to bytecode, including code passed to `eval`.
 
 - **Tail calls** reuse the caller's frame at `debug` 0 and 1, even through
-  `funcall` and `apply`. A special binding or `unwind-protect` can prevent
-  a tail call, as can a run-time check on a declared function result.
-  At `debug` 2 and 3, recursive calls consume stack space.
+  `funcall` and `apply`. A special binding, `unwind-protect`, or live
+  dynamic-extent allocation can prevent a tail call, as can a run-time
+  check on a declared function result. At `debug` 2 and 3, recursive calls
+  consume stack space.
 - **Self-calls.** Unless declared `notinline` or compiled at `debug` 2 or
   3, Miser may call a function's own definition directly when it recurs
   (CLHS 3.2.2.3), bypassing redefinition and `trace`.
 - **Safety.** Primitives always check their operands. At safety 1 and above,
   Miser also checks declared types on binding and assignment, and `the`
-  outside tail position.
+  outside tail position. At safety 0, Miser omits those checks and trusts
+  declared types and `dynamic-extent` declarations unless the compiler can
+  prove a declaration conflicts with the code.
 - **Type conflicts.** The compiler signals `miser-ext:type-conflict-warning`
   when it can prove that the declared and inferred types are disjoint.
   Earlier checks and type tests can rule out a path to the assertion.
   If the compiler cannot tell whether a value test admits that path,
-  it may withhold the warning. This does not change run-time checks.
-- **Type information.** Checked declarations and successful type tests can
-  help the compiler optimize arithmetic and sequence access. For example,
-  in `(when (simple-string-p s) (char s i))` the compiler can use `schar`.
+  it may withhold the warning. At safety 1 and above this does not change
+  run-time checks; at safety 0 a conflicting declaration is not trusted.
+- **Type information.** Checked declarations, trusted declarations at
+  safety 0, and successful type tests can help the compiler optimize
+  arithmetic and sequence access. For example, in
+  `(when (simple-string-p s) (char s i))` the compiler can use `schar`.
   Integer arithmetic remains exact even when a result no longer fits the
   input type.
+- **Dynamic extent.** Each thread has a stack for short-lived allocations
+  (conses, lists, `&rest` arguments, closures, value cells, exit points,
+  and simple vectors or strings up to 64 KB; larger or overflowing objects
+  fall back to the heap). At all safety levels, the compiler stack-allocates
+  objects it proves cannot escape without breaking tail calls (such as
+  non-escaping `&rest` lists, closures passed to standard mapping or sorting
+  functions, and Miser's own condition-system clusters). User
+  `dynamic-extent` declarations are trusted across unknown calls at
+  safety 0 unless the compiler can prove the object escapes.
 - **Function types.** Proclaim `ftype` before compiling the global function.
   With a fixed list of argument types and positive safety, Miser checks
   supplied arguments in call order, even if the definition uses `&optional`,
   `&rest`, or `&key`. An input type does not constrain a default or a
   later assignment to a parameter; use a local `type` declaration for
   that. Miser checks the primary result on return, preserving any other
-  values. Callers check a result before relying on its type.
+  values. Callers check a result before relying on its type at positive
+  safety, and trust it at safety 0 unless it conflicts with inferred types.
   When Miser inlines a global function, the caller's `safety` controls
   the `ftype` checks. The body inherits the caller's optimization policy
-  unless it declares its own. An unchecked proclamation alone is not an
-  optimization guarantee.
+  unless it declares its own.
 - **Optimization declarations.** `speed` has no effect on code generation.
 - **Proclamations in files.** `compile-file` and `load` restore the
   `optimize` policy when they return, as they restore `*package*`. A

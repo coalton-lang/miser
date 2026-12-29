@@ -132,7 +132,10 @@ without calling FUNCTION."
 (defmacro with-lock ((lock &key (wait-p t)) &body body)
   "Evaluate BODY while holding LOCK, returning its values (or NIL if WAIT-P is
 false and LOCK is held by another thread)."
-  `(call-with-lock ,lock (lambda () ,@body) :wait-p ,wait-p))
+  (let ((fn (gensym "LOCK-BODY")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (call-with-lock ,lock #',fn :wait-p ,wait-p))))
 
 (defun call-with-system-lock (lock function)
   "Call FUNCTION while holding LOCK (re-entrant for the owning thread), with

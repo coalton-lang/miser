@@ -298,7 +298,10 @@ names of the others, in the order they were traced."
 (defmacro time (form)
   "Evaluate FORM, print the real and run time it took and the memory it
 allocated to *TRACE-OUTPUT*, and return its values."
-  `(%time (lambda () ,form)))
+  (let ((thunk (gensym "TIME")))
+    `(flet ((,thunk () ,form))
+       (declare (%trusted-dynamic-extent #',thunk))
+       (%time #',thunk))))
 
 (defun %time (function)
   (let ((before (%primitive 'heap-statistics))

@@ -34,18 +34,22 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
 
 (defun logand (&rest integers)
   "Return the bitwise intersection, or -1 with no arguments."
+  (declare (prim:%trusted-dynamic-extent integers))
   (%fold ':and integers -1))
 
 (defun logior (&rest integers)
   "Return the bitwise union, or zero with no arguments."
+  (declare (prim:%trusted-dynamic-extent integers))
   (%fold ':ior integers 0))
 
 (defun logxor (&rest integers)
   "Return the bitwise exclusive or, or zero with no arguments."
+  (declare (prim:%trusted-dynamic-extent integers))
   (%fold ':xor integers 0))
 
 (defun logeqv (&rest integers)
   "Return the bitwise equivalence, or -1 with no arguments."
+  (declare (prim:%trusted-dynamic-extent integers))
   (%fold ':eqv integers -1))
 
 (defun lognand (a b)
