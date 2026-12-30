@@ -104,13 +104,13 @@ SLJIT_DIR ?= build/sljit-$(SLJIT_REV)
 # Blocks of native code share pages where no page need be writable and
 # executable at one address: on Apple silicon with MAP_JIT and per-thread
 # write protection, and on Linux in a memory file that is mapped twice, to
-# write and to execute. Elsewhere each block takes whole pages that are
-# writable or executable in turn.
+# write and to execute. build.bat does the same on Windows. Elsewhere
+# each block takes whole pages that are writable or executable in turn.
 SLJIT_SRC := $(SLJIT_DIR)/sljit_src/sljitLir.c
 ifeq ($(UNAME_S)-$(JIT_ARCH),Darwin-arm64)
 else ifeq ($(UNAME_S),Linux)
 SLJIT_FLAGS += -DSLJIT_PROT_EXECUTABLE_ALLOCATOR=1
-SLJIT_SRC := tools/sljit-linux.c
+SLJIT_SRC := tools/sljit-memory.c
 else
 SLJIT_FLAGS += -DSLJIT_WX_EXECUTABLE_ALLOCATOR=1
 endif

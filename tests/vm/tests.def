@@ -57,7 +57,7 @@ TEST(test_jit_byte_ops)
 TEST(test_jit_apply)
 TEST(test_jit_wide_ops)
 TEST(test_jit_image_barriers)
-#ifdef SLJIT_PROT_EXECUTABLE_ALLOCATOR
+#if defined(SLJIT_PROT_EXECUTABLE_ALLOCATOR) && !defined(_WIN32)
 TEST(test_jit_no_memory)
 #endif
 #endif

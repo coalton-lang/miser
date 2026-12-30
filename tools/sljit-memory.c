@@ -1,21 +1,26 @@
-/* sljit-linux.c -- SLJIT for Linux, with Miser's memory for native code.
+/* sljit-memory.c -- SLJIT with Miser's memory for native code.
  *
- * The Makefile compiles this in place of sljitLir.c. Code is written
- * through one mapping of a memory file and run through another, so that
- * blocks can share pages and no page is writable and executable at one
- * address. SLJIT's own allocator of this kind writes a temporary file
- * when the kernel refuses a memory file. Miser doesn't write files that
- * the program didn't ask for, so the chunks of memory come from here and
- * only the packing of blocks into them is SLJIT's. When the kernel
+ * On Linux and Windows this is compiled in place of sljitLir.c. Code is
+ * written through one mapping of some shared memory and run through
+ * another, so that blocks can share pages and no page is writable and
+ * executable at one address. SLJIT's own allocator of this kind has no
+ * Windows version, and on Linux it writes a temporary file when the
+ * kernel refuses a memory file. Miser doesn't write files that the
+ * program didn't ask for, so the chunks of memory come from here and
+ * only the packing of blocks into them is SLJIT's. When the system
  * refuses, there is no memory for code and jit.c turns the JIT off.
  */
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #define _GNU_SOURCE /* syscall */
 #include <errno.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
 
 #define SLJIT_EXECUTABLE_ALLOCATOR 0
 #define SLJIT_MALLOC_EXEC(size, data) sljit_malloc_exec(size)
@@ -38,6 +43,47 @@ sljit_sw sljit_exec_offset(void *code);
 struct sljit_chunk_header {
     void *executable;
 };
+
+#ifdef _WIN32
+
+static SRWLOCK allocator_lock = SRWLOCK_INIT;
+
+#define SLJIT_ALLOCATOR_LOCK() AcquireSRWLockExclusive(&allocator_lock)
+#define SLJIT_ALLOCATOR_UNLOCK() ReleaseSRWLockExclusive(&allocator_lock)
+
+/* The memory is a section backed by the paging file. Its two views keep
+ * it alive once the handle is closed. */
+static struct sljit_chunk_header *alloc_chunk(sljit_uw size)
+{
+    struct sljit_chunk_header *chunk = NULL;
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE,
+                                        (DWORD)((unsigned long long)size >> 32), (DWORD)size, NULL);
+
+    if (section == NULL) {
+        return NULL;
+    }
+    chunk = MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size);
+    if (chunk != NULL) {
+        chunk->executable = MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, size);
+        if (chunk->executable == NULL) {
+            UnmapViewOfFile(chunk);
+            chunk = NULL;
+        }
+    }
+    CloseHandle(section);
+    return chunk;
+}
+
+static void free_chunk(void *chunk, sljit_uw size)
+{
+    struct sljit_chunk_header *header = (struct sljit_chunk_header *)chunk - 1;
+
+    (void)size;
+    UnmapViewOfFile(header->executable);
+    UnmapViewOfFile(header);
+}
+
+#else
 
 static pthread_mutex_t allocator_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -97,5 +143,7 @@ static void free_chunk(void *chunk, sljit_uw size)
     munmap(header->executable, size);
     munmap(header, size);
 }
+
+#endif
 
 #include "allocator_src/sljitExecAllocatorCore.c"
