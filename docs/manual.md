@@ -594,7 +594,8 @@ other socket.
 ### Terminal
 
 `miser-term:with-raw-mode` puts standard input into raw mode and restores
-the previous terminal settings on unwind or exit. `miser-term:terminal-size`
+the previous terminal settings on unwind or exit. Input that was typed
+ahead of either change is kept. `miser-term:terminal-size`
 returns `(values rows cols)` or `nil` if there's no terminal.
 
 `miser-term:read-bytes` waits for input and returns a byte count and a
