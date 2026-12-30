@@ -792,6 +792,14 @@ static value SLJIT_FUNC float_compare(value a, value b, unsigned op)
     return result ? vm.t : vm.nil;
 }
 
+/* ROUND of what is not a fixnum. Any result but a fixnum denotes a miss. */
+static value SLJIT_FUNC round_float(value v, unsigned mode)
+{
+    value result;
+
+    return float_round(v, mode, &result) ? result : MISER_UNBOUND_MARKER;
+}
+
 /* NEGATE or SUB-FROM-ZERO of a float, as the interpreter does them. Zero
  * denotes a miss. */
 static value SLJIT_FUNC float_negate(value v, unsigned op)
@@ -3387,6 +3395,19 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         if (negated) {
             sljit_set_label(negated, sljit_emit_label(c));
         }
+        break;
+    }
+    case MISER_OP_ROUND: {
+        struct sljit_jump *done;
+
+        sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+        done = sljit_emit_jump(c, SLJIT_ZERO);
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
+        sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, p[0]);
+        CALL(c, SLJIT_ARGS2(W, W, 32), round_float);
+        check_fixnum(b, A);
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        sljit_set_label(done, sljit_emit_label(c));
         break;
     }
     case MISER_OP_ASH:

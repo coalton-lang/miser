@@ -396,6 +396,52 @@ of the condition that it signals."
       (check (eql (funcall exact 2000) (* 2000 1999)))
       (check (< (- (ext:get-bytes-consed) before) 4096)))))
 
+(deftest rounding-in-the-vm
+  ;; Where only the first value of a rounding function of one argument is
+  ;; wanted, an instruction gives it. The functions round a float with
+  ;; primitives.
+  (let* ((limit (float (ash 1 61) 1d0))
+         (numbers (list 0 7 -7 most-negative-fixnum (ash 1 70) 5/2 -7/2 'bad #c(1 2)
+                        0d0 -0d0 .5d0 -.5d0 .75d0 1.5d0 2.5d0 -2.5d0 3.5d0 1d-300 -1d-300
+                        4503599627370497.5d0 (- limit 256) limit (- limit) (- -512 limit) 1d30
+                        ext:double-float-positive-infinity
+                        (ext:make-double-float #x7ff80000 #x1234)
+                        .5f0 -1.5f0 2.5f0 16777215f0 most-negative-single-float
+                        ext:single-float-negative-infinity))
+         (names '(floor ceiling truncate round))
+         (expected (mapcar (lambda (x)
+                             (mapcar (lambda (name)
+                                       (handler-case (values (funcall name x))
+                                         (error (e) (type-of e))))
+                                     names))
+                           numbers)))
+    (flet ((outcomes ()
+             (mapcar (lambda (x)
+                       (list (handler-case (floor x) (error (e) (type-of e)))
+                             (handler-case (ceiling x) (error (e) (type-of e)))
+                             (handler-case (truncate x) (error (e) (type-of e)))
+                             (handler-case (round x) (error (e) (type-of e)))))
+                     numbers)))
+      (check (equal (miser-jit:without-jit (outcomes)) expected))
+      ;; Often enough to round every number in native code.
+      (dotimes (i 300)
+        (unless (equal (outcomes) expected)
+          (check (equal (list i (outcomes)) expected))))))
+  (let ((sum (compile nil '(lambda (n)
+                             (let ((x -1000d0) (sum 0))
+                               (declare (double-float x) (fixnum sum))
+                               (dotimes (i n sum)
+                                 (setq x (+ x .375d0))
+                                 (incf sum (+ (floor x) (round x)))))))))
+    (funcall sum 6000)
+    (let ((before (ext:get-bytes-consed)))
+      (check (eql (funcall sum 6000)
+                  (let ((x -1000d0) (sum 0))
+                    (dotimes (i 6000 sum)
+                      (setq x (+ x .375d0))
+                      (incf sum (+ (funcall 'floor x) (funcall 'round x)))))))
+      (check (< (- (ext:get-bytes-consed) before) (* 1024 1024))))))
+
 (deftest mixed-float-arithmetic
   (dolist (row '((+ 1 .5f0 1.5f0) (+ .5f0 1d0 1.5d0) (- 1 .25d0 .75d0) (- .5f0 2 -1.5f0)
                  (* .5d0 -3 -1.5d0) (* 1d-100 1d-100 1d-200) (+ 1/2 .5d0 1d0)

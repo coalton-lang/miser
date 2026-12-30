@@ -521,7 +521,12 @@ Convert a float remainder only after computing the exact rational result."
     ((#.(miser-internal/layout:opcode 'miser-internal/layout::logxor))
      (prim:%primitive 'integer-logxor a b))
     ((#.(miser-internal/layout:opcode 'miser-internal/layout::ash)) (rep:i-ash a b))
-    (otherwise (error "Unknown arithmetic opcode ~S." operation))))
+    ;; The opcodes above are consecutive, so that they select a jump from a
+    ;; table. Keep the others out of the CASE.
+    (otherwise
+     (cond ((eql operation #.(miser-internal/layout:opcode 'miser-internal/layout::round))
+            (values (quotient-remainder (svref '#(floor ceiling truncate round) b) a 1)))
+           (t (error "Unknown arithmetic opcode ~S." operation))))))
 
 (mark-specialization #'generic-arithmetic
                      '#(#.(miser-internal/layout:opcode 'miser-internal/layout::logand)

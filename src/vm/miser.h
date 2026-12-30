@@ -1260,6 +1260,10 @@ int prim_numeric_error(struct thread *th, int trap, unsigned prim, value a, valu
 /* Numeric dispatchers are called through prim_call, which roots their arguments. */
 int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
+/* The fast path of ROUND for what is not a fixnum: store the first value
+ * of FLOOR, CEILING, TRUNCATE, or ROUND of v, for a mode of 0, 1, 2, or 3,
+ * if v is an immediate float and that value is a fixnum. Else return 0. */
+int float_round(value v, unsigned mode, value *result);
 /* A float or a fixnum in the exact integer range of a double. */
 int comparison_double(value v, double *d);
 /* A guarded shortcut for the Lisp handler of GENERIC-ADD, SUB, or MUL
