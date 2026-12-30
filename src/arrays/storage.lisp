@@ -287,8 +287,11 @@ ARRAY's first element. The data vector is NIL if the element type is NIL."
          (let ((a (%object-ref to ':value-vector ':data))
                (b (%object-ref from ':value-vector ':data)))
            (cond ((and (simple-vector-p a) (simple-vector-p b))
-                  (dotimes (i (length a))
-                    (%primitive 'replace-vector (svref a i) at (svref b i) start end)))
+                  (when (< start end)
+                    (dotimes (i (length a))
+                      (let ((width (truncate (length (svref b i)) (length from))))
+                        (%primitive 'replace-vector (svref a i) (* width at) (svref b i)
+                                    (* width start) (* width end))))))
                  ((or (simple-vector-p a) (simple-vector-p b))
                   (loop for i from start below end for j from at
                         do (%set-aref1 to j (%aref1 from i))))

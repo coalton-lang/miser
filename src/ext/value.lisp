@@ -265,12 +265,6 @@
           (if (typep dst '(simple-array single-float (*)))
               sum (prim:%primitive 'single-bits sum)))))
 
-(defun float-index (name path all)
-  (multiple-value-bind (index type) (field-index name path all)
-    (unless (eq type 'single-float)
-      (error "Expected a single-float field, got ~S." path))
-    index))
-
 (declaim (inline axpy-column single-float-axpy!))
 
 (defun axpy-column (dst scale src start end)
@@ -301,55 +295,194 @@ Visit START through the end, then the elements before START in order."
       (axpy-column dst scale src 0 start))
     dst))
 
+(defstruct (view (:constructor make-view (data offset stride type))
+                 (:predicate nil) (:copier nil))
+  (data nil :read-only t) (offset 0 :read-only t)
+  (stride 1 :read-only t) (type nil :read-only t))
+
+(defun column (a path &optional like)
+  (let ((v (multiple-value-call #'make-view (value-slice a path))))
+    (when (and like (not (equal (view-type v) (view-type like))))
+      (error "Incompatible field types ~S and ~S." (view-type v) (view-type like)))
+    v))
+
+(defun element (v i)
+  (read-lane (view-data v) (+ (view-offset v) (* i (view-stride v))) (view-type v)))
+
+(defun (setf element) (x v i)
+  (write-lane (view-data v) (+ (view-offset v) (* i (view-stride v))) (view-type v) x))
+
+(defun native-single-p (v)
+  (and (eq (view-type v) 'single-float)
+       (not (typep (view-data v) '(simple-array (unsigned-byte 8) (*))))))
+
 (defun value-axpy! (array destination scale source &key (steps 1) (start 0) end)
   "Add SCALE times SOURCE to DESTINATION, performing STEPS updates per record in [START, END)."
-  (check-type scale single-float)
   (check-type steps (integer 0 *))
-  (let ((n (length array)))
-    (unless end (setf end n))
+  (let* ((d (column array destination)) (s (column array source d))
+         (n (length array)) (end (or end n))
+         (dst (view-data d)) (src (view-data s)) (stride (view-stride d)))
+    (unless (typep scale (view-type d))
+      (error 'type-error :datum scale :expected-type (view-type d)))
     (unless (and (integerp start) (integerp end) (<= 0 start end n))
-      (error "Invalid value array range ~S to ~S for length ~D." start end n)))
-  (let* ((name (packed-name array))
-         (all (leaves name))
-         (data (packed-data array))
-         (columns (simple-vector-p data))
-         (di (float-index name destination all))
-         (si (float-index name source all))
-         (dst (if columns (svref data di) data))
-         (src (if columns (svref data si) data)))
+      (error "Invalid value array range ~S to ~S for length ~D." start end n))
     (cond ((zerop steps))
-          ((and (= steps 1) columns)
+          ((not (native-single-p d))
+           (loop with same = (equal destination source)
+                 for i from start below end
+                 for sum = (element d i) for x = (element s i)
+                 do (dotimes (j steps)
+                      (incf sum (* scale (if same sum x)))
+                      (unless (typep sum (view-type d))
+                        (error 'type-error :datum sum :expected-type (view-type d))))
+                    (setf (element d i) sum)))
+          ((and (= steps 1) (= stride 1))
            (axpy-column dst scale src start end))
           (t
-           (let ((stride (if columns 1 (length all))))
-             (when columns (setf di 0 si 0))
-             (incf di (* stride start))
-             (incf si (* stride start))
-             (loop with limit = (floor 4096 steps)
-                   while (< start end)
-                   do (let* ((count (min limit (- end start)))
-                             (done (if (zerop count) 0
-                                       (prim:%primitive 'f32-axpy-steps dst di stride count
-                                                        scale src si steps))))
-                        (when (or (zerop count) (< done count))
-                          (update-one dst (+ di (* stride done)) scale src
-                                      (+ si (* stride done)) steps)
-                          (incf done))
-                        (incf di (* stride done))
-                        (incf si (* stride done))
-                        (incf start done)))))))
+           (loop with limit = (floor 4096 steps)
+                 while (< start end)
+                 for di = (+ (view-offset d) (* stride start))
+                 for si = (+ (view-offset s) (* stride start))
+                 for count = (min limit (- end start))
+                 for done = (if (zerop count) 0
+                                (prim:%primitive 'f32-axpy-steps dst di stride count
+                                                 scale src si steps))
+                 do (when (or (zerop count) (< done count))
+                      (update-one dst (+ di (* stride done)) scale src
+                                  (+ si (* stride done)) steps)
+                      (incf done))
+                    (incf start done)))))
   array)
 
 (defun value-sum (array path)
-  "Sum a single-float field from left to right, starting at 0.0."
-  (multiple-value-bind (data offset stride type) (value-slice array path)
-    (unless (eq type 'single-float) (error "Expected a single-float field."))
-    (loop with sum = 0.0
-          for start from 0 below (length array) by 4096
-          for count = (min 4096 (- (length array) start))
-          for result = (prim:%primitive 'f32-sum data offset stride count sum)
-          do (cond (result (setf sum result))
-                   (t (dotimes (i count)
-                        (incf sum (float-at data (+ offset (* i stride)))))))
-             (incf offset (* stride count))
-          finally (return sum))))
+  "Sum a numeric field from left to right, with arbitrary precision integer sums."
+  (let* ((v (column array path)) (data (view-data v))
+         (offset (view-offset v)) (stride (view-stride v))
+         (sum (field-zero (view-type v))))
+    (if (native-single-p v)
+        (loop for start from 0 below (length array) by 4096
+              for count = (min 4096 (- (length array) start))
+              for result = (prim:%primitive 'f32-sum data offset stride count sum)
+              do (cond (result (setf sum result))
+                       (t (dotimes (i count)
+                            (incf sum (float-at data (+ offset (* i stride)))))))
+                 (incf offset (* stride count)))
+        (dotimes (i (length array)) (incf sum (element v i))))
+    sum))
+
+(defun miser-ext:value-map! (array destination op left right)
+  "Store LEFT OP RIGHT in DESTINATION for each record, in index order."
+  (let* ((d (column array destination))
+         (a (column array left d)) (b (column array right d))
+         (fn (ecase op (+ #'+) (- #'-) (* #'*))))
+    (dotimes (i (length array) array)
+      (setf (element d i) (funcall fn (element a i) (element b i))))))
+
+(defun inner-product (a x b y step n)
+  (let ((sum (field-zero (view-type a))))
+    (dotimes (k n sum)
+      (incf sum (* (element a (+ x k)) (element b (+ y (* k step))))))))
+
+(defun miser-ext:value-dot (array left right)
+  "Return the unconjugated inner product of two fields."
+  (let ((a (column array left)))
+    (inner-product a 0 (column array right a) 0 1 (length array))))
+
+(defun extremum (array path fn)
+  (let ((a (column array path)))
+    (when (or (complex-field-p (view-type a)) (zerop (length array)))
+      (error "An extremum requires a nonempty real field."))
+    (loop with result = (element a 0)
+          for i from 1 below (length array)
+          do (setf result (funcall fn result (element a i)))
+          finally (return result))))
+
+(defun miser-ext:value-min (array path)
+  (extremum array path #'min))
+
+(defun miser-ext:value-max (array path)
+  (extremum array path #'max))
+
+(defun miser-ext:value-matmul! (dst out left x right y m k n)
+  "Multiply row-major M by K and K by N fields into the M by N field OUT of DST."
+  (check-type m (integer 0 *))
+  (check-type k (integer 0 *))
+  (check-type n (integer 0 *))
+  (unless (and (= (length dst) (* m n)) (= (length left) (* m k)) (= (length right) (* k n)))
+    (error "Matrix dimensions do not match the field lengths."))
+  (let* ((d (column dst out))
+         (a (column left x d)) (b (column right y d)))
+    ;; Snapshot only aliased inputs, including row-major square products.
+    (when (and (eq dst left) (equal out x)) (setf a (column (copy-seq left) x)))
+    (when (and (eq dst right) (equal out y)) (setf b (column (copy-seq right) y)))
+    (dotimes (i m dst)
+      (dotimes (j n)
+        (setf (element d (+ (* i n) j)) (inner-product a (* i k) b j n k))))))
+
+(defun miser-ext:value-compare (array op left right)
+  "Return a bit vector of elementwise comparisons."
+  (let* ((a (column array left)) (b (column array right a))
+         (mask (make-array (length array) :element-type 'bit)))
+    (unless (member op (if (complex-field-p (view-type a)) '(= /=) '(= /= < <= > >=)))
+      (error "Invalid comparison ~S for ~S." op (view-type a)))
+    (dotimes (i (length array) mask)
+      (setf (bit mask i) (if (funcall op (element a i) (element b i)) 1 0)))))
+
+(defun check-mask (array mask)
+  (unless (and (bit-vector-p mask) (= (length mask) (length array)))
+    (error "Expected one mask bit per record.")))
+
+(defun miser-ext:value-select! (array destination mask yes no)
+  (check-mask array mask)
+  (let* ((d (column array destination))
+         (a (column array yes d)) (b (column array no d)))
+    (dotimes (i (length array) array)
+      (setf (element d i) (element (if (plusp (bit mask i)) a b) i)))))
+
+(defun convert-number (x type)
+  (cond ((complex-field-p type)
+         (complex (convert-number (realpart x) (second type))
+                  (convert-number (imagpart x) (second type))))
+        ((not (zerop (imagpart x))) (error "Cannot discard a nonzero imaginary part."))
+        ((symbolp type) (float (realpart x) (field-zero type)))
+        (t (truncate (realpart x)))))
+
+(defun miser-ext:value-convert! (array destination source)
+  (let ((d (column array destination)) (s (column array source)))
+    (dotimes (i (length array) array)
+      (setf (element d i) (convert-number (element s i) (view-type d))))))
+
+(defun check-indices (array indices)
+  (check-type indices vector)
+  (loop for i across indices
+        unless (and (integerp i) (<= 0 i) (< i (length array)))
+          do (error "Invalid record index ~S." i)))
+
+(defun miser-ext:value-gather (array indices)
+  "Copy records in index order, preserving the source layout."
+  (check-indices array indices)
+  (let ((result (make-value-array (packed-name array) (length indices)
+                                  :layout (if (simple-vector-p (packed-data array)) ':soa ':aos))))
+    (dotimes (i (length indices) result)
+      (setf (aref result i) (aref array (aref indices i))))))
+
+(defun miser-ext:value-scatter! (array indices source)
+  "Write SOURCE records in order. The last write to a repeated index wins."
+  (unless (and (eq (packed-name array) (packed-name source))
+               (= (length indices) (length source)))
+    (error "Incompatible scatter source or index count."))
+  (check-indices array indices)
+  (let ((source (if (eq source array) (copy-seq source) source))
+        (indices (copy-seq indices)))
+    (dotimes (i (length source) array)
+      (setf (aref array (aref indices i)) (aref source i)))))
+
+(defun miser-ext:value-filter (array mask)
+  "Copy the records selected by MASK, preserving order."
+  (check-mask array mask)
+  (let ((indices (make-array (count 1 mask))) (j 0))
+    (dotimes (i (length mask))
+      (when (plusp (bit mask i))
+        (setf (aref indices j) i)
+        (incf j)))
+    (miser-ext:value-gather array indices)))

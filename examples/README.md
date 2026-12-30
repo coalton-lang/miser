@@ -5,6 +5,14 @@ for an array of structures (AoS) and a structure of arrays (SoA). The
 [manual](../docs/manual.md#packed-values) shows whole-record and field
 access. Run from the root of the repository.
 
+## Mixed numeric records
+
+Run `build/miser examples/typed-values.lisp` to filter sensor readings,
+convert signed differences to double floats and total complex phases.
+The example also times signed 32-bit subtraction and double multiplication
+over 32,768 records in columns, with one warm-up and 32 measured passes.
+The [sample output](typed-values-output.txt) includes both checksums.
+
 ## Game loop
 
 [Meteor Net](meteor-net.lisp) replays six seconds of a game at 64 Hz.
