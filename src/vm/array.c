@@ -602,8 +602,8 @@ static size_t map_integers(unsigned char *dst, const unsigned char *a, const uns
                 return i;
             }
         } else {
-            uint64_t u = (x & high) ? (-x & mask) : x;
-            uint64_t v = (y & high) ? (-y & mask) : y;
+            uint64_t u = (x & high) ? ((~x + 1) & mask) : x;
+            uint64_t v = (y & high) ? ((~y + 1) & mask) : y;
             uint64_t limit = sign ? high - (((x ^ y) & high) == 0) : mask;
 
             if (v && u > limit / v) {

@@ -166,9 +166,11 @@ the new world in a copy of the running VM without invoking a linker.
 ## Packed value arrays
 
 The compiler expands a literal field path to a column number or an
-offset within a record. SoA columns use specialized vectors. AoS uses
-one unsigned word vector and reinterprets float bits at the point of
-access. Both keep references out of the payload. The collector sees
+offset within a record. SoA columns use specialized vectors, with two
+adjacent components per complex number. AoS records of single floats
+and unsigned 32-bit integers use a word vector. Other records use
+little-endian bytes without padding, so unaligned fields require no
+unaligned typed loads. Both keep references out of the payload. The collector sees
 the value-vector header's two references to a type name and backing
 storage. Frames still carry tagged values. The header records the logical
 length and never serves as raw storage for foreign pointers.
@@ -178,7 +180,16 @@ vectors. For a whole record, a trap calls the type's generated reader or
 writer. A read constructs an independent, read-only structure. Copying
 between identical layouts moves the backing lanes directly.
 
-The VM receives a vector, offset and stride for each field operation.
+For elementwise arithmetic the VM accepts matching numeric vectors
+and processes at most 4096 elements per call. Checked integer arithmetic
+uses unsigned intermediates. Real float columns use AVX2, AVX-512F for
+longer batches on supported x86 hosts, NEON on ARM64, or portable C.
+The CPU and OS register-state checks run before worker startup. Each
+SIMD block checks for nonfinite results before storing. A short count
+lets Lisp retry the first unwritten element with the thread's traps.
+Strided and complex fields use Lisp arithmetic.
+
+For single-float axpy the VM receives a vector, offset and stride.
 Contiguous updates stage 32 results for a single pass or 16 for repeated
 steps so the C compiler can vectorize them. Single passes handle up to
 three leading floats to align stores and use four-float blocks for short

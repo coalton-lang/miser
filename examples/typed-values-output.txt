@@ -3,3 +3,9 @@ AOS: 3 over limit, scaled excess 3.0d0, phase sum #C(3.0 -3.0)
 SOA: 3 over limit, scaled excess 3.0d0, phase sum #C(3.0 -3.0)
 DELTA 215.076 ns/record, checksum -16384
 SCALED 101.384 ns/record, checksum 57344.0d0
+
+Windows x64, clang-cl, JIT enabled, native columns
+AOS: 3 over limit, scaled excess 3.0d0, phase sum #C(3.0 -3.0)
+SOA: 3 over limit, scaled excess 3.0d0, phase sum #C(3.0 -3.0)
+DELTA 6.700 ns/record, checksum -16384
+SCALED 0.443 ns/record, checksum 57344.0d0

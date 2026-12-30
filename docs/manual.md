@@ -446,9 +446,11 @@ These packages and `COMMON-LISP` are locked.
 ### Packed values
 
 `miser-ext:defvalue` defines a record with a positional constructor and
-read-only accessors. A field is a `single-float`, an `(unsigned-byte 32)`
-or a previously defined value type. Define each type before compiling
-its uses. Choose a new name to change a layout.
+read-only accessors. Fields can be `single-float`, `double-float`,
+`(complex single-float)`, `(complex double-float)`, signed or unsigned
+bytes of width 8, 16, 32 or 64, or previously defined value types.
+Define each type before compiling its uses. Choose a new name to change
+a layout.
 
 ```lisp
 (miser-ext:defvalue vec3 (x single-float) (y single-float) (z single-float))
@@ -483,19 +485,56 @@ flattening nested fields without padding. This particle takes 32 bytes.
 when a loop needs only a few fields.
 
 `(miser-ext:value-slice a '(mass))` returns the live backing vector,
-offset, stride and field type. Offset and stride count 32-bit lanes.
+offset, stride and field type. Offset and stride count backing vector
+elements. AoS records composed entirely of single floats and unsigned
+32-bit integers retain their original 32-bit lanes.
 For AoS this example gives an unsigned word vector, 6, 8 and SINGLE-FLOAT.
 Float lanes hold their IEEE bits. For SoA it gives a single-float vector,
-0, 1 and SINGLE-FLOAT. Writes to the vector change the array. Use the
+0, 1 and SINGLE-FLOAT. Other AoS layouts use a byte vector with the
+least significant byte first. Signed fields use two's complement.
+Complex fields store the real part followed by the imaginary part.
+Their SoA columns have stride two in the underlying float vector.
+
+`value-byte-slice` takes the same arguments and returns the same vector
+and type, with offset and stride in bytes. For the AoS particle's mass
+these are 24 and 32. A byte offset is relative to the payload, regardless
+of the element type. Writes to the vector change the array. Use the
 usual [vector lifetime rules](#foreign-function-interface) when passing it
 to native code. Check the receiving API's padding and alignment requirements.
 
-`value-axpy!` adds a single-float scale times a source field to a
-destination field in each record and returns the array. Both paths
-must name single floats and may be identical. `value-sum` accumulates
-one such field in index order from 0.0. Both use VM kernels. Exceptional
-arithmetic resumes in Lisp with the thread's float traps. Earlier updates
-remain visible if a later operation signals.
+`value-axpy!` adds a scale times a source field to a destination field
+and returns the array. Both paths and the scale must have the same
+numeric type. The paths may be identical. Each step checks that its
+result fits the field. Integer overflow signals a type error. A failing
+record and the following records keep their old values. Earlier updates
+remain visible. Float arithmetic respects the thread's traps.
+
+#### Operations on fields
+
+The functions below are in `miser-ext`. Field arguments are lists of
+slot symbols, such as `'(pos x)`. Except for conversion, fields in an
+operation must have the same type. Operations ending in `!` return the
+destination array. See [the sensor example](../examples/typed-values.lisp).
+
+| Call | Result |
+|---|---|
+| `(value-map! a dst op x y)` | Store each pair's sum, difference or product. Pass the symbol `'+`, `'-` or `'*`. |
+| `(value-sum a x)` | Sum from zero in index order. |
+| `(value-dot a x y)` | Sum the products in index order without complex conjugation. |
+| `(value-min a x)`, `(value-max a x)` | Least or greatest value of a nonempty real field. |
+| `(value-matmul! dst out left x right y m k n)` | Multiply the M by K field X of LEFT by the K by N field Y of RIGHT into the M by N field OUT of DST. Matrices use row-major order. Set N to one for a matrix–vector product. |
+| `(value-compare a op x y)` | Return a bit vector for `=`, `/=`, `<`, `<=`, `>` or `>=`. Complex fields support equality and inequality only. |
+| `(value-select! a dst mask x y)` | Choose X for set bits and Y for clear bits, one bit per record. |
+| `(value-convert! a dst x)` | Convert to the target type. Integer conversion truncates toward zero and checks range. A nonzero imaginary part cannot be discarded. |
+| `(value-gather a indices)` | Copy records into a new packed array in the order given by an index vector. |
+| `(value-scatter! a indices src)` | Copy one source record per index into A. Check indices before writing. The last duplicate wins. |
+| `(value-filter a mask)` | Copy records selected by set bits, preserving order and layout. |
+
+Integer sums and inner products use arbitrary precision. Matrix products
+check each completed result before storing it. Matrix and scatter inputs
+may alias the destination. Both operations use the original input values.
+
+#### Single-float updates
 
 For repeated single passes over SoA fields, resolve the columns once
 outside the loop. Here the first particle moves one unit per tick.
