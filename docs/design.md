@@ -181,8 +181,14 @@ writer. A read constructs an independent, read-only structure. Copying
 between identical layouts moves the backing lanes directly.
 
 For elementwise arithmetic the VM accepts matching numeric vectors
-and processes at most 4096 elements per call. Checked integer arithmetic
-uses unsigned intermediates. Real float columns use AVX2, AVX-512F for
+and processes at most 4096 elements per call. Integer columns use AVX2
+on x86-64 or NEON on ARM64. Each block checks for overflow before any
+store. A fixed-width scalar loop handles the tail and retries a failing
+block in order, so even an aliased input keeps the first failing element
+and the following elements intact. AVX2 can multiply 32-bit inputs into
+64-bit results. A 64-bit column uses this path while both inputs fit,
+then switches to the checked scalar loop for wider operands. Integer
+operations require no FMA support. Real float columns use AVX2, AVX-512F for
 longer batches on supported x86 hosts, NEON on ARM64, or portable C.
 The CPU and OS register-state checks run before worker startup. Each
 SIMD block checks for nonfinite results before storing. A short count

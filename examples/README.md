@@ -47,8 +47,8 @@ above. All implementations check for signed overflow.
 The public call resolves three field paths on every pass. The
 `Kernel` line times the existing VM operation on resolved vectors,
 including a return to Lisp every 4,096 elements. C and SBCL also use
-resolved arrays. The SB-SIMD driver checks addition and subtraction
-only. The multiply comparison uses typed scalar SBCL.
+resolved arrays. On ARM64 the SB-SIMD driver checks addition and
+subtraction only. The multiply comparison uses typed scalar SBCL.
 
 On ARM64, Miser checks two NEON vectors together before storing
 results. If any lane overflows, the scalar loop retries the group in
@@ -56,6 +56,49 @@ order so an aliased destination retains the exact prefix of valid
 updates. Addition and subtraction cover signed and unsigned 8-, 16-,
 32- and 64-bit fields. Multiplication uses widening products through
 32 bits and checked scalar arithmetic for 64 bits.
+
+#### Windows x86-64
+
+Build the benchmark on an AVX2 host. Run each executable separately.
+The C controls use the same checked operations as the VM. The SBCL
+driver includes typed scalar loops and, with AVX2 available, SB-SIMD.
+
+```powershell
+.\build.bat clang-cl release
+gcc -std=c11 -O3 -march=native -mno-avx2 tests/bench/integer-columns.c -o build/columns-scalar.exe
+gcc -std=c11 -O3 -march=native tests/bench/integer-columns.c -o build/columns-avx2.exe
+.\build\columns-scalar.exe
+.\build\columns-avx2.exe
+sbcl --noinform --no-sysinit --no-userinit --script tests/bench/integer-columns.lisp
+.\build\miser.exe tests/bench/integer-columns.lisp
+```
+
+For the portable control, rebuild with `/DMISER_NO_AVX2` in the
+`CL` environment variable. Restore the original setting before
+building the runtime-dispatched executable.
+
+Median nanoseconds per record over 24 rounds on a Ryzen 9 5950X
+with rotating process order, using clang-cl 22.1.3 `/O2`, GCC 13.2
+and SBCL 2.6.11. The working set is 384 KiB. The previous draft
+used a variable-width integer loop. All three implementations used
+the same inputs, checked the results and produced identical checksums.
+
+| Implementation | Add | Subtract | Multiply |
+|---|---:|---:|---:|
+| Miser JIT, previous draft `3e291c9` | 6.452 | 6.549 | 9.984 |
+| Miser JIT, fixed-width portable C | 0.756 | 0.599 | 1.595 |
+| Miser JIT, `value-map!` with AVX2 | 0.225 | 0.184 | 0.229 |
+| Miser interpreter, `value-map!` with AVX2 | 0.207 | 0.202 | 0.237 |
+| Miser JIT, VM calls on resolved columns | 0.129 | 0.117 | 0.154 |
+| C, scalar | 0.430 | 0.426 | 0.459 |
+| C, AVX2 | 0.099 | 0.096 | 0.117 |
+| SBCL, typed scalar | 0.548 | 0.550 | 0.656 |
+| SBCL, SB-SIMD AVX2 | 0.141 | 0.142 | 0.224 |
+
+The public call resolves three field paths per pass. The direct VM
+calls, C and SBCL use resolved columns. The C AVX2 loop had the lowest
+median for all three operations. Measuring checks on a small, hot
+working set does not predict performance on larger arrays.
 
 ## Game loop
 
