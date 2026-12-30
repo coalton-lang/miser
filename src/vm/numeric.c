@@ -141,45 +141,47 @@ size_t map_floats(unsigned char *dst, const unsigned char *a, const unsigned cha
     return i;
 }
 
-/* Use unsigned arithmetic even for signed fields. The sign bit of the
- * operands and result detects signed addition/subtraction overflow.
+/* Use unsigned arithmetic even for signed fields. The sign bits of the
+ * operands and result detect signed addition/subtraction overflow.
  * Check magnitudes before multiplication, including INT64_MIN * -1. */
-static inline size_t scalar_integers(unsigned char *dst, const unsigned char *a,
-                                     const unsigned char *b, size_t i, size_t count,
-                                     size_t width, int sign, unsigned op)
+static inline int integer_result(uint64_t x, uint64_t y, uint64_t mask, int sign,
+                                 unsigned op, uint64_t *result)
 {
-    uint64_t mask = UINT64_MAX >> (64 - 8 * width);
     uint64_t high = sign ? (mask >> 1) + 1 : 0;
 
-    for (; i < count; i++) {
-        uint64_t x = 0, y = 0, z;
-
-        memcpy(&x, a + i * width, width);
-        memcpy(&y, b + i * width, width);
-        if (op == 0) {
-            z = x + y;
-            if (sign ? ((x ^ z) & (y ^ z) & high) != 0 : x > mask - y) {
-                return i;
-            }
-        } else if (op == 1) {
-            z = x - y;
-            if (sign ? ((x ^ y) & (x ^ z) & high) != 0 : x < y) {
-                return i;
-            }
-        } else {
-            uint64_t u = (x & high) ? ((~x + 1) & mask) : x;
-            uint64_t v = (y & high) ? ((~y + 1) & mask) : y;
-            uint64_t limit = sign ? high - (((x ^ y) & high) == 0) : mask;
-
-            if (v && u > limit / v) {
-                return i;
-            }
-            z = x * y;
-        }
-        memcpy(dst + i * width, &z, width);
+    if (op == 0) {
+        *result = x + y;
+        return sign ? !((x ^ *result) & (y ^ *result) & high) : x <= mask - y;
     }
-    return count;
+    if (op == 1) {
+        *result = x - y;
+        return sign ? !((x ^ y) & (x ^ *result) & high) : x >= y;
+    }
+    uint64_t u = (x & high) ? ((~x + 1) & mask) : x;
+    uint64_t v = (y & high) ? ((~y + 1) & mask) : y;
+    uint64_t limit = sign ? high - (((x ^ y) & high) == 0) : mask;
+
+    if (v && u > limit / v) {
+        return 0;
+    }
+    *result = x * y;
+    return 1;
 }
+
+/* Keep each copy a constant size even when the compiler does not
+ * inline integer_result. Unsigned types preserve the field bits. */
+#define MAP_SCALAR(T, MASK)                                                                   \
+    for (; i < count; i++) {                                                                  \
+        T x, y, z;                                                                            \
+        uint64_t result;                                                                      \
+        memcpy(&x, a + i * sizeof x, sizeof x);                                               \
+        memcpy(&y, b + i * sizeof y, sizeof y);                                               \
+        if (!integer_result(x, y, MASK, sign, op, &result)) {                                 \
+            return i;                                                                         \
+        }                                                                                     \
+        z = (T)result;                                                                        \
+        memcpy(dst + i * sizeof z, &z, sizeof z);                                             \
+    }
 
 #ifdef MAP_NEON
 /* A failed vector has made no stores. Retry from its first lane with
@@ -253,11 +255,11 @@ size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned c
         }
     }
 #endif
-    /* Fixed sizes let the compiler turn memcpy into unaligned loads and stores. */
     switch (width) {
-    case 1: return scalar_integers(dst, a, b, i, count, 1, sign, op);
-    case 2: return scalar_integers(dst, a, b, i, count, 2, sign, op);
-    case 4: return scalar_integers(dst, a, b, i, count, 4, sign, op);
-    default: return scalar_integers(dst, a, b, i, count, 8, sign, op);
+    case 1: MAP_SCALAR(uint8_t, UINT8_MAX); break;
+    case 2: MAP_SCALAR(uint16_t, UINT16_MAX); break;
+    case 4: MAP_SCALAR(uint32_t, UINT32_MAX); break;
+    case 8: MAP_SCALAR(uint64_t, UINT64_MAX); break;
     }
+    return i;
 }
