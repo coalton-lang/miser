@@ -442,6 +442,36 @@ of the condition that it signals."
                       (incf sum (+ (funcall 'floor x) (funcall 'round x)))))))
       (check (< (- (ext:get-bytes-consed) before) (* 1024 1024))))))
 
+(deftest square-root-in-the-vm
+  ;; The instruction takes the root of an immediate float that is not
+  ;; negative. The function, called for anything else, uses a primitive.
+  (let* ((numbers (list 0 4 -4 2 1/4 (ash 1 200) 'bad #c(-3 4) #c(1d0 -0d0)
+                        0d0 -0d0 2d0 4d0 -4d0 1d-300 1d300 -1d300 least-positive-double-float
+                        ext:double-float-positive-infinity
+                        0f0 -0f0 2f0 9f0 -9f0 most-positive-single-float
+                        ext:single-float-negative-infinity))
+         (function (symbol-function 'sqrt))
+         (expected (mapcar (lambda (x)
+                             (handler-case (funcall function x) (error (e) (type-of e))))
+                           numbers)))
+    (flet ((outcomes ()
+             (mapcar (lambda (x) (handler-case (sqrt x) (error (e) (type-of e)))) numbers)))
+      (check (equal (miser-jit:without-jit (outcomes)) expected))
+      ;; Often enough to take every root in native code.
+      (dotimes (i 300)
+        (unless (equal (outcomes) expected)
+          (check (equal (list i (outcomes)) expected))))))
+  (let ((norm (compile nil '(lambda (x y n)
+                              (declare (double-float x y))
+                              (let ((sum 0d0))
+                                (declare (double-float sum))
+                                (dotimes (i n sum)
+                                  (setq sum (+ sum (sqrt (+ (* x x) (* y y)))))))))))
+    (funcall norm 3d0 4d0 2000)
+    (let ((before (ext:get-bytes-consed)))
+      (check (eql (funcall norm 3d0 4d0 2000) 10000d0))
+      (check (< (- (ext:get-bytes-consed) before) 4096)))))
+
 (deftest mixed-float-arithmetic
   (dolist (row '((+ 1 .5f0 1.5f0) (+ .5f0 1d0 1.5d0) (- 1 .25d0 .75d0) (- .5f0 2 -1.5f0)
                  (* .5d0 -3 -1.5d0) (* 1d-100 1d-100 1d-200) (+ 1/2 .5d0 1d0)

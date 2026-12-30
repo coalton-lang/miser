@@ -3397,6 +3397,12 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         }
         break;
     }
+    case MISER_OP_SQRT:
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
+        CALL(c, SLJIT_ARGS1(W, W), float_sqrt);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        break;
     case MISER_OP_ROUND: {
         struct sljit_jump *done;
 

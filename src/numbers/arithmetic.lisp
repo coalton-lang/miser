@@ -526,6 +526,9 @@ Convert a float remainder only after computing the exact rational result."
     (otherwise
      (cond ((eql operation #.(miser-internal/layout:opcode 'miser-internal/layout::round))
             (values (quotient-remainder (svref '#(floor ceiling truncate round) b) a 1)))
+           ((eql operation #.(miser-internal/layout:opcode 'miser-internal/layout::sqrt))
+            (locally (declare (notinline sqrt))
+              (sqrt a)))
            (t (error "Unknown arithmetic opcode ~S." operation))))))
 
 (mark-specialization #'generic-arithmetic

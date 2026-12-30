@@ -2132,6 +2132,62 @@ int test_rounding(void)
     return 0;
 }
 
+/* SQRT takes the root of an immediate float that is not negative. The
+ * handler gets anything else. Run each case in the interpreter and, after
+ * 1024 iterations, in what the loop was compiled to. */
+int test_square_root(void)
+{
+#define D(x) flonum_encode(x)
+#define S(x) make_single_float(x)
+    const value infinity = (value)UINT32_C(0x7f800000) << MISER_IMMEDIATE_PAYLOAD_SHIFT |
+                           MISER_SINGLE_FLOAT_SUBTAG;
+    const value roots[][2] = {
+        {D(4.0), D(2.0)}, {D(2.0), D(0x1.6a09e667f3bcdp+0)}, {D(0.0), D(0.0)}, {D(-0.0), D(-0.0)},
+        {D(0x1p-200), D(0x1p-100)}, {D(0x1p256), D(0x1p128)},
+        {S(9.0f), S(3.0f)}, {S(2.0f), S(0x1.6a09e6p+0f)}, {S(-0.0f), S(-0.0f)},
+    };
+    struct assembler a;
+    value others[7], f;
+    int loop, n;
+    size_t i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    others[0] = D(-4.0);
+    others[1] = S(-4.0f);
+    others[2] = FIX(4);
+    others[3] = keep(make_double(th, 1e300));
+    others[4] = infinity;
+    others[5] = vm.t;
+    others[6] = D(-0x1p-200);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(LDA, 2); I(CONS, 1); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_ARITHMETIC, asm_end(&a, 3));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 2);
+    LABEL(loop);
+    I(LDA, 0); I(SQRT); I(STA_2);
+    I(LD_ADDI, 1, -1); I(STA_1); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 1, loop);
+    I(LD_RETURN, 2);
+    f = asm_end(&a, 3);
+    for (i = 0; i < sizeof roots / sizeof *roots; i++) {
+        for (n = 1; n <= 1024; n += 1023) {
+            CHECK_RESULT(call(f, 2, roots[i][0], FIX(n)), roots[i][1]);
+        }
+    }
+    for (i = 0; i < sizeof others / sizeof *others; i++) {
+        for (n = 1; n <= 2; n++) {
+            CHECK(call(f, 2, others[i], FIX(n)) == VM_RETURNED && is_cons(th->acc));
+            CHECK(car(th->acc) == others[i] && cdr(th->acc) == FIX(0));
+        }
+    }
+    end();
+    return 0;
+#undef D
+#undef S
+}
+
 /* Describe the function f to the VM by a vector of the n values. */
 static value specialize(value f, int n, ...)
 {

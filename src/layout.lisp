@@ -766,7 +766,10 @@ checks it.")
     (round (count)
      "acc := the first value of FLOOR, CEILING, TRUNCATE, or ROUND of acc, for a count of 0, 1,
 2, or 3. The fast path handles a fixnum, and an immediate float whose result is a fixnum;
-other operands trap GENERIC-ARITHMETIC with the count as the second operand."))
+other operands trap GENERIC-ARITHMETIC with the count as the second operand.")
+    (sqrt ()
+     "acc := (sqrt acc). The fast path handles an immediate float that is not negative; other
+operands trap GENERIC-ARITHMETIC with zero as the second operand."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
