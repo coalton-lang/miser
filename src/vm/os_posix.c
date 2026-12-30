@@ -2363,7 +2363,9 @@ long os_term_enable_raw(void)
         pthread_mutex_unlock(&term_lock);
         return code;
     }
-    if (tcsetattr(0, TCSAFLUSH, &raw) < 0) {
+    /* TCSADRAIN, here and on the way back, keeps what was typed ahead of the
+     * change, which TCSAFLUSH would discard. */
+    if (tcsetattr(0, TCSADRAIN, &raw) < 0) {
         long code = fail();
 
         sigaction(SIGWINCH, &saved_winch_action, 0);
@@ -2388,7 +2390,7 @@ long os_term_disable_raw(void)
     atomic_store_explicit(&winch_enabled, 0, memory_order_release);
     sigaction(SIGWINCH, &saved_winch_action, 0);
     drain_winch_pipe(winch_pipe[0]);
-    if (tcsetattr(0, TCSAFLUSH, &saved_termios) < 0) {
+    if (tcsetattr(0, TCSADRAIN, &saved_termios) < 0) {
         code = fail();
     }
     term_raw_active = 0;
