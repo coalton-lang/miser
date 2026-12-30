@@ -1,4 +1,4 @@
-/* Checked arithmetic for contiguous, unboxed float columns.
+/* Checked arithmetic for contiguous, unboxed numeric columns.
  * Each vector is committed only when every lane is finite. On an
  * exception Lisp must be able to resume at the first unwritten record,
  * even when the destination aliases either input. */
@@ -139,4 +139,125 @@ size_t map_floats(unsigned char *dst, const unsigned char *a, const unsigned cha
         MAP_BLOCK(double, ADD, SUB, MUL, isfinite);
     }
     return i;
+}
+
+/* Use unsigned arithmetic even for signed fields. The sign bit of the
+ * operands and result detects signed addition/subtraction overflow.
+ * Check magnitudes before multiplication, including INT64_MIN * -1. */
+static inline size_t scalar_integers(unsigned char *dst, const unsigned char *a,
+                                     const unsigned char *b, size_t i, size_t count,
+                                     size_t width, int sign, unsigned op)
+{
+    uint64_t mask = UINT64_MAX >> (64 - 8 * width);
+    uint64_t high = sign ? (mask >> 1) + 1 : 0;
+
+    for (; i < count; i++) {
+        uint64_t x = 0, y = 0, z;
+
+        memcpy(&x, a + i * width, width);
+        memcpy(&y, b + i * width, width);
+        if (op == 0) {
+            z = x + y;
+            if (sign ? ((x ^ z) & (y ^ z) & high) != 0 : x > mask - y) {
+                return i;
+            }
+        } else if (op == 1) {
+            z = x - y;
+            if (sign ? ((x ^ y) & (x ^ z) & high) != 0 : x < y) {
+                return i;
+            }
+        } else {
+            uint64_t u = (x & high) ? ((~x + 1) & mask) : x;
+            uint64_t v = (y & high) ? ((~y + 1) & mask) : y;
+            uint64_t limit = sign ? high - (((x ^ y) & high) == 0) : mask;
+
+            if (v && u > limit / v) {
+                return i;
+            }
+            z = x * y;
+        }
+        memcpy(dst + i * width, &z, width);
+    }
+    return count;
+}
+
+#ifdef MAP_NEON
+/* A failed vector has made no stores. Retry from its first lane with
+ * the scalar loop so that the first error leaves exactly the right
+ * prefix written, even if dst is a or b. */
+#define MAP_SUM(B, L)                                                                         \
+    for (; count - i >= L; i += L) {                                                          \
+        uint##B##x##L##_t x, y, z, bad;                                                       \
+        uint8x16_t bits;                                                                      \
+        memcpy(&x, a + i * width, sizeof x);                                                  \
+        memcpy(&y, b + i * width, sizeof y);                                                  \
+        z = op ? vsubq_u##B(x, y) : vaddq_u##B(x, y);                                         \
+        if (sign) {                                                                           \
+            bad = vandq_u##B(veorq_u##B(x, z), op ? veorq_u##B(x, y) : veorq_u##B(y, z));     \
+            bad = vshrq_n_u##B(bad, B - 1);                                                   \
+        } else {                                                                              \
+            bad = op ? vcltq_u##B(x, y) : vcltq_u##B(z, x);                                   \
+        }                                                                                     \
+        memcpy(&bits, &bad, sizeof bits);                                                     \
+        if (vmaxvq_u8(bits)) {                                                                \
+            break;                                                                            \
+        }                                                                                     \
+        memcpy(dst + i * width, &z, sizeof z);                                                \
+    }
+
+/* Multiply into double-width lanes. Narrowing must be reversible.
+ * NEON has no widening 64-bit product. */
+#define MAP_PRODUCT(T, WIDE, SUFFIX, WSUFFIX)                                                 \
+    for (; count - i >= sizeof(T) / width; i += sizeof(T) / width) {                          \
+        T x, y, z;                                                                            \
+        WIDE product;                                                                         \
+        uint8x16_t p, q;                                                                      \
+        memcpy(&x, a + i * width, sizeof x);                                                  \
+        memcpy(&y, b + i * width, sizeof y);                                                  \
+        product = vmull_##SUFFIX(x, y);                                                       \
+        z = vmovn_##WSUFFIX(product);                                                         \
+        WIDE restored = vmovl_##SUFFIX(z);                                                    \
+        memcpy(&p, &product, sizeof p);                                                       \
+        memcpy(&q, &restored, sizeof q);                                                      \
+        if (!vminvq_u8(vceqq_u8(p, q))) {                                                     \
+            break;                                                                            \
+        }                                                                                     \
+        memcpy(dst + i * width, &z, sizeof z);                                                \
+    }
+#endif
+
+size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned char *b,
+                    size_t count, size_t width, int sign, unsigned op)
+{
+    size_t i = 0;
+
+#ifdef MAP_NEON
+    if (op != 2) {
+        switch (width) {
+        case 1: MAP_SUM(8, 16); break;
+        case 2: MAP_SUM(16, 8); break;
+        case 4: MAP_SUM(32, 4); break;
+        case 8: MAP_SUM(64, 2); break;
+        }
+    } else if (sign) {
+        switch (width) {
+        case 1: MAP_PRODUCT(int8x8_t, int16x8_t, s8, s16); break;
+        case 2: MAP_PRODUCT(int16x4_t, int32x4_t, s16, s32); break;
+        case 4: MAP_PRODUCT(int32x2_t, int64x2_t, s32, s64); break;
+        }
+    } else {
+        switch (width) {
+        case 1: MAP_PRODUCT(uint8x8_t, uint16x8_t, u8, u16); break;
+        case 2: MAP_PRODUCT(uint16x4_t, uint32x4_t, u16, u32); break;
+        case 4: MAP_PRODUCT(uint32x2_t, uint64x2_t, u32, u64); break;
+        }
+    }
+#endif
+    /* Fixed sizes let the compiler turn memcpy into unaligned loads and stores. */
+    switch (width) {
+    case 1: return scalar_integers(dst, a, b, i, count, 1, sign, op);
+    case 2: return scalar_integers(dst, a, b, i, count, 2, sign, op);
+    case 4: return scalar_integers(dst, a, b, i, count, 4, sign, op);
+    default: return scalar_integers(dst, a, b, i, count, 8, sign, op);
+    }
 }

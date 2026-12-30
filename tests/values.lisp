@@ -492,6 +492,31 @@
 (check-column i64 (signed-byte 64) 3 -2 (- (ash 1 63)))
 (check-column u64 (unsigned-byte 64) 3 2 (1- (ash 1 64)))
 
+(defun check-integer-prefix (type lo hi)
+  ;; The destination aliases the right input. A failed vector must
+  ;; commit only the lanes preceding the first overflow.
+  (let ((a (make-array 35 :element-type type))
+        (b (make-array 35 :element-type type)))
+    (dolist (case (list (list 0 hi 1 5) (list 1 lo 1 1)
+                        (list 2 hi 2 6)
+                        (if (minusp lo) (list 2 lo -1 6) (list 2 hi hi 6))))
+      (destructuring-bind (op x y good) case
+        (dolist (i '(0 1 7 15 16 17 31 32 33))
+          (fill a 3)
+          (fill b 2)
+          (setf (aref a (1+ i)) x (aref b (1+ i)) y)
+          (assert (= i (prim:%primitive 'numeric-map b a b 1 34 op)))
+          (dotimes (j 35)
+            (assert (= (aref b j)
+                       (cond ((= j (1+ i)) y)
+                             ((<= 1 j i) good)
+                             (t 2))))))))))
+
+(dolist (width '(8 16 32 64))
+  (let ((high (ash 1 (1- width))))
+    (check-integer-prefix (list 'signed-byte width) (- high) (1- high))
+    (check-integer-prefix (list 'unsigned-byte width) 0 (1- (* 2 high)))))
+
 (let ((a (make-array 16 :element-type 'double-float :initial-element 2.0d0)))
   (fails (prim:%primitive 'numeric-map a a a 0 17 0))
   (fails (prim:%primitive 'numeric-map a a a -1 1 0))

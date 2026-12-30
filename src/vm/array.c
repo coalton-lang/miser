@@ -577,45 +577,6 @@ static size_t element_bytes(unsigned w)
     }
 }
 
-/* Use unsigned arithmetic even for signed fields. The sign bit of the
- * operands and result detects signed addition/subtraction overflow.
- * Check magnitudes before multiplication, including INT64_MIN * -1. */
-static size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned char *b,
-                           size_t count, size_t width, int sign, unsigned op)
-{
-    uint64_t mask = UINT64_MAX >> (64 - 8 * width);
-    uint64_t high = sign ? (mask >> 1) + 1 : 0;
-
-    for (size_t i = 0; i < count; i++) {
-        uint64_t x = 0, y = 0, z;
-
-        memcpy(&x, a + i * width, width);
-        memcpy(&y, b + i * width, width);
-        if (op == 0) {
-            z = x + y;
-            if (sign ? ((x ^ z) & (y ^ z) & high) != 0 : x > mask - y) {
-                return i;
-            }
-        } else if (op == 1) {
-            z = x - y;
-            if (sign ? ((x ^ y) & (x ^ z) & high) != 0 : x < y) {
-                return i;
-            }
-        } else {
-            uint64_t u = (x & high) ? ((~x + 1) & mask) : x;
-            uint64_t v = (y & high) ? ((~y + 1) & mask) : y;
-            uint64_t limit = sign ? high - (((x ^ y) & high) == 0) : mask;
-
-            if (v && u > limit / v) {
-                return i;
-            }
-            z = x * y;
-        }
-        memcpy(dst + i * width, &z, width);
-    }
-    return count;
-}
-
 int numeric_map(struct thread *th, value *args, value *result)
 {
     unsigned w = is_headered(args[0]) ? widetag_of(args[0]) : 0;
