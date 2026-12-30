@@ -235,6 +235,13 @@ inferred input type, and never weakens a more specific inferred type."
                 (target (setq facts (assign target kind facts)))))))
     (values acc facts conflict)))
 
+(defun %integer-literal (load constants)
+  "The integer that the instruction LOAD puts in acc, if it is a literal."
+  (let ((value (case (first load)
+                 ((:lda-fixnum) (second load))
+                 ((:lda-const) (aref constants (second load))))))
+    (and (integerp value) value)))
+
 (defun %test (tail constants producer acc confirm)
   "Return a branch and the (register . kind) its success establishes.
 For a widetag test, confirmation can follow (comparison . outcome)
@@ -249,10 +256,8 @@ through a temporary even if no branch immediately follows it."
              (values (second tail) (cons r kind))))))
       ((:type-code)
        (let* ((store (second tail)) (load (third tail)) (test (fourth tail))
-              (tag (case (first load)
-                     ((:lda-fixnum) (second load))
-                     ((:lda-const) (aref constants (second load))))))
-         (when (and (integerp tag) (eq (first store) ':sta) (not (eql (second store) r))
+              (tag (%integer-literal load constants)))
+         (when (and tag (eq (first store) ':sta) (not (eql (second store) r))
                     (eql (second store) (second test))
                     (member (first test) '(:eq :num-eq :jump-if-eq :jump-if-not-eq)))
            (let* ((kind (and (not confirm) r (vector-kind tag)))
@@ -377,9 +382,16 @@ through a temporary even if no branch immediately follows it."
                           (when consumed (setq facts (conflict:consume consumed facts)))
                           (setq acc value)))
                        (t
-                        (when (or operand (eq op ':vector-call)
-                                  (eq op ':compare-characters) (eq op ':eql))
-                          (setq sites (%record-site sites tail result operand acc facts)))
+                        (cond ((or operand (eq op ':vector-call)
+                                   (eq op ':compare-characters) (eq op ':eql))
+                               (setq sites (%record-site sites tail result operand acc facts)))
+                              ;; A float with a fixnum, which may be a literal:
+                              ;; the load before this, unless a register has it.
+                              ((and result (member op '(:add :sub :mul :div :add-fixnum)))
+                               (let ((source (and (or (eq op ':add-fixnum)
+                                                      (eq (conflict:kind acc) ':fixnum))
+                                                  before)))
+                                 (setq sites (acons tail (cons result source) sites)))))
                         (setq acc result))))))))))
 
 (defun %infer (instructions constants label-count vreg-count
@@ -484,13 +496,69 @@ eliminating a float temporary changes only its own count."
                                  (fourth tail) producer
                                  (first use) right))))))))
 
+(defun %float-constant (value format constants)
+  "Return the index among CONSTANTS of the integer VALUE as a float of
+FORMAT, adding it if needed. Return NIL unless the format holds VALUE
+exactly, so that the host converts it as the target would."
+  (let ((double (eq format ':double-float)))
+    (when (<= (abs value) (ash 1 (if double 53 24)))
+      (let ((float (float value (if double 1d0 1f0))))
+        (or (position float constants) (vector-push-extend float constants))))))
+
+(defun %lower-literals (sites instructions constants vreg-count)
+  "Each of SITES is (tail format . source): arithmetic on a float of FORMAT
+and a fixnum. SOURCE is the tail before it if acc has the fixnum or the
+operation is ADD-FIXNUM, or NIL if the register has it. Where the fixnum
+is a literal that nothing else reads, load it as the float that the generic
+operation would convert it to, and select the typed operation. Return the
+number of virtual registers and whether any site changed."
+  (let ((stores nil) (changed nil))
+    (flet ((typed (op format)
+             (cdr (assoc op (cdr (assoc format *typed-ops*)))))
+           (only-store (register)
+             ;; The tail at the load that the only STA of REGISTER stores
+             ;; for its only reader.
+             (unless stores
+               (let ((counts (insn:register-occurrences (remove-if #'%obsolete-p instructions)
+                                                        vreg-count)))
+                 (setq stores (make-array vreg-count :initial-element nil))
+                 (loop :for tail :on instructions
+                       :for sta := (second tail)
+                       :when (and (eq (first sta) ':sta) (= 2 (svref counts (second sta))))
+                         :do (setf (svref stores (second sta)) tail))))
+             (svref stores register)))
+      (dolist (site sites)
+        (destructuring-bind (tail format . source) site
+          (destructuring-bind (op arg) (first tail)
+            (let* ((immediate (eq op ':add-fixnum))
+                   (load (if (or source immediate) source (only-store arg)))
+                   (value (if immediate arg (%integer-literal (first load) constants)))
+                   (index (and value (%float-constant value format constants))))
+              (when index
+                (setq changed t)
+                (cond ((not immediate)
+                       (setf (first load) (list ':lda-const index)
+                             (first tail) (list (typed op format) arg)))
+                      ;; ADD-FIXNUM has no register for the float. Take the
+                      ;; one that acc was loaded from, or else a new one.
+                      ((eq (first (first load)) ':lda)
+                       (setf (first tail) (list (typed ':add format) (second (first load)))
+                             (first load) (list ':lda-const index)))
+                      (t
+                       (setf (rest tail) (list* (list ':lda-const index)
+                                                (list (typed ':add format) vreg-count)
+                                                (rest tail))
+                             (first tail) (list ':sta vreg-count))
+                       (incf vreg-count)))))))))
+    (values vreg-count changed)))
+
 (defun %obsolete-p (instruction)
   "Remove type notes and the area markers of calls replaced by direct operations."
   (or (insn:type-note-p (first instruction))
       (and (eq (first instruction) ':area-start) (null (second instruction)))))
 
-(defun %lower (instructions sites vreg-count)
-  (let ((floats nil) (words nil))
+(defun %lower (instructions sites constants vreg-count)
+  (let ((floats nil) (words nil) (literals '()))
     (dolist (site sites)
       (let ((tail (car site)) (replacement (cdr site)))
         (case (caar tail)
@@ -503,20 +571,29 @@ eliminating a float temporary changes only its own count."
            (setf (first tail) replacement
                  (rest tail) (cddr tail)))
           (otherwise
-           (setf (first tail) replacement)
-           (cond ((%right-op (first replacement)) (setq floats t))
-                 ((%word-op-p (first replacement)) (setq words t)))))))
+           (cond ((member (first replacement) '(:single-float :double-float))
+                  (push site literals))
+                 (t (setf (first tail) replacement)
+                    (cond ((%right-op (first replacement)) (setq floats t))
+                          ((%word-op-p (first replacement)) (setq words t)))))))))
+    ;; Only now is every instruction one that has registers to count.
+    (when literals
+      (multiple-value-bind (count changed)
+          (%lower-literals literals instructions constants vreg-count)
+        (setq vreg-count count)
+        (when changed (setq floats t))))
     (setq instructions (delete-if #'%obsolete-p instructions))
     (when (or words floats)
       (%combine-operands instructions vreg-count words floats))
-    instructions))
+    (values instructions vreg-count)))
 
 (defun specialize (instructions constants label-count vreg-count
                    &optional entry-label required-inputs)
   "Select operations in the virtual INSTRUCTIONS and remove compiler notes
-before allocation."
+before allocation. CONSTANTS can gain the float that replaces an integer
+literal. Return the instructions and the number of virtual registers."
   (multiple-value-bind (conflicts sites) (%infer instructions constants label-count vreg-count)
     (when conflicts
       (conflict:warn-conflicts (%infer instructions constants label-count vreg-count
                                        conflicts entry-label required-inputs)))
-    (%lower instructions sites vreg-count)))
+    (%lower instructions sites constants vreg-count)))

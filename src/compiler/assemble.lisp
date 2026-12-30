@@ -391,13 +391,15 @@ could let control enter a pair in the middle keeps the instructions apart."
   "Fill in TEMPLATE with the bytecode of INSTRUCTIONS and its constants.
 With VIRTUAL-REGISTER-COUNT, take ownership of the instructions and list
 spine. FRAME-SIZE then counts just the parameters. Propagate types on the
-reachable code before assigning the rest of the frame."
+reachable code before assigning the rest of the frame; CONSTANTS must then
+be a vector that can grow."
   (multiple-value-bind (code uses)
       (%control-flow (if virtual-register-count instructions (copy-list instructions)))
     (when virtual-register-count
       (when type-flow-p
-        (setq code (flow:specialize code constants (length uses) virtual-register-count
-                                    entry-label required-inputs)))
+        (multiple-value-setq (code virtual-register-count)
+          (flow:specialize code constants (length uses) virtual-register-count
+                           entry-label required-inputs)))
       (multiple-value-setq (code frame-size)
         (regalloc:allocate-registers code virtual-register-count frame-size)))
     (setq code (%remove-useless code uses))
