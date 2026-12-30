@@ -432,7 +432,9 @@
 #define MISER_OP_DIV_RIGHT_F32 212
 /* acc := the first value of FLOOR, CEILING, TRUNCATE, or ROUND of acc, for a count of 0, 1, 2, or 3. The fast path handles a fixnum, and an immediate float whose result is a fixnum; other operands trap GENERIC-ARITHMETIC with the count as the second operand. */
 #define MISER_OP_ROUND 213
-#define MISER_OP_COUNT 214
+/* acc := (sqrt acc). The fast path handles an immediate float that is not negative; other operands trap GENERIC-ARITHMETIC with zero as the second operand. */
+#define MISER_OP_SQRT 214
+#define MISER_OP_COUNT 215
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -649,6 +651,7 @@
     X(DIV_RIGHT_F64, 210, "r", 2) \
     X(DIV_F32, 211, "r", 2) \
     X(DIV_RIGHT_F32, 212, "r", 2) \
-    X(ROUND, 213, "n", 2)
+    X(ROUND, 213, "n", 2) \
+    X(SQRT, 214, "", 1)
 
 #endif

@@ -316,6 +316,23 @@ int float_round(value v, unsigned mode, value *result)
     return 1;
 }
 
+value float_sqrt(value v)
+{
+    if (is_flonum(v)) {
+        double x = flonum_value(v);
+
+        /* A negative zero is its own root. The root of an immediate
+         * double is immediate. */
+        return x >= 0 ? flonum_encode(sqrt(x)) : 0;
+    }
+    if (is_single_float(v)) {
+        float x = single_float_value(v);
+
+        return x >= 0 && isfinite(x) ? make_single_float(sqrtf(x)) : 0;
+    }
+    return 0;
+}
+
 _Static_assert(MISER_TRAP_GENERIC_SUB == MISER_TRAP_GENERIC_ADD + 1 &&
                    MISER_TRAP_GENERIC_MUL == MISER_TRAP_GENERIC_ADD + 2,
                "the arithmetic traps index the descriptors of the kernels");

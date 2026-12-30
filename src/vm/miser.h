@@ -1264,6 +1264,9 @@ int float_prim(struct thread *th, unsigned prim, value *args, value *result);
  * of FLOOR, CEILING, TRUNCATE, or ROUND of v, for a mode of 0, 1, 2, or 3,
  * if v is an immediate float and that value is a fixnum. Else return 0. */
 int float_round(value v, unsigned mode, value *result);
+/* The fast path of SQRT: the square root of v if v is an immediate float
+ * that is not negative. Else return 0, which is no float. */
+value float_sqrt(value v);
 /* A float or a fixnum in the exact integer range of a double. */
 int comparison_double(value v, double *d);
 /* A guarded shortcut for the Lisp handler of GENERIC-ADD, SUB, or MUL

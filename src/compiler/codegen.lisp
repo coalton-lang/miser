@@ -1918,6 +1918,7 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'prim:%allocate 2 (%gen-allocate ':allocate ':dx-allocate))
         (list 'prim:%allocate-vector 2 (%gen-allocate ':allocate-vector ':dx-allocate-vector))
         (list 'prim:%unboundp 1 '%gen-unboundp)
+        (list 'sqrt 1 (%gen-unary ':sqrt))
         (list 'char-code 1 (%gen-unary ':char-code)) (list 'char-int 1 (%gen-unary ':char-code))
         (list 'code-char 1 (%gen-unary ':code-char))
         (list 'logand '(2) (%gen-arithmetic ':logand)) (list 'logior '(2) (%gen-arithmetic ':logior))

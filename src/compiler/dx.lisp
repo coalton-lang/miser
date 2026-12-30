@@ -72,7 +72,7 @@ strictly downward and called with two arguments.")
 (defglobal *open-coded-names*
   '(car cdr first rest caar cadr cdar cddr second third fourth caddr cdddr cadddr cddddr
     not null endp cons eq eql < > <= >= = /= zerop plusp minusp
-    char= char/= char< char> char<= char>= svref schar + - * / 1+ 1-
+    char= char/= char< char> char<= char>= svref schar + - * / 1+ 1- sqrt
     consp listp symbolp functionp characterp integerp numberp
     arrayp vectorp simple-vector-p simple-string-p atom list list* vector
     values values-list rplaca rplacd
