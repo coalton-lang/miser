@@ -184,47 +184,51 @@ static inline int integer_result(uint64_t x, uint64_t y, uint64_t mask, int sign
     }
 
 #ifdef MAP_NEON
-/* A failed vector has made no stores. Retry from its first lane with
- * the scalar loop so that the first error leaves exactly the right
- * prefix written, even if dst is a or b. */
+/* Check two vectors together to share one horizontal reduction. Retry
+ * a failing pair from its first lane in scalar order, before any of
+ * its stores, since dst can alias either input. */
 #define MAP_SUM(B, L)                                                                         \
-    for (; count - i >= L; i += L) {                                                          \
-        uint##B##x##L##_t x, y, z, bad;                                                       \
+    for (; count - i >= 2 * L; i += 2 * L) {                                                  \
+        uint##B##x##L##_t x[2], y[2], z[2], bad = vdupq_n_u##B(0);                            \
         uint8x16_t bits;                                                                      \
-        memcpy(&x, a + i * width, sizeof x);                                                  \
-        memcpy(&y, b + i * width, sizeof y);                                                  \
-        z = op ? vsubq_u##B(x, y) : vaddq_u##B(x, y);                                         \
-        if (sign) {                                                                           \
-            bad = vandq_u##B(veorq_u##B(x, z), op ? veorq_u##B(x, y) : veorq_u##B(y, z));     \
-            bad = vshrq_n_u##B(bad, B - 1);                                                   \
-        } else {                                                                              \
-            bad = op ? vcltq_u##B(x, y) : vcltq_u##B(z, x);                                   \
+        memcpy(x, a + i * width, sizeof x);                                                   \
+        memcpy(y, b + i * width, sizeof y);                                                   \
+        for (int j = 0; j < 2; j++) {                                                         \
+            z[j] = op ? vsubq_u##B(x[j], y[j]) : vaddq_u##B(x[j], y[j]);                      \
+            uint##B##x##L##_t overflow = sign                                                 \
+                ? vandq_u##B(veorq_u##B(x[j], z[j]), veorq_u##B(op ? x[j] : z[j], y[j]))      \
+                : (op ? vcltq_u##B(x[j], y[j]) : vcltq_u##B(z[j], x[j]));                     \
+            bad = vorrq_u##B(bad, overflow);                                                  \
         }                                                                                     \
+        bad = vshrq_n_u##B(bad, B - 1);                                                       \
         memcpy(&bits, &bad, sizeof bits);                                                     \
         if (vmaxvq_u8(bits)) {                                                                \
             break;                                                                            \
         }                                                                                     \
-        memcpy(dst + i * width, &z, sizeof z);                                                \
+        memcpy(dst + i * width, z, sizeof z);                                                 \
     }
 
 /* Multiply into double-width lanes. Narrowing must be reversible.
  * NEON has no widening 64-bit product. */
 #define MAP_PRODUCT(T, WIDE, SUFFIX, WSUFFIX)                                                 \
-    for (; count - i >= sizeof(T) / width; i += sizeof(T) / width) {                          \
-        T x, y, z;                                                                            \
-        WIDE product;                                                                         \
-        uint8x16_t p, q;                                                                      \
-        memcpy(&x, a + i * width, sizeof x);                                                  \
-        memcpy(&y, b + i * width, sizeof y);                                                  \
-        product = vmull_##SUFFIX(x, y);                                                       \
-        z = vmovn_##WSUFFIX(product);                                                         \
-        WIDE restored = vmovl_##SUFFIX(z);                                                    \
-        memcpy(&p, &product, sizeof p);                                                       \
-        memcpy(&q, &restored, sizeof q);                                                      \
-        if (!vminvq_u8(vceqq_u8(p, q))) {                                                     \
+    for (; count - i >= 2 * sizeof(T) / width; i += 2 * sizeof(T) / width) {                  \
+        T x[2], y[2], z[2];                                                                   \
+        uint8x16_t bad = vdupq_n_u8(0);                                                       \
+        memcpy(x, a + i * width, sizeof x);                                                   \
+        memcpy(y, b + i * width, sizeof y);                                                   \
+        for (int j = 0; j < 2; j++) {                                                         \
+            WIDE product = vmull_##SUFFIX(x[j], y[j]);                                        \
+            z[j] = vmovn_##WSUFFIX(product);                                                  \
+            WIDE restored = vmovl_##SUFFIX(z[j]);                                             \
+            uint8x16_t p, q;                                                                  \
+            memcpy(&p, &product, sizeof p);                                                   \
+            memcpy(&q, &restored, sizeof q);                                                  \
+            bad = vorrq_u8(bad, veorq_u8(p, q));                                              \
+        }                                                                                     \
+        if (vmaxvq_u8(bad)) {                                                                 \
             break;                                                                            \
         }                                                                                     \
-        memcpy(dst + i * width, &z, sizeof z);                                                \
+        memcpy(dst + i * width, z, sizeof z);                                                 \
     }
 #endif
 
