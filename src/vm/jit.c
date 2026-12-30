@@ -694,6 +694,8 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_SET_SYMBOL_VALUE:
     case MISER_PRIM_SYMBOL_GLOBAL_P:
     case MISER_PRIM_CURRENT_THREAD:
+    case MISER_PRIM_COMPARE_AND_SWAP:
+    case MISER_PRIM_ATOMIC_ADD:
     case MISER_PRIM_CLOS_LOOKUP_1:
     case MISER_PRIM_CLOS_LOOKUP_2:
     case MISER_PRIM_MEMORY_BARRIER:
@@ -701,6 +703,12 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_RELOCATION_COUNTER:
     case MISER_PRIM_REPLACE_VECTOR:
     case MISER_PRIM_COMPARE_BYTES:
+    case MISER_PRIM_F32_PACK:
+    case MISER_PRIM_F32_ADD_PACKED:
+    case MISER_PRIM_F32_AXPY:
+    case MISER_PRIM_F32_AXPY_FINITE:
+    case MISER_PRIM_F32_AXPY_STEPS:
+    case MISER_PRIM_F32_SUM:
     case MISER_PRIM_FNV1A_BYTES:
     case MISER_PRIM_SCAN_BYTES:
     case MISER_PRIM_REPLACE_BYTES:
@@ -2495,8 +2503,17 @@ static void emit_slot_store(struct sljit_compiler *c, int cons)
 {
     struct sljit_jump *number;
 
-    emit_release_fence(c);
+#if SLJIT_CONFIG_ARM_64
+    /* STLR Xt, [Xn] publishes the aligned slot with word_store's release
+     * ordering. The remembered-set check still follows the store. */
+    uint32_t rn = (uint32_t)sljit_get_register_index(SLJIT_GP_REGISTER, A);
+    uint32_t rt = (uint32_t)sljit_get_register_index(SLJIT_GP_REGISTER, ACC);
+    uint32_t stlr = 0xc89ffc00u | (rn << 5) | rt;
+
+    sljit_emit_op_custom(c, &stlr, sizeof stlr);
+#else
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, ACC, 0);
+#endif
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, 1);
     number = sljit_emit_jump(c, SLJIT_ZERO);
     sljit_set_target(sljit_emit_jump(c, SLJIT_FAST_CALL),
@@ -3506,14 +3523,41 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         }
         break;
     case MISER_OP_CALL_PRIM:
+        /* Packed records carry single floats in unsigned 32-bit lanes.
+         * Reinterpret their bits in registers, including NaN payloads. */
+        if (p[2] == 1 && p[0] == MISER_PRIM_BITS_SINGLE) {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[1]));
+            check_fixnum(b, A);
+            sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+            guard(b, sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, SLJIT_IMM, UINT32_MAX));
+            pack_single(c);
+            break;
+        }
+        if (p[2] == 1 && p[0] == MISER_PRIM_SINGLE_BITS) {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[1]));
+            check_tag(b, A, MISER_IMMEDIATE_SUBTAG_MASK, MISER_SINGLE_FLOAT_SUBTAG);
+            sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, A, 0, SLJIT_IMM, MISER_IMMEDIATE_PAYLOAD_SHIFT);
+            sljit_emit_op2(c, SLJIT_SHL, ACC, 0, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+            break;
+        }
         if (!supported_primitive(p[0]) || prim_arg_counts[p[0]] != p[2]) {
             return 0;
         }
         sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
         sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, p[0]);
         sljit_emit_op2(c, SLJIT_ADD, TMP, 0, FP, 0, SLJIT_IMM, p[1] * WORD_BYTES);
-        CALL(c, SLJIT_ARGS3(32, P, 32, P), native_primitive);
-        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+        if (p[0] == MISER_PRIM_F32_PACK || p[0] == MISER_PRIM_F32_ADD_PACKED ||
+            p[0] == MISER_PRIM_F32_AXPY || p[0] == MISER_PRIM_F32_SUM ||
+            p[0] == MISER_PRIM_F32_AXPY_STEPS || p[0] == MISER_PRIM_F32_AXPY_FINITE) {
+            /* These kernels never allocate. Only argument errors can
+             * deoptimize, before any destination has been changed. */
+            sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, TH, 0, SLJIT_IMM, offsetof(struct thread, acc));
+            CALL(c, SLJIT_ARGS4(32, P, 32, P, P), f32_kernel);
+            guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, PRIM_OK));
+        } else {
+            CALL(c, SLJIT_ARGS3(32, P, 32, P), native_primitive);
+            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+        }
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
         break;
     default:

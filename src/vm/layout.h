@@ -319,7 +319,8 @@
 #define MISER_WIDETAG_EXIT_POINT 32
 #define MISER_WIDETAG_FUNCTION_CELL 33
 #define MISER_WIDETAG_STACK 34
-#define MISER_WIDETAG_COUNT 34
+#define MISER_WIDETAG_VALUE_VECTOR 35
+#define MISER_WIDETAG_COUNT 35
 #define MISER_WIDETAG_LIST(X) \
     X(SYMBOL, "symbol") \
     X(SIMPLE_VECTOR, "simple-vector") \
@@ -354,7 +355,8 @@
     X(FOREIGN_POINTER, "foreign-pointer") \
     X(EXIT_POINT, "exit-point") \
     X(FUNCTION_CELL, "function-cell") \
-    X(STACK, "stack")
+    X(STACK, "stack") \
+    X(VALUE_VECTOR, "value-vector")
 
 /* Type codes of objects without a header. */
 #define MISER_TYPE_CODE_FIXNUM 200
@@ -556,6 +558,13 @@
 #define MISER_STACK_CONTEXT 1
 #define MISER_STACK_FIXED_WORDS 2
 
+/* value-vector: info is the length in records. */
+/* tagged word */
+#define MISER_VALUE_VECTOR_NAME 1
+/* tagged word */
+#define MISER_VALUE_VECTOR_DATA 2
+#define MISER_VALUE_VECTOR_FIXED_WORDS 3
+
 /* X(NAME, fixed words, tagged word mask, weak word mask, tail kind, tail bits): bit I of a mask is word I; tail kind 0 means no tail. */
 #define MISER_OBJECT_LIST(X) \
     X(SYMBOL, 6, 0x3E, 0x0, 0, 0) \
@@ -591,7 +600,8 @@
     X(FOREIGN_POINTER, 2, 0x0, 0x0, 0, 0) \
     X(EXIT_POINT, 3, 0x6, 0x0, 0, 0) \
     X(FUNCTION_CELL, 3, 0x6, 0x0, 0, 0) \
-    X(STACK, 2, 0x0, 0x0, 0, 0)
+    X(STACK, 2, 0x0, 0x0, 0, 0) \
+    X(VALUE_VECTOR, 3, 0x6, 0x0, 0, 0)
 
 /* Type classes. */
 /* Every object. */
@@ -719,7 +729,11 @@
 #define MISER_TRAP_GENERIC_NEGATE 33
 /* Slow path for DIV. */
 #define MISER_TRAP_GENERIC_DIV 34
-#define MISER_TRAP_COUNT 35
+/* Materialize a packed record for AREF. */
+#define MISER_TRAP_VALUE_VECTOR_REF 35
+/* Store a whole record and return VALUE. */
+#define MISER_TRAP_VALUE_VECTOR_SET 36
+#define MISER_TRAP_COUNT 37
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_TRAP_LIST(X) \
@@ -757,7 +771,9 @@
     X(TOO_MANY_ARGUMENTS, "too-many-arguments", 2) \
     X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1) \
     X(GENERIC_NEGATE, "generic-negate", 1) \
-    X(GENERIC_DIV, "generic-div", 2)
+    X(GENERIC_DIV, "generic-div", 2) \
+    X(VALUE_VECTOR_REF, "value-vector-ref", 2) \
+    X(VALUE_VECTOR_SET, "value-vector-set", 3)
 
 /* Primitives. */
 /* Write bytes START to END of a string or u8-vector to descriptor FD. Return the number written. */
@@ -1134,7 +1150,19 @@
 #define MISER_PRIM_FIBER_CLEANUP_HOLD 185
 /* Return the index of the first byte from START to END of the string or u8-vector OBJECT that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none. */
 #define MISER_PRIM_SCAN_BYTES 186
-#define MISER_PRIM_COUNT 187
+/* Add SCALE times SRC to DST for COUNT single floats, starting at DI and SI with common positive STRIDE in 32-bit lanes. Return the count completed before a block needing Lisp floating-point handling. At stride one a negative result means the negated number completed before returning for pending work. */
+#define MISER_PRIM_F32_AXPY 187
+/* Accumulate COUNT single floats in order. Return NIL for nonfinite sums so Lisp can retry the block with the current floating-point trap mask. */
+#define MISER_PRIM_F32_SUM 188
+/* Like F32-AXPY, performing STEPS separately rounded updates per record. Commit only complete records. COUNT times STEPS must not exceed 4096. */
+#define MISER_PRIM_F32_AXPY_STEPS 189
+/* Like F32-AXPY for private columns whose products and sums have been proven finite. Keep the bounds checks and pending-work polls. */
+#define MISER_PRIM_F32_AXPY_FINITE 190
+/* Try packing up to 4096 displacements at a block boundary into a private byte vector. Return the next index, or NIL if any sample fails to round-trip. */
+#define MISER_PRIM_F32_PACK 191
+/* Add COUNT packed displacements to private positions, wrapping at the end. Return the count completed, polling at least every 4096 elements. */
+#define MISER_PRIM_F32_ADD_PACKED 192
+#define MISER_PRIM_COUNT 193
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1324,7 +1352,13 @@
     X(STACK_STATE, "stack-state", 1) \
     X(MIGRATE_STACK, "migrate-stack", 2) \
     X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
-    X(SCAN_BYTES, "scan-bytes", 5)
+    X(SCAN_BYTES, "scan-bytes", 5) \
+    X(F32_AXPY, "f32-axpy", 7) \
+    X(F32_SUM, "f32-sum", 5) \
+    X(F32_AXPY_STEPS, "f32-axpy-steps", 8) \
+    X(F32_AXPY_FINITE, "f32-axpy-finite", 7) \
+    X(F32_PACK, "f32-pack", 6) \
+    X(F32_ADD_PACKED, "f32-add-packed", 4)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */
