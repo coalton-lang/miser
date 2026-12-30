@@ -1,9 +1,9 @@
 (defpackage #:miser-internal/conditions/debugger
   (:use #:cl #:miser-internal/kernel/primitives)
-  (:import-from #:miser-internal/conditions/frames #:%function-name #:stack-start #:*in-debugger*)
+  (:import-from #:miser-internal/conditions/frames #:stack-start #:*in-debugger*)
   (:import-from #:miser-debug #:call-with-debugging-environment #:compute-backtrace #:print-frame
                 #:*current-condition*)
-  (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
+  (:import-from #:miser-internal/kernel/symbols #:function-defined-p #:%function-name)
   (:import-from #:miser-internal/conditions/types
                 #:conditionp #:condition-of-type-p #:condition-type-name)
   (:import-from #:miser-internal/conditions/signals #:*handler-clusters*)

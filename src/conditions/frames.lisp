@@ -8,7 +8,8 @@
                 #:*current-condition* #:eval-in-frame #:frame-restartable-p
                 #:return-from-frame #:restart-frame)
   (:import-from #:miser-ext #:definition-source #:simple-control-error)
-  (:export #:%function-name #:stack-start #:*stack-hint*
+  (:import-from #:miser-internal/kernel/symbols #:%function-name)
+  (:export #:stack-start #:*stack-hint*
            #:make-activation #:activation-p #:activation-function #:activation-step
            #:activation-break-on-return-p #:site-p #:site-bindings
            #:frame-tags #:live-activation #:*in-debugger*)
@@ -46,16 +47,6 @@ as the debugger asks for it, so even a deep stack needs few frame objects."))
                     (%cold-string "Return the function running in FRAME, even if since redefined."))
 (%set-documentation 'frame-pc 'function
                     (%cold-string "Return the byte offset of the instruction following the one in FRAME."))
-
-(defun %function-name (function)
-  "Return the name of FUNCTION's template, or NIL."
-  (let ((template (cond ((= (%type-code function) +widetag-closure+)
-                         (%object-ref function ':closure ':template))
-                        (t function))))
-    (when (= (%type-code template) +widetag-template+)
-      (let ((name (%object-ref template ':template ':name)))
-        (cond ((and (consp name) (eq (car name) ':worker)) (cdr name))
-              (t name))))))
 
 (defun frame-name (frame)
   "Return the name of FRAME's function, or NIL for an anonymous function."

@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/compiler/convert
   (:use #:cl #:miser-internal/compiler/ir #:miser-internal/compiler/env)
   (:import-from #:miser-internal/kernel/early-macros
-                #:macro-expander #:debug-lambda-list #:section-parameters)
+                #:macro-expander #:debug-lambda-list #:section-parameters #:%function-name-p)
   (:import-from #:miser-internal/types/deftype #:type-expand-1 #:known-vector-widetag)
   (:import-from #:miser-ext #:simple-program-error #:defglobal #:macroexpand-all)
   (:import-from #:miser-internal/reader/reader #:*source-positions*)
@@ -1502,15 +1502,6 @@ before entering the expansion, so (f (f x)) is not recursion."
           (unless (and function (%recursive-group function))
             (mapc '%after-inlining (nreverse (car pending)))
             node))))))
-
-(defun %function-name-p (object)
-  "True if OBJECT is a function name: a symbol or (setf symbol)."
-  (or (and (symbolp object) object t)
-      (and (consp object)
-           (eq (first object) 'setf)
-           (consp (rest object))
-           (symbolp (second object))
-           (null (cddr object)))))
 
 (defun %convert-funcall (arguments environment)
   (let* ((function (first arguments))

@@ -9,6 +9,8 @@
                 #:*source-tracking-translations* #:*source-lookup-translations*
                 #:resolve-source-pathname
                 #:*module-provider-functions* #:*module-directories*)
+  (:import-from #:miser-internal/kernel/early-macros
+                #:source-tracking-enabled-p #:%function-name-p)
   (:export
    #:*tape-magic*
    #:+tape-version+
@@ -680,13 +682,6 @@ function that the function name FUNCTION names, or NIL if it names neither."
         (t nil)))
 
 #-miser-xc-host
-(defun %function-name-p (object)
-  "True if OBJECT is a valid function name: a symbol or (SETF symbol)."
-  (or (symbolp object)
-      (and (consp object) (eq (car object) 'setf) (consp (cdr object))
-           (symbolp (car (cdr object))) (null (cdr (cdr object))))))
-
-#-miser-xc-host
 (defun %decode-source-file (file)
   (cond ((integerp file) (decode-cold-string file))
         (t file)))
@@ -1247,7 +1242,7 @@ TRACK-POSITIONS and the source tracking policy permit."
   (loop
     (let* ((reader:*source-positions*
              (and track-positions
-                  (miser-internal/kernel/early-macros:source-tracking-enabled-p)
+                  (source-tracking-enabled-p)
                   (make-hash-table :test 'eq)))
            (reader:*form-position* nil)
            (form (let ((reader:*source-stream* (and reader:*source-positions* stream)))

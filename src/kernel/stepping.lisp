@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/kernel/stepping
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags
         #:miser-internal/conditions/frames #:miser-debug)
-  (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
+  (:import-from #:miser-internal/kernel/symbols #:function-defined-p #:%function-name)
   (:import-from #:miser-internal/kernel/hash-tables #:published)
   (:import-from #:miser-ext #:simple-control-error)
   (:documentation
