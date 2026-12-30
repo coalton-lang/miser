@@ -1,7 +1,6 @@
 (defpackage #:miser-internal/numbers/arithmetic
   (:use #:cl)
   (:import-from #:miser-internal/kernel/objects #:mark-specialization)
-  (:import-from #:miser-internal/kernel/primitives #:divide2)
   (:local-nicknames (#:rep #:miser-internal/numbers/representation)
                     (#:prim #:miser-internal/kernel/primitives)
                     (#:traps #:miser-internal/kernel/traps))
@@ -533,6 +532,7 @@ Convert a float remainder only after computing the exact rational result."
 (traps:set-trap-handler 'generic-sub 'subtract2)
 (traps:set-trap-handler 'generic-negate '%negate)
 (traps:set-trap-handler 'generic-mul 'multiply2)
+(traps:set-trap-handler 'generic-div 'divide2)
 (traps:set-trap-handler 'generic-less '%less2)
 (traps:set-trap-handler 'generic-greater '%greater2)
 (traps:set-trap-handler 'generic-less-eq '%less-equal2)

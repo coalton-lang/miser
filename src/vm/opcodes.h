@@ -420,7 +420,17 @@
 #define MISER_OP_INSTANCE_REF 206
 /* Store acc in slot count of the structure instance in register, checked as INSTANCE-REF checks it. */
 #define MISER_OP_INSTANCE_SET 207
-#define MISER_OP_COUNT 208
+/* acc := register / acc. */
+#define MISER_OP_DIV 208
+/* DIV of double-floats. */
+#define MISER_OP_DIV_F64 209
+/* Double-float division: acc := acc / register. */
+#define MISER_OP_DIV_RIGHT_F64 210
+/* DIV of single-floats. */
+#define MISER_OP_DIV_F32 211
+/* Single-float division: acc := acc / register. */
+#define MISER_OP_DIV_RIGHT_F32 212
+#define MISER_OP_COUNT 213
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -631,6 +641,11 @@
     X(DX_MV_LIST, 204, "", 1) \
     X(DX_EXIT_POINT, 205, "rJ", 6) \
     X(INSTANCE_REF, 206, "rn", 3) \
-    X(INSTANCE_SET, 207, "rn", 3)
+    X(INSTANCE_SET, 207, "rn", 3) \
+    X(DIV, 208, "r", 2) \
+    X(DIV_F64, 209, "r", 2) \
+    X(DIV_RIGHT_F64, 210, "r", 2) \
+    X(DIV_F32, 211, "r", 2) \
+    X(DIV_RIGHT_F32, 212, "r", 2)
 
 #endif

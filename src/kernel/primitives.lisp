@@ -51,8 +51,7 @@
    #:%cold-string
    ;; The check of the symbols that PROGV binds.
    #:%check-progv-symbols
-   ;; The functions that calls of / and COMPLEX with fixed arguments become.
-   #:divide2
+   ;; The functions that calls of COMPLEX with fixed arguments become.
    #:%complex1
    #:%complex2
    ;; Debug tags emitted by the compiler.

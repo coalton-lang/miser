@@ -38,7 +38,7 @@ generic arithmetic and comparison handlers (src/numbers/arithmetic.lisp)."))
   "The types of the type classes, in the order of their numbers.")
 
 (defparameter *operation-names*
-  '((quotient . truncate) (remainder . rem) (add . +) (sub . -) (mul . *))
+  '((quotient . truncate) (remainder . rem) (add . +) (sub . -) (mul . *) (div . /))
   "The functions that perform some of the instructions that trap with an operation.")
 
 (defun %trap-number (name)

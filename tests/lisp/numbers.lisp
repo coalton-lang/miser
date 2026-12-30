@@ -305,12 +305,14 @@
           (check (not (eql replaced product)))))
       (check (eql (%repeated-product a b) product)))))
 
-(defun %arithmetic-outcomes (numbers)
-  "Return the sum, difference, and product of each pair of NUMBERS, or in place
-of a value the type and operands of the condition that it signals."
+(defun %arithmetic-outcomes (numbers &optional (functions (list (lambda (a b) (+ a b))
+                                                                (lambda (a b) (- a b))
+                                                                (lambda (a b) (* a b)))))
+  "Return what each of FUNCTIONS, by default the sum, difference, and product,
+returns for each pair of NUMBERS, or in place of a value the type and operands
+of the condition that it signals."
   (let ((outcomes '()))
-    (dolist (function (list (lambda (a b) (+ a b)) (lambda (a b) (- a b)) (lambda (a b) (* a b)))
-                      outcomes)
+    (dolist (function functions outcomes)
       (dolist (a numbers)
         (dolist (b numbers)
           (push (handler-case (funcall function a b)
@@ -338,6 +340,61 @@ of a value the type and operands of the condition that it signals."
     (check (= (length expected) (* 3 (length numbers) (length numbers))))
     (check (equal (%arithmetic-outcomes numbers) expected))
     (check (equal (miser-jit:without-jit (%arithmetic-outcomes numbers)) expected))))
+
+(deftest division-in-the-vm
+  ;; The VM divides two fixnums and two floats of one format itself. The
+  ;; function / leaves every quotient to Lisp, which divides floats with a
+  ;; primitive.
+  (let* ((numbers (list 0 1 -1 3 -4 6 12 most-positive-fixnum most-negative-fixnum (ash 1 100)
+                        1/3 'bad 0f0 -0f0 .1f0 3f0 most-positive-single-float
+                        least-positive-single-float ext:single-float-negative-infinity
+                        0d0 -0d0 -.1d0 3d0 1d-100 -1d300 least-positive-double-float
+                        ext:double-float-positive-infinity
+                        (ext:make-double-float #x7ff80000 #x1234) #c(1d0 -0d0) #c(1 1/2)))
+         (instruction (list (lambda (a b) (/ a b)))))
+    (flet ((check-outcomes ()
+             (let ((expected (%arithmetic-outcomes numbers (list '/))))
+               (check (= (length expected) (* (length numbers) (length numbers))))
+               ;; The second time, every pair is divided in native code.
+               (check (equal (%arithmetic-outcomes numbers instruction) expected))
+               (check (equal (%arithmetic-outcomes numbers instruction) expected))
+               (check (equal (miser-jit:without-jit (%arithmetic-outcomes numbers instruction))
+                             expected)))))
+      (check-outcomes)
+      (ext:with-float-traps-masked (:overflow :invalid :divide-by-zero)
+        (check-outcomes))))
+  ;; A quotient stays unboxed for the next operation, which must still get
+  ;; it as a float when it signals or cannot be immediate.
+  (dolist (one '(1d0 1f0))
+    (let ((typed (compile nil `(lambda (a b c)
+                                 (declare (type ,(type-of one) a b c))
+                                 (/ (+ (/ a b) c) (- a (/ c b))))))
+          (stepwise (lambda (a b c)
+                      (funcall '/ (funcall '+ (funcall '/ a b) c)
+                               (funcall '- a (funcall '/ c b)))))
+          (rows (append '((3 4 -2) (1 3 7) (0 5 1) (2 1 2) (0 1 0) (1 0 1) (-1 3 0))
+                        (and (eql one 1d0) '((1d150 1d-150 1d0) (1d200 1d-200 1d0))))))
+      (flet ((outcome (function row)
+               (handler-case (apply function (mapcar (lambda (x) (float x one)) row))
+                 (arithmetic-error (e) (list (type-of e) (arithmetic-error-operands e))))))
+        (dotimes (i 1024)
+          (check (eql (outcome typed (first rows)) (outcome stepwise (first rows)))))
+        (dolist (row rows)
+          (check (equal (outcome typed row) (outcome stepwise row)))))))
+  (let ((halve (compile nil '(lambda (a b n)
+                               (declare (double-float a b))
+                               (let ((x a))
+                                 (declare (double-float x))
+                                 (dotimes (i n x) (setq x (+ (/ x b) a)))))))
+        (exact (compile nil '(lambda (n)
+                               (let ((sum 0))
+                                 (dotimes (i n sum) (incf sum (/ (* i 6) 3))))))))
+    (funcall halve 1d0 2d0 2000)
+    (funcall exact 2000)
+    (let ((before (ext:get-bytes-consed)))
+      (check (eql (funcall halve 1d0 2d0 2000) 2d0))
+      (check (eql (funcall exact 2000) (* 2000 1999)))
+      (check (< (- (ext:get-bytes-consed) before) 4096)))))
 
 (deftest mixed-float-arithmetic
   (dolist (row '((+ 1 .5f0 1.5f0) (+ .5f0 1d0 1.5d0) (- 1 .25d0 .75d0) (- .5f0 2 -1.5f0)

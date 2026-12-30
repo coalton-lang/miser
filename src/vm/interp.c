@@ -1466,7 +1466,7 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int rec
  * between steps. END advances only on a successful step; the interpreter
  * handles a miss with the last good value and the original operands. */
 #define FLOAT_STEPS(width, type, tagged, unpack, fits)                    \
-    while (op >= MISER_OP_ADD_##width && op <= MISER_OP_MUL_RIGHT_##width) { \
+    while (float_step(op, single)) {                                     \
         value word = fp[*pc++];                                          \
         type x, d;                                                       \
                                                                          \
@@ -1478,9 +1478,11 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int rec
         case MISER_OP_ADD_##width:       d = x + raw; break;             \
         case MISER_OP_SUB_##width:       d = x - raw; break;             \
         case MISER_OP_MUL_##width:       d = x * raw; break;             \
+        case MISER_OP_DIV_##width:       d = x / raw; break;             \
         case MISER_OP_ADD_RIGHT_##width: d = raw + x; break;             \
         case MISER_OP_SUB_RIGHT_##width: d = raw - x; break;             \
-        default:                         d = raw * x; break;             \
+        case MISER_OP_MUL_RIGHT_##width: d = raw * x; break;             \
+        default:                         d = raw / x; break;             \
         }                                                                \
         if (!fits(d)) {                                                  \
             break;                                                       \
@@ -2819,9 +2821,11 @@ static int run(struct thread *th, value fn)
         case MISER_OP_ADD_RIGHT_F64: case MISER_OP_ADD_RIGHT_F32:
         case MISER_OP_SUB_RIGHT_F64: case MISER_OP_SUB_RIGHT_F32:
         case MISER_OP_MUL_RIGHT_F64: case MISER_OP_MUL_RIGHT_F32:
+        case MISER_OP_DIV_F64: case MISER_OP_DIV_F32:
+        case MISER_OP_DIV_RIGHT_F64: case MISER_OP_DIV_RIGHT_F32:
             op = pc[-1];
         typed_float: {
-            int single = op >= MISER_OP_ADD_F32;
+            int single = single_float_op(op);
             value result;
             const unsigned char *end;
 
@@ -2840,6 +2844,7 @@ static int run(struct thread *th, value fn)
             b = register_on_right(op) ? fp[pc[0]] : acc;
             pc++;
             switch (float_operation(op)) {
+            case MISER_OP_DIV: goto divide;
             case MISER_OP_MUL: goto multiply;
             case MISER_OP_SUB: goto subtract;
             default: goto add;
@@ -2959,6 +2964,30 @@ static int run(struct thread *th, value fn)
             }
             SINGLE_ARITHMETIC(*)
             TRAP2(MISER_TRAP_GENERIC_MUL, a, b);
+        case MISER_OP_DIV:
+            a = fp[pc[0]];
+            b = acc;
+            pc += 1;
+        divide:
+            if (((a | b) & 3) == 0) {
+                int64_t dividend = fixnum_value(a), divisor = fixnum_value(b);
+
+                /* Only the most negative fixnum has a quotient, by -1,
+                 * that is an integer and not a fixnum. */
+                if (divisor != 0 && dividend % divisor == 0 &&
+                    (divisor != -1 || dividend != MISER_MOST_NEGATIVE_FIXNUM)) {
+                    acc = make_fixnum(dividend / divisor);
+                    goto fixnum_result;
+                }
+            } else if (is_flonum(a) && is_flonum(b)) {
+                x = flonum_value(a);
+                y = flonum_value(b);
+                d = x / y;
+                op = MISER_OP_DIV;
+                goto float_result;
+            }
+            SINGLE_ARITHMETIC(/)
+            TRAP2(MISER_TRAP_GENERIC_DIV, a, b);
         case MISER_OP_LD_ADDI:
             acc = fp[*pc++];
             /* fall through */
@@ -3641,7 +3670,7 @@ static int run(struct thread *th, value fn)
             op = MISER_CLASS_DOUBLE_FLOAT;
             goto known_result;
         }
-        trapno = float_trap(d, x, y, 0, th->float_traps);
+        trapno = float_trap(d, x, y, op == MISER_OP_DIV, th->float_traps);
         if (trapno >= 0) {
             th->trap_args[0] = make_fixnum(op);
             th->trap_args[1] = a;
