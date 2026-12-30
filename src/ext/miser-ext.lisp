@@ -33,6 +33,7 @@
    #:disable-debugger
    #:enable-debugger
    #:backtrace
+   #:*repl-function*
    #:simple-program-error
    #:simple-control-error
    #:simple-storage-condition
@@ -95,8 +96,9 @@
   (:documentation
    "Miser's general extensions: global variables (DEFGLOBAL), compilation policy,
 type conflict warnings, compiling strings, recursive macro expansion,
-concatenating tapes, the debugger hook and switches, backtraces, the SIMPLE- condition types of
-Miser's own errors and the errors of external formats, package locks,
+concatenating tapes, the debugger hook and switches, backtraces, the function
+of an interactive session's REPL, the SIMPLE- condition types of Miser's own
+errors and the errors of external formats, package locks,
 package-local nicknames, weak objects, finalization, garbage collection, and
 hash table extensions, IEEE float bits and constants, per-thread float traps,
 type names and specifiers, function lambda lists, callers and callees,
