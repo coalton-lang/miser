@@ -5,7 +5,7 @@
   (:import-from #:miser-internal/kernel/traps #:set-trap-handler)
   (:import-from #:miser-ext #:defvalue #:make-value-array #:value-field #:value-slice #:value-axpy!
                 #:single-float-axpy! #:value-sum)
-  (:documentation "Fixed-layout values and packed arrays of 32-bit lanes."))
+  (:documentation "Fixed-layout values and packed arrays of numeric fields."))
 
 (in-package #:miser-internal/ext/value)
 
@@ -134,7 +134,7 @@
     (multiple-value-bind (index type width) (field-index name path all)
       (cond ((simple-vector-p data)
              (values (svref data index) 0 (if (complex-field-p type) 2 1) type))
-            ((word-layout-p all) (values data index width type))
+            ((typep data '(simple-array (unsigned-byte 32) (*))) (values data index width type))
             (t (values data (byte-offset all index) (byte-offset all) type))))))
 
 (defun miser-ext:value-byte-slice (array path)
@@ -312,63 +312,67 @@ Visit START through the end, then the elements before START in order."
 (defun (setf element) (x v i)
   (write-lane (view-data v) (+ (view-offset v) (* i (view-stride v))) (view-type v) x))
 
-(defun native-single-p (v)
-  (and (eq (view-type v) 'single-float)
-       (not (typep (view-data v) '(simple-array (unsigned-byte 8) (*))))))
+(defun native-single-p (data type)
+  (and (eq type 'single-float) (not (typep data '(simple-array (unsigned-byte 8) (*))))))
 
 (defun value-axpy! (array destination scale source &key (steps 1) (start 0) end)
   "Add SCALE times SOURCE to DESTINATION, performing STEPS updates per record in [START, END)."
   (check-type steps (integer 0 *))
-  (let* ((d (column array destination)) (s (column array source d))
-         (n (length array)) (end (or end n))
-         (dst (view-data d)) (src (view-data s)) (stride (view-stride d)))
-    (unless (typep scale (view-type d))
-      (error 'type-error :datum scale :expected-type (view-type d)))
-    (unless (and (integerp start) (integerp end) (<= 0 start end n))
-      (error "Invalid value array range ~S to ~S for length ~D." start end n))
-    (cond ((zerop steps))
-          ((not (native-single-p d))
-           (loop with same = (equal destination source)
-                 for i from start below end
-                 for sum = (element d i) for x = (element s i)
-                 do (dotimes (j steps)
-                      (incf sum (* scale (if same sum x)))
-                      (unless (typep sum (view-type d))
-                        (error 'type-error :datum sum :expected-type (view-type d))))
-                    (setf (element d i) sum)))
-          ((and (= steps 1) (= stride 1))
-           (axpy-column dst scale src start end))
-          (t
-           (loop with limit = (floor 4096 steps)
-                 while (< start end)
-                 for di = (+ (view-offset d) (* stride start))
-                 for si = (+ (view-offset s) (* stride start))
-                 for count = (min limit (- end start))
-                 for done = (if (zerop count) 0
-                                (prim:%primitive 'f32-axpy-steps dst di stride count
-                                                 scale src si steps))
-                 do (when (or (zerop count) (< done count))
-                      (update-one dst (+ di (* stride done)) scale src
-                                  (+ si (* stride done)) steps)
-                      (incf done))
-                    (incf start done)))))
+  (multiple-value-bind (dst di stride type) (value-slice array destination)
+    (multiple-value-bind (src si step other) (value-slice array source)
+      (unless (equal type other) (error "Incompatible field types ~S and ~S." type other))
+      (unless (typep scale type)
+        (error 'type-error :datum scale :expected-type type))
+      (unless end (setf end (length array)))
+      (unless (and (integerp start) (integerp end) (<= 0 start end (length array)))
+        (error "Invalid range ~S to ~S for length ~D." start end (length array)))
+      (cond ((zerop steps))
+            ((not (native-single-p dst type))
+             (loop with same = (equal destination source)
+                   for i from start below end
+                   for index = (+ di (* i stride))
+                   for sum = (read-lane dst index type)
+                   for x = (read-lane src (+ si (* i step)) type)
+                   do (dotimes (j steps)
+                        (incf sum (* scale (if same sum x)))
+                        (unless (typep sum type)
+                          (error 'type-error :datum sum :expected-type type)))
+                      (write-lane dst index type sum)))
+            ((and (= steps 1) (= stride 1))
+             (axpy-column dst scale src start end))
+            (t
+             (incf di (* stride start))
+             (incf si (* stride start))
+             (loop with limit = (floor 4096 steps)
+                   while (< start end)
+                   do (let* ((count (min limit (- end start)))
+                             (done (if (zerop count) 0
+                                       (prim:%primitive 'f32-axpy-steps dst di stride count
+                                                        scale src si steps))))
+                        (when (or (zerop count) (< done count))
+                          (update-one dst (+ di (* stride done)) scale src
+                                      (+ si (* stride done)) steps)
+                          (incf done))
+                        (incf di (* stride done))
+                        (incf si (* stride done))
+                        (incf start done)))))))
   array)
 
 (defun value-sum (array path)
   "Sum a numeric field from left to right, with arbitrary precision integer sums."
-  (let* ((v (column array path)) (data (view-data v))
-         (offset (view-offset v)) (stride (view-stride v))
-         (sum (field-zero (view-type v))))
-    (if (native-single-p v)
-        (loop for start from 0 below (length array) by 4096
-              for count = (min 4096 (- (length array) start))
-              for result = (prim:%primitive 'f32-sum data offset stride count sum)
-              do (cond (result (setf sum result))
-                       (t (dotimes (i count)
-                            (incf sum (float-at data (+ offset (* i stride)))))))
-                 (incf offset (* stride count)))
-        (dotimes (i (length array)) (incf sum (element v i))))
-    sum))
+  (multiple-value-bind (data offset stride type) (value-slice array path)
+    (let ((sum (field-zero type)))
+      (if (native-single-p data type)
+          (loop for start from 0 below (length array) by 4096
+                for count = (min 4096 (- (length array) start))
+                for result = (prim:%primitive 'f32-sum data offset stride count sum)
+                do (cond (result (setf sum result))
+                         (t (dotimes (i count)
+                              (incf sum (float-at data (+ offset (* i stride)))))))
+                   (incf offset (* stride count)))
+          (dotimes (i (length array))
+            (incf sum (read-lane data (+ offset (* i stride)) type))))
+      sum)))
 
 (defun miser-ext:value-map! (array destination op left right)
   "Store LEFT OP RIGHT in DESTINATION for each record, in index order."
@@ -409,9 +413,11 @@ Visit START through the end, then the elements before START in order."
           finally (return result))))
 
 (defun miser-ext:value-min (array path)
+  "Return the minimum of a nonempty real field."
   (extremum array path #'min))
 
 (defun miser-ext:value-max (array path)
+  "Return the maximum of a nonempty real field."
   (extremum array path #'max))
 
 (defun miser-ext:value-matmul! (dst out left x right y m k n)
@@ -444,6 +450,7 @@ Visit START through the end, then the elements before START in order."
     (error "Expected one mask bit per record.")))
 
 (defun miser-ext:value-select! (array destination mask yes no)
+  "Store YES for set bits of MASK and NO for clear bits, and return ARRAY."
   (check-mask array mask)
   (let* ((d (column array destination))
          (a (column array yes d)) (b (column array no d)))
@@ -459,6 +466,7 @@ Visit START through the end, then the elements before START in order."
         (t (truncate (realpart x)))))
 
 (defun miser-ext:value-convert! (array destination source)
+  "Convert SOURCE into DESTINATION, truncating toward zero for integer fields."
   (let ((d (column array destination)) (s (column array source)))
     (dotimes (i (length array) array)
       (setf (element d i) (convert-number (element s i) (view-type d))))))

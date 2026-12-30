@@ -499,4 +499,37 @@
   (fails (prim:%primitive 'numeric-map a #() a 0 1 0))
   (fails (prim:%primitive 'numeric-map a a a 0 4097 0)))
 
+(let ((v (make-value-array 'i64 3 :layout ':soa)))
+  (setf (value-field i64 v 0 a) (- (ash 1 63))
+        (value-field i64 v 0 b) -1)
+  (fails (miser-ext:value-map! v '(c) '* '(a) '(b)))
+  (setf (value-field i64 v 0 b) 1)
+  (fails (miser-ext:value-map! v '(c) '- '(a) '(b)))
+  (miser-ext:value-map! v '(c) '* '(a) '(b))
+  (assert (= (value-field i64 v 0 c) (- (ash 1 63))))
+  (assert (= (miser-ext:value-dot v '(c) '(c)) (ash 1 126))))
+
+(let ((v (make-value-array 'u64 2 :layout ':soa)))
+  (setf (value-field u64 v 0 b) 1)
+  (fails (miser-ext:value-map! v '(c) '- '(a) '(b)))
+  (fill (value-slice v '(a)) #xffffffffffffffff)
+  (assert (= (miser-ext:value-sum v '(a)) (* 2 #xffffffffffffffff))))
+
+(let ((a (make-value-array 'cell 0)))
+  (assert (zerop (miser-ext:value-sum a '(z))))
+  (assert (zerop (miser-ext:value-dot a '(a) '(b))))
+  (fails (miser-ext:value-min a '(a)))
+  (assert (zerop (length (miser-ext:value-filter a #*)))))
+
+(let ((a (make-value-array 'cell 2)))
+  (setf (value-field cell a 0 a) -4.9d0
+        (value-field cell a 1 a) 128.0d0)
+  (fails (miser-ext:value-convert! a '(small) '(a)))
+  (assert (= -4 (value-field cell a 0 small)))
+  (assert (zerop (value-field cell a 1 small)))
+  (miser-ext:value-convert! a '(z) '(a))
+  (assert (= (value-field cell a 1 z) #c(128.0d0 0.0d0)))
+  (setf (value-field cell a 0 z) #c(1.0d0 1.0d0))
+  (fails (miser-ext:value-convert! a '(a) '(z))))
+
 (write-line "Packed value tests passed.")
