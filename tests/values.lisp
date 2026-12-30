@@ -557,4 +557,55 @@
   (setf (value-field cell a 0 z) #c(1.0d0 1.0d0))
   (fails (miser-ext:value-convert! a '(a) '(z))))
 
+(defvalue reversed-cell (c double-float) (b double-float) (a double-float))
+
+(defun check-map-paths ()
+  (let ((u (make-value-array 'cell 2 :layout ':soa))
+        (v (make-value-array 'cell 1 :layout ':soa))
+        (w (make-value-array 'reversed-cell 1 :layout ':soa))
+        (aos (make-value-array 'cell 1))
+        (input (list 'a)))
+    (setf (value-field cell u 0 a) 10d0
+          (value-field cell u 0 b) 4d0
+          (value-field cell v 0 a) 6d0
+          (value-field cell v 0 b) 3d0
+          (value-field reversed-cell w 0 a) 12d0
+          (value-field reversed-cell w 0 b) 9d0
+          (value-field cell aos 0 a) 8d0
+          (value-field cell aos 0 b) 5d0)
+    (flet ((update (array op)
+             (miser-ext:value-map! array '(c) op input '(b))))
+      (assert (eq u (update u '+)))
+      (update v '*)
+      (update w '-)
+      (update aos '-)
+      (assert (= 14d0 (value-field cell u 0 c)))
+      (assert (= 18d0 (value-field cell v 0 c)))
+      (assert (= 3d0 (value-field reversed-cell w 0 c)))
+      (assert (= 3d0 (value-field cell aos 0 c)))
+      ;; Reusing a mutable path must not silently redirect earlier bindings.
+      (setf (car input) 'b)
+      (update u '+)
+      (assert (= 8d0 (value-field cell u 0 c)))
+      (setf (car input) 'missing)
+      (fails (update v '+))
+      (setf (car input) 'small)
+      (fails (update u '+))
+      (setf (car input) 'a)
+      (fails (update u '/))
+      (update u '-)
+      (assert (= 6d0 (value-field cell u 0 c)))
+      (assert (= 18d0 (value-field cell v 0 c)))))
+  (let ((p (make-value-array 'particle 1 :layout ':soa))
+        (path (list 'pos 'x)))
+    (setf (value-field particle p 0 pos x) 2.0
+          (value-field particle p 0 pos y) 7.0)
+    (miser-ext:value-map! p '(mass) '+ path '(pos y))
+    (assert (= 9.0 (value-field particle p 0 mass)))
+    (setf (second path) 'y)
+    (miser-ext:value-map! p '(mass) '* path '(pos y))
+    (assert (= 49.0 (value-field particle p 0 mass)))))
+
+(check-map-paths)
+
 (write-line "Packed value tests passed.")

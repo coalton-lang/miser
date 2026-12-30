@@ -88,7 +88,8 @@
                  (:copier nil))
        ,@(loop for (slot type) in fields
                collect `(,slot (error "Missing field.") :type ,type :read-only t)))
-     (setf (get ',name 'read-value)
+     (setf (get ',name 'map-bindings) (map-bindings ',name)
+           (get ',name 'read-value)
            (lambda (a i) (record-access ,name a i))
            (get ',name 'write-value)
            (lambda (a i x) (record-access ,name a i x)))
@@ -374,23 +375,69 @@ Visit START through the end, then the elements before START in order."
             (incf sum (read-lane data (+ offset (* i stride)) type))))
       sum)))
 
+(defstruct (binding (:constructor make-binding (path index type))
+                    (:copier nil) (:predicate nil))
+  (path nil :read-only t) (index 0 :read-only t) (type nil :read-only t))
+
+(defun map-bindings (name)
+  ;; Slots 0..2 remember the last destination and two inputs. Each refers
+  ;; to an immutable binding in the rest of this vector, never to an
+  ;; argument path (which may change) or to a particular array.
+  (let* ((all (leaves name))
+         (table (make-array (+ 3 (length all)) :initial-element nil)))
+    (loop for (path type) in all for index from 0
+          do (setf (svref table (+ 3 index)) (make-binding path index type)))
+    table))
+
+(defun find-binding (table slot path)
+  (loop for index from 3 below (length table)
+        for entry = (svref table index)
+        when (equal path (binding-path entry))
+          return (setf (svref table slot) entry)
+        finally (error "No scalar field ~S." path)))
+
+(declaim (inline cached-binding))
+
+(defun cached-binding (table slot path)
+  ;; Use the same snapshot for the comparison and return. A concurrent
+  ;; map can replace the hint without changing any binding.
+  (let ((entry (svref table slot)))
+    (if (and entry (equal path (binding-path entry)))
+        entry
+        (find-binding table slot path))))
+
+(defun map-strided (array destination op left right)
+  (let* ((d (column array destination))
+         (a (column array left d)) (b (column array right d)))
+    (dotimes (i (length array) array)
+      (setf (element d i) (funcall op (element a i) (element b i))))))
+
 (defun miser-ext:value-map! (array destination op left right)
   "Store LEFT OP RIGHT in DESTINATION for each record, in index order."
-  (let* ((d (column array destination))
-         (a (column array left d)) (b (column array right d))
-         (code (ecase op (+ 0) (- 1) (* 2)))
-         (native (and (simple-vector-p (packed-data array)) (= 1 (view-stride d))))
-         (i 0) (n (length array)))
-    (loop while (< i n)
-          do (let* ((count (min 4096 (- n i)))
-                    (done (if native
-                              (prim:%primitive 'numeric-map (view-data d) (view-data a)
-                                               (view-data b) i count code)
-                              0)))
-               (incf i done)
-               (when (< done count)
-                 (setf (element d i) (funcall op (element a i) (element b i)))
-                 (incf i))))
+  (let* ((name (packed-name array)) (data (packed-data array))
+         (code (ecase op (+ 0) (- 1) (* 2))))
+    (unless (simple-vector-p data)
+      (return-from miser-ext:value-map! (map-strided array destination op left right)))
+    (let* ((table (get name 'map-bindings))
+           (d (cached-binding table 0 destination))
+           (a (cached-binding table 1 left))
+           (b (cached-binding table 2 right))
+           (type (binding-type d)))
+      (unless (and (equal type (binding-type a)) (equal type (binding-type b)))
+        (error "Incompatible field types for ~S." op))
+      (when (complex-field-p type)
+        (return-from miser-ext:value-map! (map-strided array destination op left right)))
+      (let ((dst (svref data (binding-index d)))
+            (x (svref data (binding-index a)))
+            (y (svref data (binding-index b)))
+            (i 0) (n (length array)))
+        (loop while (< i n)
+              do (let* ((count (min 4096 (- n i)))
+                        (done (prim:%primitive 'numeric-map dst x y i count code)))
+                   (incf i done)
+                   (when (< done count)
+                     (write-lane dst i type (funcall op (aref x i) (aref y i)))
+                     (incf i))))))
     array))
 
 (defun inner-product (a x b y step n)
