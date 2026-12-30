@@ -1183,17 +1183,38 @@ static inline int decode_word_map(const unsigned char *p, struct word_map *map)
 
 int word_handler(struct thread *th, unsigned op);
 
+_Static_assert(MISER_OP_DIV_RIGHT_F64 == MISER_OP_DIV_F64 + 1 &&
+                   MISER_OP_DIV_F32 == MISER_OP_DIV_F64 + 2 &&
+                   MISER_OP_DIV_RIGHT_F32 == MISER_OP_DIV_F64 + 3,
+               "the typed divisions are consecutive");
+
+/* The typed float instructions: arithmetic, fused loads, and vector reads. */
+static inline int typed_float_op(unsigned op)
+{
+    return (op >= MISER_OP_ADD_F64 && op <= MISER_OP_LD_AREF1_F32) ||
+           (op >= MISER_OP_DIV_F64 && op <= MISER_OP_DIV_RIGHT_F32);
+}
+
+/* Whether a typed float instruction is of single-floats. */
+static inline int single_float_op(unsigned op)
+{
+    return op >= MISER_OP_DIV_F64 ? op >= MISER_OP_DIV_F32 : op >= MISER_OP_ADD_F32;
+}
+
 /* A step consumes the previous result, unlike a fused load. */
 static inline int float_step(unsigned op, int single)
 {
-    return single ? op >= MISER_OP_ADD_F32 && op <= MISER_OP_MUL_RIGHT_F32
-                  : op >= MISER_OP_ADD_F64 && op <= MISER_OP_MUL_RIGHT_F64;
+    return single ? (op >= MISER_OP_ADD_F32 && op <= MISER_OP_MUL_RIGHT_F32) ||
+                        op == MISER_OP_DIV_F32 || op == MISER_OP_DIV_RIGHT_F32
+                  : (op >= MISER_OP_ADD_F64 && op <= MISER_OP_MUL_RIGHT_F64) ||
+                        op == MISER_OP_DIV_F64 || op == MISER_OP_DIV_RIGHT_F64;
 }
 
 static inline int register_on_right(unsigned op)
 {
     return (op >= MISER_OP_ADD_RIGHT_F32 && op <= MISER_OP_MUL_RIGHT_F32) ||
-           (op >= MISER_OP_ADD_RIGHT_F64 && op <= MISER_OP_MUL_RIGHT_F64);
+           (op >= MISER_OP_ADD_RIGHT_F64 && op <= MISER_OP_MUL_RIGHT_F64) ||
+           op == MISER_OP_DIV_RIGHT_F32 || op == MISER_OP_DIV_RIGHT_F64;
 }
 
 /* Use the ordinary instruction's identity for traps as well as arithmetic. */
@@ -1209,6 +1230,9 @@ static inline unsigned float_operation(unsigned op)
     case MISER_OP_ADD_F32: case MISER_OP_ADD_RIGHT_F32: case MISER_OP_LD_ADD_F32:
     case MISER_OP_ADD_F64: case MISER_OP_ADD_RIGHT_F64: case MISER_OP_LD_ADD_F64:
         return MISER_OP_ADD;
+    case MISER_OP_DIV_F32: case MISER_OP_DIV_RIGHT_F32:
+    case MISER_OP_DIV_F64: case MISER_OP_DIV_RIGHT_F64:
+        return MISER_OP_DIV;
     default:
         return op;
     }

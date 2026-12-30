@@ -227,7 +227,8 @@ static unsigned arithmetic_trap(unsigned op)
 {
     return op == MISER_OP_ADD || op == MISER_OP_LD_ADD ? MISER_TRAP_GENERIC_ADD
            : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB
-           : op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL : 0;
+           : op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL
+           : op == MISER_OP_DIV ? MISER_TRAP_GENERIC_DIV : 0;
 }
 
 /* Including a complex number with float parts. */
@@ -608,8 +609,9 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
 }
 
 /* Do arithmetic on any but a pair of fixnums, flonums, or singles. With a
- * float among the operands, try the shortcut and then a call of the
- * handler, whose arguments go just above the live frame. */
+ * float among the operands, try the shortcut, which does not divide, and
+ * then a call of the handler, whose arguments go just above the live frame.
+ * Call the handler of DIV for fixnums too: their quotient is often a ratio. */
 static uintptr_t native_arithmetic(struct thread *th, const struct call_site *site,
                                    const unsigned char *pc, value acc)
 {
@@ -622,13 +624,14 @@ static uintptr_t native_arithmetic(struct thread *th, const struct call_site *si
     struct native_code *target;
 
     th->sp = frame_end(th, template_of(caller));
-    result = float_dispatch(th, trap, a, b);
+    result = trap == MISER_TRAP_GENERIC_DIV ? 0 : float_dispatch(th, trap, a, b);
     if (result) {
         th->acc = result;
         th->mv_count = 1;
         return site->resume;
     }
-    handler = is_float(a) || is_float(b) ? trap_handler(th, trap, 2, &available) : NULL;
+    handler = trap == MISER_TRAP_GENERIC_DIV || is_float(a) || is_float(b)
+                  ? trap_handler(th, trap, 2, &available) : NULL;
     if (!handler || template_frame_size(handler) < 2) {
         return 0;
     }
@@ -1883,18 +1886,20 @@ static void single_result(struct builder *b, int pack)
 
 static int float_op(unsigned op)
 {
-    return op == MISER_OP_SUB ? SLJIT_SUB_F64 : op == MISER_OP_MUL ? SLJIT_MUL_F64 : SLJIT_ADD_F64;
+    return op == MISER_OP_SUB ? SLJIT_SUB_F64 : op == MISER_OP_MUL ? SLJIT_MUL_F64
+           : op == MISER_OP_DIV ? SLJIT_DIV_F64 : SLJIT_ADD_F64;
 }
 
-static void float_arithmetic(struct builder *b, int op)
+/* The first n jumps of slow are a fixnum path's, to the call of the handler. */
+static void float_arithmetic(struct builder *b, int op, struct sljit_jump *slow[6], unsigned n)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *other, *done, *generic, *mixed, *single_done;
+    struct sljit_jump *other, *done, *single_done;
 
     sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
     other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_FLONUM_TAG);
     sljit_emit_op2(c, SLJIT_AND, TMP, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
-    generic = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_FLONUM_TAG);
+    slow[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_FLONUM_TAG);
     unpack_double(c, A, SLJIT_FR0);
     unpack_double(c, B, SLJIT_FR1);
     sljit_emit_fop2(c, op, SLJIT_FR0, 0, SLJIT_FR0, 0, SLJIT_FR1, 0);
@@ -1903,9 +1908,9 @@ static void float_arithmetic(struct builder *b, int op)
 
     sljit_set_label(other, sljit_emit_label(c));
     sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM, MISER_IMMEDIATE_SUBTAG_MASK);
-    other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_SINGLE_FLOAT_SUBTAG);
+    slow[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_SINGLE_FLOAT_SUBTAG);
     sljit_emit_op2(c, SLJIT_AND, TMP, 0, B, 0, SLJIT_IMM, MISER_IMMEDIATE_SUBTAG_MASK);
-    mixed = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_SINGLE_FLOAT_SUBTAG);
+    slow[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_SINGLE_FLOAT_SUBTAG);
     sljit_emit_op2(c, SLJIT_LSHR, A, 0, A, 0, SLJIT_IMM, MISER_IMMEDIATE_PAYLOAD_SHIFT);
     sljit_emit_op2(c, SLJIT_LSHR, B, 0, B, 0, SLJIT_IMM, MISER_IMMEDIATE_PAYLOAD_SHIFT);
     sljit_emit_fcopy(c, SLJIT_COPY32_TO_F32, SLJIT_FR0, A);
@@ -1916,9 +1921,7 @@ static void float_arithmetic(struct builder *b, int op)
 
     /* Any other pair, even if the shortcut can take it, depends on the
      * current generic handler. */
-    sljit_set_label(other, sljit_emit_label(c));
-    sljit_set_label(generic, sljit_emit_label(c));
-    sljit_set_label(mixed, sljit_emit_label(c));
+    set_labels(c, slow, n);
     emit_call(b, 0);
     sljit_set_label(done, sljit_emit_label(c));
     sljit_set_label(single_done, sljit_emit_label(c));
@@ -1956,7 +1959,8 @@ static void shift_fixnum(struct builder *b, unsigned slot)
 static void binary(struct builder *b, unsigned op)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *other, *done;
+    struct sljit_jump *other, *done, *slow[6];
+    unsigned misses = 0;
 
     sljit_emit_op2(c, SLJIT_OR, TMP, 0, A, 0, B, 0);
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
@@ -1978,6 +1982,16 @@ static void binary(struct builder *b, unsigned op)
          * fixnum overflow. */
         sljit_emit_op2(c, SLJIT_ASHR, A, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
         checked_arithmetic(b, SLJIT_MUL, B, 0);
+        break;
+    case MISER_OP_DIV:
+        /* The tags divide away. A zero divisor, a quotient that is not an
+         * integer, and the one integer that is not a fixnum are for the
+         * handler, which takes the operands from the frame and ACC. */
+        slow[misses++] = sljit_emit_cmp(c, SLJIT_EQUAL, B, 0, SLJIT_IMM, 0);
+        sljit_emit_op0(c, SLJIT_DIVMOD_SW);
+        slow[misses++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, B, 0, SLJIT_IMM, 0);
+        slow[misses++] = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, -MISER_MOST_NEGATIVE_FIXNUM);
+        sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
         break;
     case MISER_OP_LOGAND:
     case MISER_OP_LOGIOR:
@@ -2012,8 +2026,8 @@ static void binary(struct builder *b, unsigned op)
     }
     done = sljit_emit_jump(c, SLJIT_JUMP);
     sljit_set_label(other, sljit_emit_label(c));
-    if (op == MISER_OP_ADD || op == MISER_OP_LD_ADD || op == MISER_OP_SUB || op == MISER_OP_MUL) {
-        float_arithmetic(b, float_op(op));
+    if (arithmetic_trap(op)) {
+        float_arithmetic(b, float_op(op), slow, misses);
     } else {
         sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, op);
         CALL(c, SLJIT_ARGS3(W, W, W, 32), float_compare);
@@ -2229,7 +2243,7 @@ static void float_binary(struct sljit_compiler *c, unsigned op, int single, int 
 
 static int generic_float_step(unsigned op)
 {
-    return op == MISER_OP_ADD || op == MISER_OP_SUB || op == MISER_OP_MUL;
+    return op == MISER_OP_ADD || op == MISER_OP_SUB || op == MISER_OP_MUL || op == MISER_OP_DIV;
 }
 
 static int float_store(struct builder *b, unsigned pc)
@@ -2312,7 +2326,7 @@ static unsigned float_tail(struct builder *b, unsigned next, int single, int las
 static unsigned typed_float(struct builder *b, unsigned op, const unsigned *p, unsigned next)
 {
     struct sljit_compiler *c = b->c;
-    int single = op >= MISER_OP_ADD_F32;
+    int single = single_float_op(op);
     int reg = p[0], right = register_on_right(op);
 
     if (op == MISER_OP_AREF1_F32 || op == MISER_OP_AREF1_F64 ||
@@ -3360,6 +3374,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_ADD:
     case MISER_OP_SUB:
     case MISER_OP_MUL:
+    case MISER_OP_DIV:
     case MISER_OP_LOGAND:
     case MISER_OP_LOGIOR:
     case MISER_OP_LOGXOR:
@@ -3460,7 +3475,7 @@ static int loop_carry(struct builder *b, struct float_carry *carry)
 
     for (pc = 0; pc < b->bytes; pc += b->points[pc].length) {
         unsigned op = code[pc], next = pc + b->points[pc].length;
-        int single = op >= MISER_OP_ADD_F32;
+        int single = single_float_op(op);
 
         if (!float_step(op, single) && op != MISER_OP_LD_ADD_F32 && op != MISER_OP_LD_ADD_F64) {
             continue;
@@ -3508,7 +3523,7 @@ static int loop_carry(struct builder *b, struct float_carry *carry)
                 p[0] != MISER_CLASS_DOUBLE_FLOAT) {
                 return 0;
             }
-        } else if (op < MISER_OP_ADD_FX || op > MISER_OP_LD_AREF1_F32) {
+        } else if ((op < MISER_OP_ADD_FX || op > MISER_OP_LD_ADD_FX) && !typed_float_op(op)) {
             switch (op) {
             case MISER_OP_LDA: case MISER_OP_STA: case MISER_OP_LDA_CONST: case MISER_OP_LDA_FIXNUM:
             case MISER_OP_MOVE: case MISER_OP_MOVE4: case MISER_OP_STLD: case MISER_OP_STLD4:
@@ -3968,7 +3983,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             return 0;
         }
         points[next].length = instructions[op].length;
-        floats |= op >= MISER_OP_ADD_F64 && op <= MISER_OP_LD_AREF1_F32;
+        floats |= typed_float_op(op);
         op = narrow_form(op);
         calls += (op >= MISER_OP_CALL && op <= MISER_OP_TAIL_APPLY) || arithmetic_trap(op);
     }
@@ -4065,7 +4080,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
         } else if (op == MISER_OP_SCHAR) {
             b.acc_tag = 0;
             next = string_read(&b, p[0], next);
-        } else if (op >= MISER_OP_ADD_F64 && op <= MISER_OP_LD_AREF1_F32) {
+        } else if (typed_float_op(op)) {
             b.acc_tag = 0;
             next = typed_float(&b, op, p, next);
         } else if ((op == MISER_OP_AREF1 || op == MISER_OP_LD_AREF1) &&
@@ -4209,7 +4224,7 @@ static size_t loop_span(value *tp, const unsigned char *start, size_t bytes,
         if (op >= MISER_OP_COUNT || (len = instructions[op].length) > end - pc) {
             break;
         }
-        if (op >= MISER_OP_ADD_F64 && op <= MISER_OP_LD_AREF1_F32) {
+        if (typed_float_op(op)) {
             seen_float = 1;
         }
         pc += len;

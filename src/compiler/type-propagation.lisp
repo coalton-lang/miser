@@ -113,18 +113,19 @@ byte load yields a fixnum without needing a different instruction."
       ((:aref1)
        (let ((vector (conflict:kind (register-fact arg facts))))
          (values (element-kind vector) vector)))
-      ((:add :sub :mul :logand :logior :logxor)
+      ((:add :sub :mul :div :logand :logior :logxor)
        (let ((kind (conflict:kind acc)))
          (when (and kind (eq kind (conflict:kind (register-fact arg facts))))
            (values (case op
-                     ((:add :sub :mul) (when (member kind '(:single-float :double-float)) kind))
+                     ((:add :sub :mul :div)
+                      (when (member kind '(:single-float :double-float)) kind))
                      (otherwise (when (member kind '(:fixnum :s64 :u64)) kind)))
                    kind)))))))
 
 (defglobal *typed-ops*
   '((:fixnum (:add . :add-fx) (:sub . :sub-fx) (:mul . :mul-fx))
-    (:single-float (:add . :add-f32) (:sub . :sub-f32) (:mul . :mul-f32))
-    (:double-float (:add . :add-f64) (:sub . :sub-f64) (:mul . :mul-f64))
+    (:single-float (:add . :add-f32) (:sub . :sub-f32) (:mul . :mul-f32) (:div . :div-f32))
+    (:double-float (:add . :add-f64) (:sub . :sub-f64) (:mul . :mul-f64) (:div . :div-f64))
     (:word (:add . :add-word) (:sub . :sub-word) (:mul . :mul-word)
            (:logand . :logand-word) (:logior . :logior-word) (:logxor . :logxor-word))
     (:simple-string (:aref1 . :schar))
@@ -429,9 +430,11 @@ complete its original argument area, preserving tail calls."
     ((:add-f32) ':add-right-f32)
     ((:sub-f32) ':sub-right-f32)
     ((:mul-f32) ':mul-right-f32)
+    ((:div-f32) ':div-right-f32)
     ((:add-f64) ':add-right-f64)
     ((:sub-f64) ':sub-right-f64)
-    ((:mul-f64) ':mul-right-f64)))
+    ((:mul-f64) ':mul-right-f64)
+    ((:div-f64) ':div-right-f64)))
 
 (defun %combine-operands (instructions vreg-count words floats)
   "Expose single-use intermediates before allocation. Count occurrences

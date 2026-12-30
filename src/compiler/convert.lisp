@@ -1127,10 +1127,9 @@ first pair that fails."
         (t form)))
 
 (define-compiler-macro / (&whole form &rest arguments)
-  "Divide one or two numbers without parsing optional and rest arguments."
-  (cond ((not (%proper-count-between-p arguments 1 2)) form)
-        ((null (rest arguments)) `(prim:divide2 1 ,@arguments))
-        (t `(prim:divide2 ,@arguments))))
+  "Take a reciprocal with the instruction that divides two numbers."
+  (cond ((%proper-count-between-p arguments 1 1) `(/ 1 ,@arguments))
+        (t form)))
 
 (define-compiler-macro complex (&whole form &rest arguments)
   "Construct a complex without parsing an optional argument."

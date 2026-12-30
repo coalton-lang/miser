@@ -1503,6 +1503,11 @@ already known to be of the type, or trusts it unchecked at SAFETY 0."
     (%emit op (%binary-operands arguments))
     (%single-value-done context)))
 
+(defun %gen-divide (arguments context)
+  (setf (fstate-type-flow-p *fs*) t)
+  (%emit ':div (%binary-operands arguments))
+  (%single-value-done context))
+
 (defun %gen-eql (arguments context)
   ;; CASE with several keys also uses EQL in value position.
   (let ((direct (some '%eq-constant-p arguments)))
@@ -1884,7 +1889,7 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'char>= 2 (%gen-char-comparison ':greater-eq))
         (list 'svref 2 (%gen-binary ':svref)) (list 'schar 2 (%gen-binary ':schar))
         (list '+ '(2) (%gen-arithmetic ':add)) (list '- '(1) (%gen-arithmetic ':sub))
-        (list '* '(2) (%gen-arithmetic ':mul))
+        (list '* '(2) (%gen-arithmetic ':mul)) (list '/ 2 '%gen-divide)
         (list '1+ 1 (%gen-add-fixnum 1)) (list '1- 1 (%gen-add-fixnum -1))
         (list 'consp 1 (%gen-class ':cons)) (list 'listp 1 (%gen-class ':list))
         (list 'symbolp 1 (%gen-class ':symbol)) (list 'functionp 1 (%gen-class ':function))

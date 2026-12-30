@@ -693,9 +693,10 @@ then u16. Probe linearly by name hash; take the earliest matching arm.")
     (mul-fx (reg) "MUL of fixnums, promoting on overflow.")
     (ld-add-fx (reg reg) "LDA then ADD-FX.")
 
-    ;; Keep each precision's six arithmetic instructions consecutive.
-    ;; RIGHT puts the register on the right, preserving the operand order
-    ;; when the preceding expression has left the left operand in acc.
+    ;; Keep each precision's six arithmetic instructions consecutive; its
+    ;; two divisions are with DIV below. RIGHT puts the register on the
+    ;; right, preserving the operand order when the preceding expression
+    ;; has left the left operand in acc.
     (add-f64 (reg) "ADD of double-floats.")
     (sub-f64 (reg) "SUB of double-floats.")
     (mul-f64 (reg) "MUL of double-floats.")
@@ -750,7 +751,17 @@ TYPE-ERROR with class STRUCTURE if it is no structure instance, and INDEX-OUT-OF
 has no such slot.")
     (instance-set (reg count)
      "Store acc in slot count of the structure instance in register, checked as INSTANCE-REF
-checks it."))
+checks it.")
+
+    ;; Division. The fast paths handle two floats of one format, and two
+    ;; fixnums whose quotient is an integer; other operands trap
+    ;; GENERIC-DIV. Keep the four typed instructions consecutive, each
+    ;; precision's RIGHT form after its plain one.
+    (div (reg) "acc := register / acc.")
+    (div-f64 (reg) "DIV of double-floats.")
+    (div-right-f64 (reg) "Double-float division: acc := acc / register.")
+    (div-f32 (reg) "DIV of single-floats.")
+    (div-right-f32 (reg) "Single-float division: acc := acc / register."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
@@ -809,7 +820,8 @@ there would be CALL-ARGUMENTS-LIMIT arguments or more.")
     (bind-global-variable (symbol)
      "BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not
 return.")
-    (generic-negate (number) "Slow path for NEGATE."))
+    (generic-negate (number) "Slow path for NEGATE.")
+    (generic-div (a b) "Slow path for DIV."))
   "Traps, as (name arguments doc). A trap calls the function at the trap's
 number in the trap vector (root TRAP-VECTOR) with the arguments, as an
 ordinary Lisp call; its value becomes acc and execution continues after the

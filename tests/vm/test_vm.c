@@ -1829,10 +1829,10 @@ int test_typed_arithmetic(void)
     return 0;
 }
 
-enum { PLUS, MINUS, TIMES, NOPERATIONS };
+enum { PLUS, MINUS, TIMES, OVER, NOPERATIONS };
 
 static const int arithmetic_traps[NOPERATIONS] = {
-    MISER_TRAP_GENERIC_ADD, MISER_TRAP_GENERIC_SUB, MISER_TRAP_GENERIC_MUL
+    MISER_TRAP_GENERIC_ADD, MISER_TRAP_GENERIC_SUB, MISER_TRAP_GENERIC_MUL, MISER_TRAP_GENERIC_DIV
 };
 
 /* (lambda (a b n) (dotimes (i n x) (setq x (op a b)))), for positive N.
@@ -1840,7 +1840,7 @@ static const int arithmetic_traps[NOPERATIONS] = {
  * loop, and from then on the second one is native. */
 static value arithmetic_loop(int op)
 {
-    static const int opcodes[NOPERATIONS] = {ADD, SUB, MUL};
+    static const int opcodes[NOPERATIONS] = {ADD, SUB, MUL, DIV};
     struct assembler a;
     int loop;
 
@@ -1894,6 +1894,112 @@ int test_float_handlers(void)
     }
     end();
     return 0;
+}
+
+/* The quotient of two fixnums if it is one, and of two floats of one format.
+ * The handler gets every other pair as it was, and a quotient of doubles
+ * that is not finite traps as the thread's mask says. Run each case in the
+ * interpreter and, after 1024 iterations, in what the loop was compiled to. */
+int test_division(void)
+{
+#define D(x) flonum_encode(x)
+#define S(x) make_single_float(x)
+    const value least = FIX(MISER_MOST_NEGATIVE_FIXNUM);
+    const value most = FIX(MISER_MOST_POSITIVE_FIXNUM);
+    const value quotients[][3] = {
+        {FIX(6), FIX(3), FIX(2)}, {FIX(-6), FIX(3), FIX(-2)}, {FIX(0), FIX(-5), FIX(0)},
+        {least, FIX(1), least}, {least, FIX(2), FIX(MISER_MOST_NEGATIVE_FIXNUM / 2)},
+        {most, FIX(-1), FIX(MISER_MOST_NEGATIVE_FIXNUM + 1)}, {least, least, FIX(1)},
+        {D(1.0), D(-4.0), D(-0.25)}, {D(-0.0), D(2.0), D(-0.0)}, {D(1.0), D(3.0), D(1.0 / 3.0)},
+        {S(1.0f), S(3.0f), S(1.0f / 3.0f)}, {S(-0.0f), S(2.0f), S(-0.0f)},
+    };
+    const value others[][2] = {
+        {FIX(7), FIX(3)}, {FIX(7), FIX(0)}, {FIX(0), FIX(0)}, {least, FIX(-1)}, {most, least},
+        {FIX(1), D(2.0)}, {D(2.0), FIX(2)}, {D(2.0), S(2.0f)}, {S(1.0f), S(0.0f)},
+        {S(0.0f), S(0.0f)},
+    };
+    struct assembler a;
+    value f, typed[2];
+    unsigned traps;
+    int single, loop, n;
+    size_t i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(CONS, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_DIV, asm_end(&a, 2));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(LDA, 2); I(CONS, 1); I(RETURN);
+    set_trap_handler(MISER_TRAP_DIVISION_BY_ZERO, asm_end(&a, 3));
+    f = arithmetic_loop(OVER);
+    for (i = 0; i < sizeof quotients / sizeof *quotients; i++) {
+        for (n = 1; n <= 1024; n += 1023) {
+            CHECK_RESULT(call(f, 3, quotients[i][0], quotients[i][1], FIX(n)), quotients[i][2]);
+        }
+    }
+    for (i = 0; i < sizeof others / sizeof *others; i++) {
+        for (n = 1; n <= 2; n++) {
+            CHECK(call(f, 3, others[i][0], others[i][1], FIX(n)) == VM_RETURNED && is_cons(th->acc));
+            CHECK(car(th->acc) == others[i][0] && cdr(th->acc) == others[i][1]);
+        }
+    }
+    traps = th->float_traps;
+    for (n = 1; n <= 2; n++) {
+        /* NIL and T exist only since the boot. */
+        CHECK(call(f, 3, FIX(1), vm.t, FIX(n)) == VM_RETURNED && is_cons(th->acc));
+        CHECK(car(th->acc) == FIX(1) && cdr(th->acc) == vm.t);
+        CHECK(call(f, 3, vm.nil, D(1.0), FIX(n)) == VM_RETURNED && is_cons(th->acc));
+        CHECK(car(th->acc) == vm.nil && cdr(th->acc) == D(1.0));
+        CHECK(call(f, 3, D(1.0), D(-0.0), FIX(n)) == VM_RETURNED && is_cons(th->acc));
+        CHECK(car(th->acc) == D(1.0) && cdr(th->acc) == D(-0.0));
+        CHECK(call(f, 3, D(0.0), D(0.0), FIX(n)) == 100 + MISER_TRAP_FLOATING_POINT_INVALID_OPERATION);
+        th->float_traps = 0;
+        CHECK(call(f, 3, D(-1.0), D(0.0), FIX(n)) == VM_RETURNED);
+        CHECK(is_type(th->acc, MISER_WIDETAG_DOUBLE_FLOAT));
+        CHECK(obj(th->acc)[MISER_DOUBLE_FLOAT_BITS] == UINT64_C(0xFFF0000000000000));
+        th->float_traps = traps;
+        /* A quotient too large to be immediate is still a double. */
+        CHECK(call(f, 3, D(0x1p200), D(0x1p-200), FIX(n)) == VM_RETURNED);
+        CHECK(is_type(th->acc, MISER_WIDETAG_DOUBLE_FLOAT));
+        CHECK(bits_double(obj(th->acc)[MISER_DOUBLE_FLOAT_BITS]) == 0x1p400);
+    }
+
+    /* (a / b) / c, keeping the first quotient unboxed. The typed
+     * instructions divide whatever they are given as DIV does. */
+    for (single = 0; single < 2; single++) {
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 4);
+        LABEL(loop);
+        I(LDA, 1); I(single ? DIV_F32 : DIV_F64, 0); I(single ? DIV_RIGHT_F32 : DIV_RIGHT_F64, 2);
+        I(STA_4);
+        I(LD_ADDI, 3, -1); I(STA_3); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 3, loop);
+        I(LD_RETURN, 4);
+        typed[single] = asm_end(&a, 5);
+    }
+    for (n = 1; n <= 1024; n += 1023) {
+        CHECK_RESULT(call(typed[0], 4, D(3.0), D(4.0), D(-2.0), FIX(n)), D(-0.375));
+        CHECK_RESULT(call(typed[1], 4, S(3.0f), S(4.0f), S(-2.0f), FIX(n)), S(-0.375f));
+    }
+    for (single = 0; single < 2; single++) {
+        for (n = 1; n <= 2; n++) {
+            CHECK_RESULT(call(typed[single], 4, FIX(12), FIX(3), FIX(2), FIX(n)), FIX(2));
+            CHECK_RESULT(call(typed[single], 4, S(3.0f), S(4.0f), S(-2.0f), FIX(n)), S(-0.375f));
+            CHECK_RESULT(call(typed[single], 4, D(3.0), D(4.0), D(-2.0), FIX(n)), D(-0.375));
+            /* The handler gets the first quotient, not the first dividend. */
+            CHECK(call(typed[single], 4, D(3.0), D(4.0), FIX(2), FIX(n)) == VM_RETURNED);
+            CHECK(is_cons(th->acc) && car(th->acc) == D(0.75) && cdr(th->acc) == FIX(2));
+            CHECK(call(typed[single], 4, S(3.0f), S(4.0f), S(0.0f), FIX(n)) == VM_RETURNED);
+            CHECK(is_cons(th->acc) && car(th->acc) == S(0.75f) && cdr(th->acc) == S(0.0f));
+            CHECK(call(typed[single], 4, D(3.0), D(4.0), D(0.0), FIX(n)) == VM_RETURNED);
+            CHECK(is_cons(th->acc) && car(th->acc) == D(0.75) && cdr(th->acc) == D(0.0));
+        }
+    }
+    end();
+    return 0;
+#undef D
+#undef S
 }
 
 /* Describe the function f to the VM by a vector of the n values. */
