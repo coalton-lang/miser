@@ -2002,6 +2002,69 @@ int test_division(void)
 #undef S
 }
 
+/* NEGATE and SUB-FROM-ZERO agree but for a float zero, of which only NEGATE
+ * changes the sign. The handlers get what is not a fixnum or an immediate
+ * float, or has no such result. Run each case in the interpreter and, after
+ * 1024 iterations, in what the loop was compiled to. */
+int test_negation(void)
+{
+#define D(x) flonum_encode(x)
+#define S(x) make_single_float(x)
+    const value least = FIX(MISER_MOST_NEGATIVE_FIXNUM);
+    const value infinity = (value)UINT32_C(0x7f800000) << MISER_IMMEDIATE_PAYLOAD_SHIFT |
+                           MISER_SINGLE_FLOAT_SUBTAG;
+    const value results[][3] = {
+        /* x, -x, 0 - x */
+        {FIX(5), FIX(-5), FIX(-5)}, {FIX(0), FIX(0), FIX(0)},
+        {FIX(MISER_MOST_POSITIVE_FIXNUM), FIX(MISER_MOST_NEGATIVE_FIXNUM + 1),
+         FIX(MISER_MOST_NEGATIVE_FIXNUM + 1)},
+        {D(1.5), D(-1.5), D(-1.5)}, {D(0.0), D(-0.0), D(0.0)}, {D(-0.0), D(0.0), D(0.0)},
+        {S(-1.5f), S(1.5f), S(1.5f)}, {S(0.0f), S(-0.0f), S(0.0f)}, {S(-0.0f), S(0.0f), S(0.0f)},
+    };
+    struct assembler a;
+    value others[4], f;
+    int zero, loop, n;
+    size_t i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    others[0] = least;
+    others[1] = keep(make_double(th, 1e300));
+    others[2] = infinity;
+    others[3] = vm.t;
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(CONS, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_NEGATE, asm_end(&a, 1));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(CONS, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_SUB, asm_end(&a, 2));
+    for (zero = 0; zero < 2; zero++) {
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 2);
+        LABEL(loop);
+        I(LDA, 0); I(zero ? SUB_FROM_ZERO : NEGATE); I(STA_2);
+        I(LD_ADDI, 1, -1); I(STA_1); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 1, loop);
+        I(LD_RETURN, 2);
+        f = asm_end(&a, 3);
+        for (i = 0; i < sizeof results / sizeof *results; i++) {
+            for (n = 1; n <= 1024; n += 1023) {
+                CHECK_RESULT(call(f, 2, results[i][0], FIX(n)), results[i][1 + zero]);
+            }
+        }
+        for (i = 0; i < sizeof others / sizeof *others; i++) {
+            for (n = 1; n <= 2; n++) {
+                CHECK(call(f, 2, others[i], FIX(n)) == VM_RETURNED && is_cons(th->acc));
+                CHECK(car(th->acc) == (zero ? FIX(0) : others[i]) && cdr(th->acc) == others[i]);
+            }
+        }
+    }
+    end();
+    return 0;
+#undef D
+#undef S
+}
+
 /* Describe the function f to the VM by a vector of the n values. */
 static value specialize(value f, int n, ...)
 {

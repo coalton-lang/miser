@@ -20,6 +20,7 @@
 #error "MISER_JIT and MISER_PROFILE_IMAGE cannot be combined"
 #endif
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sljitLir.h>
@@ -789,6 +790,23 @@ static value SLJIT_FUNC float_compare(value a, value b, unsigned op)
         break;
     }
     return result ? vm.t : vm.nil;
+}
+
+/* NEGATE or SUB-FROM-ZERO of a float, as the interpreter does them. Zero
+ * denotes a miss. */
+static value SLJIT_FUNC float_negate(value v, unsigned op)
+{
+    if (is_flonum(v)) {
+        double x = flonum_value(v);
+
+        return flonum_encode(op == MISER_OP_NEGATE ? -x : 0.0 - x);
+    }
+    if (is_single_float(v) && isfinite(single_float_value(v))) {
+        float s = single_float_value(v);
+
+        return make_single_float(op == MISER_OP_NEGATE ? -s : 0.0f - s);
+    }
+    return 0;
 }
 
 /* Check the indices of decoded registers and constants before turning
@@ -3341,12 +3359,36 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
                        - MISER_CONS_LOWTAG);
         break;
     case MISER_OP_NEGATE:
-    case MISER_OP_SUB_FROM_ZERO:
+    case MISER_OP_SUB_FROM_ZERO: {
+        struct sljit_jump *other, *done, *negated = NULL;
+
         /* Only equivalent for fixnums: the signs of floating zeros differ. */
-        check_fixnum(b, ACC);
+        sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+        other = sljit_emit_jump(c, SLJIT_NOT_ZERO);
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
         checked_arithmetic(b, SLJIT_SUB, ACC, 0);
+        done = sljit_emit_jump(c, SLJIT_JUMP);
+        sljit_set_label(other, sljit_emit_label(c));
+        if (op == MISER_OP_NEGATE) {
+            /* One bit of a flonum is its sign, even of a zero. */
+            sljit_emit_op2(c, SLJIT_AND, TMP, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+            other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_FLONUM_TAG);
+            sljit_emit_op2(c, SLJIT_XOR, ACC, 0, ACC, 0, SLJIT_IMM,
+                           to_signed(MISER_FLONUM_POSITIVE_ZERO ^ MISER_FLONUM_NEGATIVE_ZERO));
+            negated = sljit_emit_jump(c, SLJIT_JUMP);
+            sljit_set_label(other, sljit_emit_label(c));
+        }
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
+        sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, op);
+        CALL(c, SLJIT_ARGS2(W, W, 32), float_negate);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        sljit_set_label(done, sljit_emit_label(c));
+        if (negated) {
+            sljit_set_label(negated, sljit_emit_label(c));
+        }
         break;
+    }
     case MISER_OP_ASH:
         shift_fixnum(b, p[0]);
         break;
