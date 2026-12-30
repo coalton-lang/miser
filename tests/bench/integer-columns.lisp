@@ -10,7 +10,7 @@
 (in-package #:miser-bench/integer-columns)
 
 (defconstant +size+ 32768)
-(defconstant +passes+ 32)
+(defconstant +passes+ 1024)
 
 (defun now ()
   #+(and sbcl (not win32))

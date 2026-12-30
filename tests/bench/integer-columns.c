@@ -16,7 +16,7 @@
 #include <immintrin.h>
 #endif
 
-enum { n = 32768, passes = 32 };
+enum { n = 32768, passes = 1024 };
 _Alignas(64) static int32_t dst[n], x[n], y[n];
 
 static uint64_t now(void)

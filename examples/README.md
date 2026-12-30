@@ -27,11 +27,12 @@ build/integer-columns
 
 Each pass combines two columns of 32,768 records. The left input
 cycles from 0 through 7 and the right input is 4. Each operation has
-one warm-up and 32 timed passes. The drivers check every result
+one warm-up and 1,024 timed passes. The drivers check every result
 outside the timer. The checksums are 245760, −16384 and 458752.
 
-Median nanoseconds per record on an Apple M4 across 24 rounds with
-rotating launch order, one process at a time. Apple Clang 21.0.0
+The following Apple M4 measurements predate field caching and used
+32 timed passes. Times are median nanoseconds per record across 24
+rounds with rotating launch order, one process at a time. Apple Clang 21.0.0
 built the release VM with `-O2` and the C comparison with the flags
 above. All implementations check for signed overflow.
 
@@ -44,7 +45,7 @@ above. All implementations check for signed overflow.
 | SBCL 2.6.11, typed scalar | 0.570 | 0.569 | 0.577 |
 | SBCL 2.6.11, SB-SIMD NEON | 0.170 | 0.171 | — |
 
-The public call resolves three field paths on every pass. The
+The earlier public call resolved three field paths on every pass. The
 `Kernel` line times the existing VM operation on resolved vectors,
 including a return to Lisp every 4,096 elements. C and SBCL also use
 resolved arrays. On ARM64 the SB-SIMD driver checks addition and
