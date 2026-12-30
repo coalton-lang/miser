@@ -113,17 +113,23 @@ byte load yields a fixnum without needing a different instruction."
       ((:aref1)
        (let ((vector (conflict:kind (register-fact arg facts))))
          (values (element-kind vector) vector)))
-      ((:negate :sub-from-zero)
+      ((:negate :sub-from-zero :add-fixnum)
        (let ((kind (conflict:kind acc)))
          (when (member kind '(:single-float :double-float)) kind)))
-      ((:add :sub :mul :div :logand :logior :logxor)
+      ((:add :sub :mul :div)
+       (let ((kind (conflict:kind acc))
+             (other (conflict:kind (register-fact arg facts))))
+         (flet ((float-kind (kind) (first (member kind '(:single-float :double-float)))))
+           (cond ((null kind) nil)
+                 ((eq kind other) (values (float-kind kind) kind))
+                 ;; A fixnum takes the format of a float. The generic
+                 ;; instruction does that, so there is no operand kind.
+                 ((eq kind ':fixnum) (float-kind other))
+                 ((eq other ':fixnum) (float-kind kind))))))
+      ((:logand :logior :logxor)
        (let ((kind (conflict:kind acc)))
          (when (and kind (eq kind (conflict:kind (register-fact arg facts))))
-           (values (case op
-                     ((:add :sub :mul :div)
-                      (when (member kind '(:single-float :double-float)) kind))
-                     (otherwise (when (member kind '(:fixnum :s64 :u64)) kind)))
-                   kind)))))))
+           (values (when (member kind '(:fixnum :s64 :u64)) kind) kind)))))))
 
 (defglobal *typed-ops*
   '((:fixnum (:add . :add-fx) (:sub . :sub-fx) (:mul . :mul-fx))
