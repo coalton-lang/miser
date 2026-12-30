@@ -498,6 +498,8 @@
   (let ((a (make-array 69 :element-type type))
         (b (make-array 69 :element-type type)))
     (dolist (case (list (list 0 hi 1 5) (list 1 lo 1 1)
+                        (if (minusp lo) (list 0 lo -1 5) (list 0 1 hi 5))
+                        (if (minusp lo) (list 1 hi -1 1) (list 1 0 hi 1))
                         (list 2 hi 2 6)
                         (if (minusp lo) (list 2 lo -1 6) (list 2 hi hi 6))))
       (destructuring-bind (op x y good) case
@@ -516,6 +518,21 @@
   (let ((high (ash 1 (1- width))))
     (check-integer-prefix (list 'signed-byte width) (- high) (1- high))
     (check-integer-prefix (list 'unsigned-byte width) 0 (1- (* 2 high)))))
+
+;; Either sign of overflow and the adjacent in-range results must be
+;; distinguished even when the destination is the left operand.
+(let* ((lo (- (ash 1 31))) (hi (1- (ash 1 31)))
+       (a (make-array 67 :element-type '(signed-byte 32)))
+       (b (make-array 67 :element-type '(signed-byte 32))))
+  (dolist (case (list (list 0 lo hi -1) (list 0 0 lo lo) (list 0 hi 0 hi)
+                      (list 1 -1 lo hi) (list 1 lo 0 lo) (list 1 hi hi 0)
+                      (list 2 hi 1 hi) (list 2 lo 1 lo) (list 2 lo 0 0)
+                      (list 2 -65536 32768 lo)))
+    (destructuring-bind (op x y expected) case
+      (fill a x)
+      (fill b y)
+      (assert (= 67 (prim:%primitive 'numeric-map a a b 0 67 op)))
+      (assert (every (lambda (v) (= v expected)) a)))))
 
 (let ((a (make-array 16 :element-type 'double-float :initial-element 2.0d0)))
   (fails (prim:%primitive 'numeric-map a a a 0 17 0))

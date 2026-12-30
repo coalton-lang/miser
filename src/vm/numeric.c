@@ -196,6 +196,54 @@ static inline int integer_result(uint64_t x, uint64_t y, uint64_t mask, int sign
     }
 
 #ifdef MAP_NEON
+/* Process signed 32-bit columns in groups of four vectors. Test the
+ * combined overflow flags before writing any result in a group. */
+static inline size_t map_s32(unsigned char *dst, const unsigned char *a, const unsigned char *b,
+                             size_t count, unsigned op)
+{
+    size_t i = 0;
+    enum { vectors = 4, lanes = vectors * 4 };
+
+    for (; count - i >= lanes; i += lanes) {
+        int32x4_t x[vectors], y[vectors], z[vectors];
+        uint32x4_t bad = vdupq_n_u32(0);
+
+#if defined(__APPLE__) && defined(__clang__)
+        /* Stream both input columns. On the M4, 512 bytes of lookahead
+         * hid more latency than prefetching the destination. */
+        if (count - i > 128) {
+            __builtin_prefetch(a + 4 * (i + 128), 0, 0);
+            __builtin_prefetch(b + 4 * (i + 128), 0, 0);
+        }
+#endif
+        memcpy(x, a + i * 4, sizeof x);
+        memcpy(y, b + i * 4, sizeof y);
+        for (int j = 0; j < vectors; j++) {
+            if (op == 2) {
+                /* A product fits if its high word plus the sign bit of
+                 * its low word is zero modulo 2^32. */
+                int32x4_t p = vreinterpretq_s32_s64(
+                    vmull_s32(vget_low_s32(x[j]), vget_low_s32(y[j])));
+                int32x4_t q = vreinterpretq_s32_s64(vmull_high_s32(x[j], y[j]));
+                z[j] = vuzp1q_s32(p, q);
+                uint32x4_t hi = vreinterpretq_u32_s32(vuzp2q_s32(p, q));
+                bad = vorrq_u32(bad, vsraq_n_u32(hi, vreinterpretq_u32_s32(z[j]), 31));
+            } else {
+                /* Without overflow x+y < x and x-y > x are both
+                 * equivalent to y < 0. Only the sign bit matters. */
+                z[j] = op ? vsubq_s32(x[j], y[j]) : vaddq_s32(x[j], y[j]);
+                uint32x4_t moved = op ? vcgtq_s32(z[j], x[j]) : vcltq_s32(z[j], x[j]);
+                bad = vorrq_u32(bad, veorq_u32(moved, vreinterpretq_u32_s32(y[j])));
+            }
+        }
+        if (op == 2 ? vmaxvq_u32(bad) != 0 : vminvq_s32(vreinterpretq_s32_u32(bad)) < 0) {
+            break;
+        }
+        memcpy(dst + i * 4, z, sizeof z);
+    }
+    return i;
+}
+
 /* Check two vectors together to share one horizontal reduction. Retry
  * a failing pair from its first lane in scalar order, before any of
  * its stores, since dst can alias either input. */
@@ -279,7 +327,14 @@ size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned c
         }
     }
 #elif defined(MAP_NEON)
-    if (op != 2) {
+    if (width == 4 && sign) {
+        /* Keep the operation choice out of the vector loop. */
+        switch (op) {
+        case 0: i = map_s32(dst, a, b, count, 0); break;
+        case 1: i = map_s32(dst, a, b, count, 1); break;
+        case 2: i = map_s32(dst, a, b, count, 2); break;
+        }
+    } else if (op != 2) {
         switch (width) {
         case 1: MAP_SUM(8, 16); break;
         case 2: MAP_SUM(16, 8); break;
@@ -290,7 +345,6 @@ size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned c
         switch (width) {
         case 1: MAP_PRODUCT(int8x8_t, int16x8_t, s8, s16); break;
         case 2: MAP_PRODUCT(int16x4_t, int32x4_t, s16, s32); break;
-        case 4: MAP_PRODUCT(int32x2_t, int64x2_t, s32, s64); break;
         }
     } else {
         switch (width) {
