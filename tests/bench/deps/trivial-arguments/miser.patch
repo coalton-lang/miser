@@ -1,5 +1,5 @@
 diff --git a/arguments.lisp b/arguments.lisp
-index feeed7d..21faf84 100644
+index feeed7d..0766e54 100644
 --- a/arguments.lisp
 +++ b/arguments.lisp
 @@ -14,6 +14,7 @@
@@ -39,16 +39,22 @@ index feeed7d..21faf84 100644
          (let ((lambda (function-lambda-expression (etypecase function
                                                      ((or list symbol) (fdefinition function))
                                                      (function function)))))
-@@ -166,6 +171,12 @@ the given object is not one for which the argtypes can be resolved."
+@@ -166,6 +171,11 @@ the given object is not one for which the argtypes can be resolved."
                     (if return-type-p
                         return-type
                         :unknown)))))
 +     #+miser
 +     (let ((ftype (miser-ext:function-type function)))
-+       (if ftype
++       (if (consp ftype)
 +           (values (second ftype) (or (third ftype) :unknown))
 +           (values :unknown :unknown)))
-+     
       #+clozure
       (let ((ftype (ccl::find-ftype-decl name ccl::*nx-lexical-environment*)))
         (if ftype
+@@ -181,5 +191,5 @@ the given object is not one for which the argtypes can be resolved."
+        (if ftype
+            (values (second ftype) (or (third ftype) :unknown))
+            (values :unknown :unknown)))
+-     #-(or cmucl scl sbcl ecl gcl clozure abcl allegro)
++     #-(or cmucl scl sbcl ecl gcl clozure abcl allegro miser)
+      (values :unknown :unknown))))

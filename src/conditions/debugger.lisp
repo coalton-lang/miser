@@ -3,7 +3,7 @@
   (:import-from #:miser-internal/conditions/frames #:stack-start #:*in-debugger*)
   (:import-from #:miser-debug #:call-with-debugging-environment #:compute-backtrace #:print-frame
                 #:*current-condition*)
-  (:import-from #:miser-internal/kernel/symbols #:function-defined-p #:%function-name)
+  (:import-from #:miser-internal/kernel/symbols #:function-defined-p #:function-name)
   (:import-from #:miser-internal/conditions/types
                 #:conditionp #:condition-of-type-p #:condition-type-name)
   (:import-from #:miser-internal/conditions/signals #:*handler-clusters*)
@@ -73,7 +73,7 @@ from the frame that entered the debugger or else from the caller, on STREAM,
 and return no values. The format of what is printed may change."
   (let ((index 0))
     (dolist (function (%frames count))
-      (format stream "~&~4D: ~S~%" index (or (%function-name function) '(lambda)))
+      (format stream "~&~4D: ~S~%" index (or (function-name function) '(lambda)))
       (incf index)))
   (values))
 
@@ -117,7 +117,7 @@ or may not be set up yet."
   (%write-raw #.(format nil ", which could not be printed.~%Backtrace:~%"))
   (dolist (function (%frames 20))
     (%write-raw "  ")
-    (%write-raw-name (or (%function-name function) '(lambda)))
+    (%write-raw-name (or (function-name function) '(lambda)))
     (%write-raw #.(string #\Newline))))
 
 ;;;; The standard debugger

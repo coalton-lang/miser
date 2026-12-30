@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/kernel/printer
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
-  (:import-from #:miser-internal/kernel/symbols #:%function-name)
+  (:import-from #:miser-internal/kernel/symbols #:function-name)
   (:import-from #:miser-internal/streams/base #:output-designator)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-name #:layout-slots #:layout-print-function
@@ -579,7 +579,7 @@ DEFSTRUCT, or else as #S(NAME :SLOT VALUE ...)."
                (write-char #\) stream))))))
 
 (defun %output-function (function stream)
-  (let ((name (%function-name function)))
+  (let ((name (function-name function)))
     (when *print-readably*
       (error 'print-not-readable :object function))
     (write-string "#<FUNCTION " stream)

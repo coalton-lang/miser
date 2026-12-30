@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/kernel/symbols
-  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf #:miser-internal/kernel/widetags)
+  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf
+        #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/kernel/environment
                 #:%name-symbol #:%property #:inline-expansion #:setf-inline-expansion
                 #:note-documented-symbol)
@@ -12,6 +13,7 @@
   (:export
    #:name-hash
    #:function-defined-p
+   #:function-name
    #:encapsulate
    #:encapsulation
    #:unencapsulate
@@ -192,7 +194,7 @@ and the accessing form."
              (cond (cell (%object-ref cell ':function-cell ':function))
                    (t (vm-root undefined-function)))))))
 
-(defun %function-name (function)
+(defun function-name (function)
   "Return the name of FUNCTION's template, or NIL."
   (let ((template (cond ((= (%type-code function) +widetag-closure+)
                          (%object-ref function ':closure ':template))

@@ -84,6 +84,11 @@ For details on a symbol mentioned in this manual, consult its docstring.
 function, macro, or standard special operator. It returns the lambda list
 and `t` if known (even when empty), or `nil` and `nil` otherwise.
 
+`miser-ext:function-type` accepts a function object or a function name and
+returns the type that an `ftype` proclamation gave it, or `nil` if there is
+none. Miser does not record local `ftype` declarations or infer a type from
+a definition.
+
 ### Callers and callees
 
 ```lisp

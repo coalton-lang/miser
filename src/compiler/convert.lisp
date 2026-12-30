@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/compiler/convert
   (:use #:cl #:miser-internal/compiler/ir #:miser-internal/compiler/env)
   (:import-from #:miser-internal/kernel/early-macros
-                #:macro-expander #:debug-lambda-list #:section-parameters #:%function-name-p)
+                #:macro-expander #:debug-lambda-list #:section-parameters #:function-name-p)
   (:import-from #:miser-internal/types/deftype #:type-expand-1 #:known-vector-widetag)
   (:import-from #:miser-ext #:simple-program-error #:defglobal #:macroexpand-all)
   (:import-from #:miser-internal/reader/reader #:*source-positions*)
@@ -156,7 +156,7 @@ otherwise that of the top-level form."
   "Record in the compilation unit, if there is one, that its code defines the
 global function NAME."
   (let ((unit *compilation-unit*))
-    (when (and unit (%function-name-p name))
+    (when (and unit (function-name-p name))
       (%after-inlining (lambda () (setf (gethash name (compilation-unit-definitions unit)) t))))))
 
 (defun %quoted (form)
@@ -1357,7 +1357,7 @@ recorded about it, so that later calls of it are not open-coded."
   (let ((name (%quoted form)))
     (when name
       (cond ((symbolp name) (remprop name 'defstruct:structure-function))
-            ((%function-name-p name) (remprop (second name) 'defstruct:structure-function))))))
+            ((function-name-p name) (remprop (second name) 'defstruct:structure-function))))))
 
 (defun %convert-global-call (form environment)
   (let* ((name (first form))
@@ -1506,7 +1506,7 @@ before entering the expansion, so (f (f x)) is not recursion."
   (let* ((function (first arguments))
          (literal (and (consp function) (consp (rest function)) (null (cddr function))))
          (target (and literal (eq (first function) 'function) (second function)))
-         (name (and (%function-name-p target) target))
+         (name (and (function-name-p target) target))
          (binding (and name (lookup-function environment name))))
     (cond ((and (%lambda-expression-p function) (not (lookup-function environment 'lambda)))
            (%convert-lambda-call function (rest arguments) environment))
@@ -1589,7 +1589,7 @@ it works without the compiler."
 
 (defun %convert-function (form environment)
   (let ((name (second form)))
-    (cond ((%function-name-p name)
+    (cond ((function-name-p name)
            (let ((binding (lookup-function environment name)))
              (cond ((local-binding-p binding) (%local-reference binding))
                    ((macro-binding-p binding) (error "~S names a local macro." name))
@@ -2545,7 +2545,7 @@ for debug info unless BODY has a DEBUG-LAMBDA-LIST declaration."
   (let* ((node (make-lambda-node name *lambda*))
          (*lambda* node)
          (*inlining* (if function (cons function *inlining*) *inlining*))
-         (global-function-p (%function-name-p function)))
+         (global-function-p (function-name-p function)))
     (%check-parameter-count lambda-list)
     (multiple-value-bind (declarations forms documentation) (parse-body body :documentation t)
       (let* ((body-policy (add-declarations environment declarations))

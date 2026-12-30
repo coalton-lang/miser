@@ -10,7 +10,7 @@
                 #:resolve-source-pathname
                 #:*module-provider-functions* #:*module-directories*)
   (:import-from #:miser-internal/kernel/early-macros
-                #:source-tracking-enabled-p #:%function-name-p)
+                #:source-tracking-enabled-p #:function-name-p)
   (:export
    #:*tape-magic*
    #:+tape-version+
@@ -728,7 +728,7 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
   "Return OBJECT if it is a function, or its global FDEFINITION if it names a
 defined function, or NIL."
   (cond ((functionp object) object)
-        ((and (%function-name-p object)
+        ((and (function-name-p object)
               (miser-internal/kernel/symbols:function-defined-p object))
          (fdefinition object))))
 
@@ -779,7 +779,7 @@ defined function, or NIL."
      #+miser-no-clos
      (values nil nil))
     ((:compiler-macro)
-     (let ((function (and (%function-name-p object) (prim:%global-compiler-macro object))))
+     (let ((function (and (function-name-p object) (prim:%global-compiler-macro object))))
        (cond (function (%object-or-template-source function))
              (t (values nil nil)))))
     ((:variable)
@@ -1201,7 +1201,7 @@ COMPILE-AND-LOAD-STRING is returned verbatim and need not be a path."
         #-miser-no-clos
         ((typep object 'class) (%object-source object))
         ((packagep object) (%package-source object))
-        ((%function-name-p object)
+        ((function-name-p object)
          (cond ((miser-internal/kernel/symbols:function-defined-p object)
                 (%function-source (fdefinition object)))
                (t (let ((macro (and (symbolp object) (prim:%global-macro object))))
