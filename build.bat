@@ -180,6 +180,7 @@ if /i "%2"=="release" (
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-term.tape src\ext\miser-term.lisp src\term\term.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-prof.tape modules\miser-prof.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-deflate.tape modules\miser-deflate.lisp || exit /b 1
+  build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-repl.tape modules\miser-repl.lisp || exit /b 1
   copy /y modules\miser-*.asd build\modules\ >nul || exit /b 1
 )
 exit /b 0

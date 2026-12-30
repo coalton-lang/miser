@@ -119,9 +119,9 @@ it finds the shipped extension systems automatically:
 
 The extension systems are `miser-gray`, `miser-thread`, `miser-fiber`,
 `miser-concurrency`, `miser-ffi`, `miser-socket`, `miser-term`, `miser-prof`,
-and `miser-deflate`. Name them in `:depends-on` in your own system definitions.
-Loading `miser-concurrency`, `miser-fiber`, or `miser-prof` also loads
-`miser-thread`. Without ASDF, you can still load an extension with `require`.
+`miser-deflate`, and `miser-repl`. Name them in `:depends-on` in your own
+system definitions. Loading `miser-concurrency`, `miser-fiber`, or `miser-prof`
+also loads `miser-thread`, and loading `miser-repl` loads `miser-term`. Without ASDF, you can still load an extension with `require`.
 
 ## The toolkit
 
@@ -134,7 +134,8 @@ the `miser` directory, use `(load "modules/asdf.tape")` (or
 `miser-gray.tape`, `miser-thread.tape`, `miser-ffi.tape`,
 `miser-socket.tape`, `miser-term.tape`, `miser-deflate.tape`). Load
 `modules/miser-thread.tape` before `modules/miser-concurrency.tape`,
-`modules/miser-fiber.tape`, or `modules/miser-prof.tape`.
+`modules/miser-fiber.tape`, or `modules/miser-prof.tape`, and
+`modules/miser-term.tape` before `modules/miser-repl.tape`.
 @if macos
 
 ## Running an unsigned download

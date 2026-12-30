@@ -217,7 +217,7 @@ MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape \
            build/modules/miser-fiber.tape build/modules/miser-concurrency.tape \
            build/modules/miser-ffi.tape build/modules/miser-socket.tape \
            build/modules/miser-term.tape build/modules/miser-prof.tape \
-           build/modules/miser-deflate.tape
+           build/modules/miser-deflate.tape build/modules/miser-repl.tape
 
 release: build/miser $(MODULES) $(MODULES:.tape=.asd)
 
@@ -254,6 +254,9 @@ build/modules/miser-prof.tape: build/miser-vm build/miser.mir build/modules/mise
 
 build/modules/miser-deflate.tape: build/miser-vm build/miser.mir modules/miser-deflate.lisp tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ modules/miser-deflate.lisp
+
+build/modules/miser-repl.tape: build/miser-vm build/miser.mir build/modules/miser-term.tape modules/miser-repl.lisp tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ modules/miser-repl.lisp
 
 # The same original Lisp workloads, with reading and compilation untimed.
 bench-lisp: release

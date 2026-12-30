@@ -42,6 +42,8 @@ command line, including the program name.
 |---|---|
 | `MISER_PRELOAD` | Source file or tape to load before `-e`, `-l`, and FILE in interactive sessions. |
 | `MISER_GC_VERBOSE` | Print one line per collection on standard error. |
+| `MISER_REPL_HISTORY` | File in which [`MISER-REPL`](#the-editing-repl) keeps its inputs. Set it to nothing to keep none. |
+| `NO_COLOR` | If set and not empty, `MISER-REPL` writes no colors. |
 | `HOME`, `USERPROFILE` | Home directory for `user-homedir-pathname`, in order of preference. |
 | `PATH` | On Unix, locate `miser` when invoked by name. |
 
@@ -313,6 +315,106 @@ debugger, `t` shows the frame's locals, `v` visits the source, and `e`
 evaluates a form in the frame. After fixing and recompiling a definition,
 use `r` to retry its call.
 
+### The editing REPL
+
+`MISER-REPL` is an optional REPL with line editing, history, commands,
+and its own debugger. Start it from the standard REPL:
+
+```lisp
+(require "miser-repl")
+(miser-repl:repl)
+```
+
+To use it in every interactive session, name a file with these two
+forms in `MISER_PRELOAD`:
+
+```lisp
+(require "miser-repl")
+(miser-repl:install)
+```
+
+`install` sets `miser-ext:*repl-function*`, the function that an
+interactive session calls in place of the standard REPL once it has
+processed the command line. A world saved afterwards keeps it.
+
+**Editing.** Enter runs the input when its forms are complete. Otherwise
+it starts a new line, indented as Lisp. In an input of several lines,
+Enter runs it only with the cursor at the end. Alt-Enter or Ctrl-O always
+starts a new line. Below the input, the REPL shows the lambda list of the
+operator at the cursor.
+
+| Key | Action |
+|---|---|
+| Arrows, Home, End, Ctrl-A, Ctrl-E, Ctrl-B, Ctrl-F | Move. Up and Down go on to earlier and later inputs. |
+| Ctrl-Left, Ctrl-Right, Alt-B, Alt-F | Move by token. |
+| Ctrl-K, Ctrl-U | Kill to the end or the start of the line. |
+| Ctrl-W, Alt-D | Kill the token before or after the cursor. |
+| Ctrl-Y | Insert what was killed last. |
+| Alt-P, Alt-N, Ctrl-R | Show the earlier or later input, or search the inputs. |
+| Tab | Complete a symbol or a command, or indent a blank line. |
+| Ctrl-C | Discard the input. While a form runs, interrupt it. |
+| Ctrl-L | Clear the screen. |
+| Ctrl-D | On empty input, leave the REPL or the innermost debugger. |
+
+A paste is inserted as text and runs when you press Enter.
+
+The REPL keeps your inputs in `miser/repl-history` under `%LOCALAPPDATA%`
+on Windows and under `$XDG_STATE_HOME` or `~/.local/state` elsewhere,
+unless `MISER_REPL_HISTORY` names another file. A session reads the
+latest 1000.
+
+The terminal is in raw mode only while the REPL reads input or writes
+in color. Your forms run with the terminal as it was. When standard input
+or output isn't a terminal, or `TERM` is `dumb`, the REPL reads lines
+without editing, colors, or a history file.
+
+**Commands.** A line that starts with a comma is a command. A comma
+can't start a form, so no form is mistaken for one. `,help` lists the
+commands and `,help NAME` describes one.
+
+| Command | Action |
+|---|---|
+| `,quit [code]` | Exit Miser. |
+| `,package [name]` | Change or show the current package. |
+| `,cd [directory]`, `,pwd` | Change or show the current directory. |
+| `,load file`, `,require module` | Load a file or a module. |
+| `,describe form`, `,apropos string` | Describe a symbol or a form's value, or list matching symbols. |
+| `,macroexpand form` | Show one step of macro expansion. |
+| `,time form` | Evaluate a form and show how long it took. |
+| `,source [name]` | Show where a name is defined, or in the debugger, the selected frame. |
+| `,history [count]` | Show the latest inputs. |
+
+Define your own with `miser-repl:define-command`:
+
+```lisp
+(miser-repl:define-command ("hello" :aliases ("hi")) (&optional (name "world"))
+  "Greet NAME."
+  (format t "Hello, ~A!~%" name))
+```
+
+`,hello "Miser"` calls the function with the forms on the rest of the
+line, unevaluated. With `:line t`, it gets the rest of the line as a string.
+
+**Debugger.** An error in a form enters the REPL's debugger, which shows
+the condition, its restarts, and the innermost frames. The prompt shows
+the debug level. Type a restart's number to invoke it. Forms are
+evaluated with the lexical variables of the selected frame if it was
+compiled at `debug` 3.
+
+| Command | Action |
+|---|---|
+| `,abort`, `,top` | Return to the level before, or to the REPL. |
+| `,continue` | Invoke the `continue` restart. |
+| `,backtrace [count]` | Show the innermost frames. |
+| `,frame [n]`, `,up`, `,down` | Select frame *n*, its caller, or its callee. |
+| `,locals`, `,source` | Show the selected frame's variables or source lines. |
+| `,return form`, `,restart-frame`, `,break-on-return` | As in the [standard debugger](#debugging). |
+| `,step`, `,next`, `,out` | During `step`, stop in the next call, at the next expression, or after the function returns. |
+| `,restarts`, `,error` | Show the restarts or the condition again. |
+
+Other threads don't use this debugger. An error there enters the
+standard one.
+
 ## Common Lisp on Miser
 
 Use `#+miser` for Miser-specific code. See [ANSI conformance](ansi.md)
@@ -337,6 +439,7 @@ for deviations from the standard and known issues.
 | `MISER-FFI` | ASDF system `miser-ffi` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
 | `MISER-PROF` | ASDF system `miser-prof` | [Statistical profiling](#statistical-profiling) |
 | `MISER-DEFLATE` | ASDF system `miser-deflate` | [DEFLATE, zlib, and gzip compression](#compression) |
+| `MISER-REPL` | ASDF system `miser-repl` | [A REPL](#the-editing-repl) with line editing, history, commands, and a debugger. Loads `miser-term` |
 
 These packages and `COMMON-LISP` are locked.
 
