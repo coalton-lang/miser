@@ -254,8 +254,7 @@ void vm_init(void)
 #endif
     os_init();
     memset(&vm, 0, sizeof vm);
-    vm.motion_avx2 = motion_avx2_available();
-    vm.map_avx512 = vm.motion_avx2 && map_avx512_available();
+    init_numeric_features();
     vm.dx_arena.free_head = -1;
     vm.dx_arena.retired_head = -1;
 #ifdef MISER_JIT

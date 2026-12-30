@@ -8,9 +8,7 @@
 
 #include "miser.h"
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && \
-    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
-#define MAP_X86 1
+#ifdef MISER_X86_SIMD
 #include <immintrin.h>
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -24,18 +22,32 @@
 #endif
 #endif
 
-/* Called only after the AVX2 gate has checked OSXSAVE and leaf 7. */
-int map_avx512_available(void)
+/* Probe once before starting workers. Integer arithmetic needs AVX2
+ * alone. Only the packed motion decoder also needs FMA. */
+void init_numeric_features(void)
 {
-#if defined(MAP_X86) && defined(_MSC_VER)
+#if defined(MISER_X86_SIMD) && defined(_MSC_VER)
     int regs[4];
+    const int required = (1 << 27) | (1 << 28); /* OSXSAVE, AVX */
+
+    __cpuid(regs, 0);
+    if (regs[0] < 7) {
+        return;
+    }
+    __cpuid(regs, 1);
+    if ((regs[2] & required) != required || (_xgetbv(0) & 6) != 6) {
+        return;
+    }
+    int fma = regs[2] & (1 << 12);
 
     __cpuidex(regs, 7, 0);
-    return (regs[1] & (1 << 16)) && (_xgetbv(0) & 0xe6) == 0xe6;
-#elif defined(MAP_X86)
-    return __builtin_cpu_supports("avx512f") != 0;
-#else
-    return 0;
+    vm.avx2 = (regs[1] & (1 << 5)) != 0;
+    vm.motion_avx2 = vm.avx2 && fma;
+    vm.map_avx512 = vm.avx2 && (regs[1] & (1 << 16)) && (_xgetbv(0) & 0xe6) == 0xe6;
+#elif defined(MISER_X86_SIMD)
+    vm.avx2 = __builtin_cpu_supports("avx2") != 0;
+    vm.motion_avx2 = vm.avx2 && __builtin_cpu_supports("fma");
+    vm.map_avx512 = vm.avx2 && __builtin_cpu_supports("avx512f");
 #endif
 }
 
@@ -56,7 +68,7 @@ int map_avx512_available(void)
         }                                                                        \
     } while (0)
 
-#ifdef MAP_X86
+#ifdef MISER_X86_SIMD
 #if defined(__clang__) || defined(__GNUC__)
 #define TARGET(isa) __attribute__((target(isa), noinline))
 #else
@@ -120,10 +132,10 @@ size_t map_floats(unsigned char *dst, const unsigned char *a, const unsigned cha
 {
     size_t i = 0;
 
-#ifdef MAP_X86
+#ifdef MISER_X86_SIMD
     if (vm.map_avx512 && count >= 256) {
         i = map_avx512(dst, a, b, count, width, op);
-    } else if (vm.motion_avx2) {
+    } else if (vm.avx2) {
         i = map_avx2(dst, a, b, count, width, op);
     }
 #elif defined(MAP_NEON)
@@ -237,7 +249,14 @@ size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned c
 {
     size_t i = 0;
 
-#ifdef MAP_NEON
+#ifdef MISER_X86_SIMD
+    if (vm.avx2 && count * width >= 32) {
+        i = map_integer_avx2(dst, a, b, count, width, sign, op);
+        if (i == count) {
+            return i;
+        }
+    }
+#elif defined(MAP_NEON)
     if (op != 2) {
         switch (width) {
         case 1: MAP_SUM(8, 16); break;

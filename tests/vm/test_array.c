@@ -23,6 +23,65 @@ static value make(unsigned widetag, uint64_t info)
     return v;
 }
 
+/* A nonzero start misaligns the first vector. Compare the entire output,
+ * including the untouched prefix, failing lane, tail and final guard.
+ * Each operand can also be the destination. */
+int test_integer_prefix(void)
+{
+    enum { n = 71 };
+    unsigned char expected[n * sizeof(uint64_t)];
+    value args[6], result;
+
+    test_vm_init(&th, 1 << 20);
+    for (unsigned w = MISER_WIDETAG_U8_VECTOR; w <= MISER_WIDETAG_S64_VECTOR; w++) {
+        int sign = (w - MISER_WIDETAG_U8_VECTOR) & 1;
+        size_t bytes = (size_t)1 << ((w - MISER_WIDETAG_U8_VECTOR) / 2);
+        uint64_t mask = UINT64_MAX >> (64 - 8 * bytes);
+        uint64_t max = mask >> sign;
+        uint64_t min = sign ? max + 1 : 0;
+        value v[3] = {make(w, n), make(w, n), make(w, n)};
+
+        for (int op = 0; op < 3; op++) {
+            for (int alias = 0; alias < 3; alias++) {
+                for (int stop = 0; stop <= n - 2; stop++) {
+                    args[0] = v[alias];
+                    args[1] = v[1];
+                    args[2] = v[2];
+                    args[3] = FIX(1);
+                    args[4] = FIX(n - 2);
+                    args[5] = FIX(op);
+                    memset(obj(v[0]) + 1, 0x55, n * bytes);
+                    for (int i = 0; i < n; i++) {
+                        uint64_t x = (uint64_t)(i % 11 + 3), y = 2;
+
+                        if (sign && (i & 1)) {
+                            x = ~x + 1;
+                        }
+                        if (i == stop + 1) {
+                            x = op == 1 ? min : max;
+                        }
+                        memcpy((unsigned char *)(obj(v[1]) + 1) + i * bytes, &x, bytes);
+                        memcpy((unsigned char *)(obj(v[2]) + 1) + i * bytes, &y, bytes);
+                    }
+                    memcpy(expected, obj(args[0]) + 1, n * bytes);
+                    for (int i = 1; i <= stop; i++) {
+                        uint64_t x = 0, z;
+
+                        memcpy(&x, (unsigned char *)(obj(v[1]) + 1) + i * bytes, bytes);
+                        z = op == 0 ? x + 2 : op == 1 ? x - 2 : x * 2;
+                        memcpy(expected + i * bytes, &z, bytes);
+                    }
+                    CHECK(prim_call(&th, MISER_PRIM_NUMERIC_MAP, args, &result) == PRIM_OK);
+                    CHECK(result == FIX(stop));
+                    CHECK(memcmp(obj(args[0]) + 1, expected, n * bytes) == 0);
+                }
+            }
+        }
+    }
+    test_vm_free(&th);
+    return 0;
+}
+
 static value ref(value v, int64_t i)
 {
     value x = 0;

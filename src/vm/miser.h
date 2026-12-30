@@ -10,6 +10,12 @@
 #include "abi.h"
 #include "os.h"
 
+#if !defined(MISER_NO_AVX2) && (defined(__x86_64__) || defined(_M_X64)) && \
+    !defined(_M_ARM64EC) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#define MISER_X86_SIMD 1
+#endif
+
 #define WORD_BYTES MISER_WORD_BYTES
 #define BLOCK_BYTES MISER_BLOCK_BYTES
 #define LINE_BYTES MISER_LINE_BYTES
@@ -467,6 +473,7 @@ struct vm {
     char **argv;                  /* the command line, as OS-COMMAND-LINE returns it */
     int argc;
     int first_argument;           /* the index in argv of the program's first argument */
+    int avx2;
     int motion_avx2;              /* host capability, fixed before starting workers */
     int map_avx512;
     struct thread *threads;
@@ -1356,8 +1363,11 @@ void string_remember_layout(struct thread *th, value s, value layout, size_t i, 
 value string_layout(value s);
 
 /* array.c */
-int motion_avx2_available(void);
-int map_avx512_available(void);
+void init_numeric_features(void);
+#ifdef MISER_X86_SIMD
+size_t map_integer_avx2(unsigned char *dst, const unsigned char *a, const unsigned char *b,
+                        size_t count, size_t width, int sign, unsigned op);
+#endif
 int numeric_map(struct thread *th, value *args, value *result);
 
 /* numeric.c */

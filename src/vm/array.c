@@ -14,13 +14,8 @@
 
 #include "miser.h"
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && \
-    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
-#define MOTION_AVX2 1
+#ifdef MISER_X86_SIMD
 #include <immintrin.h>
-#ifdef _MSC_VER
-#include <intrin.h>
-#endif
 #endif
 
 _Static_assert(MISER_WIDETAG_S8_VECTOR == MISER_WIDETAG_U8_VECTOR + 1 &&
@@ -202,29 +197,6 @@ static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned 
  * of 32 or 40 signed codes and the remaining deltas in single floats. */
 enum { MOTION_BLOCK = 64, MOTION_HEADER = 16, MIN_CODES = 32, MAX_CODES = 40 };
 
-int motion_avx2_available(void)
-{
-#if defined(MOTION_AVX2) && defined(_MSC_VER)
-    int regs[4];
-    const int required = (1 << 12) | (1 << 27) | (1 << 28); /* FMA, OSXSAVE, AVX */
-
-    __cpuid(regs, 0);
-    if (regs[0] < 7) {
-        return 0;
-    }
-    __cpuid(regs, 1);
-    if ((regs[2] & required) != required || (_xgetbv(0) & 6) != 6) {
-        return 0; /* the OS must save both XMM and YMM state */
-    }
-    __cpuidex(regs, 7, 0);
-    return (regs[1] & (1 << 5)) != 0;
-#elif defined(MOTION_AVX2)
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#else
-    return 0;
-#endif
-}
-
 static size_t motion_bytes(size_t codes)
 {
     return codes * sizeof(int16_t) + (MOTION_BLOCK - codes) * sizeof(float);
@@ -330,7 +302,7 @@ static void add_motion_blocks(unsigned char *dst, const unsigned char *src, size
     }
 }
 
-#ifdef MOTION_AVX2
+#ifdef MISER_X86_SIMD
 /* Keep the rest of the VM at the baseline ISA. Decode with the same
  * rounded low product, fused high term and separate bias as unpack_delta.
  * Neither vector payload requires alignment beyond a VM word. */
@@ -402,7 +374,7 @@ static size_t add_motion(struct thread *th, unsigned char *dst, const unsigned c
         if (!lane && left >= MOTION_BLOCK) {
             size_t blocks = (left > 4096 ? 4096 : left) / MOTION_BLOCK;
 
-#ifdef MOTION_AVX2
+#ifdef MISER_X86_SIMD
             if (vm.motion_avx2) {
                 add_motion_avx2(dst + i * sizeof(float), p, blocks, grid, codes);
             } else
