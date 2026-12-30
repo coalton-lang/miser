@@ -240,6 +240,12 @@ package() {
         cat build/package/term.log >&2
         die "cannot compile MISER-TERM"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-repl.tape" \
+           modules/miser-repl.lisp > build/package/repl.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-repl.tape" ]; then
+        cat build/package/repl.log >&2
+        die "cannot compile MISER-REPL"
+    fi
     case "$platform" in
         linux-*-musl) libc=musl ;;
         linux-*-glibc) libc=glibc ;;
@@ -269,7 +275,7 @@ check() {
     mkdir -p build/check
     miser=build/check/miser
     expected="NOTICES README.md miser$exe modules/asdf.tape "
-    for module in miser-concurrency miser-deflate miser-ffi miser-fiber miser-gray miser-prof miser-socket miser-term miser-thread; do
+    for module in miser-concurrency miser-deflate miser-ffi miser-fiber miser-gray miser-prof miser-repl miser-socket miser-term miser-thread; do
         expected="${expected}modules/$module.asd modules/$module.tape "
     done
     expected="${expected}toolkit/cl.mir toolkit/miser-vm$exe "
@@ -300,6 +306,7 @@ check() {
 
     "./$miser/miser$exe" tests/profiler.lisp
     "./$miser/miser$exe" tests/deflate.lisp
+    "./$miser/miser$exe" tests/repl.lisp
 
     # (require "asdf") loads modules/asdf.tape, next to the executable, and
     # ASDF builds a system that depends on shipped modules, from another directory.
@@ -307,7 +314,7 @@ check() {
     cat > build/check/system/hello.asd <<'EOF'
 (asdf:defsystem "hello"
   :depends-on ("miser-concurrency" "miser-deflate" "miser-ffi" "miser-fiber"
-               "miser-gray" "miser-prof" "miser-socket" "miser-term")
+               "miser-gray" "miser-prof" "miser-repl" "miser-socket" "miser-term")
   :components ((:file "hello")))
 EOF
     cat > build/check/system/hello.lisp <<'EOF'
@@ -326,6 +333,7 @@ EOF
   (assert (string= "127.0.0.1" (miser-socket:format-address
                                 (miser-socket:parse-address "127.0.0.1"))))
   (assert (= 2 (miser-term:char-display-width (code-char #x4E2D))))
+  (assert (fboundp 'miser-repl:repl))
   (format t "~&Hello from ASDF ~A!~%" (asdf:asdf-version)))
 EOF
     if ! transcript=$(cd build/check/system \
