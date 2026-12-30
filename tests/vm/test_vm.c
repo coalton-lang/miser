@@ -8,7 +8,7 @@
 
 /* MSVC deprecates fopen in favor of its own extensions. */
 #define _CRT_SECURE_NO_WARNINGS
-#ifdef SLJIT_PROT_EXECUTABLE_ALLOCATOR
+#if defined(SLJIT_PROT_EXECUTABLE_ALLOCATOR) && !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L /* for test_jit_no_memory */
 #endif
 
@@ -16,7 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#ifdef SLJIT_PROT_EXECUTABLE_ALLOCATOR
+#if defined(SLJIT_PROT_EXECUTABLE_ALLOCATOR) && !defined(_WIN32)
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -6608,7 +6608,7 @@ int test_jit_image_barriers(void)
     return failed;
 }
 
-#ifdef SLJIT_PROT_EXECUTABLE_ALLOCATOR
+#if defined(SLJIT_PROT_EXECUTABLE_ALLOCATOR) && !defined(_WIN32)
 /* A countdown loop, which the JIT compiles when it can. */
 static value countdown_loop(void)
 {

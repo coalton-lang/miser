@@ -199,8 +199,8 @@ if not defined SLJIT_DIR (
   )
 )
 set "SRC=%SLJIT_DIR%\sljit_src"
-set SLJIT_FLAGS=%SLJIT_FLAGS% -DSLJIT_WX_EXECUTABLE_ALLOCATOR=1
-%CC% %CFLAGS% %SLJIT_FLAGS% /c /Fobuild\sljit.obj "%SRC%\sljitLir.c" || exit /b 1
+set SLJIT_FLAGS=%SLJIT_FLAGS% -DSLJIT_PROT_EXECUTABLE_ALLOCATOR=1
+%CC% %CFLAGS% %SLJIT_FLAGS% /I"%SRC%" /c /Fobuild\sljit.obj tools\sljit-memory.c || exit /b 1
 set FLAGS=%FLAGS% /DMISER_JIT %SLJIT_FLAGS%
 if /i "%TOOL%"=="msvc" (
   set FLAGS=!FLAGS! /external:I"%SRC%" /external:W0
