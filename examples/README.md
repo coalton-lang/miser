@@ -30,6 +30,50 @@ cycles from 0 through 7 and the right input is 4. Each operation has
 one warm-up and 1,024 timed passes. The drivers check every result
 outside the timer. The checksums are 245760, −16384 and 458752.
 
+#### Apple M4
+
+The table shows median nanoseconds per record from three separate runs.
+All used the drivers from `450ce11`, rotating the launch order and
+running one process at a time. Apple Clang 21.0.0 built the JIT VM at
+`-O2` and both C programs at `-O3 -mcpu=native`. SBCL was 2.6.11.
+
+| Run | Implementation | Add | Subtract | Multiply |
+|---|---|---:|---:|---:|
+| 24 rounds | Miser `e503765` | 0.133768 | 0.131354 | 0.229642 |
+| | Miser `450ce11` | 0.107318 | 0.103906 | 0.203640 |
+| 24 new rounds | Miser `450ce11` | 0.107333 | 0.104085 | 0.206516 |
+| | Miser `d2c2c24`, `value-map!` | 0.089959 | 0.086546 | 0.105918 |
+| | Miser `d2c2c24`, eight VM calls | 0.093475 | 0.092954 | 0.110507 |
+| | C, original NEON loop | 0.099317 | 0.098869 | 0.220120 |
+| | SBCL, typed scalar | 0.572801 | 0.572741 | 0.583112 |
+| | SBCL, SB-SIMD NEON | 0.171259 | 0.170827 | — |
+| 30 additional rounds | Miser `d2c2c24`, `value-map!` | 0.089213 | 0.085846 | 0.104398 |
+| | C, same NEON algorithm | 0.078172 | 0.078753 | 0.098154 |
+
+The signed 32-bit NEON loop checks four vectors before storing any
+result. For a product, the upper 32 bits must all match the sign bit
+of the lower 32 bits. On Apple Clang the loop also prefetches both
+inputs 512 bytes ahead when that address is within the block.
+
+Compared with `450ce11`, median paired times fell by 16.9%, 17.2%
+and 48.9%. Miser beat the original C loop in 22, 23 and 24 of 24
+rounds. Standalone C using the same algorithm won all 30 additional
+rounds. It uses aligned arrays, a fixed operation and no VM polling.
+
+To reproduce the second C comparison, make a copy of
+`tests/bench/integer-columns.c`. Include `<string.h>` and copy
+`map_s32` from `src/vm/numeric.c` just above `update`. Replace the
+initialization of `i` and the SIMD conditional in `update` with the
+following call, keeping the checked scalar tail and timing loop.
+
+```c
+size_t i = map_s32((unsigned char *)dst, (const unsigned char *)x,
+                   (const unsigned char *)y, n,
+                   op == '+' ? 0 : op == '-' ? 1 : 2);
+```
+
+#### Earlier Apple M4 measurements
+
 The following Apple M4 measurements predate field caching and used
 32 timed passes. Times are median nanoseconds per record across 24
 rounds with rotating launch order, one process at a time. Apple Clang 21.0.0
@@ -51,8 +95,8 @@ including a return to Lisp every 4,096 elements. C and SBCL also use
 resolved arrays. On ARM64 the SB-SIMD driver checks addition and
 subtraction only. The multiply comparison uses typed scalar SBCL.
 
-On ARM64, Miser checks two NEON vectors together before storing
-results. If any lane overflows, the scalar loop retries the group in
+This earlier ARM64 loop checked two NEON vectors together before
+storing results. If any lane overflows, the scalar loop retries the group in
 order so an aliased destination retains the exact prefix of valid
 updates. Addition and subtraction cover signed and unsigned 8-, 16-,
 32- and 64-bit fields. Multiplication uses widening products through
