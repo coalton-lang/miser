@@ -1162,7 +1162,9 @@
 #define MISER_PRIM_F32_PACK 191
 /* Add COUNT packed displacements to private positions, wrapping at the end. Return the count completed, polling at least every 4096 elements. */
 #define MISER_PRIM_F32_ADD_PACKED 192
-#define MISER_PRIM_COUNT 193
+/* Store elementwise sum (0), difference (1) or product (2) of matching numeric vectors. Return the number of elements completed before scalar retry. */
+#define MISER_PRIM_NUMERIC_MAP 193
+#define MISER_PRIM_COUNT 194
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1358,7 +1360,8 @@
     X(F32_AXPY_STEPS, "f32-axpy-steps", 8) \
     X(F32_AXPY_FINITE, "f32-axpy-finite", 7) \
     X(F32_PACK, "f32-pack", 6) \
-    X(F32_ADD_PACKED, "f32-add-packed", 4)
+    X(F32_ADD_PACKED, "f32-add-packed", 4) \
+    X(NUMERIC_MAP, "numeric-map", 6)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

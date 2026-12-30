@@ -1331,7 +1331,10 @@ byte vector. Return the next index, or NIL if any sample fails to round-trip.")
 
     (f32-add-packed (dst packed start count)
                     "Add COUNT packed displacements to private positions, wrapping at
-the end. Return the count completed, polling at least every 4096 elements."))
+the end. Return the count completed, polling at least every 4096 elements.")
+    (numeric-map (dst left right start count op)
+                 "Store elementwise sum (0), difference (1) or product (2) of matching
+numeric vectors. Return the number of elements completed before scalar retry."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

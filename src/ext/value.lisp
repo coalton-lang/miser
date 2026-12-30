@@ -374,9 +374,20 @@ Visit START through the end, then the elements before START in order."
   "Store LEFT OP RIGHT in DESTINATION for each record, in index order."
   (let* ((d (column array destination))
          (a (column array left d)) (b (column array right d))
-         (fn (ecase op (+ #'+) (- #'-) (* #'*))))
-    (dotimes (i (length array) array)
-      (setf (element d i) (funcall fn (element a i) (element b i))))))
+         (code (ecase op (+ 0) (- 1) (* 2)))
+         (native (and (simple-vector-p (packed-data array)) (= 1 (view-stride d))))
+         (i 0) (n (length array)))
+    (loop while (< i n)
+          do (let* ((count (min 4096 (- n i)))
+                    (done (if native
+                              (prim:%primitive 'numeric-map (view-data d) (view-data a)
+                                               (view-data b) i count code)
+                              0)))
+               (incf i done)
+               (when (< done count)
+                 (setf (element d i) (funcall op (element a i) (element b i)))
+                 (incf i))))
+    array))
 
 (defun inner-product (a x b y step n)
   (let ((sum (field-zero (view-type a))))

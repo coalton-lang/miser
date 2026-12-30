@@ -577,6 +577,87 @@ static size_t element_bytes(unsigned w)
     }
 }
 
+/* Use unsigned arithmetic even for signed fields. The sign bit of the
+ * operands and result detects signed addition/subtraction overflow.
+ * Check magnitudes before multiplication, including INT64_MIN * -1. */
+static size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned char *b,
+                           size_t count, size_t width, int sign, unsigned op)
+{
+    uint64_t mask = UINT64_MAX >> (64 - 8 * width);
+    uint64_t high = sign ? (mask >> 1) + 1 : 0;
+
+    for (size_t i = 0; i < count; i++) {
+        uint64_t x = 0, y = 0, z;
+
+        memcpy(&x, a + i * width, width);
+        memcpy(&y, b + i * width, width);
+        if (op == 0) {
+            z = x + y;
+            if (sign ? ((x ^ z) & (y ^ z) & high) != 0 : x > mask - y) {
+                return i;
+            }
+        } else if (op == 1) {
+            z = x - y;
+            if (sign ? ((x ^ y) & (x ^ z) & high) != 0 : x < y) {
+                return i;
+            }
+        } else {
+            uint64_t u = (x & high) ? (-x & mask) : x;
+            uint64_t v = (y & high) ? (-y & mask) : y;
+            uint64_t limit = sign ? high - (((x ^ y) & high) == 0) : mask;
+
+            if (v && u > limit / v) {
+                return i;
+            }
+            z = x * y;
+        }
+        memcpy(dst + i * width, &z, width);
+    }
+    return count;
+}
+
+int numeric_map(struct thread *th, value *args, value *result)
+{
+    unsigned w = is_headered(args[0]) ? widetag_of(args[0]) : 0;
+    unsigned char *data[3];
+    size_t done;
+
+    if (w < MISER_WIDETAG_U8_VECTOR || w > MISER_WIDETAG_DOUBLE_FLOAT_VECTOR) {
+        return prim_type_error(th, args[0], MISER_CLASS_VECTOR);
+    }
+    for (unsigned k = 3; k <= 5; k++) {
+        if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
+            return prim_type_error(th, args[k], MISER_CLASS_U32);
+        }
+    }
+    uint64_t start = fixnum_value(args[3]), count = fixnum_value(args[4]);
+    if (count > 4096 || fixnum_value(args[5]) > 2) {
+        return prim_index_error(th, args[0], count > 4096 ? args[4] : args[5],
+                                count > 4096 ? 4097 : 3);
+    }
+    size_t width = element_bytes(w);
+    unsigned op = (unsigned)fixnum_value(args[5]);
+
+    for (unsigned k = 0; k < 3; k++) {
+        if (!is_type(args[k], w)) {
+            return prim_type_error(th, args[k], MISER_CLASS_VECTOR);
+        }
+        uint64_t len = header_info(obj(args[k])[0]);
+        if (start > len || count > len - start) {
+            return prim_index_error(th, args[k], args[3], len);
+        }
+        data[k] = (unsigned char *)(obj(args[k]) + 1) + start * width;
+    }
+    if (w <= MISER_WIDETAG_S64_VECTOR) {
+        done = map_integers(data[0], data[1], data[2], count, width,
+                            (w - MISER_WIDETAG_U8_VECTOR) & 1, op);
+    } else {
+        done = map_floats(data[0], data[1], data[2], count, width, op);
+    }
+    *result = make_fixnum(done);
+    return PRIM_OK;
+}
+
 /* The integer x as the bits of an element of n bytes of a vector with
  * widetag w, if it is in the range of the elements. */
 static int integer_element(value x, unsigned w, size_t n, uint64_t *bits)

@@ -468,6 +468,7 @@ struct vm {
     int argc;
     int first_argument;           /* the index in argv of the program's first argument */
     int motion_avx2;              /* host capability, fixed before starting workers */
+    int map_avx512;
     struct thread *threads;
     unsigned tls_count;           /* thread-local indices given out */
     size_t tls_words;             /* words of each thread's tls committed */
@@ -1356,6 +1357,10 @@ value string_layout(value s);
 
 /* array.c */
 int motion_avx2_available(void);
+int map_avx512_available(void);
+int numeric_map(struct thread *th, value *args, value *result);
+size_t map_floats(unsigned char *dst, const unsigned char *a, const unsigned char *b,
+                  size_t count, size_t width, unsigned op);
 
 /* A simple or numeric vector with a valid index. As an unsigned word a
  * negative fixnum exceeds every vector length. */
