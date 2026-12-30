@@ -286,12 +286,14 @@
               names originals)))))
 
 (deftest float-dispatch-bindings
-  ;; Each product depends on all the functions after it. The last needs the
-  ;; difference of two products of which one is too large to be immediate.
+  ;; Each product depends on all the functions after it. A fixnum with an
+  ;; immediate float would not, so that those floats are too large to be
+  ;; immediate. The last product needs the difference of two products of which
+  ;; one is too large.
   (dolist (row '((#c(1d0 2d0) #c(3d0 5d0) #c(-7d0 11d0) ar:multiply2 ar::%binary ar::%complex-op)
-                 (#c(1d0 2d0) 3 #c(3d0 6d0)
+                 (#c(1d300 2d300) 3 #c(3d300 6d300)
                   ar:multiply2 ar::%binary ar::%complex-op ar::%float-op)
-                 (.5d0 3 1.5d0 ar:multiply2 ar::%binary ar::%float-op)
+                 (1d300 3 3d300 ar:multiply2 ar::%binary ar::%float-op)
                  (.5f0 3d0 1.5d0 ar:multiply2 ar::%binary ar::%float-op)
                  (#c(1d200 1d0) #c(2d0 0d0) #c(2d200 2d0) ar:multiply2 ar:subtract2)))
     (destructuring-bind (a b product &rest names) row
@@ -323,7 +325,8 @@ of the condition that it signals."
 (deftest float-arithmetic-in-the-vm
   ;; The VM recognizes Lisp's own handlers of generic arithmetic, and does the
   ;; work of most calls with a float itself. Behind closures it cannot, so that
-  ;; Lisp does all of it. The results must have the same formats and bits.
+  ;; Lisp does all of it but a fixnum with an immediate float, which is the
+  ;; instruction's own. The results must have the same formats and bits.
   (let* ((infinity ext:double-float-positive-infinity)
          (numbers (list 0 -3 16777217 16777219 9007199791611905 most-negative-fixnum (ash 1 100)
                         1/3 'bad 0f0 -0f0 .1f0 most-positive-single-float
@@ -340,6 +343,32 @@ of the condition that it signals."
     (check (= (length expected) (* 3 (length numbers) (length numbers))))
     (check (equal (%arithmetic-outcomes numbers) expected))
     (check (equal (miser-jit:without-jit (%arithmetic-outcomes numbers)) expected))))
+
+(deftest fixnum-with-float-in-the-vm
+  ;; The arithmetic instructions convert a fixnum for an immediate float
+  ;; themselves. FLOAT converts it in Lisp, and rounds only once.
+  (let ((numbers (list 0 1 -3 16777217 16777219 9007199254740993 9007199791611905
+                       most-positive-fixnum most-negative-fixnum
+                       0f0 -0f0 .1f0 -3f0 most-positive-single-float least-positive-single-float
+                       0d0 -0d0 -.1d0 3d0 1d-70 -1d70 1d300))
+        (instructions (list (lambda (a b) (+ a b)) (lambda (a b) (- a b))
+                            (lambda (a b) (* a b)) (lambda (a b) (/ a b)))))
+    (flet ((converting (function)
+             (lambda (a b)
+               (funcall function
+                        (if (and (integerp a) (floatp b)) (float a b) a)
+                        (if (and (integerp b) (floatp a)) (float b a) b))))
+           (check-outcomes (expected)
+             (check (= (length expected) (* 4 (length numbers) (length numbers))))
+             ;; The second time, every pair is in native code.
+             (check (equal (%arithmetic-outcomes numbers instructions) expected))
+             (check (equal (%arithmetic-outcomes numbers instructions) expected))
+             (check (equal (miser-jit:without-jit (%arithmetic-outcomes numbers instructions))
+                           expected))))
+      (let ((converted (mapcar #'converting instructions)))
+        (check-outcomes (%arithmetic-outcomes numbers converted))
+        (ext:with-float-traps-masked (:overflow :invalid :divide-by-zero)
+          (check-outcomes (%arithmetic-outcomes numbers converted)))))))
 
 (deftest division-in-the-vm
   ;; The VM divides two fixnums and two floats of one format itself. The

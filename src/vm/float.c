@@ -373,7 +373,8 @@ static inline int get_number(value v, struct number *n)
 
 #define ARITHMETIC(trap, x, y)                                            \
     ((trap) == MISER_TRAP_GENERIC_ADD ? (x) + (y)                         \
-     : (trap) == MISER_TRAP_GENERIC_SUB ? (x) - (y) : (x) * (y))
+     : (trap) == MISER_TRAP_GENERIC_SUB ? (x) - (y)                       \
+     : (trap) == MISER_TRAP_GENERIC_MUL ? (x) * (y) : (x) / (y))
 
 /* Keep both parts unboxed, but decline any intermediate that would leave
  * the ordinary VM's immediate arithmetic path. It could need the handler
@@ -431,6 +432,28 @@ static value number_result(struct thread *th, unsigned trap,
     return isfinite(d) && room_to_box(th) ? make_double(th, d) : 0;
 }
 
+/* A fixnum with an immediate float, in the float's format. The conversion
+ * rounds once to nearest, as INTEGER-TO-DOUBLE and INTEGER-TO-SINGLE do.
+ * Return zero unless the result is immediate too: the handler boxes a
+ * double, and applies the thread's trap mask to the converted operands. */
+static value fixnum_with_float(unsigned trap, value a, value b)
+{
+    if (is_fixnum(a) ? is_flonum(b) : is_flonum(a) && is_fixnum(b)) {
+        double x = is_fixnum(a) ? (double)fixnum_value(a) : flonum_value(a);
+        double y = is_fixnum(b) ? (double)fixnum_value(b) : flonum_value(b);
+
+        return flonum_encode(ARITHMETIC(trap, x, y));
+    }
+    if (is_fixnum(a) ? is_single_float(b) : is_single_float(a) && is_fixnum(b)) {
+        float x = is_fixnum(a) ? (float)fixnum_value(a) : single_float_value(a);
+        float y = is_fixnum(b) ? (float)fixnum_value(b) : single_float_value(b);
+        float f = ARITHMETIC(trap, x, y);
+
+        return isfinite(f) ? make_single_float(f) : 0;
+    }
+    return 0;
+}
+
 #undef ARITHMETIC
 #undef COMPLEX_RESULT
 
@@ -460,9 +483,13 @@ value float_dispatch(struct thread *th, unsigned trap, value a, value b)
     const value *handler, *path, *real = NULL, *complex = NULL;
     struct number x, y;
     size_t available = 0;
-    value kinds = 0, operation = 0;
+    value kinds = 0, operation = 0, result = fixnum_with_float(trap, a, b);
 
-    if (!get_number(a, &x) || !get_number(b, &y) || !(x.format || y.format)) {
+    if (result) {
+        return result;
+    }
+    if (trap == MISER_TRAP_GENERIC_DIV || !get_number(a, &x) || !get_number(b, &y) ||
+        !(x.format || y.format)) {
         return 0;
     }
     handler = trap_handler(th, trap, 2, &available);

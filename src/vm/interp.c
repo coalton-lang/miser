@@ -3810,9 +3810,12 @@ static int run(struct thread *th, value fn)
         value *frame = th->sp;
         size_t i, n = trap_arg_counts[trapno];
 
-        /* The native and portable paths use the same checked chain of
-         * live definitions. Never skip an entry poll or a debugger frame. */
-        if (trapno >= MISER_TRAP_GENERIC_ADD && trapno <= MISER_TRAP_GENERIC_MUL) {
+        /* A fixnum with an immediate float is the instruction's own work.
+         * For other floats, the native and portable paths use the same
+         * checked chain of live definitions. Never skip an entry poll or a
+         * debugger frame. */
+        if ((trapno >= MISER_TRAP_GENERIC_ADD && trapno <= MISER_TRAP_GENERIC_MUL) ||
+            trapno == MISER_TRAP_GENERIC_DIV) {
             value v = float_dispatch(th, (unsigned)trapno, th->trap_args[0], th->trap_args[1]);
 
             if (v) {
