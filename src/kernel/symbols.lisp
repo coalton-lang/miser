@@ -12,8 +12,6 @@
   (:export
    #:name-hash
    #:function-defined-p
-   #:%function-name
-   #:function-name-p
    #:encapsulate
    #:encapsulation
    #:unencapsulate
@@ -203,13 +201,6 @@ and the accessing form."
       (let ((name (%object-ref template ':template ':name)))
         (cond ((and (consp name) (eq (car name) ':worker)) (cdr name))
               (t name))))))
-
-(defun function-name-p (object)
-  "True if OBJECT is a symbol or (SETF symbol)."
-  (or (symbolp object)
-      (and (consp object)
-           (eq (first object) 'setf)
-           (symbolp (second object)))))
 
 (defun function-defined-p (name)
   "True if NAME, a symbol or (setf symbol), has a global function definition,
