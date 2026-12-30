@@ -1,0 +1,54 @@
+diff --git a/arguments.lisp b/arguments.lisp
+index feeed7d..21faf84 100644
+--- a/arguments.lisp
++++ b/arguments.lisp
+@@ -14,6 +14,7 @@
+    #+clasp     #:clos
+    #+lispworks #:clos
+    #+mcl       #:ccl
++   #+miser     #:miser-mop
+    #+sbcl      #:sb-mop
+    #+scl       #:clos
+    #+mezzano   #:mezzano.clos
+@@ -23,7 +24,7 @@
+    #:method-lambda-list))
+ (in-package #:org.shirakumo.trivial-arguments)
+ 
+-#-(or :abcl :allegro :ccl :clasp :clisp :cmucl :corman :dotcl :ecl :lispworks :mezzano :sbcl :scl)
++#-(or :abcl :allegro :ccl :clasp :clisp :cmucl :corman :dotcl :ecl :lispworks :mezzano :miser :sbcl :scl)
+ (warn "TRIVIAL-ARGUMENTS NOTICE: Your implementation is not directly supported. Falling back to FUNCTION-LAMBDA-EXPRESSION.")
+ 
+ (defmacro with-unknown-on-error (&body body)
+@@ -99,6 +100,10 @@ the given object is not one for which the arglist can be resolved."
+         (with-unknown-on-error
+           (mezzano.debug:function-lambda-list function))
+ 
++        #+miser
++        (multiple-value-bind (list known) (miser-ext:function-lambda-list function)
++          (if known list :unknown))
++
+         #+:sbcl
+         (multiple-value-bind (list unknown) (sb-introspect:function-lambda-list function)
+           (if unknown :unknown list))
+@@ -107,7 +112,7 @@ the given object is not one for which the arglist can be resolved."
+         (multiple-value-bind (list provided) (ext:function-arglist function)
+           (if provided list :unknown))
+ 
+-        #-(or :abcl :allegro :ccl :clasp :clisp :cmucl :corman :dotcl :ecl :lispworks :mezzano :sbcl :scl)
++        #-(or :abcl :allegro :ccl :clasp :clisp :cmucl :corman :dotcl :ecl :lispworks :mezzano :miser :sbcl :scl)
+         (let ((lambda (function-lambda-expression (etypecase function
+                                                     ((or list symbol) (fdefinition function))
+                                                     (function function)))))
+@@ -166,6 +171,12 @@ the given object is not one for which the argtypes can be resolved."
+                    (if return-type-p
+                        return-type
+                        :unknown)))))
++     #+miser
++     (let ((ftype (miser-ext:function-type function)))
++       (if ftype
++           (values (second ftype) (or (third ftype) :unknown))
++           (values :unknown :unknown)))
++     
+      #+clozure
+      (let ((ftype (ccl::find-ftype-decl name ccl::*nx-lexical-environment*)))
+        (if ftype

@@ -1,5 +1,5 @@
 (defpackage #:miser-internal/kernel/symbols
-  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf)
+  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/kernel/environment
                 #:%name-symbol #:%property #:inline-expansion #:setf-inline-expansion
                 #:note-documented-symbol)
@@ -191,6 +191,16 @@ and the accessing form."
         (t (let ((cell (get (%name-symbol name) 'setf-function-cell)))
              (cond (cell (%object-ref cell ':function-cell ':function))
                    (t (vm-root undefined-function)))))))
+
+(defun %function-name (function)
+  "Return the name of FUNCTION's template, or NIL."
+  (let ((template (cond ((= (%type-code function) +widetag-closure+)
+                         (%object-ref function ':closure ':template))
+                        (t function))))
+    (when (= (%type-code template) +widetag-template+)
+      (let ((name (%object-ref template ':template ':name)))
+        (cond ((and (consp name) (eq (car name) ':worker)) (cdr name))
+              (t name))))))
 
 (defun function-defined-p (name)
   "True if NAME, a symbol or (setf symbol), has a global function definition,

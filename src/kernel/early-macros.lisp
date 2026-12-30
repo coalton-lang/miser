@@ -12,6 +12,7 @@
    #:*debug-quality-hook*
    #:debug-quality
    #:*definition-sources-enabled*
+   #:%function-name-p
    #:source-tracking-enabled-p
    #:source-tracking-for-debug-p
    #:source-location-arguments)
@@ -595,6 +596,13 @@ forms are all compound, is supported here."
                 (setq ,var (1+ ,var))
                 (go ,top)))
            ,result)))))
+
+(defun %function-name-p (object)
+  "True if OBJECT is a symbol or (SETF symbol)."
+  (or (symbolp object)
+      (and (consp object)
+           (eq (first object) 'setf)
+           (symbolp (second object)))))
 
 (defmacro multiple-value-bind (vars form &body body)
   "Evaluate BODY with VARS bound to the values of FORM."
