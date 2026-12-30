@@ -430,7 +430,9 @@
 #define MISER_OP_DIV_F32 211
 /* Single-float division: acc := acc / register. */
 #define MISER_OP_DIV_RIGHT_F32 212
-#define MISER_OP_COUNT 213
+/* acc := the first value of FLOOR, CEILING, TRUNCATE, or ROUND of acc, for a count of 0, 1, 2, or 3. The fast path handles a fixnum, and an immediate float whose result is a fixnum; other operands trap GENERIC-ARITHMETIC with the count as the second operand. */
+#define MISER_OP_ROUND 213
+#define MISER_OP_COUNT 214
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -646,6 +648,7 @@
     X(DIV_F64, 209, "r", 2) \
     X(DIV_RIGHT_F64, 210, "r", 2) \
     X(DIV_F32, 211, "r", 2) \
-    X(DIV_RIGHT_F32, 212, "r", 2)
+    X(DIV_RIGHT_F32, 212, "r", 2) \
+    X(ROUND, 213, "n", 2)
 
 #endif

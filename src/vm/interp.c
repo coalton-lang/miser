@@ -3214,6 +3214,20 @@ static int run(struct thread *th, value fn)
             trapno = (op == MISER_OP_QUOTIENT || op == MISER_OP_REMAINDER) && b == make_fixnum(0)
                          ? MISER_TRAP_DIVISION_BY_ZERO : MISER_TRAP_GENERIC_ARITHMETIC;
             goto trap;
+        case MISER_OP_ROUND:
+            pc += 1;
+            /* An integer is its own quotient by one. */
+            if (!is_fixnum(acc)) {
+                if (!float_round(acc, pc[-1], &arithmetic_result)) {
+                    th->trap_args[0] = make_fixnum(MISER_OP_ROUND);
+                    th->trap_args[1] = acc;
+                    th->trap_args[2] = make_fixnum(pc[-1]);
+                    trapno = MISER_TRAP_GENERIC_ARITHMETIC;
+                    goto trap;
+                }
+                acc = arithmetic_result;
+            }
+            continue;
         case MISER_OP_BYTE_REF: {
             size_t length = 0;
             const unsigned char *bytes;

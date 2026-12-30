@@ -291,6 +291,31 @@ int float_prim(struct thread *th, unsigned prim, value *args, value *result)
 
 #undef UNARY
 
+int float_round(value v, unsigned mode, value *result)
+{
+    double x;
+
+    if (is_flonum(v)) {
+        x = flonum_value(v);
+    } else if (is_single_float(v)) {
+        x = single_float_value(v);
+    } else {
+        return 0;
+    }
+    switch (mode) {
+    case 0:  x = floor(x); break;
+    case 1:  x = ceil(x); break;
+    case 2:  x = trunc(x); break;
+    default: x = rint(x); break;    /* to nearest, ties to even */
+    }
+    /* Neither a NaN nor an infinity is between the bounds. */
+    if (!(x >= -0x1p61 && x < 0x1p61)) {
+        return 0;
+    }
+    *result = make_fixnum((int64_t)x);
+    return 1;
+}
+
 _Static_assert(MISER_TRAP_GENERIC_SUB == MISER_TRAP_GENERIC_ADD + 1 &&
                    MISER_TRAP_GENERIC_MUL == MISER_TRAP_GENERIC_ADD + 2,
                "the arithmetic traps index the descriptors of the kernels");

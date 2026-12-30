@@ -2065,6 +2065,73 @@ int test_negation(void)
 #undef S
 }
 
+/* ROUND gives the first value of FLOOR, CEILING, TRUNCATE, or ROUND: of a
+ * fixnum, itself, and of an immediate float the fixnum it rounds to. The
+ * handler gets anything else, with the mode. Run each case in the
+ * interpreter and, after 1024 iterations, in what the loop was compiled to. */
+int test_rounding(void)
+{
+    static const double rounded[][5] = {
+        /* x, and its floor, ceiling, truncation, and rounding to even */
+        {2.5, 2, 3, 2, 2}, {-2.5, -3, -2, -2, -2}, {3.5, 3, 4, 3, 4}, {-3.5, -4, -3, -3, -4},
+        {0.5, 0, 1, 0, 0}, {-0.5, -1, 0, 0, 0}, {0.75, 0, 1, 0, 1}, {-0.25, -1, 0, 0, 0},
+        {-0.0, 0, 0, 0, 0}, {7.0, 7, 7, 7, 7}, {-0x1p-200, -1, 0, 0, 0},
+        {0x1p61 - 256, 0x1p61 - 256, 0x1p61 - 256, 0x1p61 - 256, 0x1p61 - 256},
+        {-0x1p61, -0x1p61, -0x1p61, -0x1p61, -0x1p61},
+    };
+    const value infinity = (value)UINT32_C(0x7f800000) << MISER_IMMEDIATE_PAYLOAD_SHIFT |
+                           MISER_SINGLE_FLOAT_SUBTAG;
+    struct assembler a;
+    value others[6], f;
+    int loop, n;
+    unsigned mode;
+    size_t i;
+
+    boot(1 << 20);
+    exit_on_traps();
+    others[0] = flonum_encode(0x1p61);
+    others[1] = flonum_encode(-0x1p61 - 512);
+    others[2] = keep(make_double(th, 1e300));
+    others[3] = infinity;
+    others[4] = make_single_float(0x1p100f);
+    others[5] = vm.t;
+    asm_begin(&a);
+    I(ENTRY_EXACT, 3); I(LDA, 2); I(CONS, 1); I(RETURN);
+    set_trap_handler(MISER_TRAP_GENERIC_ARITHMETIC, asm_end(&a, 3));
+    for (mode = 0; mode < 4; mode++) {
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 2);
+        LABEL(loop);
+        I(LDA, 0); I(ROUND, mode); I(STA_2);
+        I(LD_ADDI, 1, -1); I(STA_1); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 1, loop);
+        I(LD_RETURN, 2);
+        f = asm_end(&a, 3);
+        for (n = 1; n <= 1024; n += 1023) {
+            CHECK_RESULT(call(f, 2, FIX(-5), FIX(n)), FIX(-5));
+            CHECK_RESULT(call(f, 2, FIX(MISER_MOST_NEGATIVE_FIXNUM), FIX(n)),
+                         FIX(MISER_MOST_NEGATIVE_FIXNUM));
+            for (i = 0; i < sizeof rounded / sizeof *rounded; i++) {
+                double x = rounded[i][0];
+                value result = FIX((int64_t)rounded[i][1 + mode]);
+
+                CHECK_RESULT(call(f, 2, flonum_encode(x), FIX(n)), result);
+                if ((double)(float)x == x) {
+                    CHECK_RESULT(call(f, 2, make_single_float((float)x), FIX(n)), result);
+                }
+            }
+        }
+        for (i = 0; i < sizeof others / sizeof *others; i++) {
+            for (n = 1; n <= 2; n++) {
+                CHECK(call(f, 2, others[i], FIX(n)) == VM_RETURNED && is_cons(th->acc));
+                CHECK(car(th->acc) == others[i] && cdr(th->acc) == FIX(mode));
+            }
+        }
+    }
+    end();
+    return 0;
+}
+
 /* Describe the function f to the VM by a vector of the n values. */
 static value specialize(value f, int n, ...)
 {

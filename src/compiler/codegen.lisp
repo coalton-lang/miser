@@ -916,6 +916,12 @@ can use SCHAR or VECTOR-LENGTH directly, or finish the ordinary call."
           ((or (and (eq function 'length) (= count 1))
                (and (eq function 'char) (= count 2)))
            (%gen-vector-call function arguments context))
+          ;; One instruction gives the first value of a rounding function of
+          ;; one argument. Where the second can be wanted, call the function.
+          ((and (= count 1) (member context '(:value :effect))
+                (position function '(floor ceiling truncate round)))
+           (%gen (first arguments) ':value)
+           (%emit ':round (position function '(floor ceiling truncate round))))
           ((not (node-p function))
            (let ((area (%fill-area arguments (%call-gap context))))
              (%emit-call context ':call-global ':tail-call-global

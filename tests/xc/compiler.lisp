@@ -362,6 +362,14 @@ and the templates in it."
     (let ((ops (ops "(lambda (a b) (declare (double-float a b)) (* (- a) (- 0 b)))")))
       (check (and (member ':negate ops) (member ':sub-from-zero ops) (member ':mul-f64 ops))
              "The negation of a float is a float of its format: ~S" ops))
+    (let ((ops (ops "(lambda (x) (list (floor x) (ceiling x) (truncate x) (round x)))")))
+      (check (and (= 4 (count ':round ops)) (not (member ':call-global ops)))
+             "The first value of a rounding function needs no call: ~S" ops))
+    (dolist (form '("(lambda (x) (floor x))" "(lambda (x) (multiple-value-list (round x)))"
+                    "(lambda (x y) (list (truncate x y)))"
+                    "(lambda (x) (declare (notinline ceiling)) (list (ceiling x)))"))
+      (check (not (member ':round (ops form)))
+             "A rounding function was not called for both of its values: ~A" form))
     (let ((ops (ops "(lambda (a b) (declare (fixnum a b)) (+ (- a) b))")))
       (check (not (intersection '(:add-fx :ld-add-fx) ops))
              "The negation of a fixnum can be a bignum: ~S" ops))

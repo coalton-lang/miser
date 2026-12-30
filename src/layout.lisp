@@ -761,7 +761,12 @@ checks it.")
     (div-f64 (reg) "DIV of double-floats.")
     (div-right-f64 (reg) "Double-float division: acc := acc / register.")
     (div-f32 (reg) "DIV of single-floats.")
-    (div-right-f32 (reg) "Single-float division: acc := acc / register."))
+    (div-right-f32 (reg) "Single-float division: acc := acc / register.")
+
+    (round (count)
+     "acc := the first value of FLOOR, CEILING, TRUNCATE, or ROUND of acc, for a count of 0, 1,
+2, or 3. The fast path handles a fixnum, and an immediate float whose result is a fixnum;
+other operands trap GENERIC-ARITHMETIC with the count as the second operand."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
