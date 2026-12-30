@@ -4455,7 +4455,8 @@ static void forget_callees(void)
 }
 
 /* Clear continuations and any site entries that point to retiring code.
- * Every thread is stopped at a safepoint or safe in the system. */
+ * Every other thread is stopped at a safepoint, safe in the system, or
+ * has exited. */
 static void retire_blocks(int all, int any_evicted)
 {
     struct thread *t;
@@ -4467,11 +4468,16 @@ static void retire_blocks(int all, int any_evicted)
     for (t = vm.threads; t; t = t->next) {
         size_t s;
 
+        /* A thread that has exited stays listed until it is joined. It
+         * runs no code again, and frees its sites once it has given up
+         * the world lock, which whoever stopped the world holds. */
+        if (t->state == THREAD_EXITED) {
+            continue;
+        }
         jit_forget_returns(t);
         if (all) {
             memset(t->jit_callees, 0, sizeof t->jit_callees);
         }
-        /* A thread that has exited has no sites left. */
         for (s = 0; s < 2 * (size_t)t->site_sets; s++) {
             struct jit_site *site = &t->sites[s / 2][s % 2];
 
