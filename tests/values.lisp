@@ -346,4 +346,49 @@
     (dotimes (i 64)
       (assert (= (aref x i) (if (<= 2 i 61) 1.0 2.0))))))
 
+(defvalue widths
+    (u8 (unsigned-byte 8)) (s8 (signed-byte 8))
+  (u16 (unsigned-byte 16)) (s16 (signed-byte 16))
+  (u32 (unsigned-byte 32)) (s32 (signed-byte 32))
+  (u64 (unsigned-byte 64)) (s64 (signed-byte 64)))
+
+(defvalue sample
+    (bytes widths) (x single-float) (y double-float)
+  (z (complex single-float)) (w (complex double-float)))
+
+(defun check-widths (layout)
+  (let* ((a (make-value-array 'sample 3 :layout layout))
+         (b (make-widths 255 -128 65535 -32768 #xffffffff -2147483648
+                         #xffffffffffffffff -9223372036854775808))
+         (s (make-sample b -0.0 -1.125d0 #c(1.0 -2.0) #c(-1.25d0 3.5d0))))
+    (setf (aref a 1) s)
+    (let ((copy (sample-bytes (aref a 1))))
+      (assert (= 255 (widths-u8 copy)))
+      (assert (= -128 (widths-s8 copy)))
+      (assert (= 65535 (widths-u16 copy)))
+      (assert (= -32768 (widths-s16 copy)))
+      (assert (= #xffffffff (widths-u32 copy)))
+      (assert (= -2147483648 (widths-s32 copy)))
+      (assert (= #xffffffffffffffff (widths-u64 copy)))
+      (assert (= -9223372036854775808 (widths-s64 copy))))
+    (assert (minusp (float-sign (value-field sample a 1 x))))
+    (assert (= -1.125d0 (sample-y (aref a 1))))
+    (assert (= #c(1.0 -2.0) (sample-z (aref a 1))))
+    (assert (= #c(-1.25d0 3.5d0) (value-field sample a 1 w)))
+    (assert (zerop (value-field sample a 2 bytes u8)))
+    (setf (value-field sample a 2 bytes s64) #x7fffffffffffffff
+          (value-field sample a 0 w) #c(0.125d0 -2.0d0))
+    (assert (= #x7fffffffffffffff (value-field sample a 2 bytes s64)))
+    (assert (= #c(0.125d0 -2.0d0) (sample-w (aref a 0))))
+    (fails (setf (value-field sample a 0 bytes s8) 128))
+    (fails (setf (value-field sample a 3 y) 5.0d0))
+    (fails (value-field sample a -1 z))
+    (multiple-value-bind (data offset stride type) (miser-ext:value-byte-slice a '(w))
+      (assert (equal type '(complex double-float)))
+      (if (eq layout ':aos)
+          (assert (and (= offset 50) (= stride 66) (= 198 (length data))))
+          (assert (and (zerop offset) (= stride 16) (= 6 (length data))))))))
+
+(dolist (layout '(:aos :soa)) (check-widths layout))
+
 (write-line "Packed value tests passed.")
