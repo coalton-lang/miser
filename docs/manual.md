@@ -324,7 +324,7 @@ for deviations from the standard and known issues.
 |---|---|---|
 | `MISER-EXE` | Built in | Saving, stripping, and running worlds and executables |
 | `MISER-SYS` | Built in | Processes, arguments, environment, native file names, cryptographic random bytes, interrupts, and hooks |
-| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, [type names and specifiers](#type-names-and-specifiers), weak objects, finalizers, hash tables, string/octet encoding, readtable iteration, float modes, [callers and callees](#callers-and-callees), compiler source locations, debugging, GC, tapes, and modules |
+| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, [type names and specifiers](#type-names-and-specifiers), weak objects, finalizers, hash tables, string/octet encoding, readtable iteration, float modes, [callers and callees](#callers-and-callees), compiler source locations, debugging, the function of the session's REPL, GC, tapes, and modules |
 | `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
 | `MISER-JIT` | Built in | [Just-in-time compilation](#just-in-time-compilation) controls and diagnostics |
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |

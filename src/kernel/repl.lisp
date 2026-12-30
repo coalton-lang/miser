@@ -7,12 +7,13 @@
                 #:lock-system-packages #:call-with-packed-package-tables)
   (:import-from #:miser-internal/kernel/system
                 #:reinitialize #:with-exit-catch #:*platform-features* #:*program-arguments*)
-  (:import-from #:miser-ext #:gc #:disable-debugger #:enable-debugger)
+  (:import-from #:miser-ext #:gc #:disable-debugger #:enable-debugger #:*repl-function*)
   (:import-from #:miser-exe #:run-world)
   (:import-from #:miser-sys #:exit #:*command-line* #:getenv #:*exit-hooks*)
   (:export
    #:toplevel
    #:%interact
+   #:collect-idle-garbage
    #:program-entry
    #:write-world-image)
   (:documentation
@@ -34,8 +35,9 @@ before FILE, are -e or --eval FORM, -l or --load FILE, -i or --interactive,
 -h or --help, --version, and --, which ends them. -e and -l run in order,
 before FILE. Without FILE, -e, or -l, or with -i, the session is
 interactive: the file that the environment variable MISER_PRELOAD names is
-loaded first, the debugger is on, and the REPL runs last. Otherwise an
-unhandled error prints a backtrace and exits with status 1.
+loaded first, the debugger is on, and the REPL runs last, or the function
+that *REPL-FUNCTION* names in its place. Otherwise an unhandled error prints
+a backtrace and exits with status 1.
 MISER-SYS:PROGRAM-ARGUMENTS returns the ARGUMENTs, and *COMMAND-LINE* the
 whole command line."))
 
@@ -75,13 +77,17 @@ whole command line."))
   "The bytes allocated since the last collection above which the REPL
 collects before it waits for input.")
 
-(defun %idle (input)
+(defun collect-idle-garbage ()
   "Collect the garbage of the forms evaluated so far, if they allocated more
-than +IDLE-ALLOCATION+ bytes, unless INPUT already has more to read, since the
-REPL is about to wait for it."
-  (unless (or (listen input)
-              (< (svref (%primitive 'heap-statistics) 0) +idle-allocation+))
+than +IDLE-ALLOCATION+ bytes. A REPL calls this when it is about to wait for
+input, so that the garbage is not resident while it waits."
+  (unless (< (svref (%primitive 'heap-statistics) 0) +idle-allocation+)
     (gc)))
+
+(defvar *repl-function* nil
+  "NIL, or a designator of the function of no arguments that an interactive
+session calls in place of the standard read-eval-print loop, after it has
+processed the command line. The session ends when the function returns.")
 
 (defun %finish-line (input)
   "Discard the blanks that follow a form on INPUT through the end of its line, so
@@ -106,7 +112,8 @@ not resident while the REPL waits."
           (fresh-line output)
           (format output "~A> " (%package-prompt))
           (force-output output))
-        (%idle input)
+        (unless (listen input)
+          (collect-idle-garbage))
         (let ((form (read input nil end)))
           (when (eq form end)
             (fresh-line output)
@@ -276,7 +283,8 @@ the REPL if the session is interactive."
         (cond (interactive
                (with-simple-restart (abort "Skip the rest of the command line, and run the REPL.")
                  (run))
-               (repl :prompt (interactive-stream-p *standard-input*)))
+               (cond (*repl-function* (funcall *repl-function*))
+                     (t (repl :prompt (interactive-stream-p *standard-input*)))))
               (t (run)))))))
 
 (defun toplevel ()

@@ -138,6 +138,15 @@ status 7."
                                      :directory (native-namestring (%file ""))))
                 "(\"-i\")")))
 
+(deftest repl-function-replaces-the-repl
+  ;; An interactive session calls *REPL-FUNCTION* after the options, in place
+  ;; of the REPL, which would evaluate the input; it ends when that returns.
+  (check (equal (multiple-value-list
+                 (%miser (list "-e" "(setq miser-ext:*repl-function* (lambda () (princ (read-line))))"
+                               "-i" "-e" "(princ 1)")
+                         :input (format nil "(princ 5)~%(princ 6)~%")))
+                '(0 "1(princ 5)"))))
+
 (deftest preloading-only-for-the-repl
   ;; MISER_PRELOAD is loaded first when the REPL is to run: without FILE, -e,
   ;; or -l, or with -i. A FILE, -e or -l without -i, and a world with its own
