@@ -616,7 +616,8 @@ void thread_release(struct thread *th)
     free(th->mv_buf);
     th->mv_buf = 0;
 #ifdef MISER_JIT
-    /* The thread can stay listed until it is joined. */
+    /* A thread that has exited stays listed until it is joined.
+     * retire_blocks skips it rather than read these. */
     free(th->sites);
     th->sites = 0;
     th->site_sets = 0;
