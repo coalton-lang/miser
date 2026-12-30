@@ -9,6 +9,7 @@
   (:import-from #:miser-internal/conditions/signals #:*handler-clusters*)
   (:import-from #:miser-ext
                 #:*invoke-debugger-hook* #:disable-debugger #:enable-debugger #:backtrace)
+  (:export #:call-with-debug-level)
   (:documentation
    "The debugger: INVOKE-DEBUGGER, BREAK, and the standard debugger, which
 reports a condition and its restarts on *DEBUG-IO* and reads commands from it
@@ -242,37 +243,41 @@ or may not be set up yet."
                      (t (%invoke (%named-restart name restarts) stream)))))
             (t (%evaluate text stream))))))
 
-(defun %debugger (condition)
-  "Run the standard debugger for CONDITION: report it and its restarts on
-*DEBUG-IO*, and run commands until one of them transfers control. The
-commands run with no handlers active, so that an error in one enters a nested
-debugger. If the report cannot be printed, report CONDITION without the
-printer and exit with status 1."
-  (let* ((*debug-level* (+ *debug-level* 1))
-         (*frame-number* 0)
-         (*handler-clusters* '())
-         (*print-readably* nil)
-         (level *debug-level*)
-         (restarts (compute-restarts condition))
-         (stream (handler-case (%banner condition restarts *debug-io*)
-                   (serious-condition ()
-                     (%raw-report condition)
-                     (%primitive 'exit 1)))))
-    ;; The commands run outside any cleanup that the error interrupted, where
-    ;; the VM would hold Ctrl-C back (including a cleanup-sourced fiber hold).
-    ;; Restore a lifted fiber hold on exit so CONTINUE inside a cleanup keeps
-    ;; the rest of the cleanup protected.
+(defun call-with-debug-level (function)
+  "Call FUNCTION with the number of a new debug level, as a debugger runs its
+commands, and return its values: with no handlers active, so that an error in
+a command enters a nested debugger; outside any cleanup that the error
+interrupted, where the VM would hold Ctrl-C back (including a cleanup-sourced
+fiber hold); and in a debugging environment. Restore a lifted fiber hold on
+exit, so that CONTINUE inside a cleanup keeps the rest of the cleanup
+protected."
+  (let ((*debug-level* (+ *debug-level* 1))
+        (*handler-clusters* '())
+        (*print-readably* nil))
     (%primitive 'set-cleanup-depth 0)
     (%primitive 'fiber-cleanup-hold nil)
     (unwind-protect
-         (call-with-debugging-environment
-          (lambda ()
-            (loop
-              (with-simple-restart (abort "Return to debug level ~D." level)
-                (format stream "~&~D] " level)
-                (finish-output stream)
-                (%command restarts stream)))))
+         (call-with-debugging-environment (lambda () (funcall function *debug-level*)))
       (%primitive 'fiber-cleanup-hold t))))
+
+(defun %debugger (condition)
+  "Run the standard debugger for CONDITION: report it and its restarts on
+*DEBUG-IO*, and run commands at a new debug level until one of them transfers
+control. If the report cannot be printed, report CONDITION without the
+printer and exit with status 1."
+  (call-with-debug-level
+   (lambda (level)
+     (let* ((*frame-number* 0)
+            (restarts (compute-restarts condition))
+            (stream (handler-case (%banner condition restarts *debug-io*)
+                      (serious-condition ()
+                        (%raw-report condition)
+                        (%primitive 'exit 1)))))
+       (loop
+         (with-simple-restart (abort "Return to debug level ~D." level)
+           (format stream "~&~D] " level)
+           (finish-output stream)
+           (%command restarts stream)))))))
 
 ;;;; Entering the debugger
 
