@@ -78,6 +78,7 @@
    #:type-specifier-p
    #:function-lambda-list
    #:function-callees
+   #:function-type
    #:who-calls
    #:definition-source
    #:compiler-source-location

@@ -1,5 +1,5 @@
 (defpackage #:miser-internal/kernel/symbols
-  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf)
+  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/setf #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/kernel/environment
                 #:%name-symbol #:%property #:inline-expansion #:setf-inline-expansion
                 #:note-documented-symbol)

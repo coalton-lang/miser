@@ -2,6 +2,7 @@
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/conditions/frames)
   (:import-from #:miser-internal/streams/base #:output-designator)
+  (:import-from #:miser-internal/kernel/early-macros #:%function-name-p)
   (:import-from #:miser-internal/kernel/packages #:implementation-package-p)
   (:import-from #:miser-internal/kernel/environment
                 #:%name-symbol #:%special-operator-lambda-list)
@@ -13,7 +14,7 @@
   (:import-from #:miser-internal/compiler/load #:function-debug-info #:named-function)
   (:import-from #:miser-ext
                 #:function-lambda-list #:function-callees #:who-calls #:definition-source
-                #:dynamic-usage)
+                #:dynamic-usage #:function-type)
   (:local-nicknames (#:disassembler #:miser-internal/compiler/disassemble)
                     (#:target #:miser-internal/compiler/target)
                     #-miser-no-clos
@@ -571,6 +572,30 @@ world lacks is an uninterned symbol of the same name."
           (t (let ((info (function-debug-info function)))
                (cond ((and info (listp (fourth info))) (values (fourth info) t))
                      (t (values nil nil))))))))
+
+(defun function-type (function)
+  "Return the ftype of FUNCTION or NIL.
+FUNCTION may be a function or the name of a function."
+  (etypecase function
+    ((or symbol cons)
+     (when (and
+            (%function-name-p function)
+            (fboundp function))
+       (%global-ftype function)))
+    (function
+     (let ((name (%function-name function)))
+       (if (and (%function-name-p name)
+                (fboundp name)
+                ;; It is possible that the name has been locally bound to some other function.
+                ;; In this case, do not return the global type.
+                (eq (fdefinition name) function))
+           ;; If this function is a globally-bound function
+           ;; we should look for a globally declared type.
+           (function-type name)
+           ;; If it is not, or if it has been rebound,
+           ;; we should return the inferred type.
+           ;; XXX: I couldn't find a way to access local declarations.
+           nil)))))
 
 (defun function-lambda-expression (function)
   "Return NIL for the unavailable lambda expression, T because Miser does not
