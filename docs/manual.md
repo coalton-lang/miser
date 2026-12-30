@@ -518,7 +518,7 @@ destination array. See [the sensor example](../examples/typed-values.lisp).
 
 | Call | Result |
 |---|---|
-| `(value-map! a dst op x y)` | Store each pair's sum, difference or product. Pass the symbol `'+`, `'-` or `'*`. |
+| `(value-map! a dst op x y)` | Store each pair's sum, difference or product. Pass the symbol `'+`, `'-` or `'*`. Repeated calls on the same SoA fields reuse their column indices. |
 | `(value-sum a x)` | Sum from zero in index order. |
 | `(value-dot a x y)` | Sum the products in index order without complex conjugation. |
 | `(value-min a x)`, `(value-max a x)` | Least or greatest value of a nonempty real field. |

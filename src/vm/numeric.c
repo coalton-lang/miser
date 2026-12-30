@@ -244,6 +244,18 @@ static inline int integer_result(uint64_t x, uint64_t y, uint64_t mask, int sign
     }
 #endif
 
+static size_t scalar_integers(unsigned char *dst, const unsigned char *a, const unsigned char *b,
+                              size_t i, size_t count, size_t width, int sign, unsigned op)
+{
+    switch (width) {
+    case 1: MAP_SCALAR(uint8_t, UINT8_MAX); break;
+    case 2: MAP_SCALAR(uint16_t, UINT16_MAX); break;
+    case 4: MAP_SCALAR(uint32_t, UINT32_MAX); break;
+    case 8: MAP_SCALAR(uint64_t, UINT64_MAX); break;
+    }
+    return i;
+}
+
 size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned char *b,
                     size_t count, size_t width, int sign, unsigned op)
 {
@@ -251,7 +263,17 @@ size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned c
 
 #ifdef MISER_X86_SIMD
     if (vm.avx2 && count * width >= 32) {
-        i = map_integer_avx2(dst, a, b, count, width, sign, op);
+        /* Align long runs of stores so a vector never spans two cache
+         * lines. The first scalar lanes obey the same overflow rules. */
+        size_t head = count >= 256 ? ((32 - ((uintptr_t)dst & 31)) & 31) / width : 0;
+        if (head) {
+            i = scalar_integers(dst, a, b, 0, head, width, sign, op);
+            if (i != head) {
+                return i;
+            }
+        }
+        size_t off = i * width;
+        i += map_integer_avx2(dst + off, a + off, b + off, count - i, width, sign, op);
         if (i == count) {
             return i;
         }
@@ -278,11 +300,5 @@ size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned c
         }
     }
 #endif
-    switch (width) {
-    case 1: MAP_SCALAR(uint8_t, UINT8_MAX); break;
-    case 2: MAP_SCALAR(uint16_t, UINT16_MAX); break;
-    case 4: MAP_SCALAR(uint32_t, UINT32_MAX); break;
-    case 8: MAP_SCALAR(uint64_t, UINT64_MAX); break;
-    }
-    return i;
+    return scalar_integers(dst, a, b, i, count, width, sign, op);
 }

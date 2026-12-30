@@ -82,6 +82,38 @@ int test_integer_prefix(void)
     return 0;
 }
 
+/* A whole-column request leaves no raw pointer live across a poll.
+ * Resume in place and check the remainder, including a partial block. */
+int test_integer_map_poll(void)
+{
+    enum { n = 8211 };
+    value args[6], result;
+
+    test_vm_init(&th, 1 << 20);
+    args[0] = make(MISER_WIDETAG_U8_VECTOR, n);
+    args[1] = args[0];
+    args[2] = make(MISER_WIDETAG_U8_VECTOR, n);
+    args[3] = FIX(3);
+    args[4] = vm.nil;
+    args[5] = FIX(0);
+    unsigned char *dst = (unsigned char *)(obj(args[0]) + 1);
+    memset(dst, 1, n);
+    memset(obj(args[2]) + 1, 2, n);
+    atomic_store(&th.pending, PENDING_INTERRUPT);
+    CHECK(prim_call(&th, MISER_PRIM_NUMERIC_MAP, args, &result) == PRIM_OK);
+    atomic_store(&th.pending, 0);
+    CHECK(result == FIX(-4096));
+    CHECK(dst[2] == 1 && dst[4098] == 3 && dst[4099] == 1);
+    args[3] = FIX(4099);
+    CHECK(prim_call(&th, MISER_PRIM_NUMERIC_MAP, args, &result) == PRIM_OK);
+    CHECK(result == FIX(n - 4099));
+    for (int i = 0; i < n; i++) {
+        CHECK(dst[i] == (i < 3 ? 1 : 3));
+    }
+    test_vm_free(&th);
+    return 0;
+}
+
 static value ref(value v, int64_t i)
 {
     value x = 0;

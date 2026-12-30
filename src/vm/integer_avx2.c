@@ -18,29 +18,51 @@
 /* Addition overflows when both operands differ in sign from the sum.
  * Subtraction requires differing input signs and a change from x to z.
  * For unsigned order, flip the sign bit before the signed comparison. */
-#define ADD_SUB(bits, bias)                                                        \
-    do {                                                                           \
-        const __m256i flip = bias;                                                 \
-        for (; count - i >= lanes; i += lanes) {                                   \
-            __m256i x, y, z, overflow;                                             \
-            memcpy(&x, a + i * width, sizeof x);                                   \
-            memcpy(&y, b + i * width, sizeof y);                                   \
-            z = op ? _mm256_sub_epi##bits(x, y) : _mm256_add_epi##bits(x, y);      \
-            if (sign) {                                                            \
-                __m256i p = _mm256_xor_si256(x, z);                                \
-                __m256i q = _mm256_xor_si256(y, op ? x : z);                       \
-                overflow = _mm256_and_si256(p, q);                                 \
-            } else {                                                               \
-                __m256i p = _mm256_xor_si256(op ? y : x, flip);                    \
-                __m256i q = _mm256_xor_si256(op ? x : z, flip);                    \
-                overflow = _mm256_cmpgt_epi##bits(p, q);                           \
-            }                                                                      \
-            if (!_mm256_testz_si256(overflow, flip)) {                             \
-                return i;                                                          \
-            }                                                                      \
-            memcpy(dst + i * width, &z, sizeof z);                                 \
-        }                                                                          \
-        return i;                                                                  \
+#define ADD_SUB(bits, bias, sub)                                                     \
+    do {                                                                             \
+        const __m256i flip = bias;                                                   \
+        for (; i < limit; i += lanes) {                                              \
+            __m256i x, y, z, overflow;                                               \
+            memcpy(&x, a + i * width, sizeof x);                                     \
+            memcpy(&y, b + i * width, sizeof y);                                     \
+            z = sub ? _mm256_sub_epi##bits(x, y) : _mm256_add_epi##bits(x, y);       \
+            if (sign) {                                                              \
+                __m256i p = _mm256_xor_si256(x, z);                                  \
+                __m256i q = _mm256_xor_si256(y, sub ? x : z);                        \
+                overflow = _mm256_and_si256(p, q);                                   \
+            } else {                                                                 \
+                __m256i p = _mm256_xor_si256(sub ? y : x, flip);                     \
+                __m256i q = _mm256_xor_si256(sub ? x : z, flip);                     \
+                overflow = _mm256_cmpgt_epi##bits(p, q);                             \
+            }                                                                        \
+            if (!_mm256_testz_si256(overflow, flip)) {                               \
+                return i;                                                            \
+            }                                                                        \
+            memcpy(dst + i * width, &z, sizeof z);                                   \
+        }                                                                            \
+        return i;                                                                    \
+    } while (0)
+
+#define MAP_WIDTH(bits, bias)                                                        \
+    do {                                                                             \
+        const size_t lanes = 256 / bits;                                             \
+        const size_t limit = count - count % lanes;                                  \
+        if (op == 0) {                                                               \
+            ADD_SUB(bits, bias, 0);                                                  \
+        }                                                                            \
+        if (op == 1) {                                                               \
+            ADD_SUB(bits, bias, 1);                                                  \
+        }                                                                            \
+        for (; i < limit; i += lanes) {                                              \
+            __m256i x, y, z;                                                         \
+            memcpy(&x, a + i * width, sizeof x);                                     \
+            memcpy(&y, b + i * width, sizeof y);                                     \
+            if (!product(x, y, bits / 8, sign, &z)) {                                \
+                return i;                                                            \
+            }                                                                        \
+            memcpy(dst + i * width, &z, sizeof z);                                   \
+        }                                                                            \
+        return i;                                                                    \
     } while (0)
 
 /* Multiply even and odd bytes separately in 16-bit lanes. A product
@@ -104,31 +126,18 @@ AVX2 static inline int product(__m256i x, __m256i y, size_t width, int sign, __m
 AVX2 size_t map_integer_avx2(unsigned char *dst, const unsigned char *a, const unsigned char *b,
                              size_t count, size_t width, int sign, unsigned op)
 {
-    size_t lanes = 32 / width, i = 0;
+    size_t i = 0;
 
-    if (op != 2) {
-        switch (width) {
-        case 1:
-            ADD_SUB(8, _mm256_set1_epi8(INT8_MIN));
-        case 2:
-            ADD_SUB(16, _mm256_set1_epi16(INT16_MIN));
-        case 4:
-            ADD_SUB(32, _mm256_set1_epi32(INT32_MIN));
-        default:
-            ADD_SUB(64, _mm256_set1_epi64x(INT64_MIN));
-        }
+    switch (width) {
+    case 1:
+        MAP_WIDTH(8, _mm256_set1_epi8(INT8_MIN));
+    case 2:
+        MAP_WIDTH(16, _mm256_set1_epi16(INT16_MIN));
+    case 4:
+        MAP_WIDTH(32, _mm256_set1_epi32(INT32_MIN));
+    default:
+        MAP_WIDTH(64, _mm256_set1_epi64x(INT64_MIN));
     }
-    for (; count - i >= lanes; i += lanes) {
-        __m256i x, y, z;
-
-        memcpy(&x, a + i * width, sizeof x);
-        memcpy(&y, b + i * width, sizeof y);
-        if (!product(x, y, width, sign, &z)) {
-            return i;
-        }
-        memcpy(dst + i * width, &z, sizeof z);
-    }
-    return i;
 }
 
 #if defined(_MSC_VER) && !defined(__clang__)

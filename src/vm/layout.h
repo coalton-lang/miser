@@ -1162,7 +1162,7 @@
 #define MISER_PRIM_F32_PACK 191
 /* Add COUNT packed displacements to private positions, wrapping at the end. Return the count completed, polling at least every 4096 elements. */
 #define MISER_PRIM_F32_ADD_PACKED 192
-/* Store elementwise sum (0), difference (1) or product (2) of matching numeric vectors. Return the number of elements completed before scalar retry. */
+/* Store sum (0), difference (1) or product (2) of matching numeric vectors. COUNT is at most 4096 or NIL for the rest of DST. Return the completed prefix, negated for pending work. A short nonnegative result needs scalar retry. */
 #define MISER_PRIM_NUMERIC_MAP 193
 #define MISER_PRIM_COUNT 194
 

@@ -4,6 +4,6 @@
 #define MISER_ABI_H
 
 /* The ABI fingerprint: the 64-bit FNV-1a hash of layout.h and then opcodes.h, which every image header carries. */
-#define MISER_ABI_FINGERPRINT UINT64_C(0x4DD06331AE8A948C)
+#define MISER_ABI_FINGERPRINT UINT64_C(0x9AC9B6E399832D62)
 
 #endif

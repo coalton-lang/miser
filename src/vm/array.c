@@ -553,17 +553,21 @@ int numeric_map(struct thread *th, value *args, value *result)
 {
     unsigned w = is_headered(args[0]) ? widetag_of(args[0]) : 0;
     unsigned char *data[3];
-    size_t done;
+    size_t done = 0;
+    int rest = args[4] == vm.nil;
 
     if (w < MISER_WIDETAG_U8_VECTOR || w > MISER_WIDETAG_DOUBLE_FLOAT_VECTOR) {
         return prim_type_error(th, args[0], MISER_CLASS_VECTOR);
     }
     for (unsigned k = 3; k <= 5; k++) {
+        if (k == 4 && rest) {
+            continue;
+        }
         if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
             return prim_type_error(th, args[k], MISER_CLASS_U32);
         }
     }
-    uint64_t start = fixnum_value(args[3]), count = fixnum_value(args[4]);
+    uint64_t start = fixnum_value(args[3]), count = rest ? 0 : fixnum_value(args[4]);
     if (count > 4096 || fixnum_value(args[5]) > 2) {
         return prim_index_error(th, args[0], count > 4096 ? args[4] : args[5],
                                 count > 4096 ? 4097 : 3);
@@ -579,13 +583,32 @@ int numeric_map(struct thread *th, value *args, value *result)
         if (start > len || count > len - start) {
             return prim_index_error(th, args[k], args[3], len);
         }
+        if (k == 0 && rest) {
+            count = len - start;
+        }
         data[k] = (unsigned char *)(obj(args[k]) + 1) + start * width;
     }
-    if (w <= MISER_WIDETAG_S64_VECTOR) {
-        done = map_integers(data[0], data[1], data[2], count, width,
-                            (w - MISER_WIDETAG_U8_VECTOR) & 1, op);
-    } else {
-        done = map_floats(data[0], data[1], data[2], count, width, op);
+
+    /* Validate once for the whole column. As in axpy, distinguish a
+     * pending interrupt from scalar retry by negating the prefix. */
+    while (done < count) {
+        size_t block = count - done < 4096 ? count - done : 4096;
+        size_t off = done * width, n;
+
+        if (w <= MISER_WIDETAG_S64_VECTOR) {
+            n = map_integers(data[0] + off, data[1] + off, data[2] + off, block, width,
+                             (w - MISER_WIDETAG_U8_VECTOR) & 1, op);
+        } else {
+            n = map_floats(data[0] + off, data[1] + off, data[2] + off, block, width, op);
+        }
+        done += n;
+        if (n < block) {
+            break;
+        }
+        if (done < count && atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+            *result = make_fixnum(-(int64_t)done);
+            return PRIM_OK;
+        }
     }
     *result = make_fixnum(done);
     return PRIM_OK;

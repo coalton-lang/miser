@@ -608,4 +608,17 @@
 
 (check-map-paths)
 
+(let ((a (make-value-array 'i32 8201 :layout ':soa)))
+  (fill (value-slice a '(a)) 3)
+  (fill (value-slice a '(b)) 2)
+  (setf (value-field i32 a 8193 a) #x7fffffff)
+  (fails (miser-ext:value-map! a '(b) '+ '(a) '(b)))
+  (assert (= 5 (value-field i32 a 8192 b)))
+  (assert (= 2 (value-field i32 a 8193 b) (value-field i32 a 8194 b)))
+  (let ((v (value-slice a '(a))))
+    (assert (zerop (prim:%primitive 'numeric-map v v v 8201 nil 0)))
+    (fails (prim:%primitive 'numeric-map v v v 8202 nil 0))
+    (fails (prim:%primitive 'numeric-map v v (subseq v 1) 0 nil 0))
+    (assert (= 3 (aref v 0)))))
+
 (write-line "Packed value tests passed.")

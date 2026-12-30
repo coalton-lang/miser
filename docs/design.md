@@ -180,10 +180,24 @@ vectors. For a whole record, a trap calls the type's generated reader or
 writer. A read constructs an independent, read-only structure. Copying
 between identical layouts moves the backing lanes directly.
 
-For elementwise arithmetic the VM accepts matching numeric vectors
-and processes at most 4096 elements per call. Integer columns use AVX2
-on x86-64 or NEON on ARM64. Each block checks for overflow before any
-store. A fixed-width scalar loop handles the tail and retries a failing
+For elementwise arithmetic each value type has a table of field paths,
+column indices and types. Three slots remember the last destination and
+operands. A hit compares the current path with the declared path and
+uses the index on the current array. The table holds no arrays or
+caller-supplied paths. Interleaved calls can replace a hint safely
+because each lookup checks and uses the same immutable entry.
+
+The VM checks the three numeric vectors once for a whole column when
+the count is NIL. An explicit count still limits the call to 4096
+elements. Both modes process blocks of at most 4096 elements. Pending
+work between blocks returns the negated number already stored so Lisp
+can resume without repeating any in-place updates. A nonnegative
+short count instead identifies an arithmetic exception.
+
+Integer columns use AVX2 on x86-64 or NEON on ARM64. Each SIMD group
+checks for overflow before any store. On longer AVX2 runs a few scalar
+updates align the destination to a vector boundary. A fixed-width
+scalar loop handles the tail and retries a failing
 block in order, so even an aliased input keeps the first failing element
 and the following elements intact. AVX2 can multiply 32-bit inputs into
 64-bit results. A 64-bit column uses this path while both inputs fit,
