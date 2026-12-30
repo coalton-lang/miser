@@ -13,6 +13,50 @@ The example also times signed 32-bit subtraction and double multiplication
 over 32,768 records in columns, with one warm-up and 32 measured passes.
 The [sample output](typed-values-output.txt) includes both checksums.
 
+### Checked integer columns
+
+Run the signed 32-bit comparison on Apple Silicon from the repository root.
+
+```sh
+make JIT=1 build/miser
+clang -std=c11 -O3 -mcpu=native tests/bench/integer-columns.c -o build/integer-columns
+build/miser tests/bench/integer-columns.lisp
+sbcl --script tests/bench/integer-columns.lisp
+build/integer-columns
+```
+
+Each pass combines two columns of 32,768 records. The left input
+cycles from 0 through 7 and the right input is 4. Each operation has
+one warm-up and 32 timed passes. The drivers check every result
+outside the timer. The checksums are 245760, −16384 and 458752.
+
+Median nanoseconds per record on an Apple M4 across 24 rounds with
+rotating launch order, one process at a time. Apple Clang 21.0.0
+built the release VM with `-O2` and the C comparison with the flags
+above. All implementations check for signed overflow.
+
+| Implementation | Add | Subtract | Multiply |
+| --- | ---: | ---: | ---: |
+| Miser JIT, previous variable-width loop | 6.773 | 6.967 | 7.258 |
+| Miser JIT, `value-map!` with NEON | 0.179 | 0.147 | 0.250 |
+| Miser JIT, VM calls on resolved columns | 0.113 | 0.107 | 0.206 |
+| C, NEON | 0.090 | 0.094 | 0.202 |
+| SBCL 2.6.11, typed scalar | 0.570 | 0.569 | 0.577 |
+| SBCL 2.6.11, SB-SIMD NEON | 0.170 | 0.171 | — |
+
+The public call resolves three field paths on every pass. The
+`Kernel` line times the existing VM operation on resolved vectors,
+including a return to Lisp every 4,096 elements. C and SBCL also use
+resolved arrays. The SB-SIMD driver checks addition and subtraction
+only. The multiply comparison uses typed scalar SBCL.
+
+On ARM64, Miser checks two NEON vectors together before storing
+results. If any lane overflows, the scalar loop retries the group in
+order so an aliased destination retains the exact prefix of valid
+updates. Addition and subtraction cover signed and unsigned 8-, 16-,
+32- and 64-bit fields. Multiplication uses widening products through
+32 bits and checked scalar arithmetic for 64 bits.
+
 ## Game loop
 
 [Meteor Net](meteor-net.lisp) replays six seconds of a game at 64 Hz.
