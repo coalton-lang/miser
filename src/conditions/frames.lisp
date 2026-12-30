@@ -8,7 +8,7 @@
                 #:*current-condition* #:eval-in-frame #:frame-restartable-p
                 #:return-from-frame #:restart-frame)
   (:import-from #:miser-ext #:definition-source #:simple-control-error)
-  (:import-from #:miser-internal/kernel/symbols #:%function-name)
+  (:import-from #:miser-internal/kernel/symbols #:function-name)
   (:export #:stack-start #:*stack-hint*
            #:make-activation #:activation-p #:activation-function #:activation-step
            #:activation-break-on-return-p #:site-p #:site-bindings
@@ -50,7 +50,7 @@ as the debugger asks for it, so even a deep stack needs few frame objects."))
 
 (defun frame-name (frame)
   "Return the name of FRAME's function, or NIL for an anonymous function."
-  (%function-name (frame-function frame)))
+  (function-name (frame-function frame)))
 
 (defun %site (frame)
   (let ((site (find-if 'site-p (frame-tags frame))))

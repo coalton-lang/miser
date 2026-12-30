@@ -1,16 +1,17 @@
 (defpackage #:miser-internal/kernel/tools
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
-  (:import-from #:miser-internal/conditions/frames)
   (:import-from #:miser-internal/streams/base #:output-designator)
-  (:import-from #:miser-internal/kernel/early-macros #:%function-name-p)
+  (:import-from #:miser-internal/kernel/early-macros #:function-name-p)
   (:import-from #:miser-internal/kernel/packages #:implementation-package-p)
   (:import-from #:miser-internal/kernel/environment
                 #:%name-symbol #:%special-operator-lambda-list)
   (:import-from #:miser-internal/kernel/symbols
-                #:encapsulate #:encapsulation #:unencapsulate #:%function-name)
+                #:encapsulate #:encapsulation #:unencapsulate #:function-defined-p
+                #:function-name)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-slots #:slot-description-name #:slot-description-index)
   (:import-from #:miser-internal/kernel/hash-tables #:*finalizers*)
+  (:import-from #:miser-internal/types/deftype #:type-expand)
   (:import-from #:miser-internal/compiler/load #:function-debug-info #:named-function)
   (:import-from #:miser-ext
                 #:function-lambda-list #:function-callees #:who-calls #:definition-source
@@ -23,7 +24,7 @@
    "The programming tools of the environment (chapter 25 of the standard):
 APROPOS, DESCRIBE and INSPECT, TRACE, TIME and ROOM, DISASSEMBLE,
 DRIBBLE, and ED, and FUNCTION-LAMBDA-EXPRESSION; and MISER-EXT's
-FUNCTION-LAMBDA-LIST, FUNCTION-CALLEES and WHO-CALLS.
+FUNCTION-LAMBDA-LIST, FUNCTION-TYPE, FUNCTION-CALLEES and WHO-CALLS.
 
 With CLOS, the default DESCRIBE-OBJECT becomes a method on T. The compiler's
 disassembler decodes the bytecode that DISASSEMBLE prints. TRACE encapsulates
@@ -187,7 +188,7 @@ under it."
     (symbol (%describe-symbol object stream))
     (package (%describe-package object stream))
     (function
-     (format stream "  Name: ~S~%" (%function-name object))
+     (format stream "  Name: ~S~%" (function-name object))
      (%describe-function object stream)
      (when (documentation object t)
        (%write-documentation "Documentation" (documentation object t) stream)))
@@ -573,36 +574,37 @@ world lacks is an uninterned symbol of the same name."
                (cond ((and info (listp (fourth info))) (values (fourth info) t))
                      (t (values nil nil))))))))
 
+(defun %global-name (function)
+  "Return the name that FUNCTION is the global definition of, or NIL."
+  (let ((name (cond #-miser-no-clos
+                    ((typep function 'generic-function) (mop:generic-function-name function))
+                    (t (function-name function)))))
+    ;; A local function has the name of its FLET or LABELS binding, which may
+    ;; also name a global function.
+    (and (function-name-p name)
+         (function-defined-p name)
+         (eq (fdefinition name) function)
+         name)))
+
 (defun function-type (function)
-  "Return the ftype of FUNCTION or NIL.
-FUNCTION may be a function or the name of a function."
-  (etypecase function
-    ((or symbol cons)
-     (when (and
-            (%function-name-p function)
-            (fboundp function))
-       (%global-ftype function)))
-    (function
-     (let ((name (%function-name function)))
-       (if (and (%function-name-p name)
-                (fboundp name)
-                ;; It is possible that the name has been locally bound to some other function.
-                ;; In this case, do not return the global type.
-                (eq (fdefinition name) function))
-           ;; If this function is a globally-bound function
-           ;; we should look for a globally declared type.
-           (function-type name)
-           ;; If it is not, or if it has been rebound,
-           ;; we should return the inferred type.
-           ;; XXX: I couldn't find a way to access local declarations.
-           nil)))))
+  "Return the type that an FTYPE proclamation gave FUNCTION, or NIL if there is
+none. FUNCTION may be a function or the name of a function. A function has
+the type proclaimed for its name while it is that name's global definition.
+A type name that DEFTYPE defined is expanded.
+
+Only proclamations are recorded: a function has no type from a local FTYPE
+declaration, and none is inferred from its definition."
+  (let* ((name (cond ((functionp function) (%global-name function))
+                     (t function)))
+         (type (and (function-name-p name) (%global-ftype name))))
+    (and type (values (type-expand type)))))
 
 (defun function-lambda-expression (function)
   "Return NIL for the unavailable lambda expression, T because Miser does not
 record the original lexical environment, and the function's name or NIL."
   (check-type function function)
   ;; Even a bare template may have closed over a binding that was folded away.
-  (values nil t (%function-name function)))
+  (values nil t (function-name function)))
 
 (defun %constant (template index)
   "Return constant INDEX of TEMPLATE; the constants follow its header and its
@@ -741,7 +743,7 @@ STREAM, with the constants that its operands name."
            (format stream "~&; A funcallable instance that runs:~%")
            (%disassemble (%object-ref function ':funcallable-instance ':function) stream))
           (t (format stream "~&; ~S: a frame of ~D, ~D bytes of bytecode, ~D constants~%"
-                     (%function-name function)
+                     (function-name function)
                      (%object-ref function ':template ':frame-size)
                      (%object-ref function ':template ':bytecode-length)
                      (%header-info function))

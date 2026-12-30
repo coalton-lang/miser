@@ -848,6 +848,30 @@ return the values and what the cleanups added to LOG."
   (check (equal (multiple-value-list (miser-ext:function-lambda-list (make-symbol "LET")))
                 '(nil nil))))
 
+(deftype %binary-function () '(function (t t) t))
+
+(declaim (ftype (function (fixnum) fixnum) %typed)
+         (ftype %binary-function %typed-by-alias)
+         (ftype (function (t) t) %typed-generic %typed-later))
+
+(defun %typed (x) x)
+
+(defun %typed-by-alias (x y) (list x y))
+
+(defgeneric %typed-generic (object))
+
+(deftest function-types
+  (check (equal (miser-ext:function-type '%typed) '(function (fixnum) fixnum)))
+  (check (equal (miser-ext:function-type #'%typed) '(function (fixnum) fixnum)))
+  (check (equal (miser-ext:function-type '%typed-by-alias) '(function (t t) t)))
+  (check (equal (miser-ext:function-type #'%typed-generic) '(function (t) t)))
+  ;; A proclamation may precede the definition.
+  (check (equal (miser-ext:function-type '%typed-later) '(function (t) t)))
+  (check (null (miser-ext:function-type '%documented)))
+  ;; A local function is not the global function whose name it has.
+  (flet ((%typed (x) x))
+    (check (null (miser-ext:function-type #'%typed)))))
+
 (defun %source-head (file position)
   "Read the form at byte offset POSITION in FILE, asserting POSITION sits on
 its opening parenthesis, and return its first two elements."

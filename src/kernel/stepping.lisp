@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/kernel/stepping
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags
         #:miser-internal/conditions/frames #:miser-debug)
-  (:import-from #:miser-internal/kernel/symbols #:function-defined-p #:%function-name)
+  (:import-from #:miser-internal/kernel/symbols #:function-defined-p #:function-name)
   (:import-from #:miser-internal/kernel/hash-tables #:published)
   (:import-from #:miser-ext #:simple-control-error)
   (:documentation
@@ -23,7 +23,7 @@ nonlocal exits indistinguishable from ordinary calls and returns."))
   "Record the callee before a debugger can redefine it. A local function
 may have the same name as a global function."
   (let* ((function (svref (%primitive 'frames 1 1) 0))
-         (name (%function-name function))
+         (name (function-name function))
          (global (and name (or (symbolp name) (and (consp name) (eq 'setf (first name))))
                       (function-defined-p name) (eq function (fdefinition name)) name))
          (parent (first *debug-activations*))
