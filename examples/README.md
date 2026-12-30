@@ -80,26 +80,31 @@ building the runtime-dispatched executable.
 
 Median nanoseconds per record over 24 rounds on a Ryzen 9 5950X
 with rotating process order, using clang-cl 22.1.3 `/O2`, GCC 13.2
-and SBCL 2.6.11. The working set is 384 KiB. The previous draft
-used a variable-width integer loop. All three implementations used
-the same inputs, checked the results and produced identical checksums.
+and SBCL 2.6.11. All revisions used the same 1,024-pass drivers from
+`d29a625` and produced identical checksums. The working set is 384 KiB.
 
 | Implementation | Add | Subtract | Multiply |
 |---|---:|---:|---:|
-| Miser JIT, previous draft `3e291c9` | 6.452 | 6.549 | 9.984 |
-| Miser JIT, fixed-width portable C | 0.756 | 0.599 | 1.595 |
-| Miser JIT, `value-map!` with AVX2 | 0.225 | 0.184 | 0.229 |
-| Miser interpreter, `value-map!` with AVX2 | 0.207 | 0.202 | 0.237 |
-| Miser JIT, VM calls on resolved columns | 0.129 | 0.117 | 0.154 |
-| C, scalar | 0.430 | 0.426 | 0.459 |
-| C, AVX2 | 0.099 | 0.096 | 0.117 |
-| SBCL, typed scalar | 0.548 | 0.550 | 0.656 |
-| SBCL, SB-SIMD AVX2 | 0.141 | 0.142 | 0.224 |
+| Miser JIT, previous draft `e503765` | 0.1784 | 0.1739 | 0.2113 |
+| Miser JIT, field cache alone `fa49f5e` | 0.1443 | 0.1278 | 0.1656 |
+| Miser JIT, `value-map!` AVX2 | 0.1229 | 0.1074 | 0.1308 |
+| Miser interpreter, `value-map!` AVX2 | 0.1355 | 0.1324 | 0.1570 |
+| Miser JIT, eight VM calls on resolved columns | 0.1095 | 0.1057 | 0.1313 |
+| C, scalar | 0.4603 | 0.4581 | 0.4784 |
+| C, AVX2 | 0.0986 | 0.0925 | 0.1206 |
+| SBCL, typed scalar | 0.5911 | 0.5893 | 0.6953 |
+| SBCL, SB-SIMD AVX2 | 0.1504 | 0.1515 | 0.2396 |
 
-The public call resolves three field paths per pass. The direct VM
-calls, C and SBCL use resolved columns. The C AVX2 loop had the lowest
-median for all three operations. Measuring checks on a small, hot
-working set does not predict performance on larger arrays.
+On repeated calls the public API checks the three paths against cached
+bindings and reads the current array's columns by index. A single VM
+call checks the vectors and polls for pending work every 4,096 records.
+The separate `Kernel` measurement still makes eight explicit calls on
+resolved vectors. C and SBCL start with resolved arrays too.
+
+Relative to the previous draft, the public call reduced the gap to
+AVX2 C by 70%, 82% and 89%, measured as the decrease in the difference
+between median times. C still led on each operation. Results on this
+small, hot working set may differ from those on larger arrays.
 
 ## Game loop
 
