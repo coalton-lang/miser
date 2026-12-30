@@ -12,6 +12,8 @@
 
 #ifdef __aarch64__
 #include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
 #endif
 
 enum { n = 32768, passes = 32 };
@@ -60,6 +62,31 @@ static inline void update(char op)
             }
         }
         vst1q_s32(dst + i, z);
+    }
+#elif defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        __m256i a = _mm256_loadu_si256((const __m256i *)(x + i));
+        __m256i b = _mm256_loadu_si256((const __m256i *)(y + i));
+        __m256i z;
+
+        if (op == '*') {
+            __m256i even = _mm256_mul_epi32(a, b);
+            __m256i odd = _mm256_mul_epi32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32));
+            __m256i hi = _mm256_blend_epi32(_mm256_srli_epi64(even, 32), odd, 0xaa);
+            z = _mm256_blend_epi32(even, _mm256_slli_epi64(odd, 32), 0xaa);
+            __m256i diff = _mm256_xor_si256(hi, _mm256_srai_epi32(z, 31));
+            if (!_mm256_testz_si256(diff, diff)) {
+                break;
+            }
+        } else {
+            z = op == '+' ? _mm256_add_epi32(a, b) : _mm256_sub_epi32(a, b);
+            __m256i flags = _mm256_and_si256(_mm256_xor_si256(a, z),
+                                             _mm256_xor_si256(b, op == '+' ? z : a));
+            if (_mm256_movemask_ps(_mm256_castsi256_ps(flags))) {
+                break;
+            }
+        }
+        _mm256_storeu_si256((__m256i *)(dst + i), z);
     }
 #endif
     for (; i < n; i++) {
