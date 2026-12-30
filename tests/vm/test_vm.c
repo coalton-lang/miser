@@ -1860,7 +1860,8 @@ static value make_complex(value real, value imag)
 }
 
 /* No shortcut may assume what a handler does. This one conses its
- * operands, so it must get every pair with a float just as it was. */
+ * operands, so it must get just as it was every pair with a float that
+ * the instruction does not compute. */
 int test_float_handlers(void)
 {
     struct assembler a;
@@ -1883,9 +1884,12 @@ int test_float_handlers(void)
         set_trap_handler(arithmetic_traps[op], handler);
         f = arithmetic_loop(op);
         for (i = 0; i < 6; i++) {
-            /* The first three have immediate arithmetic with themselves. */
             for (j = 0; j < 6; j++) {
-                for (n = 1; n <= 1024 && (i != j || i > 2); n += 1023) {
+                /* The instruction takes two fixnums, two immediate floats
+                 * of one format, and a fixnum with an immediate float. */
+                int own = i < 3 && j < 3 && (i == j || i == 0 || j == 0);
+
+                for (n = 1; n <= 1024 && !own; n += 1023) {
                     CHECK(call(f, 3, x[i], x[j], FIX(n)) == VM_RETURNED && is_cons(th->acc));
                     CHECK(car(th->acc) == x[i] && cdr(th->acc) == x[j]);
                 }
@@ -1896,9 +1900,10 @@ int test_float_handlers(void)
     return 0;
 }
 
-/* The quotient of two fixnums if it is one, and of two floats of one format.
- * The handler gets every other pair as it was, and a quotient of doubles
- * that is not finite traps as the thread's mask says. Run each case in the
+/* The quotient of two fixnums if it is one, of two floats of one format, and
+ * of a fixnum and a float if it is immediate. The handler gets every other
+ * pair as it was, and a quotient of doubles that is not finite traps as the
+ * thread's mask says. Run each case in the
  * interpreter and, after 1024 iterations, in what the loop was compiled to. */
 int test_division(void)
 {
@@ -1912,10 +1917,13 @@ int test_division(void)
         {most, FIX(-1), FIX(MISER_MOST_NEGATIVE_FIXNUM + 1)}, {least, least, FIX(1)},
         {D(1.0), D(-4.0), D(-0.25)}, {D(-0.0), D(2.0), D(-0.0)}, {D(1.0), D(3.0), D(1.0 / 3.0)},
         {S(1.0f), S(3.0f), S(1.0f / 3.0f)}, {S(-0.0f), S(2.0f), S(-0.0f)},
+        {FIX(1), D(2.0), D(0.5)}, {D(-0.0), FIX(2), D(-0.0)}, {FIX(0), D(-2.0), D(-0.0)},
+        {S(1.0f), FIX(-4), S(-0.25f)}, {FIX(3), S(2.0f), S(1.5f)}, {least, D(0x1p61), D(-1.0)},
     };
     const value others[][2] = {
         {FIX(7), FIX(3)}, {FIX(7), FIX(0)}, {FIX(0), FIX(0)}, {least, FIX(-1)}, {most, least},
-        {FIX(1), D(2.0)}, {D(2.0), FIX(2)}, {D(2.0), S(2.0f)}, {S(1.0f), S(0.0f)},
+        {D(2.0), FIX(0)}, {FIX(2), D(0.0)}, {S(2.0f), FIX(0)}, {FIX(0), S(0.0f)},
+        {D(2.0), S(2.0f)}, {S(1.0f), S(0.0f)},
         {S(0.0f), S(0.0f)},
     };
     struct assembler a;
@@ -1987,9 +1995,10 @@ int test_division(void)
             CHECK_RESULT(call(typed[single], 4, FIX(12), FIX(3), FIX(2), FIX(n)), FIX(2));
             CHECK_RESULT(call(typed[single], 4, S(3.0f), S(4.0f), S(-2.0f), FIX(n)), S(-0.375f));
             CHECK_RESULT(call(typed[single], 4, D(3.0), D(4.0), D(-2.0), FIX(n)), D(-0.375));
+            CHECK_RESULT(call(typed[single], 4, D(3.0), D(4.0), FIX(2), FIX(n)), D(0.375));
             /* The handler gets the first quotient, not the first dividend. */
-            CHECK(call(typed[single], 4, D(3.0), D(4.0), FIX(2), FIX(n)) == VM_RETURNED);
-            CHECK(is_cons(th->acc) && car(th->acc) == D(0.75) && cdr(th->acc) == FIX(2));
+            CHECK(call(typed[single], 4, D(3.0), D(4.0), S(2.0f), FIX(n)) == VM_RETURNED);
+            CHECK(is_cons(th->acc) && car(th->acc) == D(0.75) && cdr(th->acc) == S(2.0f));
             CHECK(call(typed[single], 4, S(3.0f), S(4.0f), S(0.0f), FIX(n)) == VM_RETURNED);
             CHECK(is_cons(th->acc) && car(th->acc) == S(0.75f) && cdr(th->acc) == S(0.0f));
             CHECK(call(typed[single], 4, D(3.0), D(4.0), D(0.0), FIX(n)) == VM_RETURNED);
@@ -2280,17 +2289,20 @@ int test_float_shortcuts(void)
         CHECK_RESULT(call(f[MINUS], 3, FIX(1), D(0.25), FIX(1024)), D(0.75));
         CHECK_RESULT(call(f[MINUS], 3, S(0.5f), D(2.0), FIX(1024)), D(-1.5));
         CHECK_RESULT(call(f[TIMES], 3, D(0.5), FIX(-3), FIX(1024)), D(-1.5));
-        CHECK_RESULT(call(f[TIMES], 3, S(1.0f), FIX(limit + 1), FIX(1024)), vm.nil);
+        CHECK_RESULT(call(f[TIMES], 3, S(0x1p127f), FIX(2), FIX(1024)), vm.nil);
 #ifdef MISER_JIT
         /* Mixed operands do not leave native code, even for a handler. */
         CHECK(th->jit_entries == entries + 5);
 #endif
     }
-    /* Round once, with ties to even. Leave to Lisp whatever might round
-     * twice or signal. */
+    /* Round a fixnum once, with ties to even: going by way of a double,
+     * the fourth product would be 0x1p53f. Leave to Lisp what signals. */
     CHECK_FLOAT(TIMES, FIX(16777217), S(1.0f), S(0x1p24f));
     CHECK_FLOAT(TIMES, S(1.0f), FIX(16777219), S(0x1.000004p24f));
     CHECK_FLOAT(TIMES, FIX(-limit), D(1.0), D(-0x1p53));
+    CHECK_FLOAT(TIMES, S(1.0f), FIX(limit + (1 << 29) + 1), S(0x1.000002p53f));
+    CHECK_FLOAT(PLUS, FIX(limit + 1), D(0.0), D(0x1p53));
+    CHECK_FLOAT(MINUS, D(0.0), FIX(limit + 3), D(-0x1.0000000000002p53));
     CHECK_FLOAT(TIMES, S(0x1p127f), FIX(2), vm.nil);
     CHECK_FLOAT(PLUS, S(1.0f), vm.t, vm.nil);
     big = keep(make_double(th, 0x1p600));
@@ -2299,6 +2311,9 @@ int test_float_shortcuts(void)
     CHECK(bits_double(obj(th->acc)[MISER_DOUBLE_FLOAT_BITS]) == 0x1p602);
     CHECK_FLOAT(MINUS, big, big, D(0.0));
     CHECK_FLOAT(TIMES, big, big, vm.nil);
+    CHECK(call(f[TIMES], 3, D(0x1p250), FIX(1 << 20), FIX(2)) == VM_RETURNED);
+    CHECK(is_type(th->acc, MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK(bits_double(obj(th->acc)[MISER_DOUBLE_FLOAT_BITS]) == 0x1p270);
 
     /* The imaginary part of a real float is a zero with the float's sign.
      * That of an integer is positive. */
@@ -2314,17 +2329,22 @@ int test_float_shortcuts(void)
     tiny = make_complex(D(1.0), D(0x1p-200));
     CHECK_FLOAT(TIMES, tiny, tiny, vm.nil);
 
+    /* A fixnum with a float that is not immediate is the handlers' too. */
     kind[MISER_TYPE_CODE_FIXNUM] = 1;
-    CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);
+    CHECK_FLOAT(TIMES, big, FIX(0), vm.nil);
     CHECK_FLOAT(TIMES, FIX(2), z, vm.nil);
     kind[MISER_TYPE_CODE_FIXNUM] = 0;
-    CHECK_FLOAT(TIMES, D(0.5), FIX(2), D(1.0));
+    CHECK_FLOAT(TIMES, big, FIX(0), D(0.0));
     set_trap_handler(MISER_TRAP_GENERIC_MUL, handlers[PLUS]);
-    CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);
+    CHECK_FLOAT(TIMES, big, FIX(0), vm.nil);
     set_trap_handler(MISER_TRAP_GENERIC_MUL, handlers[TIMES]);
     defun(real, nil_function(4));
-    CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);
+    CHECK_FLOAT(TIMES, big, FIX(0), vm.nil);
     CHECK_FLOAT(TIMES, z, FIX(2), vm.nil);
+    /* With an immediate float it is the instruction's, unless the result
+     * needs a box. */
+    CHECK_FLOAT(TIMES, D(0.5), FIX(2), D(1.0));
+    CHECK_FLOAT(TIMES, D(0x1p250), FIX(1 << 20), vm.nil);
     /* Only parts that are not immediate need the kernel for floats here. */
     CHECK_COMPLEX(PLUS, z, z, 2.0, -0.0);
     tiny = make_complex(make_double(th, 0x1p-300), D(1.0));

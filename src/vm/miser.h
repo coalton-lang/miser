@@ -1269,9 +1269,11 @@ int float_round(value v, unsigned mode, value *result);
 value float_sqrt(value v);
 /* A float or a fixnum in the exact integer range of a double. */
 int comparison_double(value v, double *d);
-/* A guarded shortcut for the Lisp handler of GENERIC-ADD, SUB, or MUL
- * when either operand is a real or complex float. Return zero to run the
- * actual handler. This neither collects nor calls Lisp. */
+/* Arithmetic with a float for GENERIC-ADD, SUB, MUL, or DIV, or zero to run
+ * the handler. A fixnum with an immediate float belongs to the instruction,
+ * whatever the handler is. Any other pair with a real or complex float is a
+ * guarded shortcut for the Lisp handler, which does not divide. This neither
+ * collects nor calls Lisp. */
 value float_dispatch(struct thread *th, unsigned trap, value a, value b);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
  * a trap. */

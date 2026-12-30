@@ -610,9 +610,10 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
 }
 
 /* Do arithmetic on any but a pair of fixnums, flonums, or singles. With a
- * float among the operands, try the shortcut, which does not divide, and
- * then a call of the handler, whose arguments go just above the live frame.
- * Call the handler of DIV for fixnums too: their quotient is often a ratio. */
+ * float among the operands, try float_dispatch, which takes a fixnum with an
+ * immediate float, and then a call of the handler, whose arguments go just
+ * above the live frame. Call the handler of DIV for fixnums too: their
+ * quotient is often a ratio. */
 static uintptr_t native_arithmetic(struct thread *th, const struct call_site *site,
                                    const unsigned char *pc, value acc)
 {
@@ -625,7 +626,7 @@ static uintptr_t native_arithmetic(struct thread *th, const struct call_site *si
     struct native_code *target;
 
     th->sp = frame_end(th, template_of(caller));
-    result = trap == MISER_TRAP_GENERIC_DIV ? 0 : float_dispatch(th, trap, a, b);
+    result = float_dispatch(th, trap, a, b);
     if (result) {
         th->acc = result;
         th->mv_count = 1;
@@ -1945,8 +1946,9 @@ static void float_arithmetic(struct builder *b, int op, struct sljit_jump *slow[
     single_result(b, 1);
     single_done = sljit_emit_jump(c, SLJIT_JUMP);
 
-    /* Any other pair, even if the shortcut can take it, depends on the
-     * current generic handler. */
+    /* Any other pair is for native_arithmetic. A fixnum with a float is
+     * not worth its conversions at every site. The rest, even if the
+     * shortcut can take it, depends on the current generic handler. */
     set_labels(c, slow, n);
     emit_call(b, 0);
     sljit_set_label(done, sljit_emit_label(c));
