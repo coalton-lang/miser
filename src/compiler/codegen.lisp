@@ -2155,7 +2155,7 @@ activation landing (if any), and the frame DX mark register (if any)."
         (let ((thunk (%acc-register)))
           (%emit-call ':tail ':call ':tail-call thunk (%area 0 3))))
       (assemble:assemble template (nreverse (fstate-code *fs*)) parameter-count
-                         (subseq (fstate-constants *fs*) 0)
+                         (fstate-constants *fs*)
                          :type-flow-p (fstate-type-flow-p *fs*)
                          :virtual-register-count (fstate-vregs *fs*)
                          :entry-label (fstate-entry-label *fs*)

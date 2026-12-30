@@ -370,6 +370,38 @@ of the condition that it signals."
         (ext:with-float-traps-masked (:overflow :invalid :divide-by-zero)
           (check-outcomes (%arithmetic-outcomes numbers converted)))))))
 
+(deftest literal-integers-beside-floats
+  ;; Where the compiler knows that the other operand is a float, a literal
+  ;; integer becomes a float of its format in the compiled code. Where it does
+  ;; not know, the operation converts the integer. Both must give the same.
+  (dolist (format '(double-float single-float))
+    (let ((numbers (mapcar (lambda (x) (coerce x format)) '(0 1/3 -5 16777216 1/1048576)))
+          (forms '((* x 2) (* 2 x) (* 0 x) (* -1 x) (+ x 1) (+ 1 x) (+ x 0) (1+ x) (1- x)
+                   (- x 1) (- 1 x) (- x 0) (/ x 2) (/ x) (/ 3 x) (/ x 0)
+                   (- (* x x) 1) (/ (+ x x) 1000) (+ (* 2 x) 100) (* x 16777217))))
+      (push (- (first numbers)) numbers)
+      (if (eq format 'double-float)
+          (setq numbers (list* 1d300 -1d-300 most-positive-double-float
+                               least-positive-double-float ext:double-float-positive-infinity
+                               (ext:make-double-float #x7ff80000 #x1234) numbers))
+          (setq numbers (list* most-positive-single-float least-negative-single-float
+                               ext:single-float-negative-infinity numbers)))
+      (flet ((outcome (function x)
+               (handler-case (funcall function x)
+                 (arithmetic-error (e) (list (type-of e) (arithmetic-error-operands e))))))
+        (dolist (form forms)
+          (let ((typed (compile nil `(lambda (x) (declare (type ,format x)) ,form)))
+                (generic (compile nil `(lambda (x) ,form))))
+            (dolist (x numbers)
+              (check (equal (outcome typed x) (outcome generic x)))
+              (ext:with-float-traps-masked (:overflow :invalid :divide-by-zero)
+                (check (equal (outcome typed x) (outcome generic x)))))
+            ;; Again in native code.
+            (check (dotimes (i 1024 t)
+                     (unless (equal (outcome typed (first numbers))
+                                    (outcome generic (first numbers)))
+                       (return nil))))))))))
+
 (deftest division-in-the-vm
   ;; The VM divides two fixnums and two floats of one format itself. The
   ;; function / leaves every quotient to Lisp, which divides floats with a
