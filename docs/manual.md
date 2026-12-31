@@ -1,5 +1,123 @@
 # The Miser manual
 
+## Installing Miser
+
+An installed Miser is a directory of its own holding the `miser` executable
+(`miser.exe` on Windows) and, beside it, the `modules` directory. `miser`
+needs nothing else, and finds `modules` next to the file it actually runs
+from, even through a symbolic link on Linux and macOS. Install it in three
+steps:
+
+1. Make the Miser directory, [from a release](#from-a-release)
+   or [from source](#from-source).
+2. [Put `miser` on your `PATH`](#putting-miser-on-your-path).
+3. [Check the installation](#checking-the-installation).
+
+Don't copy `miser` and `modules` into a shared directory
+such as `~/.local/bin` or `/usr/local/bin`; link to `miser` from there
+instead.
+
+### From a release
+
+Download the zip for your system from the
+[releases](https://github.com/coalton-lang/miser/releases) and unpack it
+wherever you keep installed programs. On Linux and macOS, this example
+uses `~/.local/opt/miser`:
+
+```sh
+mkdir -p ~/.local/opt
+unzip miser-*.zip -d ~/.local/opt      # makes ~/.local/opt/miser
+```
+
+On Windows, this example uses `%LOCALAPPDATA%\Programs\miser`:
+
+```powershell
+Unblock-File miser-*.zip
+Expand-Archive miser-*.zip "$env:LOCALAPPDATA\Programs"
+```
+
+On macOS, also remove the quarantine from a downloaded zip, as its
+`README.md` explains:
+
+```sh
+xattr -dr com.apple.quarantine ~/.local/opt/miser
+```
+
+### From source
+
+Build a release as in [Building](../README.md#building) and compile ASDF,
+which a release build leaves out. Then copy the executable and its modules
+into a directory of their own, so that later builds and `make clean` don't
+disturb your installation. On Linux or macOS:
+
+```sh
+make release
+sbcl --script tools/libraries.lisp asdf
+build/miser tools/build-module.lisp build/modules/asdf.tape build/libraries/miser-asdf/asdf.lisp
+mkdir -p ~/.local/opt/miser
+cp build/miser ~/.local/opt/miser/
+cp -R build/modules ~/.local/opt/miser/
+```
+
+On Windows:
+
+```powershell
+.\build.bat clang-cl release
+sbcl --script tools/libraries.lisp asdf
+build\miser.exe tools/build-module.lisp build/modules/asdf.tape build/libraries/miser-asdf/asdf.lisp
+$miser = "$env:LOCALAPPDATA\Programs\miser"
+New-Item -ItemType Directory -Force $miser | Out-Null
+Copy-Item build\miser.exe $miser
+Copy-Item -Recurse -Force build\modules $miser
+```
+
+`tools/libraries.lisp` downloads ASDF 3.3.7 and patches it for Miser. Repeat
+these steps to update.
+
+### Putting `miser` on your `PATH`
+
+On Linux and macOS, the simplest way is a symbolic link to `miser` from a
+directory already on your `PATH`, often `~/.local/bin`. Only the link goes
+there; `modules` stays in the Miser directory:
+
+```sh
+mkdir -p ~/.local/bin
+ln -sf ~/.local/opt/miser/miser ~/.local/bin/miser
+```
+
+If `~/.local/bin` isn't on your `PATH`, add it in your shell's startup
+file, then open a new terminal:
+
+| Shell | Startup file | Line to add |
+|---|---|---|
+| bash | `~/.bashrc` (`~/.bash_profile` on macOS) | `export PATH="$HOME/.local/bin:$PATH"` |
+| zsh | `~/.zshrc` | `export PATH="$HOME/.local/bin:$PATH"` |
+
+On Windows, add the Miser directory to your user `PATH` once, in PowerShell:
+
+```powershell
+$miser = "$env:LOCALAPPDATA\Programs\miser"
+$path = [Environment]::GetEnvironmentVariable("Path", "User")
+[Environment]::SetEnvironmentVariable("Path", "$path;$miser", "User")
+```
+
+or with Settings: search for "Edit environment variables for your
+account", select `Path`, and add the directory. Either way, the change
+applies to terminals opened afterwards.
+
+### Checking the installation
+
+In a new terminal, run:
+
+```
+miser --version
+miser -e "(require 'miser-repl)"
+```
+
+The second command prints nothing if it finds the modules, and an error
+if `modules` isn't next to `miser`. To uninstall, delete the directory and
+the link or `PATH` entry.
+
 ## Running Miser
 
 ```
@@ -40,16 +158,39 @@ command line, including the program name.
 
 | Variable | Use |
 |---|---|
-| `MISER_PRELOAD` | Source file or tape to load before `-e`, `-l`, and FILE in interactive sessions. |
+| `MISER_PRELOAD` | [Init file](#init-file) to load before `-e`, `-l`, and `FILE` in interactive sessions. |
 | `MISER_GC_VERBOSE` | Print one line per collection on standard error. |
 | `MISER_REPL_HISTORY` | File in which [`MISER-REPL`](#the-editing-repl) keeps its inputs. Set it to nothing to keep none. |
 | `NO_COLOR` | If set and not empty, `MISER-REPL` writes no colors. |
 | `HOME`, `USERPROFILE` | Home directory for `user-homedir-pathname`, in order of preference. |
 | `PATH` | On Unix, locate `miser` when invoked by name. |
 
-Miser has no default initialization file. It announces the preload file
-on standard error and warns if it's missing. Batch runs and programs with
-their own entry point ignore `MISER_PRELOAD`.
+### Init file
+
+Unlike most other Lisp implementations, Miser has no default init file.
+To load one in every interactive session, write your forms in a file, for
+example `~/.miser-init.lisp`, and set `MISER_PRELOAD` to its absolute path
+in your shell's startup file:
+
+| Shell | Startup file | Line to add |
+|---|---|---|
+| bash | `~/.bashrc` (`~/.bash_profile` on macOS) | `export MISER_PRELOAD="$HOME/.miser-init.lisp"` |
+| zsh | `~/.zshrc` | `export MISER_PRELOAD="$HOME/.miser-init.lisp"` |
+
+On Windows, run once in PowerShell, with the file in your user profile
+directory:
+
+```powershell
+[Environment]::SetEnvironmentVariable("MISER_PRELOAD", "$HOME\.miser-init.lisp", "User")
+```
+
+The setting applies to terminals opened afterwards. The file may be Lisp
+source or a tape. Miser loads it before `-e`, `-l`, and `FILE` in sessions
+that run the REPL, such as `miser` and `miser -i FILE`. It announces the
+file on standard error and warns if the file is missing. Batch runs such
+as `miser FILE` and `miser -e FORM`, and programs with their own entry
+point, ignore `MISER_PRELOAD`. To skip the init file for one session, set
+`MISER_PRELOAD` empty.
 
 ### Exit status
 
@@ -141,7 +282,8 @@ still works. Load an extension before reading forms that refer to its package.
 
 If you move `miser`, keep the `modules` directory next to it. Release
 builds from source put the extension tapes and `.asd` files in
-`build/modules/`, but do not build ASDF itself.
+`build/modules/`, but do not build ASDF itself; [From source](#from-source)
+shows how.
 
 **Module search.** Without explicit pathnames, `require` tries the
 functions in `miser-ext:*module-provider-functions*` in order.
@@ -169,9 +311,10 @@ For later REPL sessions, repeat the `miser` command above.
 > [!IMPORTANT]
 > Miser does **not** automatically read the `.miserrc` file that
 > `(ql:add-to-init-file)` writes. To load Quicklisp whenever you start
-> the REPL, set `MISER_PRELOAD` to the absolute path of `quicklisp/setup.lisp`.
-> If you already ran `(ql:add-to-init-file)`, you can point `MISER_PRELOAD`
-> at `.miserrc` instead.
+> the REPL, add `(load "/path/to/quicklisp/setup.lisp")` to your
+> [init file](#init-file), with the absolute path of your checkout.
+> If you already ran `(ql:add-to-init-file)`, you can use `.miserrc` as
+> your init file instead.
 
 ### Compiling files
 
@@ -330,13 +473,16 @@ and its own debugger. Start it from the standard REPL:
 (miser-repl:repl)
 ```
 
-To use it in every interactive session, name a file with these two
-forms in `MISER_PRELOAD`:
+To use it in every interactive session, add these forms to your
+[init file](#init-file):
 
 ```lisp
 (require "miser-repl")
 (miser-repl:install)
 ```
+
+`miser` and `miser -i FILE` then start the editing REPL. To use the
+standard REPL for one session, start `miser` with `MISER_PRELOAD` empty.
 
 `install` sets `miser-ext:*repl-function*`, the function that an
 interactive session calls in place of the standard REPL once it has
