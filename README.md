@@ -31,7 +31,9 @@ of three runs. Bold numbers mark the lowest values.
 
 Download the zip for your system from the
 [releases](https://github.com/coalton-lang/miser/releases), unpack it, and put
-its `miser` directory on your `PATH`. Each zip's `README.md` says how to run
+its `miser` directory on your `PATH`, as
+[Installing Miser](docs/manual.md#installing-miser) explains for each
+system and shell. Each zip's `README.md` says how to run
 an unsigned download on macOS and Windows. Choose `x64` or `arm64` for
 your processor. On Linux, the `-glibc` zips need glibc 2.17 or later;
 the `-musl` zips are static and run on any distribution.
@@ -139,7 +141,8 @@ miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]
 ```
 
 `miser` is self-contained, so neither the modules nor `miser-vm` are strictly
-required.
+required. To install a build, see
+[Installing Miser](docs/manual.md#from-source).
 
 ### Implementation subsets
 
