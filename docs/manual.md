@@ -5,7 +5,7 @@
 An installed Miser is a directory of its own holding the `miser` executable
 (`miser.exe` on Windows) and, beside it, the `modules` directory. `miser`
 needs nothing else, and finds `modules` next to the file it actually runs
-from, even through a symbolic link on Linux and macOS. Install it in three
+from, even through a symbolic link. Install it in three
 steps:
 
 1. Make the Miser directory, [from a release](#from-a-release)
@@ -104,6 +104,16 @@ $path = [Environment]::GetEnvironmentVariable("Path", "User")
 or with Settings: search for "Edit environment variables for your
 account", select `Path`, and add the directory. Either way, the change
 applies to terminals opened afterwards.
+
+If you already keep a directory of your own on `PATH`, such as
+`%USERPROFILE%\bin`, you can link to `miser.exe` from it instead, as on
+Linux and macOS. Creating a symbolic link needs Developer Mode or an
+administrator, and PowerShell 5.1's `New-Item` needs an administrator even
+in Developer Mode, so use `mklink`:
+
+```powershell
+cmd /c mklink "$HOME\bin\miser.exe" "$env:LOCALAPPDATA\Programs\miser\miser.exe"
+```
 
 ### Checking the installation
 

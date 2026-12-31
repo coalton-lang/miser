@@ -2981,6 +2981,7 @@ long os_executable_path(char **path)
 
     for (size = MAX_PATH;; size *= 2) {
         wchar_t *w = malloc(size * sizeof *w);
+        char *name = 0;
         long code;
 
         if (!w) {
@@ -2990,10 +2991,20 @@ long os_executable_path(char **path)
         code = n ? 0 : fail();
         /* The name is cut short when it fills the buffer. */
         if (n && n < size) {
-            *path = narrow(w);
-            code = *path ? 0 : -(long)ERROR_NOT_ENOUGH_MEMORY;
+            name = narrow(w);
+            code = name ? 0 : -(long)ERROR_NOT_ENOUGH_MEMORY;
         }
         free(w);
+        /* Resolve symbolic links, as on POSIX, so that a link to miser.exe
+         * finds the modules beside its target. Keep the name the program
+         * was loaded by if it can't be resolved. */
+        if (name) {
+            if (os_truename(name, path) == 0) {
+                free(name);
+            } else {
+                *path = name;
+            }
+        }
         if (!n || n < size) {
             return code;
         }
