@@ -311,7 +311,8 @@ false, CLOSE does not close FD."
 
 (defun executable-pathname ()
   "Return the pathname of the file the process runs: the miser executable, the
-bare VM, or a saved executable. Return NIL if the system does not say."
+bare VM, or a saved executable, with symbolic links resolved. Return NIL if
+the system does not say."
   (let ((name (%primitive 'os-executable-path)))
     (and (stringp name) (values (parse-native-namestring name)))))
 

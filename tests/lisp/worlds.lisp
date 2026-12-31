@@ -61,6 +61,15 @@ arguments are --x and y, 5 if there are none, and 6 otherwise."
                           ((null arguments) 5)
                           (t 6)))))
 
+(defun %executable-toplevel ()
+  "The toplevel of a saved world: exit with status 0 if EXECUTABLE-PATHNAME is
+the truename of the file that the first argument names, and 1 otherwise."
+  (sys:exit :code (cond ((equal (sys:executable-pathname)
+                                (truename (parse-native-namestring
+                                           (car (sys:program-arguments)))))
+                         0)
+                        (t 1))))
+
 (defun %socket-toplevel ()
   "The toplevel of a saved world: exit with status 0 if it can open a socket,
 and 7 otherwise."
@@ -74,6 +83,10 @@ and 7 otherwise."
   "Run PROGRAM, a native namestring, with the strings ARGUMENTS, and return
 its exit status."
   (sys:process-exit-code (sys:run-program (cons program arguments) :input t :output t :error t)))
+
+(defun %run-shell (command)
+  "Run the shell command COMMAND without its output, and return its exit status."
+  (sys:process-exit-code (sys:run-program command)))
 
 (defun %run-world (world)
   "Run the world WORLD on a new VM, the running one's file, and return its
@@ -294,6 +307,32 @@ exe file on Windows."
     (check (eql (%run program "--version") 6))
     (delete-file named)
     (delete-file (parse-native-namestring program))))
+
+(deftest programs-find-themselves-through-links
+  ;; A program run through a linked directory names its own file, so that it
+  ;; finds the modules beside it. On Windows the link is a junction, which
+  ;; anyone may make.
+  (let* ((vm (%primitive 'os-executable-path))
+         (world (exe:save-the-world (%file "located") :toplevel '%executable-toplevel))
+         (program (%program-name "located"))
+         (directory (truename (%file "")))
+         (target (native-namestring directory :as-file t))
+         (link (native-namestring (merge-pathnames "link" directory)))
+         (windows (member ':windows *features*)))
+    (miser-internal/ext/executables:write-program program (native-namestring world) vm)
+    (unwind-protect
+         (when (eql (%run-shell (cond (windows (format nil "mklink /J \"~A\" \"~A\"" link target))
+                                      (t (format nil "ln -s '~A' '~A'" target link))))
+                    0)
+           (check (eql (%run (native-namestring
+                              (merge-pathnames (file-namestring (parse-native-namestring program))
+                                               (merge-pathnames "link/" directory)))
+                             program)
+                       0)))
+      (%run-shell (cond (windows (format nil "rmdir \"~A\"" link))
+                        (t (format nil "rm -f '~A'" link))))
+      (delete-file world)
+      (delete-file (parse-native-namestring program)))))
 
 (defvar *depth* 0
   "How deep %DIVE went.")
