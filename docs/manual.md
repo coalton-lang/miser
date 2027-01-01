@@ -289,6 +289,8 @@ In an `.asd` file, name them in `:depends-on`, for example
 `:depends-on ("miser-socket")`. The `miser-concurrency`, `miser-fiber`, and
 `miser-prof` systems also load `miser-thread`. Without ASDF, `(require "miser-socket")`
 still works. Load an extension before reading forms that refer to its package.
+To build extensions into an executable, see
+[Preloading extensions](#preloading-extensions).
 
 If you move `miser`, keep the `modules` directory next to it. Release
 builds from source put the extension tapes and `.asd` files in
@@ -1199,6 +1201,28 @@ and its libraries on the target operating system and architecture.
 **Signing.** Use `signtool` on Windows or `codesign` on macOS. Miser
 signs macOS executables ad hoc. Linux executables can be stripped with
 `strip`.
+
+### Preloading extensions
+
+To make a `miser` with ASDF, every [extension](#extensions), and the
+[editing REPL](#the-editing-repl) loaded (thus obviating the need for a
+separate `modules` directory), put the following in `full.lisp`:
+
+```lisp
+(dolist (module '("asdf" "miser-gray" "miser-thread" "miser-fiber"
+                  "miser-concurrency" "miser-socket" "miser-term" "miser-ffi"
+                  "miser-prof" "miser-deflate" "miser-repl"))
+  (require module))
+(miser-repl:install)
+(miser-exe:save-executable "miser-full")
+```
+
+Then run `miser full.lisp` to produce the executable `miser-full`.
+Without `:toplevel`, it keeps Miser's command line.
+
+Note that a full build will have a larger binary size, a longer start-up
+time, and may have additional system dependencies (e.g., on Windows, it
+loads `ws2_32.dll` and starts Winsock for `miser-socket`).
 
 ### Save options
 
