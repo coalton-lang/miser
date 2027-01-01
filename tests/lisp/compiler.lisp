@@ -637,6 +637,23 @@ build/lisp-test-compiler/."))
         (unless (equal '(nil nil) (funcall unsafe '()))
           (check (null i)))))))
 
+(deftest string-stores-in-native-code
+  (let ((store (compile nil '(lambda (s i c) (setf (char s i) c))))
+        (buffer (make-array 8 :element-type 'character :fill-pointer 4 :adjustable t :initial-element #\-)))
+    (dolist (string (list (make-string 8 :initial-element #\-) buffer
+                          (make-array 4 :element-type 'character
+                                        :displaced-to (make-string 9 :initial-element #\-)
+                                        :displaced-index-offset 3)))
+      (dolist (code '(97 122 955 98 128512 99))
+        (dotimes (i 1000)
+          (let ((c (code-char (if (< code 128) (+ 33 (mod (+ code i) 90)) code))) (at (mod i 4)))
+            (funcall store string at c)
+            (check (eql c (char string at)))))
+        (when (> (array-total-size string) 4)
+          (check (eql #\- (aref string 4)))))
+      (check (%type-error-p (lambda (x) (funcall store string 0 x)) 97))
+      (check (handler-case (progn (funcall store string 100 #\a) nil) (error () t))))))
+
 (defun %exits-and-cleanups (i log)
   "Leave a block, a CATCH and an UNWIND-PROTECT in ways that depend on I, and
 return the values and what the cleanups added to LOG."
