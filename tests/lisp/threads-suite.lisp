@@ -1096,7 +1096,39 @@
                   (check (member em (miser-mop:specializer-direct-methods t-class))))
                 (check (eq (funcall egf inst nil) c))
                 (check (eq (funcall igf inst) c))))))))
+    (%check-concurrent-initargs)
     (%check-concurrent-additive-clos)))
+
+#-miser-no-clos
+(defun %check-concurrent-initargs ()
+  ;; Once a method is added, REINITIALIZE-INSTANCE goes by it, even if other
+  ;; threads worked out what the class accepts in the meantime.
+  (loop :repeat 10 :do
+    (let* ((class (make-symbol "REINITIALIZED"))
+           (object (progn (eval `(defclass ,class () ((a :initarg :a)))) (make-instance class)))
+           (methods '()))
+      (setq *clos-stop* nil)
+      (let ((threads (loop :repeat 3
+                           :collect (let ((other (make-instance class)))
+                                      (mt:make-thread
+                                       (lambda ()
+                                         (loop :until *clos-stop*
+                                               :do (reinitialize-instance other :a 1))
+                                         t))))))
+        (unwind-protect
+             (loop :for (key specializer) :in `((:extra (eql ,object)) (:more ,class))
+                   :do (check (handler-case (progn (reinitialize-instance object key 1) nil)
+                                (program-error () t)))
+                       (push (eval `(defmethod reinitialize-instance :after
+                                        ((o ,specializer) &key ((,key value)))
+                                      (declare (ignore value))))
+                             methods)
+                       (check (eq object (reinitialize-instance object key 1))))
+          (setq *clos-stop* t))
+        (dolist (thread threads)
+          (check (mt:join-thread thread)))
+        (dolist (method methods)
+          (remove-method #'reinitialize-instance method))))))
 
 #-miser-no-clos
 (defun %check-concurrent-additive-clos ()
