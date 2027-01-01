@@ -417,7 +417,8 @@ static int heap_exhausted(struct thread *th, size_t words)
 /* STRING-FROM-BYTES: (object start end). The bytes must be WTF-8 in its
  * canonical form, so that equal strings have equal bytes. Copy the slice
  * before validating and allocating: another thread can mutate object, and
- * allocating can collect an old string buffer. */
+ * allocating can collect an old string buffer. END can be NIL, as in
+ * byte_range. */
 static int string_from_bytes(struct thread *th, value *args, value *result)
 {
     value object = args[0], start = args[1], end = args[2], s;
@@ -440,22 +441,27 @@ static int string_from_bytes(struct thread *th, value *args, value *result)
             memcpy(copy, (const unsigned char *)(obj(object) + 1) + from, n);
         }
     } else if (is_type(object, MISER_WIDETAG_STRING)) {
-        void *mutex = string_mutex(object);
-        struct string_view view;
+        struct string_reads r = {object, object, 0, 0, 0};
+        unsigned char *bytes;
+        value holder;
+        int status;
 
-        os_mutex_lock(mutex);
-        string_snapshot(object, &view);
-        if (prim_check_range(th, object, start, end, view.length) != PRIM_OK) {
-            os_mutex_unlock(mutex);
-            return MISER_TRAP_INDEX_OUT_OF_BOUNDS;
+        do {
+            free(copy);
+            copy = 0;
+            start_reading(&r);
+            status = byte_range(th, object, start, end, 0, &bytes, &n, &holder);
+            if (status == PRIM_OK) {
+                copy = malloc(n + 1);
+                if (copy && n) {
+                    memcpy(copy, bytes, n);
+                }
+            }
+        } while (!finish_reading(&r));
+        if (status != PRIM_OK) {
+            free(copy);
+            return status;
         }
-        from = (size_t)fixnum_value(start);
-        n = (size_t)fixnum_value(end) - from;
-        copy = malloc(n + 1);
-        if (copy && n) {
-            memcpy(copy, view.bytes + from, n);
-        }
-        os_mutex_unlock(mutex);
         if (!copy) {
             return prim_heap_error(th, n);
         }
@@ -496,7 +502,9 @@ static int string_from_bytes(struct thread *th, value *args, value *result)
 }
 
 /* WRITE-BYTES and READ-BYTES: (fd object start end). The bytes are in
- * *holder: object, or the buffer of the string object. */
+ * *holder: object, or the buffer of the string object. If END is NIL, they
+ * go to the end of the string as it is now: another thread can change its
+ * byte length after Lisp reads it. */
 int byte_range(struct thread *th, value object, value start, value end, int into,
                unsigned char **bytes, size_t *length, value *holder)
 {
@@ -508,6 +516,9 @@ int byte_range(struct thread *th, value object, value start, value end, int into
         n = header_length(obj(object)[0]);
     } else if (!into && is_type(object, MISER_WIDETAG_STRING)) {
         *bytes = (unsigned char *)held_string_bytes(object, &n, holder);
+        if (end == vm.nil) {
+            end = make_fixnum((int64_t)n);
+        }
     } else {
         return prim_type_error(th, object, into ? MISER_CLASS_U8_VECTOR
                                                 : MISER_CLASS_SIMPLE_STRING);
@@ -550,19 +561,21 @@ static int replace_bytes(struct thread *th, value *args, value *result)
 /* COMPARE-BYTES: (a a-start a-end b b-start b-end). */
 static int compare_bytes(struct thread *th, value *args, value *result)
 {
-    value holder_a, holder_b, cmp;
+    struct string_reads r = {args[0], args[3], 0, 0, 0};
+    value holder_a, holder_b, cmp = make_fixnum(0);
     unsigned char *a, *b;
     size_t len_a, len_b, common;
     int status;
 
     do {
+        start_reading(&r);
         status = byte_range(th, args[0], args[1], args[2], 0, &a, &len_a, &holder_a);
         if (status != PRIM_OK) {
-            return status;
+            continue;
         }
         status = byte_range(th, args[3], args[4], args[5], 0, &b, &len_b, &holder_b);
         if (status != PRIM_OK) {
-            return status;
+            continue;
         }
         common = len_a < len_b ? len_a : len_b;
         cmp = make_fixnum(0);
@@ -582,7 +595,10 @@ static int compare_bytes(struct thread *th, value *args, value *result)
 
             cmp = make_fixnum(len_a < len_b ? -k : k);
         }
-    } while (inline_string_moved(args[0], holder_a) || inline_string_moved(args[3], holder_b));
+    } while (!finish_reading(&r));
+    if (status != PRIM_OK) {
+        return status;
+    }
     *result = cmp;
     return PRIM_OK;
 }
@@ -590,22 +606,24 @@ static int compare_bytes(struct thread *th, value *args, value *result)
 /* FNV1A-BYTES: (object start end). */
 static int fnv1a_bytes(struct thread *th, value *args, value *result)
 {
+    struct string_reads r = {args[0], args[0], 0, 0, 0};
     value holder;
     unsigned char *bytes;
-    size_t length, i;
+    size_t length = 0, i;
     uint32_t hash;
     int status;
 
     do {
+        start_reading(&r);
         status = byte_range(th, args[0], args[1], args[2], 0, &bytes, &length, &holder);
-        if (status != PRIM_OK) {
-            return status;
-        }
         hash = 2166136261u;
-        for (i = 0; i < length; i++) {
+        for (i = 0; status == PRIM_OK && i < length; i++) {
             hash = (hash ^ bytes[i]) * 16777619u;
         }
-    } while (inline_string_moved(args[0], holder));
+    } while (!finish_reading(&r));
+    if (status != PRIM_OK) {
+        return status;
+    }
     *result = make_fixnum((int64_t)hash);
     return PRIM_OK;
 }
@@ -613,18 +631,20 @@ static int fnv1a_bytes(struct thread *th, value *args, value *result)
 /* SCAN-BYTES: (object start end stop-1 stop-2). */
 static int scan_bytes(struct thread *th, value *args, value *result)
 {
+    struct string_reads r = {args[0], args[0], 0, 0, 0};
     value holder;
     unsigned char *bytes;
-    size_t length, i;
+    size_t length, i = 0;
     int status;
 
     if (!is_fixnum(args[3]) || !is_fixnum(args[4])) {
         return prim_type_error(th, is_fixnum(args[3]) ? args[4] : args[3], MISER_CLASS_FIXNUM);
     }
     do {
+        start_reading(&r);
         status = byte_range(th, args[0], args[1], args[2], 0, &bytes, &length, &holder);
         if (status != PRIM_OK) {
-            return status;
+            continue;
         }
         for (i = 0; i < length; i++) {
             value byte = make_fixnum(bytes[i]);
@@ -633,7 +653,10 @@ static int scan_bytes(struct thread *th, value *args, value *result)
                 break;
             }
         }
-    } while (inline_string_moved(args[0], holder));
+    } while (!finish_reading(&r));
+    if (status != PRIM_OK) {
+        return status;
+    }
     *result = args[1] + make_fixnum((int64_t)i);
     return PRIM_OK;
 }
@@ -1495,6 +1518,12 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return fnv1a_bytes(th, args, result);
     case MISER_PRIM_SCAN_BYTES:
         return scan_bytes(th, args, result);
+    case MISER_PRIM_COMPARE_STRINGS:
+        return compare_strings(th, args, result);
+    case MISER_PRIM_SEARCH_STRING:
+        return search_string(th, args, result);
+    case MISER_PRIM_ENCODE_STRING:
+        return encode_string(th, args, result);
     case MISER_PRIM_CLOS_LOOKUP_1:
         return clos_lookup(args, 1, result);
     case MISER_PRIM_CLOS_LOOKUP_2:

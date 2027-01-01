@@ -935,8 +935,8 @@ add 8 if the sign bit is set. Classification does not signal float exceptions.")
      "Return the word of OBJECT shifted right by 3, a fixnum that identifies a pointer by its
 address, which is stable until the image is saved or relocated.")
     (string-from-bytes (object start end)
-     "Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or
-string OBJECT, which must be valid WTF-8.")
+                       "Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or
+string OBJECT, which must be valid WTF-8. END can be NIL for the end of a string.")
     (make-weak-vector (length weakness)
      "Return a new weak vector of LENGTH elements, all NIL, of the weakness kind WEAKNESS,
 one of the WEAKNESS- constants.")
@@ -1228,11 +1228,13 @@ or a negative error code.")
 bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF,
 NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code.")
     (compare-bytes (a a-start a-end b b-start b-end)
-     "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
+                   "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
 string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
-at relative byte offset k, or +(k + 1) if A > B at relative byte offset k.")
+at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for
+the end of a string.")
     (fnv1a-bytes (object start end)
-     "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.")
+                 "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.
+END can be NIL for the end of a string.")
     (clos-lookup-1 (cell builtins arg)
      "Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL.")
     (clos-lookup-2 (cell builtins arg1 arg2)
@@ -1303,7 +1305,20 @@ WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decremen
 and recompute the effective hold, returning T.")
     (scan-bytes (object start end stop-1 stop-2)
      "Return the index of the first byte from START to END of the string or u8-vector OBJECT
-that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none."))
+that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none.")
+    (encode-string (target target-start string start end)
+                   "Copy the UTF-8 encoding of characters START to END of the simple STRING to the u8-vector TARGET
+from TARGET-START, and return the index after it; or return minus the number of bytes it takes,
+if TARGET has no room for them. END can be NIL for the end of STRING.")
+    (compare-strings (a a-start a-end b b-start b-end fold)
+                     "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
+the simple string B by their codes, or if FOLD is true, by those of their uppercase counterparts.
+Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is
+greater. An end can be NIL for the end of a string.")
+    (search-string (a a-start a-end b b-start b-end from-end)
+                   "Return the index, from B-START, of the first characters of B-START to B-END of the simple
+string B that are characters A-START to A-END of the simple string A, or of the last if FROM-END is
+true, or NIL if there are none. An end can be NIL for the end of a string."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
