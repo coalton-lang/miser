@@ -604,6 +604,146 @@ for deviations from the standard and known issues.
 
 These packages and `COMMON-LISP` are locked.
 
+### Packed values
+
+`miser-ext:defvalue` defines a record with a positional constructor and
+read-only accessors. Fields can be `single-float`, `double-float`,
+`(complex single-float)`, `(complex double-float)`, signed or unsigned
+bytes of width 8, 16, 32 or 64, or previously defined value types.
+Define each type before compiling its uses. Choose a new name to change
+a layout.
+
+```lisp
+(miser-ext:defvalue vec3 (x single-float) (y single-float) (z single-float))
+(miser-ext:defvalue particle (pos vec3) (vel vec3)
+  (mass single-float) (id (unsigned-byte 32)))
+
+(let ((a (miser-ext:make-value-array 'particle 1000 :layout :soa)))
+  (setf (aref a 0)
+        (make-particle (make-vec3 1.0 2.0 3.0) (make-vec3 2.0 0.0 0.0) 4.0 1))
+  (incf (miser-ext:value-field particle a 0 mass) 1.0)
+  (miser-ext:value-axpy! a '(pos x) 0.5 '(vel x))
+  (values (miser-ext:value-field particle a 0 pos x)
+          (miser-ext:value-sum a '(mass))))  ; 2.0 and 5.0
+```
+
+`make-value-array` creates a fixed-length, zero-filled vector.
+`(make-array 1000 :element-type 'particle)` also selects packed AoS
+storage. Standard operations such as `length`, `elt`, `aref`, `replace`
+and `loop for p across a` work with these vectors. Reading an element
+materializes an independent record. It keeps its old values when the
+array changes. Set an entire element with `(setf (aref a i) p)`.
+
+For a single field, `value-field` takes the literal type name, the
+packed vector, the index and a path of slot symbols from the definition.
+It reads or writes just that field without constructing a record.
+Use the packed vector itself for the field operations below. For an
+adjustable or displaced view, use ordinary array operations.
+
+The default `:aos` interleaves complete records in declaration order,
+flattening nested fields without padding. This particle takes 32 bytes.
+`:soa` gives each scalar its own contiguous, specialized vector, useful
+when a loop needs only a few fields.
+
+`(miser-ext:value-slice a '(mass))` returns the live backing vector,
+offset, stride and field type. Offset and stride count backing vector
+elements. AoS records composed entirely of single floats and unsigned
+32-bit integers retain their original 32-bit lanes.
+For AoS this example gives an unsigned word vector, 6, 8 and SINGLE-FLOAT.
+Float lanes hold their IEEE bits. For SoA it gives a single-float vector,
+0, 1 and SINGLE-FLOAT. Other AoS layouts use a byte vector with the
+least significant byte first. Signed fields use two's complement.
+Complex fields store the real part followed by the imaginary part.
+Their SoA columns have stride two in the underlying float vector.
+
+`value-byte-slice` takes the same arguments and returns the same vector
+and type, with offset and stride in bytes. For the AoS particle's mass
+these are 24 and 32. A byte offset is relative to the payload, regardless
+of the element type. Writes to the vector change the array. Use the
+usual [vector lifetime rules](#foreign-function-interface) when passing it
+to native code. Check the receiving API's padding and alignment requirements.
+
+`value-axpy!` adds a scale times a source field to a destination field
+and returns the array. Both paths and the scale must have the same
+numeric type. The paths may be identical. Each step checks that its
+result fits the field. Integer overflow signals a type error. A failing
+record and the following records keep their old values. Earlier updates
+remain visible. Float arithmetic respects the thread's traps.
+
+#### Operations on fields
+
+The functions below are in `miser-ext`. Field arguments are lists of
+slot symbols, such as `'(pos x)`. Except for conversion, fields in an
+operation must have the same type. Operations ending in `!` return the
+destination array. See [the sensor example](../examples/typed-values.lisp).
+
+| Call | Result |
+|---|---|
+| `(value-map! a dst op x y)` | Store each pair's sum, difference or product. Pass the symbol `'+`, `'-` or `'*`. Repeated calls on the same SoA fields reuse their column indices. |
+| `(value-sum a x)` | Sum from zero in index order. |
+| `(value-dot a x y)` | Sum the products in index order without complex conjugation. |
+| `(value-min a x)`, `(value-max a x)` | Least or greatest value of a nonempty real field. |
+| `(value-matmul! dst out left x right y m k n)` | Multiply the M by K field X of LEFT by the K by N field Y of RIGHT into the M by N field OUT of DST. Matrices use row-major order. Set N to one for a matrix–vector product. |
+| `(value-compare a op x y)` | Return a bit vector for `=`, `/=`, `<`, `<=`, `>` or `>=`. Complex fields support equality and inequality only. |
+| `(value-select! a dst mask x y)` | Choose X for set bits and Y for clear bits, one bit per record. |
+| `(value-convert! a dst x)` | Convert to the target type. Integer conversion truncates toward zero and checks range. A nonzero imaginary part cannot be discarded. |
+| `(value-gather a indices)` | Copy records into a new packed array in the order given by an index vector. |
+| `(value-scatter! a indices src)` | Copy one source record per index into A. Check indices before writing. The last duplicate wins. |
+| `(value-filter a mask)` | Copy records selected by set bits, preserving order and layout. |
+
+Integer sums and inner products use arbitrary precision. Matrix products
+check each completed result before storing it. Matrix and scatter inputs
+may alias the destination. Both operations use the original input values.
+
+#### Single-float updates
+
+For repeated single passes over SoA fields, resolve the columns once
+outside the loop. Here the first particle moves one unit per tick.
+
+```lisp
+(let* ((a (miser-ext:make-value-array 'particle 1000 :layout ':soa))
+       (x (miser-ext:value-slice a '(pos x)))
+       (vx (miser-ext:value-slice a '(vel x))))
+  (setf (aref vx 0) 2.0)
+  (dotimes (tick 60)
+    (miser-ext:single-float-axpy! x 0.5 vx))
+  (aref x 0))  ; 60.0
+```
+
+`single-float-axpy!` accepts two simple single-float vectors of the same
+length and a single-float scale. It returns the destination vector. Both
+arguments may refer to the same vector. It uses the same single-pass
+kernel and arithmetic traps as `value-axpy!`. AoS fields need the offset
+and stride, so use `value-axpy!` for those.
+
+The optional `:start` changes the order of a full pass. For example,
+`(miser-ext:single-float-axpy! x 0.5 vx :start 3)` on five elements
+visits indices 3, 4, 0, 1 and 2. Both zero (the default) and the
+vector length give the usual forward order. The index must be an
+integer between these bounds, inclusive. If arithmetic signals, only
+earlier elements in that order have changed.
+
+When successive passes use the same columns, starting near the end of
+the previous pass can reuse data still in cache. Use this only when the
+order is acceptable. To update just part of a field, use the range
+arguments of `value-axpy!`.
+
+For a fixed time step and velocity, use
+`(miser-ext:value-axpy! a '(pos x) 0.5 '(vel x) :steps 32)`.
+The default is one step. Zero leaves the array unchanged. Each record
+finishes all its steps before the next record, with single-float rounding
+at each step. If the paths coincide, each step uses the previous result
+as its source. If a step signals and unwinds, that record is unchanged.
+Use separate calls when other work must observe each pass.
+
+`:start` and `:end` select a half-open range of records. The defaults
+are zero and the array length. For example,
+`(miser-ext:value-axpy! a '(pos x) 0.5 '(vel x) :start 10 :end 20)`
+updates records 10 through 19. The call runs on the current thread.
+Independent threads can update disjoint ranges. A trap in one thread
+does not stop the others. Synchronize before using the combined result,
+as in the [particle example](../examples/particles.lisp).
+
 ### Type names and specifiers
 
 `miser-ext:type-name-p` recognizes symbols that name built-in types, classes,

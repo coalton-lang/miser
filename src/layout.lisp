@@ -297,7 +297,8 @@ includes, and itself.")
     foreign-pointer
     exit-point
     function-cell
-    stack)
+    stack
+    value-vector)
   "Widetags of headered objects. A widetag's number is its position plus 1,
 so that a zero word is never a header.")
 
@@ -354,7 +355,9 @@ header. Their numbers follow the widetags, starting at 200.")
     (foreign-pointer (:slots (address :raw)))
     (exit-point (:slots (entry :tagged) (state :tagged)))
     (function-cell (:slots (name :tagged) (function :tagged)))
-    (stack (:slots (context :raw))))
+    (stack (:slots (context :raw)))
+    (value-vector (:info "length in records")
+                  (:slots (name :tagged) (data :tagged))))
   "Object layouts, as (widetag option...). Options:
 
   (:info doc)              What the header's 48-bit info field holds.
@@ -829,7 +832,9 @@ there would be CALL-ARGUMENTS-LIMIT arguments or more.")
      "BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not
 return.")
     (generic-negate (number) "Slow path for NEGATE.")
-    (generic-div (a b) "Slow path for DIV."))
+    (generic-div (a b) "Slow path for DIV.")
+    (value-vector-ref (vector index) "Materialize a packed record for AREF.")
+    (value-vector-set (vector index value) "Store a whole record and return VALUE."))
   "Traps, as (name arguments doc). A trap calls the function at the trap's
 number in the trap vector (root TRAP-VECTOR) with the arguments, as an
 ordinary Lisp call; its value becomes acc and execution continues after the
@@ -1303,7 +1308,34 @@ WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decremen
 and recompute the effective hold, returning T.")
     (scan-bytes (object start end stop-1 stop-2)
      "Return the index of the first byte from START to END of the string or u8-vector OBJECT
-that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none."))
+that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none.")
+    (f32-axpy (dst di stride count scale src si)
+              "Add SCALE times SRC to DST for COUNT single floats, starting at DI and SI
+with common positive STRIDE in 32-bit lanes. Return the count completed before
+a block needing Lisp floating-point handling. At stride one a negative result
+means the negated number completed before returning for pending work.")
+
+    (f32-sum (data start stride count initial)
+             "Accumulate COUNT single floats in order. Return NIL for nonfinite sums
+so Lisp can retry the block with the current floating-point trap mask.")
+
+    (f32-axpy-steps (dst di stride count scale src si steps)
+                    "Like F32-AXPY, performing STEPS separately rounded updates per record.
+Commit only complete records. COUNT times STEPS must not exceed 4096.")
+    (f32-axpy-finite (dst di stride count scale src si)
+                     "Like F32-AXPY for private columns whose products and sums have
+been proven finite. Keep the bounds checks and pending-work polls.")
+    (f32-pack (src packed start scale units bias)
+              "Try packing up to 4096 displacements at a block boundary into a private
+byte vector. Return the next index, or NIL if any sample fails to round-trip.")
+
+    (f32-add-packed (dst packed start count)
+                    "Add COUNT packed displacements to private positions, wrapping at
+the end. Return the count completed, polling at least every 4096 elements.")
+    (numeric-map (dst left right start count op)
+                 "Store sum (0), difference (1) or product (2) of matching numeric vectors.
+COUNT is at most 4096 or NIL for the rest of DST. Return the completed prefix,
+negated for pending work. A short nonnegative result needs scalar retry."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

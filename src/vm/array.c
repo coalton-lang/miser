@@ -9,14 +9,524 @@
  * string's bytes move to a buffer with room to spare.
  */
 
+#include <math.h>
 #include <stdlib.h>
 
 #include "miser.h"
+
+#ifdef MISER_X86_SIMD
+#include <immintrin.h>
+#endif
 
 _Static_assert(MISER_WIDETAG_S8_VECTOR == MISER_WIDETAG_U8_VECTOR + 1 &&
                MISER_WIDETAG_U16_VECTOR == MISER_WIDETAG_U8_VECTOR + 2 &&
                MISER_WIDETAG_S64_VECTOR == MISER_WIDETAG_U8_VECTOR + 7,
                "integer vectors: u8, s8, u16, s16, u32, s32, u64, s64");
+
+/* A nonfinite product stays nonfinite through addition. Stage the result
+ * until checked so Lisp can resume at the first uncommitted record. */
+static size_t scaled_add_scalar(unsigned char *dst, const unsigned char *src, size_t step,
+                                size_t count, float scale, size_t steps)
+{
+    size_t i, j;
+
+    for (i = 0; i < count; i++) {
+        float x, y, product;
+
+        memcpy(&x, src + i * step, sizeof x);
+        memcpy(&y, dst + i * step, sizeof y);
+        product = scale * x;
+        y += product;
+        for (j = 1; j < steps; j++) {
+            if (dst == src) {
+                product = scale * y;
+            }
+            y += product;
+        }
+        if ((single_bits(y) & 0x7fffffff) >= 0x7f800000) {
+            return i;
+        }
+        memcpy(dst + i * step, &y, sizeof y);
+    }
+    return count;
+}
+
+enum { F32_LANES = 16 };
+
+/* Repeated addition on a uniform grid. Within one sign and exponent the
+ * spacing is constant. After one addition even a halfway case has rounded
+ * to an even significand, so the next increment repeats exactly. Check
+ * the endpoint before using that increment. At the lower boundary the
+ * spacing can halve, so leave exact powers of two to the ordinary loop.
+ * With at most 256 steps of less than 2^23 units, unsigned wraparound
+ * cannot land back in the same exponent by accident. */
+static int constant_spacing(uint32_t *out, const float *x, const float *delta, size_t steps)
+{
+    unsigned invalid = 0;
+
+    for (size_t i = 0; i < F32_LANES; i++) {
+        float first = x[i] + delta[i];
+        float second = first + delta[i];
+        uint32_t a = single_bits(x[i]), b = single_bits(first), c = single_bits(second);
+        uint32_t end = b + (uint32_t)(steps - 1) * (c - b);
+        unsigned changed = ((a ^ b) | (b ^ c) | (b ^ end)) >> 23;
+        unsigned boundary = !(end & 0x7fffff);
+        unsigned nonfinite = (a & 0x7fffffff) >= 0x7f800000;
+
+        invalid |= changed | boundary | nonfinite;
+        out[i] = end;
+    }
+    return !invalid;
+}
+
+/* The compiler sees fixed tile sizes for full blocks and short tails. */
+static inline int add_block(unsigned char *dst, const unsigned char *src, size_t lanes,
+                            float scale, size_t steps, int check)
+{
+    float sums[2 * F32_LANES], delta[2 * F32_LANES];
+    unsigned largest = 0;
+    size_t bytes = lanes * sizeof(float);
+
+    memcpy(delta, src, bytes);
+    memcpy(sums, dst, bytes);
+    for (size_t i = 0; i < lanes; i++) {
+        delta[i] *= scale;
+    }
+    if (lanes == F32_LANES && steps >= 32 && steps <= 256) {
+        uint32_t end[F32_LANES];
+
+        if (constant_spacing(end, sums, delta, steps)) {
+            memcpy(dst, end, bytes);
+            return 1;
+        }
+    }
+    for (size_t j = 0; j < steps; j++) {
+        for (size_t i = 0; i < lanes; i++) {
+            sums[i] += delta[i];
+        }
+    }
+    /* For a full single-pass block, test four results at a time.
+     * A nonfinite lane makes its group sum nonfinite. Finite lanes
+     * can also overflow the sum, so recheck them before signalling. */
+    size_t width = !check ? 0 : lanes == 2 * F32_LANES ? lanes / 4 : lanes;
+
+    for (size_t i = 0; i < width; i++) {
+        float probe = sums[i];
+        if (width < lanes) {
+            probe += sums[i + width];
+            probe += sums[i + 2 * width] + sums[i + 3 * width];
+        }
+        unsigned magnitude = single_bits(probe) << 1;
+
+        largest = magnitude > largest ? magnitude : largest;
+    }
+    if (largest >= 0xff000000) {
+        if (width == lanes) {
+            return 0;
+        }
+        /* Keep the recheck a reduction. Early exits here can make
+         * the compiler spill the common path's vector results. */
+        unsigned invalid = 0;
+
+        for (size_t i = 0; i < lanes; i++) {
+            invalid |= (single_bits(sums[i]) << 1) >= 0xff000000;
+        }
+        if (invalid) {
+            return 0;
+        }
+    }
+    memcpy(dst, sums, bytes);
+    return 1;
+}
+
+static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned char *src,
+                          size_t step, size_t count, float scale, size_t steps, int check)
+{
+    size_t base = 0;
+
+    if (step != sizeof(float) || (steps > 1 && dst == src)) {
+        return scaled_add_scalar(dst, src, step, count, scale, steps);
+    }
+    if (steps == 1) {
+        size_t limit = count < 4096 ? count : 4096;
+        /* Align stores after the vector header or a slice boundary. */
+        size_t head = ((0 - (uintptr_t)dst) & 15) / sizeof(float);
+
+        if (head && count >= F32_LANES) {
+            base = scaled_add_scalar(dst, src, step, head, scale, 1);
+            if (base != head) {
+                return base;
+            }
+        }
+        for (;;) {
+            for (; limit - base >= 2 * F32_LANES; base += 2 * F32_LANES) {
+                if (!add_block(dst + base * step, src + base * step, 2 * F32_LANES,
+                               scale, 1, check)) {
+                    return (int64_t)base;
+                }
+            }
+            if (limit == count) {
+                break;
+            }
+            /* Return to the Lisp loop's safepoint with no raw pointers
+             * live. A negative count distinguishes a poll from a trap. */
+            if (atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+                return -(int64_t)base;
+            }
+            limit = count - base < 4096 ? count : base + 4096;
+        }
+        for (; count - base >= 4; base += 4) {
+            if (!add_block(dst + base * step, src + base * step, 4, scale, 1, 1)) {
+                return base;
+            }
+        }
+    } else {
+        for (; count - base >= F32_LANES; base += F32_LANES) {
+            if (!add_block(dst + base * step, src + base * step, F32_LANES, scale, steps, 1)) {
+                return base;
+            }
+        }
+    }
+    return base + scaled_add_scalar(dst + base * step, src + base * step, step,
+                                    count - base, scale, steps);
+}
+
+/* Private motion columns. Interleave short codes with ordinary deltas:
+ * decoding every lane costs more than the saved memory traffic. The
+ * header holds the split grid spacing and offset, followed by blocks
+ * of 32 or 40 signed codes and the remaining deltas in single floats. */
+enum { MOTION_BLOCK = 64, MOTION_HEADER = 16, MIN_CODES = 32, MAX_CODES = 40 };
+
+static size_t motion_bytes(size_t codes)
+{
+    return codes * sizeof(int16_t) + (MOTION_BLOCK - codes) * sizeof(float);
+}
+
+static float unpack_delta(int16_t code, const float *grid)
+{
+    float delta = fmaf(code, grid[0], code * grid[1]);
+
+    return delta + grid[2];
+}
+
+/* Fall back to the original column on any mismatch, including signed
+ * zero. Never rely on the caller's estimate of the quantization grid. */
+static int pack_motion(unsigned char *out, const unsigned char *src, size_t start,
+                       size_t end, float scale, float units, float bias, size_t codes)
+{
+    if (!(units >= 1.0f && isfinite(units) && isfinite(bias) && isfinite(scale))) {
+        return 0;
+    }
+    double step = 1.0 / units, scaled = (double)scale / units;
+    float velocity[] = {(float)step, (float)(step - (float)step), bias};
+    float grid[] = {(float)scaled, (float)(scaled - (float)scaled), scale * bias};
+
+    memcpy(out, grid, sizeof grid);
+    out += MOTION_HEADER + start / MOTION_BLOCK * motion_bytes(codes);
+    for (size_t i = start; i < end; i += MOTION_BLOCK) {
+        for (size_t j = 0; j < MOTION_BLOCK; j++) {
+            float v, delta;
+
+            memcpy(&v, src + (i + j) * sizeof v, sizeof v);
+            delta = v * scale;
+            if (!isfinite(v) || !(fabsf(delta) <= 0x1p102f)) {
+                return 0;
+            }
+            if (j < codes) {
+                double q = round(((double)v - bias) * units);
+
+                if (!(q >= INT16_MIN && q <= INT16_MAX)) {
+                    return 0;
+                }
+                int16_t code = (int16_t)q;
+
+                if (single_bits(unpack_delta(code, velocity)) != single_bits(v) ||
+                    single_bits(unpack_delta(code, grid)) != single_bits(delta)) {
+                    return 0;
+                }
+                memcpy(out + j * sizeof code, &code, sizeof code);
+            } else {
+                memcpy(out + codes * sizeof(int16_t) + (j - codes) * sizeof delta,
+                       &delta, sizeof delta);
+            }
+        }
+        out += motion_bytes(codes);
+    }
+    return 1;
+}
+
+/* Use fixed-size copies in both loops. A run-time copy length can make
+ * the compiler spill the positions and call memcpy on every block. */
+static inline void add_codes(float *x, const int16_t *code, const float *grid, size_t codes)
+{
+    for (size_t j = 0; j < codes; j++) {
+        x[j] += unpack_delta(code[j], grid);
+    }
+}
+
+static inline void add_dense(float *x, const float *dense, size_t codes)
+{
+    for (size_t j = 0; j < MOTION_BLOCK - codes; j++) {
+        x[codes + j] += dense[j];
+    }
+}
+
+static void add_motion_blocks(unsigned char *dst, const unsigned char *src, size_t blocks,
+                              const float *grid, size_t codes)
+{
+    for (size_t k = 0; k < blocks; k++) {
+        float x[MOTION_BLOCK];
+
+        memcpy(x, dst, sizeof x);
+        if (codes == MIN_CODES) {
+            int16_t code[MIN_CODES];
+            float dense[MOTION_BLOCK - MIN_CODES];
+
+            memcpy(code, src, sizeof code);
+            memcpy(dense, src + sizeof code, sizeof dense);
+            add_dense(x, dense, MIN_CODES);
+            add_codes(x, code, grid, MIN_CODES);
+            src += sizeof code + sizeof dense;
+        } else {
+            int16_t code[MAX_CODES];
+            float dense[MOTION_BLOCK - MAX_CODES];
+
+            memcpy(code, src, sizeof code);
+            memcpy(dense, src + sizeof code, sizeof dense);
+            add_codes(x, code, grid, MAX_CODES);
+            add_dense(x, dense, MAX_CODES);
+            src += sizeof code + sizeof dense;
+        }
+        memcpy(dst, x, sizeof x);
+        dst += sizeof x;
+    }
+}
+
+#ifdef MISER_X86_SIMD
+/* Keep the rest of the VM at the baseline ISA. Decode with the same
+ * rounded low product, fused high term and separate bias as unpack_delta.
+ * Neither vector payload requires alignment beyond a VM word. */
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("avx2,fma"), noinline))
+#else
+#pragma warning(push)
+#pragma warning(disable : 4752)
+__declspec(noinline)
+#endif
+static void add_motion_avx2(unsigned char *dst, const unsigned char *src, size_t blocks,
+                            const float *grid, size_t codes)
+{
+    __m256 hi = _mm256_set1_ps(grid[0]);
+    __m256 lo = _mm256_set1_ps(grid[1]);
+    __m256 bias = _mm256_set1_ps(grid[2]);
+
+    for (size_t k = 0; k < blocks; k++) {
+        for (size_t j = 0; j < codes; j += 8) {
+            __m128i packed;
+            __m256 x, q, delta;
+
+            memcpy(&packed, src, sizeof packed);
+            memcpy(&x, dst, sizeof x);
+            q = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(packed));
+            delta = _mm256_fmadd_ps(q, hi, _mm256_mul_ps(q, lo));
+            x = _mm256_add_ps(x, _mm256_add_ps(delta, bias));
+            memcpy(dst, &x, sizeof x);
+            src += sizeof packed;
+            dst += sizeof x;
+        }
+        for (size_t j = codes; j < MOTION_BLOCK; j += 8) {
+            __m256 x, delta;
+
+            memcpy(&x, dst, sizeof x);
+            memcpy(&delta, src, sizeof delta);
+            x = _mm256_add_ps(x, delta);
+            memcpy(dst, &x, sizeof x);
+            src += sizeof delta;
+            dst += sizeof x;
+        }
+    }
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
+#endif
+
+/* A pass can cross the end of the column once. Poll after at most 64
+ * full blocks and return a count to Lisp before servicing pending work. */
+static size_t add_motion(struct thread *th, unsigned char *dst, const unsigned char *src,
+                         size_t n, size_t start, size_t count, size_t codes)
+{
+    size_t done = 0;
+    float grid[3];
+
+    memcpy(grid, src, sizeof grid);
+    src += MOTION_HEADER;
+    while (done < count) {
+        size_t i = start + done;
+
+        if (i >= n) {
+            i -= n;
+        }
+        size_t left = count - done < n - i ? count - done : n - i;
+        const unsigned char *p = src + i / MOTION_BLOCK * motion_bytes(codes);
+        size_t lane = i % MOTION_BLOCK;
+
+        if (!lane && left >= MOTION_BLOCK) {
+            size_t blocks = (left > 4096 ? 4096 : left) / MOTION_BLOCK;
+
+#ifdef MISER_X86_SIMD
+            if (vm.motion_avx2) {
+                add_motion_avx2(dst + i * sizeof(float), p, blocks, grid, codes);
+            } else
+#endif
+            {
+                add_motion_blocks(dst + i * sizeof(float), p, blocks, grid, codes);
+            }
+            done += blocks * MOTION_BLOCK;
+        } else {
+            do {
+                float x, delta;
+
+                if (lane < codes) {
+                    int16_t code;
+
+                    memcpy(&code, p + lane * sizeof code, sizeof code);
+                    delta = unpack_delta(code, grid);
+                } else {
+                    memcpy(&delta, p + codes * sizeof(int16_t) + (lane - codes) * sizeof delta,
+                           sizeof delta);
+                }
+                memcpy(&x, dst + i * sizeof x, sizeof x);
+                x += delta;
+                memcpy(dst + i * sizeof x, &x, sizeof x);
+                i++;
+                done++;
+            } while (++lane < MOTION_BLOCK && --left);
+        }
+        if (atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+            break;
+        }
+    }
+    return done;
+}
+
+static int motion_kernel(struct thread *th, unsigned prim, value *args, value *result)
+{
+    int pack = prim == MISER_PRIM_F32_PACK;
+    size_t start, count, n;
+
+    if (!is_type(args[0], MISER_WIDETAG_SINGLE_FLOAT_VECTOR)) {
+        return prim_type_error(th, args[0], MISER_CLASS_VECTOR);
+    }
+    if (!is_type(args[1], MISER_WIDETAG_U8_VECTOR)) {
+        return prim_type_error(th, args[1], MISER_CLASS_VECTOR);
+    }
+    n = header_info(obj(args[0])[0]);
+    size_t length = header_info(obj(args[1])[0]);
+    size_t blocks = n / MOTION_BLOCK;
+    size_t codes = length == MOTION_HEADER + blocks * motion_bytes(MAX_CODES)
+                       ? MAX_CODES : MIN_CODES;
+
+    if (n % MOTION_BLOCK || length != MOTION_HEADER + blocks * motion_bytes(codes)) {
+        return prim_index_error(th, args[1], args[2], n);
+    }
+    if (!is_fixnum(args[2]) || (!pack && !is_fixnum(args[3]))) {
+        return prim_type_error(th, is_fixnum(args[2]) ? args[3] : args[2], MISER_CLASS_FIXNUM);
+    }
+    start = (size_t)fixnum_value(args[2]);
+    count = pack ? n : (size_t)fixnum_value(args[3]);
+    if (count > n || start > n || (pack && start % MOTION_BLOCK)) {
+        return prim_index_error(th, args[0], count > n ? args[3] : args[2], n + 1);
+    }
+    unsigned char *data = (unsigned char *)(obj(args[0]) + 1);
+    unsigned char *bytes = (unsigned char *)(obj(args[1]) + 1);
+
+    if (pack) {
+        for (size_t i = 3; i < 6; i++) {
+            if (!is_single_float(args[i])) {
+                return prim_type_error(th, args[i], MISER_CLASS_SINGLE_FLOAT);
+            }
+        }
+        size_t end = n - start > 4096 ? start + 4096 : n;
+        int ok = pack_motion(bytes, data, start, end, single_float_value(args[3]),
+                             single_float_value(args[4]), single_float_value(args[5]), codes);
+
+        *result = ok ? make_fixnum(end) : vm.nil;
+    } else {
+        *result = make_fixnum(add_motion(th, data, bytes, n, start, count, codes));
+    }
+    return PRIM_OK;
+}
+
+int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
+{
+    uint64_t count, stride, start, length;
+    unsigned char *data[2];
+    unsigned k, vectors = prim == MISER_PRIM_F32_SUM ? 1 : 2;
+    float scalar;
+    size_t steps = 1;
+
+    if (prim == MISER_PRIM_F32_PACK || prim == MISER_PRIM_F32_ADD_PACKED) {
+        return motion_kernel(th, prim, args, result);
+    }
+    for (k = 2; k <= 3; k++) {
+        if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
+            return prim_type_error(th, args[k], MISER_CLASS_U32);
+        }
+    }
+    if (!is_single_float(args[4])) {
+        return prim_type_error(th, args[4], MISER_CLASS_SINGLE_FLOAT);
+    }
+    scalar = single_float_value(args[4]);
+    stride = (uint64_t)fixnum_value(args[2]);
+    count = (uint64_t)fixnum_value(args[3]);
+    int finite = prim == MISER_PRIM_F32_AXPY_FINITE;
+
+    if (!stride || (count > 4096 && (stride != 1 || (!finite && prim != MISER_PRIM_F32_AXPY)))) {
+        return prim_index_error(th, args[0], stride ? args[3] : args[2], 4097);
+    }
+    if (prim == MISER_PRIM_F32_AXPY_STEPS) {
+        if (!is_fixnum(args[7]) || fixnum_value(args[7]) <= 0 ||
+            fixnum_value(args[7]) > 4096) {
+            return prim_type_error(th, args[7], MISER_CLASS_U32);
+        }
+        steps = (size_t)fixnum_value(args[7]);
+        if (steps * count > 4096) {
+            return prim_index_error(th, args[0], args[3], 4096 / steps + 1);
+        }
+    }
+    for (k = 0; k < vectors; k++) {
+        value v = args[k * 5], index = args[k * 5 + 1];
+
+        if (!is_type(v, MISER_WIDETAG_SINGLE_FLOAT_VECTOR) &&
+            !is_type(v, MISER_WIDETAG_U32_VECTOR)) {
+            return prim_type_error(th, v, MISER_CLASS_VECTOR);
+        }
+        length = header_info(obj(v)[0]);
+        if (!is_fixnum(index)) {
+            return prim_type_error(th, index, MISER_CLASS_FIXNUM);
+        }
+        start = (uint64_t)fixnum_value(index);
+        if (start > length || count > length - start ||
+            (stride != 1 && count && count - 1 > (length - 1 - start) / stride)) {
+            return prim_index_error(th, v, index, length);
+        }
+        data[k] = (unsigned char *)(obj(v) + 1) + start * sizeof(float);
+    }
+    if (prim == MISER_PRIM_F32_SUM) {
+        for (k = 0; k < count; k++) {
+            float x;
+
+            memcpy(&x, data[0] + k * stride * sizeof(float), sizeof x);
+            scalar += x;
+        }
+        *result = (single_bits(scalar) & 0x7fffffff) >= 0x7f800000 ? vm.nil : make_single_float(scalar);
+    } else {
+        *result = make_fixnum(scaled_add(th, data[0], data[1], stride * sizeof(float),
+                                        (size_t)count, scalar, steps, !finite));
+    }
+    return PRIM_OK;
+}
 
 static int element_error(struct thread *th, value datum, value array)
 {
@@ -37,6 +547,71 @@ static size_t element_bytes(unsigned w)
     default:
         return (size_t)1 << (w - MISER_WIDETAG_U8_VECTOR) / 2;
     }
+}
+
+int numeric_map(struct thread *th, value *args, value *result)
+{
+    unsigned w = is_headered(args[0]) ? widetag_of(args[0]) : 0;
+    unsigned char *data[3];
+    size_t done = 0;
+    int rest = args[4] == vm.nil;
+
+    if (w < MISER_WIDETAG_U8_VECTOR || w > MISER_WIDETAG_DOUBLE_FLOAT_VECTOR) {
+        return prim_type_error(th, args[0], MISER_CLASS_VECTOR);
+    }
+    for (unsigned k = 3; k <= 5; k++) {
+        if (k == 4 && rest) {
+            continue;
+        }
+        if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
+            return prim_type_error(th, args[k], MISER_CLASS_U32);
+        }
+    }
+    uint64_t start = fixnum_value(args[3]), count = rest ? 0 : fixnum_value(args[4]);
+    if (count > 4096 || fixnum_value(args[5]) > 2) {
+        return prim_index_error(th, args[0], count > 4096 ? args[4] : args[5],
+                                count > 4096 ? 4097 : 3);
+    }
+    size_t width = element_bytes(w);
+    unsigned op = (unsigned)fixnum_value(args[5]);
+
+    for (unsigned k = 0; k < 3; k++) {
+        if (!is_type(args[k], w)) {
+            return prim_type_error(th, args[k], MISER_CLASS_VECTOR);
+        }
+        uint64_t len = header_info(obj(args[k])[0]);
+        if (start > len || count > len - start) {
+            return prim_index_error(th, args[k], args[3], len);
+        }
+        if (k == 0 && rest) {
+            count = len - start;
+        }
+        data[k] = (unsigned char *)(obj(args[k]) + 1) + start * width;
+    }
+
+    /* Validate once for the whole column. As in axpy, distinguish a
+     * pending interrupt from scalar retry by negating the prefix. */
+    while (done < count) {
+        size_t block = count - done < 4096 ? count - done : 4096;
+        size_t off = done * width, n;
+
+        if (w <= MISER_WIDETAG_S64_VECTOR) {
+            n = map_integers(data[0] + off, data[1] + off, data[2] + off, block, width,
+                             (w - MISER_WIDETAG_U8_VECTOR) & 1, op);
+        } else {
+            n = map_floats(data[0] + off, data[1] + off, data[2] + off, block, width, op);
+        }
+        done += n;
+        if (n < block) {
+            break;
+        }
+        if (done < count && atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+            *result = make_fixnum(-(int64_t)done);
+            return PRIM_OK;
+        }
+    }
+    *result = make_fixnum(done);
+    return PRIM_OK;
 }
 
 /* The integer x as the bits of an element of n bytes of a vector with
@@ -513,7 +1088,7 @@ static int find_element(struct thread *th, value v, value index, value *data, si
     /* k is the index in w, which is offset more than index. A negative
      * index makes k greater than any size, before anything is added. */
     k = (uint64_t)fixnum_value(index);
-    while (w != vm.nil && !is_data_vector(w)) {
+    while (w != vm.nil && !is_vector_storage(w)) {
         value *p = obj(w);
         value displacement;
         uint64_t size = 1, axis;
@@ -554,6 +1129,11 @@ int vector_ref(struct thread *th, value v, value index, value *result)
     if (status == PRIM_OK && data == vm.nil) {
         return element_error(th, vm.nil, vm.nil);
     }
+    if (status == PRIM_OK && is_type(data, MISER_WIDETAG_VALUE_VECTOR)) {
+        th->trap_args[0] = data;
+        th->trap_args[1] = make_fixnum((int64_t)i);
+        return MISER_TRAP_VALUE_VECTOR_REF;
+    }
     return status == PRIM_OK ? data_ref(th, data, i, result) : status;
 }
 
@@ -565,6 +1145,12 @@ int vector_set(struct thread *th, value v, value index, value x)
 
     if (status == PRIM_OK && data == vm.nil) {
         return element_error(th, x, vm.nil);
+    }
+    if (status == PRIM_OK && is_type(data, MISER_WIDETAG_VALUE_VECTOR)) {
+        th->trap_args[0] = data;
+        th->trap_args[1] = make_fixnum((int64_t)i);
+        th->trap_args[2] = x;
+        return MISER_TRAP_VALUE_VECTOR_SET;
     }
     return status == PRIM_OK ? data_set(th, data, i, x) : status;
 }
@@ -587,6 +1173,9 @@ int jit_vector_ref(value v, value index, struct thread *th)
             return 0;
         }
         w = widetag_of(data);
+        if (w == MISER_WIDETAG_VALUE_VECTOR) {
+            return 0;
+        }
     }
     if (w >= MISER_WIDETAG_U8_VECTOR) {
         return immediate_element(w, (const unsigned char *)(obj(data) + 1), i, &th->acc);
@@ -603,6 +1192,7 @@ int jit_vector_set(value v, value index, value x, struct thread *th)
         return 1;
     }
     return find_element(th, v, index, &data, &i) == PRIM_OK && data != vm.nil &&
+           !is_type(data, MISER_WIDETAG_VALUE_VECTOR) &&
            !is_type(data, MISER_WIDETAG_STRING) && data_set(th, data, i, x) == PRIM_OK;
 }
 #endif

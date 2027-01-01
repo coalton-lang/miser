@@ -1,6 +1,13 @@
 (defpackage #:miser-ext
   (:use)
   (:export
+   #:value-sum
+   #:defvalue
+   #:make-value-array
+   #:value-field
+   #:value-slice
+   #:value-axpy!
+   #:single-float-axpy!
    #:single-float-positive-infinity
    #:single-float-negative-infinity
    #:double-float-positive-infinity
@@ -93,7 +100,19 @@
    #:*module-provider-functions*
    #:*module-directories*
    #:defglobal
-   #:symbol-global-value)
+   #:symbol-global-value
+   #:value-byte-slice
+   #:value-map!
+   #:value-dot
+   #:value-min
+   #:value-max
+   #:value-compare
+   #:value-select!
+   #:value-convert!
+   #:value-matmul!
+   #:value-gather
+   #:value-scatter!
+   #:value-filter)
   (:documentation
    "Miser's general extensions: global variables (DEFGLOBAL), compilation policy,
 type conflict warnings, compiling strings, recursive macro expansion,

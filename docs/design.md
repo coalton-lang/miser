@@ -163,6 +163,74 @@ keeping `lookup`'s package would keep its definition even if nothing
 called it. The [executable writer](../src/ext/executables.lisp) embeds
 the new world in a copy of the running VM without invoking a linker.
 
+## Packed value arrays
+
+The compiler expands a literal field path to a column number or an
+offset within a record. SoA columns use specialized vectors, with two
+adjacent components per complex number. AoS records of single floats
+and unsigned 32-bit integers use a word vector. Other records use
+little-endian bytes without padding, so unaligned fields require no
+unaligned typed loads. Both keep references out of the payload. The collector sees
+the value-vector header's two references to a type name and backing
+storage. Frames still carry tagged values. The header records the logical
+length and never serves as raw storage for foreign pointers.
+
+AREF1 and SET-AREF1 resolve displacement and check bounds as for other
+vectors. For a whole record, a trap calls the type's generated reader or
+writer. A read constructs an independent, read-only structure. Copying
+between identical layouts moves the backing lanes directly.
+
+For elementwise arithmetic each value type has a table of field paths,
+column indices and types. Three slots remember the last destination and
+operands. A hit compares the current path with the declared path and
+uses the index on the current array. The table holds no arrays or
+caller-supplied paths. Interleaved calls can replace a hint safely
+because each lookup checks and uses the same immutable entry.
+
+The VM checks the three numeric vectors once for a whole column when
+the count is NIL. An explicit count still limits the call to 4096
+elements. Both modes process blocks of at most 4096 elements. Pending
+work between blocks returns the negated number already stored so Lisp
+can resume without repeating any in-place updates. A nonnegative
+short count instead identifies an arithmetic exception.
+
+Integer columns use AVX2 on x86-64 or NEON on ARM64. Each SIMD group
+checks for overflow before any store. On longer AVX2 runs a few scalar
+updates align the destination to a vector boundary. A fixed-width
+scalar loop handles the tail and retries a failing
+block in order, so even an aliased input keeps the first failing element
+and the following elements intact. AVX2 can multiply 32-bit inputs into
+64-bit results. A 64-bit column uses this path while both inputs fit,
+then switches to the checked scalar loop for wider operands. Integer
+operations require no FMA support. Real float columns use AVX2, AVX-512F for
+longer batches on supported x86 hosts, NEON on ARM64, or portable C.
+The CPU and OS register-state checks run before worker startup. Each
+SIMD block checks for nonfinite results before storing. A short count
+lets Lisp retry the first unwritten element with the thread's traps.
+Strided and complex fields use Lisp arithmetic.
+
+For single-float axpy the VM receives a vector, offset and stride.
+Contiguous updates stage 32 results for a single pass or 16 for repeated
+steps so the C compiler can vectorize them. Single passes handle up to
+three leading floats to align stores and use four-float blocks for short
+tails. A slice may start at any record.
+A nonfinite result leaves that block unwritten. Lisp resumes at its first
+element to preserve floating-point traps without replaying stores.
+Summation preserves the order of additions. Strided updates, repeated
+steps and sums return to Lisp after at most 4096 operations. A single
+pass over contiguous columns checks the thread's pending word at least
+as often. If work is pending, the VM returns the negated length of the
+completed prefix. The Lisp loop reaches a safepoint and resumes at the
+next record. Raw pointers stay within the native call.
+
+For repeated updates with distinct columns the VM computes each scaled
+increment once. For 32 to 256 steps it also checks whether every lane
+stays within one sign and exponent. There the spacing between floats is
+constant. After the first rounded addition the next change in units of
+that spacing repeats, even for ties. The VM checks the predicted endpoint
+and falls back to individual additions for a boundary or a failed check.
+Aliased updates recompute the increment after every step.
+
 ## The mapped heap
 
 Sharing a world across platforms requires more than portable bytecode.

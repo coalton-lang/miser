@@ -23,6 +23,97 @@ static value make(unsigned widetag, uint64_t info)
     return v;
 }
 
+/* A nonzero start misaligns the first vector. Compare the entire output,
+ * including the untouched prefix, failing lane, tail and final guard.
+ * Each operand can also be the destination. */
+int test_integer_prefix(void)
+{
+    enum { n = 71 };
+    unsigned char expected[n * sizeof(uint64_t)];
+    value args[6], result;
+
+    test_vm_init(&th, 1 << 20);
+    for (unsigned w = MISER_WIDETAG_U8_VECTOR; w <= MISER_WIDETAG_S64_VECTOR; w++) {
+        int sign = (w - MISER_WIDETAG_U8_VECTOR) & 1;
+        size_t bytes = (size_t)1 << ((w - MISER_WIDETAG_U8_VECTOR) / 2);
+        uint64_t mask = UINT64_MAX >> (64 - 8 * bytes);
+        uint64_t max = mask >> sign;
+        uint64_t min = sign ? max + 1 : 0;
+        value v[3] = {make(w, n), make(w, n), make(w, n)};
+
+        for (int op = 0; op < 3; op++) {
+            for (int alias = 0; alias < 3; alias++) {
+                for (int stop = 0; stop <= n - 2; stop++) {
+                    args[0] = v[alias];
+                    args[1] = v[1];
+                    args[2] = v[2];
+                    args[3] = FIX(1);
+                    args[4] = FIX(n - 2);
+                    args[5] = FIX(op);
+                    memset(obj(v[0]) + 1, 0x55, n * bytes);
+                    for (int i = 0; i < n; i++) {
+                        uint64_t x = (uint64_t)(i % 11 + 3), y = 2;
+
+                        if (sign && (i & 1)) {
+                            x = ~x + 1;
+                        }
+                        if (i == stop + 1) {
+                            x = op == 1 ? min : max;
+                        }
+                        memcpy((unsigned char *)(obj(v[1]) + 1) + i * bytes, &x, bytes);
+                        memcpy((unsigned char *)(obj(v[2]) + 1) + i * bytes, &y, bytes);
+                    }
+                    memcpy(expected, obj(args[0]) + 1, n * bytes);
+                    for (int i = 1; i <= stop; i++) {
+                        uint64_t x = 0, z;
+
+                        memcpy(&x, (unsigned char *)(obj(v[1]) + 1) + i * bytes, bytes);
+                        z = op == 0 ? x + 2 : op == 1 ? x - 2 : x * 2;
+                        memcpy(expected + i * bytes, &z, bytes);
+                    }
+                    CHECK(prim_call(&th, MISER_PRIM_NUMERIC_MAP, args, &result) == PRIM_OK);
+                    CHECK(result == FIX(stop));
+                    CHECK(memcmp(obj(args[0]) + 1, expected, n * bytes) == 0);
+                }
+            }
+        }
+    }
+    test_vm_free(&th);
+    return 0;
+}
+
+/* A whole-column request leaves no raw pointer live across a poll.
+ * Resume in place and check the remainder, including a partial block. */
+int test_integer_map_poll(void)
+{
+    enum { n = 8211 };
+    value args[6], result;
+
+    test_vm_init(&th, 1 << 20);
+    args[0] = make(MISER_WIDETAG_U8_VECTOR, n);
+    args[1] = args[0];
+    args[2] = make(MISER_WIDETAG_U8_VECTOR, n);
+    args[3] = FIX(3);
+    args[4] = vm.nil;
+    args[5] = FIX(0);
+    unsigned char *dst = (unsigned char *)(obj(args[0]) + 1);
+    memset(dst, 1, n);
+    memset(obj(args[2]) + 1, 2, n);
+    atomic_store(&th.pending, PENDING_INTERRUPT);
+    CHECK(prim_call(&th, MISER_PRIM_NUMERIC_MAP, args, &result) == PRIM_OK);
+    atomic_store(&th.pending, 0);
+    CHECK(result == FIX(-4096));
+    CHECK(dst[2] == 1 && dst[4098] == 3 && dst[4099] == 1);
+    args[3] = FIX(4099);
+    CHECK(prim_call(&th, MISER_PRIM_NUMERIC_MAP, args, &result) == PRIM_OK);
+    CHECK(result == FIX(n - 4099));
+    for (int i = 0; i < n; i++) {
+        CHECK(dst[i] == (i < 3 ? 1 : 3));
+    }
+    test_vm_free(&th);
+    return 0;
+}
+
 static value ref(value v, int64_t i)
 {
     value x = 0;
@@ -64,6 +155,70 @@ static int string_is(value s, const char *expected)
         }
     }
     return 1;
+}
+
+/* Compare the selected kernel and the portable path with ordinary float
+ * updates, including both edges of a wrapped, partially filled range. */
+int test_packed_motion(void)
+{
+    enum { n = 4096 + 128 };
+    float velocity[n], expected[n];
+    value args[6], result;
+
+    test_vm_init(&th, 1 << 20);
+    int detected = vm.motion_avx2;
+    value v = make(MISER_WIDETAG_SINGLE_FLOAT_VECTOR, n);
+    value x = make(MISER_WIDETAG_SINGLE_FLOAT_VECTOR, n);
+
+    for (int i = 0; i < n; i++) {
+        int q = (i * 40503 % 65536) - 32768;
+
+        velocity[i] = q / 6143.0f + 0.375f;
+    }
+    for (int codes = 32; codes <= 40; codes += 8) {
+        args[0] = v;
+        args[1] = make(MISER_WIDETAG_U8_VECTOR, 16 + n / 64 * (256 - 2 * codes));
+        args[3] = make_single_float(0.5f);
+        args[4] = make_single_float(6143.0f);
+        args[5] = make_single_float(0.375f);
+        memcpy(obj(v) + 1, velocity, sizeof velocity);
+        for (int start = 0; start < n; start += 4096) {
+            args[2] = FIX(start);
+            CHECK(prim_call(&th, MISER_PRIM_F32_PACK, args, &result) == PRIM_OK);
+            CHECK(result == FIX(start ? n : 4096));
+        }
+        args[0] = x;
+        for (int pass = 0; pass < 2; pass++) {
+            vm.motion_avx2 = pass ? 0 : detected;
+            for (int i = 0; i < n; i++) {
+                expected[i] = (i % 17 - 8) / 127.0f;
+            }
+            memcpy(obj(x) + 1, expected, sizeof expected);
+            args[2] = FIX(0);
+            args[3] = FIX(n);
+            atomic_store(&th.pending, PENDING_INTERRUPT);
+            CHECK(prim_call(&th, MISER_PRIM_F32_ADD_PACKED, args, &result) == PRIM_OK);
+            atomic_store(&th.pending, 0);
+            CHECK(result == FIX(4096));
+            for (int i = 0; i < 4096; i++) {
+                expected[i] += velocity[i] * 0.5f;
+            }
+            CHECK(memcmp(obj(x) + 1, expected, sizeof expected) == 0);
+
+            args[2] = FIX(n - 67);
+            args[3] = FIX(n - 9);
+            CHECK(prim_call(&th, MISER_PRIM_F32_ADD_PACKED, args, &result) == PRIM_OK);
+            CHECK(result == FIX(n - 9));
+            for (int i = 0; i < n - 9; i++) {
+                int j = (n - 67 + i) % n;
+
+                expected[j] += velocity[j] * 0.5f;
+            }
+            CHECK(memcmp(obj(x) + 1, expected, sizeof expected) == 0);
+        }
+    }
+    test_vm_free(&th);
+    return 0;
 }
 
 int test_array_elements(void)
