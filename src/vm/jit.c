@@ -1330,12 +1330,10 @@ static unsigned check_instance(struct sljit_compiler *c, int reg, size_t length,
 }
 
 /* Jump unless the structure instance in reg has the layout of the
- * structure named in B itself, and that layout allows NEED slots. This and
- * check_instance are the test of structure_slots for an instance of the
- * named structure. An instance of one that includes it misses here, so
- * structure_slots has the last word on a miss. Returns the number of
- * jumps. */
-static unsigned check_layout(struct sljit_compiler *c, int reg, unsigned need,
+ * structure named in B or one that includes it, and enough slots.
+ * PLACE is a hint. A different chain of includes goes to structure_slots.
+ * Returns the number of jumps. */
+static unsigned check_layout(struct sljit_compiler *c, int reg, unsigned need, int place,
                              struct sljit_jump **miss)
 {
     sljit_sw slots = MISER_STRUCTURE_INSTANCE_FIXED_WORDS * WORD_BYTES - MISER_OBJECT_LOWTAG;
@@ -1344,8 +1342,6 @@ static unsigned check_layout(struct sljit_compiler *c, int reg, unsigned need,
     sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(reg),
                    MISER_STRUCTURE_INSTANCE_LAYOUT * WORD_BYTES - MISER_OBJECT_LOWTAG);
     n = check_instance(c, HEADER, MISER_LAYOUT_LENGTH_SLOT + 1, miss);
-    miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, B, 0,
-                               SLJIT_MEM1(HEADER), slots + MISER_LAYOUT_NAME_SLOT * WORD_BYTES);
     if (need) {
         sljit_emit_op1(c, SLJIT_MOV, TMP, 0,
                        SLJIT_MEM1(HEADER), slots + MISER_LAYOUT_LENGTH_SLOT * WORD_BYTES);
@@ -1353,6 +1349,29 @@ static unsigned check_layout(struct sljit_compiler *c, int reg, unsigned need,
         miss[n++] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
         miss[n++] = sljit_emit_cmp(c, SLJIT_SIG_LESS, TMP, 0,
                                    SLJIT_IMM, to_signed(make_fixnum(need)));
+    }
+    if (place >= 0) {
+        struct sljit_jump *same = sljit_emit_cmp(c, SLJIT_EQUAL, B, 0, SLJIT_MEM1(HEADER),
+                                                 slots + MISER_LAYOUT_NAME_SLOT * WORD_BYTES);
+
+        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(HEADER),
+                       slots + MISER_LAYOUT_INHERITS_SLOT * WORD_BYTES);
+        sljit_emit_op2(c, SLJIT_AND, TMP, 0, HEADER, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+        miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+        sljit_emit_op1(c, SLJIT_MOV_U8, TMP, 0, SLJIT_MEM1(HEADER), -MISER_OBJECT_LOWTAG);
+        miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM,
+                                   MISER_WIDETAG_SIMPLE_VECTOR);
+        miss[n++] = sljit_emit_cmp(c, SLJIT_LESS, SLJIT_MEM1(HEADER), -MISER_OBJECT_LOWTAG,
+                                   SLJIT_IMM, ((sljit_sw)place + 1) << MISER_HEADER_INFO_SHIFT);
+        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(HEADER),
+                       ((sljit_sw)place + 1) * WORD_BYTES - MISER_OBJECT_LOWTAG);
+        n += check_instance(c, HEADER, MISER_LAYOUT_LENGTH_SLOT + 1, miss + n);
+        miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, B, 0, SLJIT_MEM1(HEADER),
+                                   slots + MISER_LAYOUT_NAME_SLOT * WORD_BYTES);
+        sljit_set_label(same, sljit_emit_label(c));
+    } else {
+        miss[n++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, B, 0, SLJIT_MEM1(HEADER),
+                                   slots + MISER_LAYOUT_NAME_SLOT * WORD_BYTES);
     }
     return n;
 }
@@ -3012,7 +3031,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         sljit_sw word = (MISER_STRUCTURE_INSTANCE_FIXED_WORDS + (sljit_sw)slot) * WORD_BYTES -
                         MISER_OBJECT_LOWTAG;
         int object = op == MISER_OP_STRUCT_REF ? ACC : A;
-        struct sljit_jump *miss[2 * INSTANCE_MISSES + 3], *hit;
+        struct sljit_jump *miss[3 * INSTANCE_MISSES + 6], *hit;
         unsigned n, settled = 0;
 
         if (op == MISER_OP_STRUCT_SET) {
@@ -3027,7 +3046,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
             /* What is no structure instance is of no structure type. */
             settled = n;
         }
-        n += check_layout(c, object, need, miss + n);
+        n += check_layout(c, object, need, structure_place(*name), miss + n);
         if (op == MISER_OP_STRUCT_TYPEP) {
             sljit_emit_op1(c, SLJIT_MOV, ACC, 0, T_REG, 0);
         }
