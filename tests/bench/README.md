@@ -25,6 +25,33 @@ from `v0.1.0` there: those readers don't recognize `#\Vt`. For 0.0.1
 also use `deps/trivial-gray-streams/miser.patch` from `cc64877`: Gray
 streams were built in, not a module. Run the same command in both checkouts.
 
+## CFFI port
+
+[miser.patch](deps/cffi/miser.patch) applies once to a clean checkout of
+the [upstream pin](deps/cffi/source.txt) (`c7433c07`). The benchmark
+runner and `sbcl --script tools/libraries.lisp` apply it automatically.
+Don't stack it on `stylewarning/cffi` at `c6d5c5b4`: that revision already
+has the Miser backend, needs only the optimization changes, and loads
+`cffi-fsbv` separately. Recompile callers after patching.
+
+After preparing the libraries, run `build/miser tests/cffi.lisp` from the
+Miser root. To test by-value arguments too, pass the path to CFFI's test
+library (Linux example):
+
+```sh
+cc -shared -fPIC build/libraries/miser-cffi/tests/libfsbv.c -o build/libfsbv.so
+build/miser tests/cffi.lisp ./build/libfsbv.so
+```
+
+In a Visual Studio developer prompt:
+
+```bat
+pushd build
+cl /LD libraries\miser-cffi\tests\libfsbv.c /link /EXPORT:doublepair
+popd
+build\miser.exe tests\cffi.lisp .\build\libfsbv.dll
+```
+
 ## Measurements
 
 - **Time** includes the workload and result checks. Only `idle` measures
