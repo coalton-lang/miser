@@ -575,6 +575,37 @@ word INDEX, such as 1, an image header's ABI fingerprint, replaced by WORD."
     (check (eql (%run-world world) 7))
     (delete-file world)))
 
+(defun %failing-toplevel ()
+  "The toplevel of a saved world: signal an error that nothing handles."
+  (error "Failed: ~A" 1))
+
+(defun %strip-toplevel ()
+  "The toplevel of a saved world: save a world that fails, stripped at the level
+that the first argument gives, to the file that the second names, and exit."
+  (destructuring-bind (level file) (sys:program-arguments)
+    ;; Generic functions of other tests may need the compiler.
+    (handler-bind ((exe:world-save-error 'continue))
+      (exe:save-the-world (parse-native-namestring file) :level (parse-integer level)
+                                                         :toplevel '%failing-toplevel :exit t))))
+
+(deftest stripped-programs-report-unhandled-errors
+  ;; Stripping the debugger keeps all that reports the error and exits: a
+  ;; function missing there signals errors until the debugger gives up.
+  (let ((vm (%primitive 'os-executable-path))
+        (world (exe:save-the-world (%file "strips") :toplevel '%strip-toplevel))
+        (stripped (native-namestring (%file "fails.mir"))))
+    (dolist (level '("2" "3"))
+      (check (eql (%run vm (native-namestring world) level stripped) 0))
+      (let* ((output (make-string-output-stream))
+             (process (sys:run-program (list vm stripped) :error output))
+             (report (get-output-stream-string output))
+             (start (search "Unhandled" report)))
+        (check (eql (sys:process-exit-code process) 1))
+        (check (search "Failed: 1" report))
+        (check (and start (not (search "Unhandled" report :start2 (+ start 1))))))
+      (delete-file (parse-native-namestring stripped)))
+    (delete-file world)))
+
 (deftest programs-leave-out-their-vms-worlds
   ;; A program made from the VM of a program that holds a world is the same as
   ;; one made from the bare VM: only the VM is copied. Give both programs the
