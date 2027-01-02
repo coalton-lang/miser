@@ -57,6 +57,21 @@ not covered here."))
   (assert (= 8 (indent (format nil "(defun f (x)~%  (list 1"))))
   (assert (= 19 (indent (format nil "(list \"~C~C\" (cons 1" (code-char #x65E5) (code-char #x672C))))))
 
+;;;; Lambda list hints
+
+(defun hint-keys (&rest args &key ((:size n) 10 size-p) &allow-other-keys &aux tmp)
+  (declare (ignore args n size-p tmp)))
+
+(defmacro hint-pattern (&whole form &environment env
+                        (x &optional ((y . tail) '(nil) supplied-p)) &body body)
+  (declare (ignore form env x y tail supplied-p body)))
+
+(flet ((hint (text)
+         (repl::%hint text (repl::%classes text) (length text))))
+  (assert (string= "hint-keys :: (&rest args &key size &allow-other-keys)" (hint "(hint-keys")))
+  (assert (string= "Hint-Pattern :: ((x &optional (y . tail)) &body body)" (hint "(Hint-Pattern")))
+  (assert (string= "cl:get-universal-time :: ()" (hint "(cl:get-universal-time"))))
+
 ;;;; Keys
 
 (defun bytes (&rest parts)

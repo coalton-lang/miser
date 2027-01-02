@@ -501,8 +501,10 @@ processed the command line. A world saved afterwards keeps it.
 **Editing.** Enter runs the input when its forms are complete. Otherwise
 it starts a new line, indented as Lisp. In an input of several lines,
 Enter runs it only with the cursor at the end. Alt-Enter or Ctrl-O always
-starts a new line. Below the input, the REPL shows the lambda list of the
-operator at the cursor.
+starts a new line. Below the input, the REPL shows the operator at the
+cursor and its parameters, as in `if :: (test then &optional else)`.
+Keyword names have no leading colon. The REPL omits defaults, supplied-p
+variables, and `&aux`, `&whole`, and `&environment` bindings.
 
 | Key | Action |
 |---|---|

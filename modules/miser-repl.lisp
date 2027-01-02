@@ -1076,6 +1076,31 @@ of a second is the Escape key."
       (progn (%receive buffer 0)
              (or *pending-keys* (plusp (fill-pointer *pending-bytes*))))))
 
+(defun %hint-lambda-list (lambda-list)
+  "Show just the parameters a caller supplies. A pair in place of an
+&OPTIONAL variable is a pattern, but in &KEY it names the keyword."
+  (let ((section nil)
+        (items '()))
+    (do ((tail lambda-list (cdr tail)))
+        ((atom tail)
+         (when tail
+           ;; The only thing before the dot may have been an &WHOLE binding.
+           (push (if items "." "&rest") items)
+           (push (string-downcase tail) items)))
+      (let ((item (car tail)))
+        (case item
+          ((&whole &environment) (setq tail (cdr tail)))
+          (&aux (return))
+          (otherwise
+           (cond ((member item lambda-list-keywords) (setq section item))
+                 ((and (consp item) (member section '(&optional &key)))
+                  (setq item (car item))))
+           (push (cond ((and (eq section '&key) (consp item)) (string-downcase (car item)))
+                       ((listp item) (%hint-lambda-list item))
+                       (t (string-downcase item)))
+                 items)))))
+    (format nil "(~{~A~^ ~})" (nreverse items))))
+
 (defun %hint (text classes point)
   "Return a string that shows the lambda list of the operator of the form
 around POINT, or NIL if there is none or it is not known."
@@ -1085,19 +1110,7 @@ around POINT, or NIL if there is none or it is not known."
     (multiple-value-bind (lambda-list known)
         (and symbol (fboundp symbol) (ext:function-lambda-list symbol))
       (when known
-        ;; Symbols by their names alone, whatever package they are in.
-        (labels ((show (object)
-                   (cond ((and object (symbolp object)) (string-downcase (symbol-name object)))
-                         ((consp object) (format nil "(~{~A~^ ~})" (items object)))
-                         (t (or (ignore-errors (prin1-to-string object)) "?"))))
-                 (items (list)
-                   (loop for tail = list then (cdr tail)
-                         while (consp tail)
-                         collect (show (car tail)) into shown
-                         finally (return (if tail
-                                             (append shown (list "." (show tail)))
-                                             shown)))))
-          (format nil "(~{~A~^ ~})" (cons token (items lambda-list))))))))
+        (concatenate 'string token " :: " (%hint-lambda-list lambda-list))))))
 
 (defun %redraw (editor prompt drawn decorate)
   "Draw EDITOR's input after PROMPT over what was drawn before and return the
