@@ -107,11 +107,14 @@ struct native_code {
     unsigned char evicted;      /* marked while sweeping dead or cold blocks */
 };
 
+struct method_site;
+
 /* What the code that makes all calls needs to know about one of them.
  * Threads can race to set the target. Any callee of the right arity will
  * do, and a single pointer cannot be torn. */
 struct call_site {
     _Atomic(struct native_code *) target;   /* the first direct callee */
+    _Atomic(struct method_site *) methods;  /* for calls of a generic function */
     const value *function;      /* the word that holds a global function */
     uintptr_t resume;           /* return address, or 0 for a tail call */
     uint32_t first;             /* the first argument, in bytes from FP */
@@ -488,6 +491,7 @@ struct vm {
     int jit_enabled;            /* changed only with the world stopped */
     int jit_no_memory;          /* the system refused memory for code: world_lock */
     struct native_code **jit;
+    _Atomic(struct method_site *) method_sites;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
     /* The code for calls, returns, and the write barrier, shared by all
      * blocks. */
