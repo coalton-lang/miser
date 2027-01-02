@@ -258,7 +258,16 @@ includes, and itself.")
 
     ;; ROOM-STATISTICS census start index.
     (room-census-offset 65
-     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start."))
+     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start.")
+    ;; The discriminator closes over (cache function code . shared).
+    ;; Shared holds the unbound marker and the vector of built-in wrappers.
+    ;; A direct cache hit is (entry . context) or (entry keys . context).
+    ;; The context is (generic-function method . next-methods).
+    (dispatch-field-bits 3 "Width of each argument position and of the required argument count.")
+    (dispatch-keywords 512 "Entries include the accepted keyword names.")
+    (dispatch-reader 1024 "A hit may be a reader slot number.")
+    (dispatch-writer 2048 "A hit may be a writer slot number.")
+    (dispatch-tag #x434C4F53 "First word of the shared CLOS dispatch vector, before the unbound marker and wrappers."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
